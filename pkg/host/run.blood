@@ -11,6 +11,11 @@ pub struct Options {
     pub strict: bool = true
     /// What `bogo_host_argument` answers.
     pub argument: u64 = 0
+    /// Load even if nobody provides a function, and stop when the program calls it. It may be data
+    /// instead, which can't be told apart, and then the program reads nonsense.
+    pub incomplete: bool = false
+    /// From `open_report`.
+    pub report: i32 = -1
     /// Write to Android's log instead of standard output.
     pub android_log: bool = false
     /// From `new_clock`, to pause the program with. 0 if nothing will.
@@ -26,7 +31,9 @@ pub struct Program {
     pub modules: Vec<Loaded>
     /// Every name a module exports, and where it is.
     pub exports: Map<str, u64>
-    pub info: Option<pack.ProgramInfo>
+    /// Which system it is for, and what that wants to know about it.
+    pub system: str
+    pub details: Map<str, str>
 }
 
 /// Loads the pack in `dir`.
@@ -37,7 +44,7 @@ pub fn load(dir: str, o: Options) -> Program needs { Native, Entry, std.sys.Fs }
     for m in mut p.modules { m.replaced = find_replaced(m.module, o.functions, mut notes) }
     add_by_address(mut p.modules[0], o.functions)
     place_modules(mut p.modules)?
-    let bindings = bind(p.modules, o.functions, o.strict)?
+    let bindings = bind(p.modules, o.functions, o.strict && !o.incomplete)?
     let modules: Vec<Loaded> = []
     for i in 0..p.modules.len() { modules.push(load_module(p.modules[i], bindings.values[i])?) }
     let host = new_host(o)?
@@ -45,8 +52,10 @@ pub fn load(dir: str, o: Options) -> Program needs { Native, Entry, std.sys.Fs }
     h.modules = record_modules(p.modules, bindings.functions)?
     h.module_count = p.modules.len()
     at<Host>(host).write(h)
+    for m in p.manifest.modules { note(h, "module: ${m.name}, build ${m.build_id}") }
     for n in notes { say(h, n) }
-    Program { host, entry: p.modules[0].base, modules, exports: bindings.exports, info: p.manifest.program }
+    if o.strict && bindings.missing.len() > 0 { say(h, "warning: ${missing_text(bindings.missing)}") }
+    Program { host, entry: p.modules[0].base, modules, exports: bindings.exports, system: p.manifest.system, details: p.manifest.details }
 }
 
 /// Runs a loaded program whose thread 0 `s` has prepared. Answers what that thread returned. A
@@ -57,6 +66,7 @@ pub fn run(p: Program, s: System) -> u64 needs { Native, Entry } fails { Error }
     let h = Host { system: s, ..at<Host>(p.host).read() }
     at<Host>(p.host).write(h)
     install_crash_handler(p.host, is_bionic())?
+    start_watching(p.host)
     if !launch(h, 0) { fail bad("can't create a thread") }
     wait_for_end(h)
 }
@@ -96,6 +106,7 @@ pub fn new_host(o: Options) -> u64 needs { Native, Entry } fails { Error } {
         modules: 0, module_count: 0, log: if o.android_log { find_android_log()? } else { 0 }
         block_slot: image.block_slot(if bionic { .Android } else { .LinuxTest }).to_u64()
         strict: if o.strict { 1 } else { 0 }, argument: o.argument, clock, hints: if o.android_log { new_hints()? } else { 0 }
+        threads: allocate(MAX_THREADS * std.mem.size_of<LinuxThread>())?, report: o.report, unused: 0, watch: new_watch()?, recent: allocate(MAX_THREADS * RECENT_SIZE)?
     })
     out
 }

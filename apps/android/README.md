@@ -2,7 +2,28 @@
 
 The app, without Java or C, and the runner for `adb shell`: one program, linked as a library or as an executable. `tests/run.sh` shows how both are built.
 
-The app runs the pack in `files/pack` in its external files folder, with `files/rom`, `files/save` and the number in `files/argument`. Translated shaders are kept in `files/cache`. Everything it reports goes to the log under `bogo` (`adb logcat -s bogo`). While a program draws with the GPU, that has a line about its frame times every five seconds. `tests/device.sh SERIAL` tries all of it on a real device.
+## A game, from its folders to the screen
+
+```
+bogo pack EXEFS ROMFS -o GAME [--update-exefs FOLDER] [--update-romfs FOLDER]
+apps/android/install.sh SERIAL GAME
+apps/android/install.sh SERIAL --report
+```
+
+`bogo pack` first looks at every folder and says all that is missing, damaged or still encrypted. Then it chooses the modules, and puts `pack` and `rom` in GAME. Files on the same disk are shared by hard links, so they take no room; otherwise it copies them, and goes on where it stopped if it is started again.
+
+| Given | What is packed |
+|---|---|
+| exefs, romfs | The game as it was sold |
+| and the update's exefs and romfs | The update. Its romfs must be whole, as it is with the update applied; one that lacks most of the base's files is refused |
+| and only the update's exefs | The update's program with the base's files, with a note: right only if the update changed no files |
+| and only the update's romfs | Refused: the old program can't be expected to read new files |
+
+`install.sh` builds and installs the app, copies the game and starts it. It compares every file by its SHA-256, so starting it again after an interruption copies only what is missing, and files over 32 MB go on where they stopped. `files/installing` says that a copy isn't finished. Another program that is in the app moves to `files/others`, saves included, and comes back when it is installed again. `--incomplete` starts a game that needs functions nobody provides.
+
+## What the app does
+
+The app runs the pack in `files/pack` in its external files folder, with `files/rom`, `files/save` and the number in `files/argument`. Translated shaders are kept in `files/cache`. Everything it reports goes to the log under `bogo` (`adb logcat -s bogo`), and without what the program itself prints to `files/report.txt`; see `pkg/host/README.md`. The report of the run before is `files/report.old.txt`. `tests/device.sh SERIAL` tries all of it on a real device.
 
 | File | Job |
 |---|---|
@@ -14,6 +35,7 @@ The app runs the pack in `files/pack` in its external files folder, with `files/
 | `video.blood`, `layout.blood` | Pictures that the program draws itself, shown by `gfx.Screen`, and where they are in the window |
 | `input.blood` | What is held down, as one plain record |
 | `sound.blood` | The queue of samples, and the stream that plays it |
+| `install.sh`, `install.py` | Copy a game to a device, start it, and fetch its report |
 | `functions.blood` | What programs can call: `tests/fixtures/app.h` |
 | `bars.blood` | Calls Java's methods, and hides the system bars |
 | `motor.blood` | Vibration, on a thread of its own |
@@ -21,6 +43,8 @@ The app runs the pack in `files/pack` in its external files folder, with `files/
 | `settings.blood` | What the user can choose, in `files/settings.json` |
 
 `files/settings.json` may hold `{ "nintendo_layout": true }`. The right button is then A and the upper one X, as on Nintendo's controllers. Without it the buttons are what Android calls them, which is what is printed on most devices.
+
+With `"start_incomplete": true` a program starts even if it needs functions that nobody provides, and stops when it calls one. Such a name may stand for data instead of a function, which can't be told apart; then the program reads nonsense, so this isn't the default.
 
 Sound goes out in the device's own bursts, with an exclusive stream where the device allows one. Its buffer starts at two bursts and grows by one whenever it runs empty. The log says how large it is.
 

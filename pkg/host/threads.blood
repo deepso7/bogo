@@ -1,0 +1,35 @@
+/// The program's threads as Linux knows them, and how important they are to it.
+namespace host
+
+@repr(C) @derive(Copy)
+priv struct LinuxThread {
+    /// Its number, or 0 while it doesn't run.
+    id: i32
+    nice: i32
+}
+
+/// `PRIO_PROCESS`. Linux takes the number of a single thread too.
+priv const ONE_THREAD: i32 = 0
+
+/// Gives thread `i` one of Linux's nice values, from -20 for the most important to 19, now or when it
+/// starts. Android lets an app raise its own threads; elsewhere only lowering may work, and then the
+/// thread keeps what it had. The caller holds the host's lock. `host` is the address of the `Host`.
+pub fn set_nice(host: u64, i: u64, nice: i32) needs { C, std.Unsafe } {
+    let threads = at<LinuxThread>(at<Host>(host).read().threads)
+    let t = threads.read_at(i)
+    threads.write_at(i, LinuxThread { nice, ..t })
+    if t.id != 0 { let _ = C.setpriority(ONE_THREAD, t.id.to_u32(), nice) }
+}
+
+/// The same for the thread that calls, which is one of the host's own.
+pub fn set_own_nice(nice: i32) needs { C } { let _ = C.setpriority(ONE_THREAD, 0, nice) }
+
+/// Thread `i` of the program runs on the Linux thread that calls.
+priv fn note_start(h: Host, i: u64) needs { C, std.Unsafe } {
+    let _ = C.mutex_lock(h.lock)
+    let threads = at<LinuxThread>(h.threads)
+    let t = threads.read_at(i)
+    threads.write_at(i, LinuxThread { id: C.gettid(), nice: t.nice })
+    let _ = C.setpriority(ONE_THREAD, 0, t.nice)
+    let _ = C.mutex_unlock(h.lock)
+}

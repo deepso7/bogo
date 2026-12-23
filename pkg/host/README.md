@@ -14,11 +14,13 @@ Loads a pack and runs it on arm64, for any system. `host.run` answers what the p
 
 Only one program can run in a process: other guest threads may still be running at the end, and nothing can stop them safely.
 
-Strict mode is the default. A symbol nobody provides then stops the pack from loading, and an unknown system call stops the run. In lenient mode both return what the system chose (`System.refusal`) and log a warning.
+Strict mode is the default. With `Options.incomplete` a pack loads although nobody provides some symbols, which are listed, and the run stops when one is called. A symbol nobody provides then stops the pack from loading, and an unknown system call stops the run. In lenient mode both return what the system chose (`System.refusal`) and log a warning.
 
 ## Threads
 
 Every guest thread, the first included, is a host thread. Guest code runs on the guest's stack; everything else runs on the host thread's own 1 MB, because graphics drivers compile shaders there. Signals have a third stack.
+
+A system may give each thread a nice value with `set_nice`, before it starts or later. Where Linux refuses, as it does on a desktop for a value below 0, the thread keeps what it had.
 
 ## Systems
 
@@ -54,6 +56,19 @@ A host function is a `@c_fn` that takes the guest's registers, the address of it
 ## Hints about speed
 
 In an app, `picture_done` tells Android how long the program's busiest thread worked for each picture, through `APerformanceHint`. The goal is 60 pictures a second. It measures processor time, which leaves out waiting. A device without these hints is noted in the log.
+
+## The report
+
+`Options.report` is a file that says how a run went, to be passed on: `bogo run --report FILE`, and always in the app. It has every line of the host's log, plus:
+
+- each module's name and build ID
+- functions that nobody provides, by readable name, and those that are only stand-ins, once each when they are first called
+- every five seconds: the frames' times, memory, and how many pipelines were made in how long
+- when there has been no picture for ten seconds, and when the run ends: the last calls of each thread
+
+Lines are written at once, with the time in UTC, so a killed run leaves a report too. Nothing the program prints goes in, nor any of its files. Registers do, in a crash. It stops growing at 4 MB.
+
+Remembering a call costs a few loads and stores in the thread's own memory; calls that only read the clock aren't remembered.
 
 ## How a run that stops explains itself
 

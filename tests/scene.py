@@ -38,7 +38,7 @@ def wait(what, check):
         if found:
             return found
         time.sleep(0.2)
-    raise Failure(f"no {what} after {PATIENCE} seconds. The log:\n" + "\n".join(log()[-12:]))
+    raise Failure(f"no {what} after {PATIENCE} seconds. The log:\n" + "\n".join(log()[-12:]) + "\nKeys go to: " + input_focus())
 
 
 def wait_line(pattern, count=1):
@@ -97,7 +97,12 @@ def open_app():
 
 
 def is_focused():
-    return ACTIVITY in shell("dumpsys window | grep mCurrentFocus")
+    """Both for the window manager and for the input system, which decides where keys go."""
+    return ACTIVITY in shell("dumpsys window | grep mCurrentFocus") and ACTIVITY in input_focus()
+
+
+def input_focus():
+    return shell("dumpsys input | grep -m 1 -A 1 FocusedWindows:")
 
 
 def start(argument, pack=None):

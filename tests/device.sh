@@ -16,15 +16,10 @@ export ANDROID_SERIAL="$1"
 SECONDS_PLAYED=${SECONDS_PLAYED:-40}
 results=$WORK/device-$(printf %s "$1" | tr -c 'A-Za-z0-9._-' _)
 
-on_device() { "$ADB" shell "$1" </dev/null; }
-
 # What must be right before anything is installed
 
 check_device() {
-    state=$("$ADB" get-state 2>&1) || stop "adb can't use $ANDROID_SERIAL: $state"
-    api=$(on_device 'getprop ro.build.version.sdk')
-    [ "$api" -ge 28 ] || stop "Android API $api is too old, the app needs 28"
-    case $(on_device 'getprop ro.product.cpu.abilist') in *arm64-v8a*) ;; *) stop "this device can't run arm64 programs" ;; esac
+    check_android
     check_folder
 }
 
@@ -43,14 +38,6 @@ wake() {
         sleep 2
         ! is_locked || stop "the screen is locked. Unlock it and start this again"
     fi
-}
-
-install_app() {
-    said=$("$ADB" install -r "$WORK/bogo.apk" 2>&1) && return
-    case $said in
-    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*) stop "$app is installed with another key. 'adb -s $ANDROID_SERIAL uninstall $app' removes it with its files" ;;
-    *) stop "the app can't be installed: $said" ;;
-    esac
 }
 
 # Leaves the demo ready to start from the launcher.
@@ -112,6 +99,9 @@ measure_vulkan() {
     echo "$output" | sed -n 's/^scene: \(.*\(microseconds\|nanoseconds\|rows\).*\)/vulkan: \1/p; /^scene: into the image/p' | tee "$results/vulkan.txt"
 }
 
+# The first question for a real device: does it stay even under a game's load, for a minute?
+measure_load() { test_load app 60 0 | tee "$results/load.txt"; }
+
 play() {
     on_device "am force-stop $app; rm -rf $app_files/pack $app_files/save; mkdir $app_files/save; cp -r $app_files/packs/scene3d $app_files/pack; touch $app_files/pack/from-tests; echo 0 >$app_files/argument"
     since=$(on_device "date +'%m-%d %H:%M:%S.%3N'")
@@ -150,14 +140,16 @@ check_screenshot() {
 }
 
 finished=
+lock_device
 check_device
 mkdir -p "$results"
 build_fixtures
-build_android
+build_app
+pack android
 trap tidy EXIT
 trap 'exit 130' INT TERM HUP
 wake
-install_app
+install_app "$WORK/bogo.apk"
 push_files
 describe
 prepare_shell
@@ -165,6 +157,7 @@ run_once shell
 run_once app
 measure_calls
 measure_vulkan
+measure_load
 play
 
 finished=yes

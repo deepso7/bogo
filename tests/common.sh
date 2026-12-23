@@ -1,5 +1,5 @@
-# Shared by run.sh and device.sh, which source this: building everything, and running fixtures on an
-# adb device.
+# Shared by run.sh, device.sh and apps/android/install.sh, which source this: building everything, and
+# running fixtures on an adb device.
 #
 # Every tool can be chosen with a variable:
 #   BLOOD          blood
@@ -25,7 +25,7 @@
 #                  signed with the same key, and otherwise the app must go first, with its saves.
 #                  $HOME/.local/share/bogo/key.jks
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=${root:-$(cd "$(dirname "$0")/.." && pwd)}
 newest() { ls -d "$1"/* | sort -V | tail -n 1; }
 BLOOD=${BLOOD:-blood}
 CLANG=${CLANG:-clang}
@@ -41,12 +41,13 @@ SYSROOT=${SYSROOT:-/}
 ROUNDS=${ROUNDS:-20}
 APP_ROUNDS=${APP_ROUNDS:-5}
 APP_TIMES=${APP_TIMES:-20}
+LOAD_SECONDS=${LOAD_SECONDS:-20}
 SCREENSHOT=${SCREENSHOT:-}
 VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan"
+fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -72,9 +73,12 @@ build() { (cd "$root" && "$BLOOD" build "$@"); }
 build_fixture() {
     from=$WORK/source/$1
     rm -rf "$from" && mkdir -p "$from"
-    cp -r "$root"/tests/fixtures/*.h "$root/tests/fixtures/start.S" "$root/tests/fixtures/module.ld" "$root/tests/fixtures/$1"/* "$from"
-    # Vulkan's headers, which only that fixture uses.
-    [ "$1" != vulkan ] || { cp -r "$llvm/sysroot/usr/include/vulkan" "$from" && cp -r "$llvm/sysroot/usr/include/vk_video" "$from/vulkan"; }
+    cp -r "$root"/tests/fixtures/*.h "$root/tests/fixtures/start.S" "$root/tests/fixtures/module.ld" "$from"
+    # `load` begins with what `vulkan` has.
+    [ "$1" != load ] || cp "$root"/tests/fixtures/vulkan/*.h "$from"
+    cp -r "$root/tests/fixtures/$1"/* "$from"
+    # Vulkan's headers.
+    case $1 in vulkan | load) cp -r "$llvm/sysroot/usr/include/vulkan" "$from" && cp -r "$llvm/sysroot/usr/include/vk_video" "$from/vulkan" ;; esac
     "$WORK/bogo" fixture program --source "$from" -o "$WORK/modules/$1" >/dev/null
 }
 
@@ -109,8 +113,8 @@ check_symbols() {
     done
 }
 
-# The runner, the app and the packs for both.
-build_android() {
+# The runner and the app.
+build_app() {
     # Clang's own runtime library and headers come from the NDK too: a distribution's clang has none
     # for Android.
     android_flags="--sysroot='$llvm/sysroot' -resource-dir='$(newest "$llvm/lib/clang")' --rtlib=compiler-rt --unwindlib=none"
@@ -123,7 +127,45 @@ build_android() {
     BLOOD_CC=$WORK/cc-app build android.main --target android-arm64 -o "$WORK/libbogo.so"
     build_apk
     check_symbols "$WORK/runner" "$WORK/libbogo.so"
-    pack android
+}
+
+# The device
+
+stop() {
+    echo "stopped: $1" >&2
+    exit 1
+}
+
+on_device() { "$ADB" shell "$1" </dev/null; }
+
+# Waits until no other run uses the device, and keeps it until this script ends. A run replaces and stops
+# the app, so two at once spoil each other. The lock is $HOME/tmp/SERIAL.lock, and a script started by
+# one that has it, or by `flock $HOME/tmp/SERIAL.lock COMMAND`, has it too.
+lock_device() {
+    # Before the lock is open here: adb's server would keep it for as long as it lives.
+    "$ADB" start-server >/dev/null 2>&1 || true
+    lock=$HOME/tmp/${ANDROID_SERIAL:-$("$ADB" get-serialno 2>/dev/null || echo unknown)}.lock
+    mkdir -p "$HOME/tmp"
+    for file in /proc/$$/fd/*; do
+        [ "$(readlink "$file")" != "$(readlink -m "$lock")" ] || { flock "${file##*/}"; return; }
+    done
+    exec 9>>"$lock"
+    flock -n 9 || { echo "waiting for another run that uses the device ($lock)" >&2; flock 9; }
+}
+
+check_android() {
+    state=$("$ADB" get-state 2>&1) || stop "adb can't use $ANDROID_SERIAL: $state"
+    api=$(on_device 'getprop ro.build.version.sdk')
+    [ "$api" -ge 28 ] || stop "Android API $api is too old, the app needs 28"
+    case $(on_device 'getprop ro.product.cpu.abilist') in *arm64-v8a*) ;; *) stop "this device can't run arm64 programs" ;; esac
+}
+
+install_app() {
+    said=$("$ADB" install -r "$1" 2>&1) && return
+    case $said in
+    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*) stop "$app is installed with another key. 'adb -s $ANDROID_SERIAL uninstall $app' removes it with its files" ;;
+    *) stop "the app can't be installed: $said" ;;
+    esac
 }
 
 # Running. Each `start_*`, some of which run.sh has, runs fixture $1 with number $2 and leaves its output
@@ -155,6 +197,9 @@ start_app() {
 (no result. In front: $("$ADB" shell "dumpsys window | grep mCurrentFocus"))"
 }
 
+# Files for the load test to read. Nobody needs to copy them, so each place makes its own.
+make_stream='mkdir -p rom/stream && for i in $(seq -w 0 31); do head -c 1048576 /dev/urandom >rom/stream/$i; done'
+
 # A link out of the folder, for the test that nothing follows it.
 link_out='ln -sf ../secret.txt rom/link.txt && ln -sfn .. rom/linked && echo secret >secret.txt'
 
@@ -162,11 +207,6 @@ prepare_shell() {
     "$ADB" shell "rm -rf $device && mkdir -p $device"
     "$ADB" push "$WORK/runner" "$WORK/packs-android" "$root/tests/fixtures/rom" "$device/" >/dev/null
     "$ADB" shell "cd $device && mkdir cache && mv packs-android packs && $link_out"
-}
-
-stop() {
-    echo "stopped: $1" >&2
-    exit 1
 }
 
 # A program of somebody else in the app's folder must not be lost, nor its saves.
@@ -195,7 +235,7 @@ push_files() {
     # Android 14 doesn't let adb make folders in the app's own, but its shell may.
     "$ADB" shell "rm -rf $app_files/packs $app_files/rom $device && mkdir -p $device"
     "$ADB" push "$WORK/packs-android" "$root/tests/fixtures/rom" "$device/" >/dev/null
-    "$ADB" shell "cp -r $device/packs-android $app_files/packs && cp -r $device/rom $app_files/rom && rm -rf $device"
+    "$ADB" shell "cp -r $device/packs-android $app_files/packs && cp -r $device/rom $app_files/rom && rm -rf $device && cd $app_files && $make_stream"
 }
 
 # expect PLACE FIXTURE NUMBER STATUS PATTERN: the output must match, and so must the exit status
@@ -228,6 +268,42 @@ test_endings() {
 12|71|crash: invalid memory access (signal 11) at address 0x0*guest thread 1*result: crashed: *
 13|13|result: returned 13
 TABLE
+}
+
+# Leaves in $output what the last run in qemu or the app left in its report.
+read_report() { if [ "$1" = qemu ]; then output=$(cat "$WORK/files/report.txt"); else output=$(on_device "cat $app_files/report.txt"); fi; }
+
+# What the report of a run must say, and that nothing the program printed is in it.
+test_report() {
+    before=$failures
+    expect "$1" start 0 0 '*started well*' || return 0
+    read_report "$1"
+    case $output in *"started well"*) fail "$1 report: it has the program's own words" "$output" ;; esac
+    case $output in *"module: main, build "*": only a stand-in: "*"result: returned 0"*) ;; *) fail "$1 report: a run that ends well" "$output" ;; esac
+    expect "$1" endings 11 71 '*result: crashed: *' || return 0
+    read_report "$1"
+    case $output in *"last calls of guest thread 0:"*"  bogo_host_call"*"crash: invalid memory access"*"which returns to main+0x"*"result: crashed: "*) ;; *) fail "$1 report: a crash" "$output" ;; esac
+    [ "$failures" != "$before" ] || echo "$1: the reports are complete"
+}
+
+# From two folders to a game that runs in the app, after a copy that was cut off.
+test_install() {
+    game=$WORK/game
+    rm -rf "$game" && mkdir -p "$game/exefs" "$game/romfs/a folder"
+    cp "$WORK/modules/start/"* "$game/exefs"
+    cp -r "$root/tests/fixtures/rom/." "$game/romfs"
+    head -c 40000000 /dev/urandom >"$game/romfs/a folder/large é.bin"
+    "$WORK/bogo" pack "$game/exefs" "$game/romfs" -o "$game/out" >/dev/null
+    on_device "rm -rf $app_files/rom $app_files/save* && mkdir -p '$app_files/rom/a folder' && echo left >$app_files/rom/left.txt"
+    head -c 1500000 "$game/romfs/a folder/large é.bin" | "$ADB" shell "cat >'$app_files/rom/a folder/large é.bin.part'"
+    output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$game/out" 2>&1) || { fail "installing a game" "$output"; return; }
+    case $output in *"going on after 1 MB"*"result: returned 0"*) ;; *) fail "installing a game" "$output" ;; esac
+    on_device "touch $app_files/pack/from-tests"
+    there=$(on_device "cd $app_files/rom && find . -type f -exec sha256sum {} +" | LC_ALL=C sort)
+    here=$(cd "$game/out/rom" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)
+    [ "$there" = "$here" ] && echo "app: a game was packed, copied and started" || fail "installing a game: its files" "expected $here
+found    $there"
+    rm -rf "$game"
 }
 
 repeat() {
@@ -270,6 +346,19 @@ test_vulkan() {
     echo "$1: $(echo "$output" | sed -n 's/^scene: \(bytes that long rows got wrong [0-9]*\) 0$/\1/p')"
 }
 
+# As busy as a minute of Hades, for $2 seconds: first with nothing in the cache, then again, and then
+# with pipelines made by the thread that draws. $3 is 2000 to spare a GPU that isn't one. The program says how even its frames were, and nothing
+# here judges that: only a real device's numbers mean something.
+test_load() {
+    clear_cache "$1"
+    for try in "$(($3 + $2)) first" "$(($3 + $2)) second" "$(($3 + 1000 + $2)) first,pipelines-while-drawing"; do
+        case $try in *drawing) clear_cache "$1" ;; esac
+        expect "$1" load "${try% *}" 0 "*scene: all right 0 0*result: returned 0" || return 0
+        case $output in *"Validation Error"*) fail "$1 load: Vulkan's validation layer" "$output"; return 0 ;; esac
+        echo "$output" | sed -n "/all right/d; s/^scene: /$1 load, ${try#* }: /p; s/^\(sdk: the save is on.*\)/$1 load, ${try#* }: \1/p"
+    done
+}
+
 test_pictures() {
     expect "$1" scene3d 3 0 "*result: returned 0" || return
     cached=$(echo "$output" | awk '/^graphics: .* programs ready/ { all += $2; cached += $5 } END { print cached " of " all }')
@@ -308,6 +397,10 @@ test_killed_save() {
         found=$(echo "$output" | sed -n 's/^found 0*\([0-9]\)/\1/p')
         [ "$found" -ge "$stored" ] || { bad=$((bad + 1)); fail "$1: a killed program's save" "number $stored was stored, and $found was found"; }
     done
+    # And if it was killed in the one moment in which no save has its name.
+    if [ "$1" = qemu ]; then (cd "$WORK/files" && mv save save.next); else on_device "cd $app_files && mv save save.next"; fi
+    checked=$((checked + 1))
+    expect "$1" start 2 0 '*found *result: returned 0' || bad=$((bad + 1))
     keep_save=
     [ "$checked" -ge 5 ] || fail "$1: a killed program's save" "only $checked programs had saved anything before they were killed"
     echo "$1: $bad of $checked saves were wrong after the program was killed"

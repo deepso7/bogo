@@ -6,6 +6,7 @@ namespace switch.sdk
 pub shareable extern service Entry {
     @c_symbol("bogo_sdk_call") fn call() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("bogo_sdk_signals") fn signals() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_sdk_keep_saves") fn keep_saves() -> std.ffi.CFn<fn(u64) -> u64>
 }
 
 /// What this machine has for sound and vibration: addresses of C functions that take `data` first, or
@@ -45,6 +46,10 @@ struct Fixed {
     files_lock: u64
     /// Held while a save changes, so that a commit copies whole writes. Before `files_lock`.
     save_lock: u64
+    /// Held while a commit is made or goes to the disk. After `save_lock`.
+    settle_lock: u64
+    /// Wakes the thread that puts commits on the disk; see saves.blood.
+    committed: u64
     /// Guards the `Sound`.
     sound_lock: u64
     state: u64
@@ -83,11 +88,12 @@ pub fn new_sdk(o: Options) -> System needs { host.C, std.Unsafe } fails { host.E
     // The low bits of the address say which function was called; see `functions`.
     let page = image.align_up(host.allocate(image.HOST_PAGE * 4)?, image.HOST_PAGE)
     let locks = page + 0x800
-    for n in 0..4u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
+    for n in 0..5u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
     let bell = locks + 0x200
     let _ = host.C.sem_init(bell, 0, 0)
+    let _ = host.C.sem_init(bell + 64, 0, 0)
     let s = Fixed {
-        lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, bell
+        lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, settle_lock: locks + 256, bell, committed: bell + 64
         state: page + 0x1000, files: host.allocate(std.mem.size_of<Files>())?, sound: host.allocate(SOUND_BYTES)?
         polls: host.allocate(host.MAX_THREADS * std.mem.size_of<Poll>())?
         page: image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE), told: page + image.HOST_PAGE
@@ -113,7 +119,7 @@ pub fn connect(s: System, p: host.Program) needs { host.C, std.Unsafe, Entry } f
         host: p.host, create_event: p.exports.lookup(CREATE_EVENT) ?? 0, writing_end: p.exports.lookup(WRITING_END) ?? 0
         ..fixed_at(s.address)
     })
-    start_signals(s)?
+    start_threads(s)?
 }
 
 fn fixed_at(address: u64) -> Fixed needs { std.Unsafe } { host.at<Fixed>(address).read() }
@@ -183,7 +189,7 @@ priv fn call(ctx: u64, guest: u64, data: u64) {
 
 /// The program goes on as if it had worked, and the log says that nothing happened.
 priv fn Call.stand_in(c: Call, answer: u64, why: str) -> u64 needs { host.Native } {
-    c.once(why)
+    c.once("only a stand-in: $why")
     answer
 }
 

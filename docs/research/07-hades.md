@@ -165,7 +165,7 @@ Hades' locks and events run inside `sdk` and reach us as system calls, about 94 
 
 - **Hints, not pinning.** Android's documentation advises against choosing cores, because devices ignore it and heat changes the best answer. [S] `APerformanceHint` (Android 13 and newer, so also here) tells the system the frame's goal and its threads, which keeps them off the two small cores when it matters.
 - **Yields that repeat without progress sleep briefly**, longer each time.
-- **Priorities** become Linux's nice values, as far as an app may set them. Not done yet.
+- **Priorities** become Linux's nice values, from -10 to 10, two of the Switch's steps for each of Linux's. Android let the app set all of them on the emulator. [M] A nice value is a share of the processor, not an order: a thread that matters less still runs, so one that holds a lock always gets to let go of it.
 
 **Changes our mind:** a hang or a race on the device. nxnative found games that rely on a more important thread on the same core running first, so waiting for that hand-over is the first thing to add. [N]
 
@@ -211,8 +211,9 @@ The game makes 1,856 pipelines in a minute, and the usage list shows no pipeline
 1. Done: start `main` and `sdk` without `rtld`; choose the modules in `bogo pack`; replace functions inside the module that exports them; `MapPhysicalMemory`.
 2. Done: `systems/switch/vulkan` with the pipeline cache, our own test program and the validation layer.
 3. Done: `systems/switch/sdk`: start-up and `diag`, files and saves, `oe`, account, `vi` and `nv`, `hid`, audio, time, then offline `nifm`, `socket`, `ro`, `aoc`, `pctl`.
-4. Done: performance hints and quiet yields. Left: priorities.
-5. With a copy: `bogo inspect`, compare with this file, and fill the gaps in the order the game meets them.
+4. Done: performance hints, quiet yields and priorities. A commit of the save no longer waits for the disk; `systems/switch/sdk/README.md` has the numbers.
+5. Done: `tests/fixtures/load`, a program that does as much as the recorded minute did. `tests/device.sh` runs it for a minute with an empty pipeline cache, then with a full one, then with pipelines made by the thread that draws. Not run on the device yet.
+6. With a copy: `bogo inspect`, compare with this file, and fill the gaps in the order the game meets them.
 
 **Risks:** drivers compile pipelines on the calling thread. Our host threads have 1 MB of stack for that, a guess at what is enough.
 

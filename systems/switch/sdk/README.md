@@ -39,9 +39,39 @@ Names go through `host.Root`, which opens one folder at a time and follows no li
 
 `rom` is read where it is. Many threads can read at once: the lock is only held to find the file.
 
-A save is worked on in `save.work`, a copy. `Commit` copies that to `save.part`, puts every byte on the disk, and renames it to `save.next`. From then on the new save counts; the two renames that follow are finished at the next start if need be. So a program that is killed has either the last save or the new one, and what it didn't commit is gone. If a write fails, the next commit fails too, instead of storing half of it.
+A save is worked on in `save.work`, a copy. `Commit` copies that to `save.part` and renames it to `save.new.`, a growing number, and a digest of every name and byte in it. From then on the new save counts, and the program goes on. If a write fails, the next commit fails too, instead of storing half of it.
 
-A commit takes as long as the disk needs, tens of milliseconds, on the thread that asked for it. The log says how long.
+What is promised once `Commit` has answered that it worked:
+
+| What happens then | What the next start finds |
+|---|---|
+| The program crashes, or is killed | That commit. Linux still has every byte, on the disk or not |
+| Android kills the app, in the background or for its memory | The same: it is a kill like any other |
+| The device loses its power or Android itself crashes | That commit, or the one before it if this one wasn't on the disk yet. Never an older one, a damaged one, or files of both |
+| The disk refuses to store it, which the log says | Kept as long as Android runs, and tried again at the next commit or start. Losing the power can then cost every commit since the disk began to refuse |
+
+Why a loss of power can't do worse:
+
+- `save` is only replaced as a whole folder, never changed. The old one stays until the disk has the new one's files, its name and the exchange.
+- A commit that was cut off doesn't match the digest in its name, and is removed.
+- A commit first puts the one before it on the disk, so two are never in danger at once.
+
+**What that rests on:** the disk keeps what `fsync` said is kept, and names in a folder change in order or when the folder is synced. ext4 does; f2fs is meant to but wasn't tested.
+
+**How it was tested:** the unit tests make every folder state that a commit can stop in, with files cut short or changed. Also, an emulator (ext4) was killed 12 times while a program saved. Every save was whole; one was the commit before the newest, and one run had not saved yet. A killed emulator loses what Android hadn't written, but not what a real disk may still have in its own memory. No device has had its power cut.
+
+A thread, "bogo saves", puts the new save on the disk with `fsync` and then in its place: `save.next`, `save`. If the next commit comes first, it does that itself. The old way did all of it on the thread that asked. In the app on the emulator, five commits a second of two files of 64 KB and an empty one:
+
+| | The thread that asked, middle and worst | The disk |
+|---|---|---|
+| All on that thread, as before | 8 to 9 ms, 89 ms | |
+| Now | 2 to 3 ms, 57 ms | 10 ms on the other thread |
+
+Commits without a pause between them take 11 ms instead of 6, because each waits for the one before. Games don't save like that. The working copy could also be in the app's own storage, but that only made 2.6 ms into 2.1. No phone has measured any of this yet.
+
+Before, a commit was on the disk when `Commit` answered; now the loss of power can cost the newest one. The log says how long the program waited, and the report how long the disk took.
+
+The step from `save` to `save.next` has a moment without a `save`, so `recover_save` must run before anyone looks whether there is one.
 
 ## Sound
 
@@ -56,7 +86,7 @@ It always looks switched off. Hades has a thread that asks for it without a paus
 ## What was compared
 
 - **nxnative** (`dm/host/hle_*.c`) replaces the functions at the same place. Most names, many layouts and the order of `nn::oe` messages are from there; see `NOTICE`.
-- **Its saves** clone the folder and swap two names in one step. Android's shared storage can do neither, and doesn't allow hard links. Three renames with a fixed order give the same promise.
+- **Its saves** clone the folder and swap two names in one step. Android's shared storage can do neither, and doesn't allow hard links. Renames in a fixed order and a digest give the same promise.
 - **Its events** are made in the SDK's own layout. We have the program's own `CreateSystemEvent` make them, so that layout can differ from game to game.
 - **Its sound** asks the device how much is left. Ours counts frames, and wakes when the device takes some.
 - **switchbrew.org** gave the result codes, button bits, controller styles and message numbers.

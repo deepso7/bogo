@@ -80,8 +80,8 @@ To be moved, by whoever next works on each package:
 
 - [x] `pkg/host`: kernel, system calls, memory states, result codes, thread-local layout, counter rate, title details
 - [x] `pkg/rewrite`: the 19.2 MHz counter rate becomes an argument
-- [ ] `pkg/image`: `Kind { Nso, Nro }`
-- [ ] `pkg/pack`: `ProgramInfo` and the source kind in `.bmod`
+- [x] `pkg/image`: `Kind { Nso, Nro }`
+- [x] `pkg/pack`: `ProgramInfo` and the source kind in `.bmod`
 
 ## Module image
 

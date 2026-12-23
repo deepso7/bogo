@@ -11,10 +11,16 @@ pub enum Action {
         @cli.Command(help: "Print JSON")
         json: bool
     }
-    @cli.Command(help: "Rewrite a program into a pack directory")
+    @cli.Command(help: "Rewrite a program into a pack directory, or a game's two folders into one that can be played")
     Pack {
         @cli.Command(positional: true, help: "An exefs folder, an NSO or an NRO")
         input: str
+        @cli.Command(positional: true, help: "The romfs folder of a game", default: "")
+        romfs: str
+        @cli.Command(help: "The exefs folder of an update for the game", default: "")
+        update_exefs: str
+        @cli.Command(help: "The romfs folder of the same update, whole: base and update together", default: "")
+        update_romfs: str
         @cli.Command(short: "o", help: "The pack directory to write")
         out: str
         @cli.Command(help: "android or linux-test", default: "android")
@@ -39,6 +45,10 @@ pub enum Action {
         cache: str
         @cli.Command(help: "Keep going when a system call or import isn't implemented")
         lenient: bool
+        @cli.Command(help: "Start even if nobody provides some functions, and stop when one is called")
+        incomplete: bool
+        @cli.Command(help: "A file for a report of the run, without anything of the program's own", default: "")
+        report: str
         @cli.Command(help: "Which of the pictures sent to the system's display to keep, such as 1,60", default: "")
         keep: str
         @cli.Command(help: "The folder for them", default: ".")
@@ -71,9 +81,9 @@ pub struct Failure { pub message: str }
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     try {
         let line = cli.parse_versioned<Bogo>("bogo", "0.1.0", std.os.args())?
-        if line.action is .Run { dir, rom, save, argument, cache, lenient, keep, pictures, until, input, sound } {
+        if line.action is .Run { dir, rom, save, argument, cache, lenient, incomplete, report, keep, pictures, until, input, sound } {
             let recording = read_recording(keep, pictures, until, input, sound)?
-            return provide { std.Unsafe, host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.nvn.Entry, switch.vulkan.Entry, switch.sdk.Entry, switch.services.Entry, switch.services.Recording } { provide { host.Call } { run_pack(dir, rom, save, cache, argument, !lenient, recording)? } }
+            return provide { std.Unsafe, host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.nvn.Entry, switch.vulkan.Entry, switch.sdk.Entry, switch.services.Entry, switch.services.Recording } { provide { host.Call } { run_pack(dir, cache, host.Options { functions: [], rom: rom.clone(), save: save.clone(), argument, strict: !lenient, incomplete, report: start_report(report)? }, recording)? } }
         }
         run(line.action, provide { std.Unsafe, host.C, host.Functions, switch.graphics.Entry, switch.nvn.Entry, switch.vulkan.Entry, switch.sdk.Entry } { provided_names()? })?
         0
@@ -96,7 +106,13 @@ pub fn run(action: Action, provided: [str]) needs { std.sys.Env, std.sys.Fs, std
             let report = inspect(load(input)?, provided)
             std.sys.Stdio.write_out(if json { report_json(report) } else { report_text(report) })?
         }
-        .Pack { input, out, target } => {
+        .Pack { input, romfs, update_exefs, update_romfs, out, target } => {
+            if !romfs.is_empty() {
+                let g = GameFolders { exefs: input.clone(), romfs: romfs.clone(), update_exefs: update_exefs.clone(), update_romfs: update_romfs.clone() }
+                std.sys.Stdio.write_out(pack_game(g, read_target(target)?, out, provided)?)?
+                return
+            }
+            if !update_exefs.is_empty() || !update_romfs.is_empty() { fail Failure { message: "an update needs the game's own exefs and romfs too: bogo pack EXEFS ROMFS --update-exefs ... --update-romfs ..." } }
             let choice = choose_modules(load(input)?, provided)
             let count = pack_program(choice.program, read_target(target)?, out)?
             if choice.left_out.len() > 0 { std.sys.Stdio.write_out("left out ${std.text.join(choice.left_out, ", ")}: nothing needs them\n")? }

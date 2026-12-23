@@ -8,11 +8,13 @@ modules/00-main.bmod    one file per module, in load order
 modules/01-sdk.bmod
 ```
 
-It is built in `<out>.partial` and renamed into place, so a directory with a `pack.json` is complete. `pkg/pack/manifest.blood` defines the manifest: format number, target, the program's title ID and main thread settings, and for each module its name, build ID and SHA-256 before and after. Nothing records a time, a path or a user name.
+It is built in `<out>.partial` and renamed into place, so a directory with a `pack.json` is complete. `pkg/pack/manifest.blood` defines the manifest: format number, target, which system the program is for, details only that system's package understands (for the Switch: title ID, main thread settings), and for each module its name, build ID and SHA-256 before and after. Nothing records a time, a path or a user name.
+
+Version 2 of both formats no longer names the Switch: the `.bmod` lost its "NSO or NRO" byte, and `pack.json` has `system` and `details` instead of `program`. Packs from before are refused with a message to run `bogo pack` again, which takes seconds; reading both would keep the old names in shared code for good.
 
 A pack contains modified game code. It stays on its owner's machines.
 
-## `.bmod`, version 1
+## `.bmod`, version 2
 
 Everything a loader needs for one module, without the original file. Little-endian. `pkg/pack` has the only writer and the only reader. The reader accepts exactly one encoding of a module: every reserved field and all padding must be zero, and sections must be where the rules below put them.
 
@@ -21,10 +23,9 @@ Everything a loader needs for one module, without the original file. Little-endi
 | Offset | Size | Contents |
 |---|---|---|
 | `0x00` | 4 | `BMOD` |
-| `0x04` | 4 | Version, 1. Any other is refused |
+| `0x04` | 4 | Version, 2. Any other is refused |
 | `0x08` | 1 | Target: 0 Android, 1 Linux test |
-| `0x09` | 1 | Source: 0 NSO, 1 NRO |
-| `0x0A` | 2 | Zero |
+| `0x09` | 3 | Zero |
 | `0x0C` | 4 | Number of sections, at least 7 |
 | `0x10` | 8 | Size of the file |
 | `0x18` | 8 | Where generated code goes in memory |

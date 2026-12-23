@@ -22,8 +22,8 @@ Working: `01`-`1E`, `25`-`27`, `29`, `2C`, `2D`, `34`, `35`, `45`. ConnectToName
 
 These differ from a Switch:
 
-- **Scheduling.** A Switch runs one thread per core, strictly by priority. Here the machine decides who runs. Priorities only choose which waiter wakes first, and core masks are only remembered. A program that relies on a lower thread not running can misbehave. GetCurrentProcessorNumber answers the thread's own core, not where it runs.
-- **Priority inheritance** isn't there: a lock's owner doesn't inherit the priority of those waiting.
+- **Scheduling.** A Switch runs one thread per core, strictly by priority. Here the machine decides who runs. A priority chooses which waiter wakes first, and becomes one of Linux's nice values, a larger or smaller share of the processor; core masks are only remembered. A program that relies on a lower thread not running can misbehave. GetCurrentProcessorNumber answers the thread's own core, not where it runs.
+- **Priority inheritance** isn't there: a lock's owner doesn't inherit the priority of those waiting. With nice values even the least important thread runs, so such an owner is late, not stuck.
 - **MapMemory and UnmapMemory copy.** The guest can't use the source while it is mapped, so it can't tell, but a large mapping costs time.
 - **Guard pages smaller than 16 KB may not guard.** Where the machine's pages are 16 KB, one page gets every permission that any 4 KB block in it has. System calls still check each block.
 - **Memory attributes** are remembered and reported, but change nothing. The one exception is attribute 4, set by `host.lend` for memory the GPU uses: system calls then refuse to unmap, protect or remap it.

@@ -137,7 +137,7 @@ priv fn create(activity: u64) needs { host.Native, host.Entry, gfx.C, Android, C
     let _ = host.C.cond_init(locks + 128, 0)
     let sound = new_sound(host.routines_of(clock))?
     set_active(sound, false)
-    let folder = Android.strdup(host.at<u64>(activity + ACTIVITY_EXTERNAL_FILES).read())
+    let folder = own_text(host.at<u64>(activity + ACTIVITY_EXTERNAL_FILES).read())
     let screen = gfx.Screen.without_thread() catch { gfx.Error { problem, .. } => fail host.Error { problem } }
     let cache = if folder == 0 { "" } else { "${host.read_c_text(folder)}/cache" }
     let graphics = switch.graphics.new_graphics(switch.graphics.Options { screen: .Some(screen), cache: cache.clone() })?
@@ -166,6 +166,9 @@ priv fn create(activity: u64) needs { host.Native, host.Entry, gfx.C, Android, C
         fail host.Error { problem: "can't create a thread" }
     }
 }
+
+/// A copy of Android's text that stays, or 0 if there is none.
+priv fn own_text(at: u64) -> u64 needs { Android } { if at == 0 { 0 } else { Android.strdup(at) } }
 
 /// The device's language and country, such as `de-AT`.
 priv fn locale_of(activity: u64) -> str needs { Android, std.Unsafe } {
@@ -536,7 +539,8 @@ priv fn run_thread(page: u64) -> u64 {
 
 /// `folder` holds `pack`, and maybe `rom`, `save` and a file called `argument`.
 priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.nvn.Entry, switch.vulkan.Entry, switch.sdk.Entry, Android, Callbacks, gfx.Native, Properties, switch.services.Entry, DeviceCalls, std.sys.Fs } {
-    keep_errors("$folder/errors.txt")
+    let last = start_report("$folder/report.txt", "$folder/report.old.txt")
+    if !last.is_empty() { host.android_log("warning: the last run ended without saying how. Its last words: $last") }
     if !(std.sys.Fs.exists("$folder/cache") ?? false) { let _ = try std.sys.Fs.create_dir("$folder/cache") }
     log_device()
     let argument = (std.sys.Fs.read_text("$folder/argument") ?? "0").trim().clone()
@@ -550,9 +554,10 @@ priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Ent
     for f in switch.vulkan.functions(a.vulkan) { functions.push(f.clone()) }
     for f in switch.sdk.functions(a.sdk) { functions.push(f.clone()) }
     let settings = read_settings(folder)
+    switch.sdk.recover_save("$folder/save")
     change(a, { s => Shared { nintendo_layout: if settings.nintendo_layout { 1 } else { 0 }, ..s } })
     let options = host.Options {
-        functions, android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock
+        functions, android_log: true, report: 2, incomplete: settings.start_incomplete, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock
     }
     options.argument = std.num.parse_u64(argument) ?? 0
     let line = try { "result: returned ${run_app_pack("$folder/pack", a.sdk, options, page)?}" } catch { host.Error { problem } => "bogo: $problem" }
@@ -586,17 +591,25 @@ priv fn log_measured() needs { host.Native, gfx.Native } {
     } catch { host.Error { problem } => host.android_log("bogo: $problem") }
 }
 
-/// Blood reports its own failures on standard error, which an app doesn't have, and then ends the
-/// process. So they go to a file, and the next run logs what is in it.
-priv fn keep_errors(path: str) needs { host.Native, Android, std.sys.Fs } {
-    let last = std.sys.Fs.read_text(path) ?? ""
-    if !last.is_empty() { host.android_log("warning: the last run ended with: $last") }
-    provide { std.mem.Arena } {
-        let c = std.ffi.CStr.from_str(path) ?? return
-        // Write only, create, start empty.
-        let fd = host.C.openat(-100, c, 0x241, 0x180)
-        if fd >= 0 { let _ = Android.dup2(fd, 2) }
+/// Everything the app says goes to its standard error too, so that becomes the report. Blood writes
+/// there why it ends the process when it does. The last report is kept beside the new one; its last
+/// line is the answer, if that run was cut short.
+priv fn start_report(path: str, old: str) -> str needs { host.Native, Android, std.sys.Fs } {
+    let last = last_words(std.sys.Fs.read_text(path) ?? "")
+    let _ = try std.sys.Fs.rename(path, old)
+    let file = host.open_report(path)
+    if file >= 0 { let _ = Android.dup2(file, 2) }
+    last
+}
+
+/// The last line of a report that doesn't say how the run ended, or nothing.
+priv fn last_words(report: str) -> str {
+    let last = ""
+    for line in report.split("\n") {
+        if line.contains(" result: ") || line.contains(" bogo: ") { return "" }
+        if !line.is_empty() { last = line.clone() }
     }
+    last
 }
 
 priv fn if_present(folder: str) -> str needs { std.sys.Fs } { if std.sys.Fs.exists(folder) ?? false { folder.clone() } else { "" } }

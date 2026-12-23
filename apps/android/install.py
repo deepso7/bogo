@@ -1,0 +1,276 @@
+"""Copies a game to the installed app, keeps other programs aside, starts it, and fetches reports. install.sh
+starts this, with ADB and ANDROID_SERIAL set."""
+import hashlib, json, os, subprocess, sys, tarfile, time
+
+ADB, APP, ACTIVITY = os.environ["ADB"], "dev.bogo.app", "dev.bogo.app/android.app.NativeActivity"
+FILES = f"/sdcard/Android/data/{APP}/files"
+# Larger files are copied on their own, and go on where they stopped.
+LARGE = 32 << 20
+TRIES = 5
+# Free space that must be left on the device, in bytes.
+SPARE = 256 << 20
+
+
+def stop(why):
+    sys.exit(f"stopped: {why}")
+
+
+def quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def shell(command, data=None):
+    """What a command on the device prints. `data` is its input."""
+    done = subprocess.run([ADB, "shell", "-T", command], input=data if data is not None else b"", capture_output=True)
+    if done.returncode:
+        raise OSError((done.stderr or done.stdout).decode(errors="replace").strip() or f"adb ended with {done.returncode}")
+    return done.stdout.decode(errors="replace")
+
+
+# Copying
+
+def local_files(folder):
+    """The size of each file, by its path below the folder."""
+    out = {}
+    for at, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(at, name)
+            out[os.path.relpath(path, folder)] = os.path.getsize(path)
+    return out
+
+
+def device_files(folder):
+    lines = shell(f"mkdir -p {quote(folder)} && cd {quote(folder)} && find . -type f -exec stat -c '%s %n' {{}} +").splitlines()
+    return {path[2:]: int(size) for size, path in (l.split(" ", 1) for l in lines)}
+
+
+def sum_file(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def names(paths):
+    return b"".join(p.encode() + b"\0" for p in paths)
+
+
+def device_sums(folder, paths):
+    if not paths:
+        return {}
+    lines = shell(f"cd {quote(folder)} && xargs -0 sha256sum", names("./" + p for p in paths)).splitlines()
+    return {path.strip()[2:]: digest for digest, path in (l.split(" ", 1) for l in lines)}
+
+
+def find_missing(source, target, paths, there):
+    """Those of `paths` that aren't the same on the device."""
+    same_size = [p for p in paths if there.get(p) == os.path.getsize(os.path.join(source, p))]
+    sums = device_sums(target, same_size)
+    return [p for p in paths if p not in sums or sums[p] != sum_file(os.path.join(source, p))]
+
+
+class Progress:
+    def __init__(self, whole):
+        self.whole, self.done, self.told = whole, 0, time.time()
+
+    def add(self, count):
+        self.done += count
+        if time.time() - self.told >= 5:
+            self.told = time.time()
+            print(f"  {self.done >> 20} of {self.whole >> 20} MB", flush=True)
+
+
+class Pipe:
+    """A command on the device that reads what is written here."""
+
+    def __init__(self, command, progress):
+        self.process = subprocess.Popen([ADB, "shell", "-T", command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.progress = progress
+
+    def write(self, data):
+        self.process.stdin.write(data)
+        self.progress.add(len(data))
+        return len(data)
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
+        said = self.process.stderr.read().decode(errors="replace").strip()
+        if self.process.wait():
+            raise OSError(said or "the connection broke")
+
+
+def copy_small(source, target, paths, progress):
+    pipe = Pipe(f"tar -x -o -C {quote(target)}", progress)
+    try:
+        with tarfile.open(fileobj=pipe, mode="w|", format=tarfile.GNU_FORMAT) as tar:
+            for path in paths:
+                tar.add(os.path.join(source, path), path, recursive=False)
+    finally:
+        pipe.close()
+
+
+def copy_large(source, target, path, there, progress):
+    """Adds to what is there of `path`.part, and gives it its name once all of it is right."""
+    part, size = path + ".part", os.path.getsize(os.path.join(source, path))
+    done = there.get(part, 0)
+    if done > size:
+        shell(f"rm {quote(f'{target}/{part}')}")
+        done = 0
+    progress.add(done)
+    if done:
+        print(f"  {path}: going on after {done >> 20} MB", flush=True)
+    pipe = Pipe(f"mkdir -p {quote(os.path.dirname(f'{target}/{path}'))} && cat >>{quote(f'{target}/{part}')}", progress)
+    try:
+        with open(os.path.join(source, path), "rb") as f:
+            f.seek(done)
+            while data := f.read(1 << 20):
+                pipe.write(data)
+    finally:
+        pipe.close()
+    if device_sums(target, [part])[part] != sum_file(os.path.join(source, path)):
+        shell(f"rm {quote(f'{target}/{part}')}")
+        raise OSError(f"{path} arrived damaged, so it is copied again")
+    shell(f"mv {quote(f'{target}/{part}')} {quote(f'{target}/{path}')}")
+
+
+def copy_once(source, target):
+    files, there = local_files(source), device_files(target)
+    wanted = set(files) | {p + ".part" for p in files if files[p] >= LARGE}
+    extra = [p for p in there if p not in wanted]
+    if extra:
+        shell(f"cd {quote(target)} && xargs -0 rm", names("./" + p for p in extra))
+    missing = find_missing(source, target, sorted(files), there)
+    if not missing:
+        return
+    whole = sum(files[p] for p in missing)
+    here = sum(there.get(p, 0) + there.get(p + ".part", 0) for p in missing)
+    free = int(shell(f"df -k {quote(target)}").splitlines()[-1].split()[3]) * 1024
+    if whole - here + SPARE > free:
+        stop(f"the device needs {whole - here + SPARE >> 20} MB of free space, and has {free >> 20}")
+    print(f"copying {len(missing)} of {len(files)} files, {whole >> 20} MB", flush=True)
+    progress = Progress(whole)
+    small = [p for p in missing if files[p] < LARGE]
+    if small:
+        copy_small(source, target, small, progress)
+    for path in missing:
+        if files[path] >= LARGE:
+            copy_large(source, target, path, there, progress)
+    if find_missing(source, target, small, device_files(target)):
+        raise OSError("some files didn't arrive whole")
+
+
+def copy(source, target):
+    for left in reversed(range(TRIES)):
+        try:
+            return copy_once(source, target)
+        except OSError as e:
+            if not left:
+                stop(f"{e}\nWhat has arrived stays. Start the same again to go on")
+            print(f"  {e}. Trying again", flush=True)
+            time.sleep(3)
+            serial = os.environ["ANDROID_SERIAL"]
+            if ":" in serial:
+                subprocess.run([ADB, "connect", serial], capture_output=True)
+
+
+# Which program is in the app
+
+# What belongs to one program, beside its saves.
+OWN = "pack pack.partial rom argument"
+
+
+def title_in(manifest):
+    try:
+        return json.loads(manifest)["details"]["title_id"]
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
+def make_place(title):
+    """Leaves room for the program `title`: with its own files, if it was here before."""
+    unfinished = shell(f"cat {FILES}/installing 2>/dev/null || true").strip()
+    now = unfinished or title_in(shell(f"cat {FILES}/pack/pack.json 2>/dev/null || true"))
+    if now == title:
+        return
+    if shell(f"cd {FILES} && ls -d pack rom save 2>/dev/null || true").strip():
+        kept = f"others/{now or time.strftime('unnamed-%Y%m%d-%H%M%S')}"
+        print(f"keeping the program that was here in {FILES}/{kept}")
+        shell(f"cd {FILES} && mkdir -p {quote(kept)} && for f in {OWN} save save.*; do [ ! -e $f ] || mv $f {quote(kept)}/ || exit 1; done && rm -f installing")
+    shell(f"cd {FILES} && [ ! -d others/{title} ] || {{ mv others/{title}/* . && rmdir others/{title}; }}")
+
+
+def allow_incomplete():
+    text = shell(f"cat {FILES}/settings.json 2>/dev/null || true")
+    try:
+        settings = json.loads(text or "{}")
+    except ValueError:
+        stop(f"{FILES}/settings.json isn't valid, so it stays as it is")
+    settings["start_incomplete"] = True
+    shell(f"cat >{FILES}/settings.json", json.dumps(settings).encode())
+
+
+def install(game, incomplete):
+    with open(f"{game}/pack/pack.json") as f:
+        title = title_in(f.read())
+    if not title:
+        stop(f"{game}/pack doesn't say which program it is")
+    if "yes" not in shell(f"[ -d {FILES} ] && echo yes || true"):
+        # The app makes its own folder, the first time it starts.
+        shell(f"am start -W -n {ACTIVITY}")
+        time.sleep(2)
+    shell(f"am force-stop {APP}")
+    make_place(title)
+    # The pack goes away first and comes last, so that the app never runs a program without its files.
+    shell(f"cd {FILES} && echo {title} >installing && rm -rf pack && mkdir -p save")
+    copy(f"{game}/rom", f"{FILES}/rom")
+    copy(f"{game}/pack", f"{FILES}/pack.partial")
+    shell(f"cd {FILES} && mv pack.partial pack && rm -f installing argument")
+    if incomplete:
+        allow_incomplete()
+    print("installed")
+
+
+# Running
+
+def report():
+    return shell(f"cat {FILES}/report.txt 2>/dev/null || true")
+
+
+def start():
+    if "Awake" not in shell("dumpsys power | grep mWakefulness="):
+        print("the device is asleep. Wake it and open 'bogo'")
+        return
+    shell(f"cd {FILES} && [ ! -f report.txt ] || mv report.txt report.old.txt")
+    shell(f"am start -n {ACTIVITY}")
+    told = 0
+    for _ in range(40):
+        time.sleep(0.5)
+        lines = report().splitlines()
+        for line in lines[told:]:
+            print(f"  {line}", flush=True)
+        told = len(lines)
+        if any(" result: " in l or " bogo: " in l for l in lines):
+            break
+    else:
+        print("it runs. This was its first 20 seconds")
+    print(f"for the whole report: apps/android/install.sh {os.environ['ANDROID_SERIAL']} --report")
+
+
+def fetch_report(to):
+    text = report()
+    if not text:
+        stop("there is no report: the app hasn't run yet")
+    with open(to, "w") as f:
+        f.write(text)
+    print(f"wrote {to}, {len(text.splitlines())} lines")
+
+
+try:
+    if sys.argv[1] == "--report":
+        fetch_report(sys.argv[2] if len(sys.argv) > 2 else "report.txt")
+    else:
+        install(sys.argv[1].rstrip("/"), "--incomplete" in sys.argv[2:])
+        start()
+except OSError as e:
+    stop(e)

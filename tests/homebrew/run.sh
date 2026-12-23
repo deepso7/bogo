@@ -63,6 +63,7 @@ test_qemu() {
 }
 
 test_app() {
+    lock_device
     build_app dev.bogo.homebrew homebrew
     # Folders that the app made can't be deleted over adb, only with the app.
     "$ADB" uninstall "$app" >/dev/null 2>&1 || true

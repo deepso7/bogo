@@ -37,6 +37,15 @@ pub struct Host {
     pub clock: u64
     /// Address of the `Hints`, or 0.
     hints: u64
+    /// Address of a `LinuxThread` for each thread, guarded by `lock`; see threads.blood.
+    threads: u64
+    /// Descriptor of the report, or -1.
+    report: i32
+    unused: u32
+    /// Address of the `Counted`.
+    watch: u64
+    /// `RECENT_SIZE` for each thread; see `remember`.
+    recent: u64
 }
 
 /// What runs the program's system calls: a package under systems/. Most of it is addresses of C
@@ -193,15 +202,16 @@ priv fn run_guest(guest: u64) needs { Native } {
     }
     let _ = C.sigaltstack([h.alternate_stacks + g.index * ALTERNATE_STACK, 0, ALTERNATE_STACK], 0)
     slot.write(g.block)
-    note_thread(h, g.index, C.gettid())
+    note_start(h, g.index)
     let result = Call.call(h.routines.enter, g.block, g.block + SLOT_CONTEXTS, 0)
     if g.is_first != 0 && h.call_count > 0 { result = make_calls(h, guest) }
     slot.write(0)
     let _ = C.sigaltstack([0, 2, 0], 0)
 
     let returned = at<Guest>(guest).read().leaving == 0
-    note_thread(h, g.index, 0)
+    forget_calls(h, g.index)
     let _ = C.mutex_lock(h.lock)
+    at<i32>(h.threads + g.index * std.mem.size_of<LinuxThread>()).write(0)
     // From here another thread may take over this one's slot.
     let running = Call.call(h.system.ended, h.system.data, g.index, 0)
     let main_returned = g.is_first != 0 && returned
@@ -244,6 +254,7 @@ pub fn dispatch(ctx: u64, code: u32, guest: u64, system_call: |Host, u32| -> (),
     at<u64>(guest + GUEST_CONTEXT).write(ctx)
     wait_while_paused(h.clock)
     let value = code & 0xFF_FFFF
+    if code >> 24 != image.CODE_COUNTER { remember(h, guest, ctx, code) }
     match code >> 24 {
         image.CODE_SVC => system_call(h, value)
         image.CODE_IMPORT => call_import(h, guest, ctx, value.to_u64())
@@ -278,6 +289,7 @@ pub fn leave_guest(h: Host, guest: u64) needs { Native } {
 
 /// Says why, and ends the process: other guest threads may be running, and nothing can stop them.
 pub fn end_run(h: Host, code: i32, why: str) needs { Native } {
+    if h.report >= 0 { write_report(h.report, recent_calls(h, 16)) }
     say(h, why)
     C.exit_now(code)
 }

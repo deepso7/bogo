@@ -3,12 +3,24 @@ namespace bogo
 
 @derive(std.Json, Eq, Show)
 pub struct Report {
-    pub program: Option<pack.ProgramInfo>
+    pub program: Option<ProgramReport>
     pub modules: Vec<ModuleReport>
     /// Modules that `bogo pack` leaves out, because nothing needs them. The libraries are those the
     /// others need.
     pub left_out: Vec<str>
     pub libraries: Vec<Library>
+}
+
+/// From the program's NPDM.
+@derive(std.Json, Eq, Show)
+pub struct ProgramReport {
+    pub title_id: str
+    pub main_thread_stack_size: u32
+    pub main_thread_priority: u8
+    pub main_thread_core: u8
+    pub address_space: str
+    /// Memory set aside for the system's records of memory the program maps itself.
+    pub system_resource_size: u32
 }
 
 @derive(std.Json, Eq, Show)
@@ -43,12 +55,12 @@ pub struct SystemCall {
 
 /// `provided` has the names of our host functions.
 pub fn inspect(move p: Program, provided: [str]) -> Report {
-    let modules = [inspect_module(s.module) for s in p.modules]
+    let modules = [inspect_module(s.module, s.format) for s in p.modules]
     let choice = choose_modules(move p, provided)
     Report { program: describe_npdm(choice.program.npdm), modules, left_out: choice.left_out, libraries: list_needs(choice.program, provided) }
 }
 
-priv fn inspect_module(m: image.Module) -> ModuleReport {
+priv fn inspect_module(m: image.Module, format: str) -> ModuleReport {
     let calls: Map<u32, u64> = Map.new()
     let x18: u64 = 0
     for_each_instruction(m) { word =>
@@ -63,7 +75,7 @@ priv fn inspect_module(m: image.Module) -> ModuleReport {
     system_calls.sort_by { a, b => a.number.cmp(b.number) }
     ModuleReport {
         name: m.name.clone()
-        kind: if m.kind is .Nso { "NSO" } else { "NRO" }
+        kind: format.clone()
         build_id: std.enc.hex_str(m.build_id)
         text: range(m.text)
         read_only: range(m.ro)
@@ -125,22 +137,12 @@ priv fn page_problem(m: image.Module) -> Option<str> {
 
 priv fn range(s: image.Span) -> Range { Range { offset: s.from, size: s.to - s.from } }
 
-priv fn program_info(n: switch.formats.Npdm) -> pack.ProgramInfo {
-    let id = std.bytes.Bytes.new()
-    id.push_hex(n.title_id, 16, .Lower)
-    pack.ProgramInfo {
-        title_id: id.to_str() ?? ""
-        main_thread_stack_size: n.stack_size
-        main_thread_priority: n.priority
-        main_thread_core: n.core
-        address_space: match n.address_space {
-            .Bits32 => "32-bit"
-            .Bits32NoReserved => "32-bit-no-reserved"
-            .Bits36 => "36-bit"
-            .Bits39 => "39-bit"
-        }
-        system_resource_size: n.system_resource_size
-    }
+priv fn describe_npdm(npdm: Option<switch.formats.Npdm>) -> Option<ProgramReport> {
+    let .Some(n) = npdm else { return .None }
+    .Some(ProgramReport {
+        title_id: switch.formats.title_text(n.title_id), main_thread_stack_size: n.stack_size, main_thread_priority: n.priority, main_thread_core: n.core
+        address_space: switch.formats.address_space_name(n.address_space), system_resource_size: n.system_resource_size
+    })
 }
 
 pub fn report_json(r: Report) -> str {
@@ -176,5 +178,3 @@ priv fn push_module(mut out: str, m: ModuleReport) {
     if m.imports > 0 { out.push("  imports    ${m.imports}\n") }
     if m.problem is .Some(p) { out.push("  problem    $p\n") }
 }
-
-priv fn describe_npdm(npdm: Option<switch.formats.Npdm>) -> Option<pack.ProgramInfo> { if npdm is .Some(n) { .Some(program_info(n)) } else { .None } }

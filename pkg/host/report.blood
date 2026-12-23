@@ -1,0 +1,194 @@
+/// The report of a run: one text file that says what the program needed, how it ran and how it ended.
+/// Each line is written at once, so that a killed program leaves one too.
+///
+/// It must be fit to pass on, so nothing of the program's own goes in: not what it prints, and none
+/// of its files. Names of functions, addresses and numbers do.
+namespace host
+
+/// More than this can only be the same thing again and again.
+priv const MAX_REPORT: i64 = 0x40_0000
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC`
+priv const NEW_LOG: i32 = 0x8_0641
+priv const SEEK_END: i32 = 2
+
+/// A descriptor of a new report for `Options.report`, or -1.
+pub fn open_report(path: str) -> i32 needs { C } { with_name(path) { name => C.openat(AT_CWD, name, NEW_LOG, FILE_MODE) } }
+
+/// Adds lines to the report, each with the time of day in UTC.
+pub fn report_line(report: i32, text: str) needs { C } { if report >= 0 && C.lseek(report, 0, SEEK_END) < MAX_REPORT { write_report(report, text) } }
+
+priv fn write_report(report: i32, text: str) needs { C } {
+    let time = now(CLOCK_REALTIME) / 1_000_000 % 86_400_000
+    let stamp = "${two(time / 3_600_000)}:${two(time / 60_000 % 60)}:${two(time / 1000 % 60)}.${two(time % 1000 / 10)} "
+    let out = ""
+    for line in text.split("\n") { if !line.is_empty() { out.push("$stamp$line\n") } }
+    let _ = C.write(report, std.bytes.of_str(out))
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// For the report alone, where the log would only be longer.
+pub fn note(h: Host, text: str) needs { C } { report_line(h.report, text) }
+
+// What each thread asked of the host last
+
+/// For each thread: which entry is the newest, then the entries, used in a circle.
+priv const RECENT_SIZE: u64 = 1024
+priv const RECENT: u64 = 32
+
+/// The same call many times in a row is one entry.
+@repr(C) @derive(Copy)
+priv struct Recent { pc: u64, code: u32, times: u32 }
+
+@inline
+priv fn remember(h: Host, guest: u64, ctx: u64, code: u32) needs { std.Unsafe } {
+    let list = h.recent + thread_of(guest) * RECENT_SIZE
+    let pc = at<u64>(ctx + image.CTX_PC.to_u64()).read()
+    let n = at<u64>(list).read()
+    let entries = at<Recent>(list + 16)
+    let last = entries.read_at(n)
+    if last.pc == pc { entries.write_at(n, Recent { times: std.u32.wrapping_add(last.times, 1), ..last }) } else {
+        let next = (n + 1) % RECENT
+        entries.write_at(next, Recent { pc, code, times: 1 })
+        at<u64>(list).write(next)
+    }
+}
+
+/// A new thread may get the number of one that ended.
+priv fn forget_calls(h: Host, i: u64) needs { C } { let _ = C.set(h.recent + i * RECENT_SIZE, 0, RECENT_SIZE) }
+
+/// The last calls of every thread that has made any, `most` each, the newest last. The threads go on
+/// meanwhile, so an entry may be a little off.
+priv fn recent_calls(h: Host, most: u64) -> str needs { C, std.Unsafe } {
+    let out = ""
+    for i in 0..MAX_THREADS {
+        let list = h.recent + i * RECENT_SIZE
+        let newest = at<u64>(list).read()
+        if at<Recent>(list + 16).read_at(newest).pc == 0 { continue }
+        out.push("last calls of guest thread $i:\n")
+        for back in 0..most {
+            let r = at<Recent>(list + 16).read_at((newest + RECENT - (most - 1 - back)) % RECENT)
+            if r.pc != 0 { out.push("  ${call_name(h, r)}${if r.times > 1 { ", ${r.times} times" } else { "" }}\n") }
+        }
+    }
+    out
+}
+
+priv fn call_name(h: Host, r: Recent) -> str needs { C, std.Unsafe } {
+    let value = r.code & 0xFF_FFFF
+    if r.code >> 24 == image.CODE_IMPORT {
+        let m = module_at(h, r.pc) ?? return "an unknown function"
+        return import_name(m, value.to_u64())
+    }
+    let call = std.u64.wrapping_sub(r.pc, 4)
+    "system call ${hex(value.to_u64())} at ${describe(h, call)}${after_function(h, call)}"
+}
+
+// What happens every few seconds
+
+/// What other packages count for the report. Guarded by the lock at `WATCH_LOCK`.
+@repr(C) @derive(Copy)
+priv struct Counted {
+    pictures: u64
+    gpu_bytes: u64
+    /// Since the last line about them.
+    pipelines: u64
+    pipeline_ns: u64
+    pipeline_longest: u64
+}
+
+/// The `Counted`, its lock and the `Pace` share a piece of memory.
+priv const WATCH_LOCK: u64 = 0x100
+priv const WATCH_PACE: u64 = 0x200
+priv const WATCH_BYTES: u64 = 0x4000
+
+priv const WATCH_NS: u64 = 5_000_000_000
+/// So many looks without a new picture and the program is stuck, or loading.
+priv const STUCK: u64 = 2
+
+priv fn new_watch() -> u64 needs { C, std.Unsafe } fails { Error } {
+    let watch = allocate(WATCH_BYTES)?
+    let _ = C.mutex_init(watch + WATCH_LOCK, 0)
+    at<Pace>(watch + WATCH_PACE).write(Pace.new())
+    watch
+}
+
+priv fn change_watch(h: Host, f: Counted -> Counted) needs { C, std.Unsafe } {
+    let _ = C.mutex_lock(h.watch + WATCH_LOCK)
+    at<Counted>(h.watch).write(f(at<Counted>(h.watch).read()))
+    let _ = C.mutex_unlock(h.watch + WATCH_LOCK)
+}
+
+/// Counts a picture, from one thread at a time. `work` is how long the thread that draws has worked
+/// since it started, in nanoseconds.
+pub fn count_picture(h: Host, work: u64) needs { Native } {
+    let p = at<Pace>(h.watch + WATCH_PACE).read()
+    let line = p.count(clock_time(h.clock), work)
+    at<Pace>(h.watch + WATCH_PACE).write(p)
+    change_watch(h, { w => Counted { pictures: w.pictures + 1, ..w } })
+    if line is .Some(text) { say(h, text) }
+}
+
+/// Memory of the GPU's that the program got, or gave back.
+pub fn count_gpu_memory(h: Host, got: u64, gave_back: u64) needs { C, std.Unsafe } {
+    change_watch(h, { w => Counted { gpu_bytes: std.u64.saturating_sub(std.u64.saturating_add(w.gpu_bytes, got), gave_back), ..w } })
+}
+
+pub fn count_pipelines(h: Host, count: u64, ns: u64) needs { C, std.Unsafe } {
+    change_watch(h, { w => Counted { pipelines: w.pipelines + count, pipeline_ns: w.pipeline_ns + ns, pipeline_longest: std.num.max(w.pipeline_longest, ns), ..w } })
+}
+
+/// Only with a report, since nobody reads this elsewhere.
+priv fn start_watching(host_at: u64) needs { C, Entry, std.Unsafe } {
+    let h = at<Host>(host_at).read()
+    let id: u64 = 0
+    if h.report >= 0 { let _ = C.pthread_create(mut id, h.attributes, Entry.watch(), host_at) }
+}
+
+@c_fn("bogo_watch_thread")
+priv fn watch_thread(host_at: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { Call } {
+        name_thread("bogo watch")
+        let h = at<Host>(host_at).read()
+        let (shown, still) = (0u64, 0u64)
+        while true {
+            sleep_on(h.clock, WATCH_NS)
+            let w = Counted { pictures: 0, gpu_bytes: 0, pipelines: 0, pipeline_ns: 0, pipeline_longest: 0 }
+            change_watch(h, { now =>
+                w = now
+                Counted { pipelines: 0, pipeline_ns: 0, pipeline_longest: 0, ..now }
+            })
+            note(h, memory_line(proc_text(c"/proc/self/status"), proc_text(c"/proc/meminfo"), w.gpu_bytes))
+            if w.pipelines > 0 { note(h, "pipelines: ${w.pipelines} made in ${milliseconds(w.pipeline_ns)} ms, longest ${milliseconds(w.pipeline_longest)} ms") }
+            still = if w.pictures == shown { still + 1 } else { 0 }
+            shown = w.pictures
+            if still == STUCK { note(h, "no picture for ${STUCK * WATCH_NS / SECOND} seconds, after ${w.pictures}\n${recent_calls(h, 6)}") }
+        }
+    } }
+    0
+}
+
+/// What is in a small file of Linux's. It can't be asked for its size.
+priv fn proc_text(path: std.ffi.CStr) -> str needs { C } {
+    let fd = C.openat(AT_CWD, path, O_CLOEXEC, 0)
+    if fd < 0 { return "" }
+    let bytes = Vec.zeroed_u8(0x2000)
+    let n = C.read(fd, mut bytes)
+    let _ = C.close(fd)
+    std.text.from_utf8_lossy(bytes[..std.num.max(n, 0).to_u64()])
+}
+
+priv fn memory_line(status: str, device: str, gpu_bytes: u64) -> str {
+    "memory: ${kilobytes(status, "VmRSS:") / 1024} MB, at most ${kilobytes(status, "VmHWM:") / 1024}, swapped out ${kilobytes(status, "VmSwap:") / 1024}, for the GPU ${gpu_bytes / 0x10_0000}, left on the device ${kilobytes(device, "MemAvailable:") / 1024}, ${kilobytes(status, "Threads:")} threads"
+}
+
+/// The number after `name`, or 0.
+priv fn kilobytes(text: str, name: str) -> u64 {
+    for line in text.split("\n") {
+        if !line.starts_with(name) { continue }
+        let rest = line[name.len()..].clone()
+        let spaced = rest.replace("\t", " ")
+        for word in spaced.split(" ") { if !word.is_empty() { return std.num.parse_u64(word) ?? 0 } }
+    }
+    0
+}

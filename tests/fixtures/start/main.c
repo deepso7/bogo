@@ -1,6 +1,6 @@
 // A program that starts at `nnMain`, as those made with the Switch's SDK do. What `nnMain` returns
 // means nothing, so it says how it went. The argument 1 saves until something kills the program, 2
-// checks what that left, and 3 says what the controller does.
+// checks what that left, 3 says what the controller does, and 4 saves five times a second.
 #define MEMORY_FUNCTIONS
 #include "both.h"
 #include "services.h"
@@ -32,7 +32,7 @@ static int replaced(void) {
 
 EXPORT void nnMain(void) {
     u64 what = bogo_host_argument();
-    if (what == 1) { save_until_killed(); return; }
+    if (what == 1 || what == 4) { save_until_killed(what == 4 ? 200 * MILLISECOND : 0); return; }
     if (what == 2) { check_killed_save(); return; }
     if (what == 3) { watch(); return; }
     if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && applet_and_pad() && sound() && rarer() && others()) call_print((u64)"started well\n", 13, 0, 0);

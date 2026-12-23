@@ -58,6 +58,8 @@ The host must provide:
 
 The shaders of `scene3d` are our own, in `shaders/`. `build-shaders.sh` says how they became the Maxwell code in `shaders.h`.
 
+`load` does as much as a recorded minute of Hades did, for as many seconds as its number says: 825 Vulkan calls a frame, 16 threads, 31 pipelines and 1,450 reads a second, four buffers of sound, and three saves. Then it says how even its frames were and what the slow ones waited for. Add 1000 to have the drawing thread make the pipelines, and 2000 to draw only a corner, for emulators. What the recording doesn't say, such as which thread does what and how large files are, is a guess and marked so in its `main.c`. It gives the GPU far less to do than a game would.
+
 `nvn/nvn.h` declares the functions of NVN that its fixture calls. The shaders are our own, compiled like those of `scene3d`.
 
 The shaders of `vulkan` are our own GLSL, in its `shaders/`, compiled by its `build-shaders.sh`. Vulkan's headers come from the NDK.

@@ -1,0 +1,214 @@
+/// Looks at the folders a user gives before any work starts, and says what is wrong with them in plain
+/// words: everything at once, not only the first thing.
+namespace bogo
+
+/// A folder of the game's files.
+pub struct GameFiles {
+    pub folder: str
+    /// Paths below `folder`, in order.
+    pub files: Vec<GameFile>
+    pub folders: Vec<str>
+    pub bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct GameFile { pub path: str, pub size: u64 }
+
+/// The folders one game comes in. An update's are empty if there are none.
+pub struct GameFolders { pub exefs: str, pub romfs: str, pub update_exefs: str, pub update_romfs: str }
+
+/// Which folders the pack is made from.
+pub struct Chosen {
+    pub exefs: str
+    pub files: GameFiles
+    /// What the user should know, though it stops nothing.
+    pub notes: Vec<str>
+}
+
+/// The combinations that make a game: the base alone, the base with both parts of an update, and
+/// the base with only the update's program. An update's romfs is the whole one, not the differences,
+/// so with it the base's is only compared.
+pub fn choose_folders(g: GameFolders) -> Chosen needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let problems: Vec<str> = []
+    if g.update_exefs.is_empty() && !g.update_romfs.is_empty() {
+        problems.push("there is an update's romfs without its exefs: the old program can't be expected to read the new files. Give both, or neither")
+    }
+    check_exefs(mut problems, g.exefs)?
+    let base = check_romfs(mut problems, g.romfs)?
+    if !g.update_exefs.is_empty() { check_exefs(mut problems, g.update_exefs)? }
+    let update = if g.update_romfs.is_empty() { empty_files() } else { check_romfs(mut problems, g.update_romfs)? }
+    let notes: Vec<str> = []
+    if problems.is_empty() && !g.update_exefs.is_empty() {
+        let (old, new) = (title_of(g.exefs)?, title_of(g.update_exefs)?)
+        if old != new { problems.push("${g.update_exefs} is for the program $new, but ${g.exefs} is $old: that update belongs to another game") }
+        if g.update_romfs.is_empty() { notes.push("the update's program runs with the base's files, which is only right if the update changed none of them") }
+    }
+    if problems.is_empty() && !g.update_romfs.is_empty() { compare_romfs(mut problems, mut notes, base, update) }
+    if problems.len() > 0 { fail Failure { message: "this can't be packed yet:\n  - ${std.text.join(problems, "\n  - ")}" } }
+    Chosen {
+        exefs: if g.update_exefs.is_empty() { g.exefs.clone() } else { g.update_exefs.clone() }
+        files: if g.update_romfs.is_empty() { base } else { update }, notes
+    }
+}
+
+priv fn empty_files() -> GameFiles { GameFiles { folder: "", files: [], folders: [], bytes: 0 } }
+
+priv fn title_of(exefs: str) -> str needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let path = std.path.join(exefs, "main.npdm")
+    let file = std.sys.Fs.read(path)?
+    let n = switch.formats.read_npdm(file) catch { e => fail Failure { message: "$path: $e" } }
+    switch.formats.title_text(n.title_id)
+}
+
+// The program
+
+priv fn check_exefs(mut problems: Vec<str>, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !check_folder(mut problems, dir, "the exefs, with the files main, sdk and main.npdm")? { return }
+    if !std.sys.Fs.exists(std.path.join(dir, "main"))? {
+        for inner in ["exefs", "code"] {
+            if std.sys.Fs.exists(std.path.join(std.path.join(dir, inner), "main"))? {
+                problems.push("$dir isn't the exefs, but $dir/$inner is: give that")
+                return
+            }
+        }
+    }
+    for (name, what) in [("main", "the program itself"), ("sdk", "the system library the program brings along"), ("main.npdm", "the program's description")] {
+        if !std.sys.Fs.exists(std.path.join(dir, name))? { problems.push("$dir has no file '$name', which is $what") }
+    }
+    for name in MODULE_NAMES { check_program_file(mut problems, std.path.join(dir, name), b"NSO0")? }
+    check_program_file(mut problems, std.path.join(dir, "main.npdm"), b"META")?
+}
+
+/// Whether a folder is there. A file in its place may be the package the folder should come from.
+priv fn check_folder(mut problems: Vec<str>, dir: str, what: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        problems.push("there is no folder $dir. It should be $what")
+        return false
+    }
+    if std.sys.Fs.stat(dir)?.kind is .Dir { return true }
+    problems.push("$dir is ${name_file(first_bytes(dir)?)}, not a folder. It should be $what")
+    false
+}
+
+/// Only what is certain from the first bytes.
+priv fn name_file(start: [u8]) -> str {
+    if starts_with(start, 0, b"PFS0") || starts_with(start, 0x100, b"HEAD") { return "a whole package that nobody has taken apart yet" }
+    if starts_with(start, 0, b"NSO0") { return "a single module" }
+    if is_noise(start) { "a file that is still encrypted, or compressed" } else { "a file" }
+}
+
+priv fn check_program_file(mut problems: Vec<str>, path: str, magic: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    if std.sys.Fs.stat(path)?.kind is .Dir {
+        problems.push("$path is a folder, but should be a file")
+        return
+    }
+    let start = first_bytes(path)?
+    if starts_with(start, 0, magic) { return }
+    problems.push(if start.is_empty() { "$path is empty: whatever wrote it didn't finish" }
+        else if is_noise(start) { "$path is still encrypted: it has no readable beginning, only noise. bogo needs it decrypted, and has no keys" }
+        else if zeros(start) == start.len() { "$path has only zeros at its start: whatever wrote it didn't finish" }
+        else { "$path isn't ${if magic.eq(b"META") { "a program's description (NPDM)" } else { "a program module (NSO)" }}" })
+}
+
+/// How much of a file is looked at.
+priv const LOOK: u64 = 0x1000
+
+priv fn first_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, LOOK, mut out)?
+    std.slice.to_vec(out)
+}
+
+priv fn starts_with(b: [u8], at: u64, magic: [u8]) -> bool { b.len() >= at + magic.len() && b[at..at + magic.len()].eq(magic) }
+
+priv fn zeros(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { if x == 0 { n += 1 } }
+    n
+}
+
+/// Encrypted bytes are all equally common. In 4096 of them each value comes 16 times, and one that
+/// comes over 48 times is as good as impossible.
+fn is_noise(b: [u8]) -> bool {
+    if b.len() < 1024 { return false }
+    let count: [u64; 256] = [0; 256]
+    for x in b { count[x.to_u64()] += 1 }
+    let (most, kinds) = (0u64, 0u64)
+    for n in count {
+        most = std.num.max(most, n)
+        if n > 0 { kinds += 1 }
+    }
+    kinds > 200 && most <= b.len() / 256 * 3 + 8
+}
+
+// The files
+
+priv fn check_romfs(mut problems: Vec<str>, dir: str) -> GameFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = GameFiles { folder: dir.clone(), files: [], folders: [], bytes: 0 }
+    if !check_folder(mut problems, dir, "the romfs, with the game's own files and folders")? { return out }
+    if std.sys.Fs.exists(std.path.join(dir, "main.npdm"))? {
+        problems.push("$dir is an exefs, not a romfs: are the two folders swapped?")
+        return out
+    }
+    let odd = ""
+    list_files(mut out, mut odd, "")?
+    if !odd.is_empty() { problems.push("$dir/$odd is a link or something else that is neither a file nor a folder. Nothing outside the folder may be read, so replace it with the file itself") }
+    if out.files.is_empty() { problems.push("$dir has no files in it") }
+    for f in out.files { if f.path.ends_with(".nca") {
+        problems.push("$dir/${f.path} is a package, which is encrypted as a rule. The romfs has the files that are inside it")
+        break
+    } }
+    if same_in_android(out) is .Some((a, b)) { problems.push("$dir has both $a and $b. Android's shared storage takes them for one file") }
+    out
+}
+
+priv fn list_files(mut out: GameFiles, mut odd: str, below: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(std.path.join(out.folder, below))?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = if below.is_empty() { e.name.clone() } else { "$below/${e.name}" }
+        match e.kind {
+            .Dir => {
+                out.folders.push(path.clone())
+                list_files(mut out, mut odd, path)?
+            }
+            .File => {
+                let size = std.sys.Fs.stat(std.path.join(out.folder, path))?.len
+                out.bytes += size
+                out.files.push(GameFile { path, size })
+            }
+            _ => if odd.is_empty() { odd = path }
+        }
+    }
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { out.push_byte(std.text.ascii_lower(b)) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Two paths that only differ in capital letters.
+priv fn same_in_android(g: GameFiles) -> Option<(str, str)> {
+    let seen: Map<str, str> = Map.new()
+    for f in g.files {
+        let key = lower(f.path)
+        if seen.lookup(key) is .Some(other) { return .Some((other, f.path.clone())) }
+        seen.insert(key, f.path.clone())
+    }
+    .None
+}
+
+/// Some tools can't read an update without its base and write only what changed.
+priv fn compare_romfs(mut problems: Vec<str>, mut notes: Vec<str>, base: GameFiles, update: GameFiles) {
+    let new: Set<str> = Set.new()
+    for f in update.files { let _ = new.insert(f.path.clone()) }
+    let gone: u64 = 0
+    for f in base.files { if !new.contains(f.path) { gone += 1 } }
+    if gone * 2 > base.files.len() {
+        problems.push("${update.folder} lacks $gone of the ${base.files.len()} files in ${base.folder}, so it seems to hold only what the update changed. bogo needs the whole romfs as it is with the update applied")
+    } else if gone > 0 { notes.push("$gone of the base's ${base.files.len()} files aren't in the update's romfs, so the game won't see them") }
+}

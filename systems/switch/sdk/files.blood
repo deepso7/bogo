@@ -140,6 +140,7 @@ fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
 
 // The records are read and written piece by piece: all of them together are 30 KB.
 
+priv const DAMAGED: u64 = 16
 priv const MOUNTS: u64 = 24
 priv const OPEN: u64 = MOUNTS + 16 * 24
 priv const LISTS: u64 = OPEN + 1024 * 24
@@ -155,6 +156,14 @@ priv fn Call.locked<T>(c: Call, f: || -> T) -> T needs { host.C } {
     let _ = host.C.mutex_lock(c.s.files_lock)
     let out = f()
     let _ = host.C.mutex_unlock(c.s.files_lock)
+    out
+}
+
+/// Runs `f` while no commit is on its way to the disk.
+priv fn Call.settled<T>(c: Call, f: || -> T) -> T needs { host.C } {
+    let _ = host.C.mutex_lock(c.s.settle_lock)
+    let out = f()
+    let _ = host.C.mutex_unlock(c.s.settle_lock)
     out
 }
 
@@ -233,7 +242,7 @@ priv fn Call.open_save(c: Call) -> bool needs { host.Native, host.Entry } {
         host.at<host.Root>(c.s.files).write_at(1, root)
     }
     c.set_damaged(false)
-    let ready = c.save().begin()
+    let ready = c.settled() { c.save().begin() }
     if !ready { c.log("warning: the save in $path can't be prepared: is the storage full?") }
     ready
 }
@@ -255,11 +264,8 @@ priv fn beside(path: str) -> str {
 }
 
 priv fn Call.save(c: Call) -> Save needs { std.Unsafe } {
-    let path = host.read_c_text(c.s.save)
-    Save { beside: host.at<host.Root>(c.s.files).read_at(1), name: std.path.file_name(path) ?? "save" }
+    save_in(host.at<host.Root>(c.s.files).read_at(1), host.read_c_text(c.s.save))
 }
-
-priv const DAMAGED: u64 = 16
 
 priv fn Call.set_damaged(c: Call, on: bool) needs { std.Unsafe } { host.at<u32>(c.s.files + DAMAGED).write(if on { 1 } else { 0 }) }
 
@@ -292,15 +298,18 @@ priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native } {
         // A program may not look whether its writes worked. What they left is no save.
         if host.at<u32>(c.s.files + DAMAGED).read() != 0 {
             c.log("warning: a write to the save failed, so this commit is refused and the last one stays")
-            if c.save().begin() { c.set_damaged(false) }
+            let ready = c.settled() { c.save().begin() }
+            if ready { c.set_damaged(false) }
             return NO_SPACE
         }
         if c.count_writers() > 0 { c.once("the program commits its save while a file in it is still open for writing") }
         let start = host.monotonic()
-        if !c.save().commit() {
+        let stored = c.settled() { c.save().commit() }
+        if !stored {
             c.log("warning: the save can't be stored, and the last one stays: is the storage full?")
             return NO_SPACE
         }
+        let _ = host.C.sem_post(c.s.committed)
         c.log("save stored in ${host.milliseconds(host.monotonic() - start)} ms")
         SUCCESS
     }

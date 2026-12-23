@@ -1,0 +1,144 @@
+/// Packs a game from folders as a user would give them, whole and broken.
+namespace bogo
+
+/// A fixture program with files, in `exefs` and `romfs`.
+priv fn make_game(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    build_fixture("program", SOURCES, "$dir/exefs")?
+    for (path, text) in [("a.txt", "one"), ("data/b.bin", "two2"), ("data/deep/c", "")] { put("$dir/romfs/$path", std.bytes.of_str(text))? }
+}
+
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write(path, std.slice.to_vec(bytes))?
+}
+
+priv fn base_of(dir: str) -> GameFolders { GameFolders { exefs: "$dir/exefs", romfs: "$dir/romfs", update_exefs: "", update_romfs: "" } }
+
+priv fn problem_with(g: GameFolders, out: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = pack_game(g, .Android, out, [])?
+        "packed"
+    } catch {
+        Failure { message } => message
+        std.sys.IoError { path, kind } => "$path: $kind"
+    }
+}
+
+/// What looks encrypted: every byte value, equally often and in no order.
+priv fn noise() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x: u32 = 1
+    for _ in 0..0x2000u64 {
+        x = std.u32.wrapping_add(std.u32.wrapping_mul(x, 1_664_525), 1_013_904_223)
+        out.push((x >> 24).to_u8())
+    }
+    out
+}
+
+test "two folders become a game that verifies, again and again" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        make_game(dir)?
+        for _ in 0..2u64 {
+            let said = pack_game(base_of(dir), .Android, "$dir/out", ["bogo_print"])?
+            assert said.contains("2 modules and 3 files")
+        }
+        assert verify_pack("$dir/out/pack")? == 2
+        assert std.sys.Fs.read_text("$dir/out/rom/data/b.bin")? == "two2" && std.sys.Fs.exists("$dir/out/rom/data/deep/c")?
+        assert std.sys.Fs.list("$dir/out")?.len() == 2
+        // What the game no longer has goes away.
+        std.sys.Fs.remove("$dir/romfs/a.txt")?
+        let _ = pack_game(base_of(dir), .Android, "$dir/out", [])?
+        assert !std.sys.Fs.exists("$dir/out/rom/a.txt")?
+    }
+}
+
+test "copying goes on where it stopped" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        make_game(dir)?
+        let files = choose_folders(base_of(dir))?.files
+        put("$dir/out/rom.partial/a.txt", b"ONE")?
+        put("$dir/out/rom.partial/data/b.bin", b"tw")?
+        put("$dir/out/rom.partial/data/old", b"x")?
+        gather_files(files, false, "$dir/out")?
+        // The first is whole as far as anyone can tell, and the second isn't.
+        assert std.sys.Fs.read_text("$dir/out/rom.partial/a.txt")? == "ONE"
+        assert std.sys.Fs.read_text("$dir/out/rom.partial/data/b.bin")? == "two2"
+        assert !std.sys.Fs.exists("$dir/out/rom.partial/data/old")? && std.sys.Fs.exists("$dir/out/rom.partial/data/deep/c")?
+    }
+}
+
+test "everything wrong with a folder is said at once, in plain words" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        make_game(dir)?
+        std.sys.Fs.write("$dir/exefs/main", noise())?
+        std.sys.Fs.remove("$dir/exefs/sdk")?
+        std.sys.Fs.write("$dir/exefs/main.npdm", [])?
+        put("$dir/romfs/A.TXT", b"1")?
+        let said = problem_with(base_of(dir), "$dir/out")
+        assert said.contains("exefs/main is still encrypted") && said.contains("no file 'sdk'") && said.contains("main.npdm is empty")
+        assert said.contains("both A.TXT and a.txt")
+        assert !std.sys.Fs.exists("$dir/out")?
+        assert problem_with(GameFolders { exefs: "$dir/none", ..base_of(dir) }, "$dir/out").contains("there is no folder $dir/none")
+        put("$dir/whole", std.bytes.of_str("PFS0${std.text.repeat("x", 2000)}"))?
+        assert problem_with(GameFolders { romfs: "$dir/whole", ..base_of(dir) }, "$dir/out").contains("a whole package")
+        assert problem_with(GameFolders { exefs: dir.clone(), ..base_of(dir) }, "$dir/out").contains("but $dir/exefs is: give that")
+    }
+}
+
+test "links, swapped folders and a pack inside its own source are refused" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        make_game(dir)?
+        assert problem_with(GameFolders { exefs: "$dir/romfs", romfs: "$dir/exefs", update_exefs: "", update_romfs: "" }, "$dir/out").contains("are the two folders swapped?")
+        assert problem_with(base_of(dir), "$dir/romfs").contains("inside one another") && problem_with(base_of(dir), dir).contains("inside one another")
+        put("$dir/other/notes.txt", b"mine")?
+        assert problem_with(base_of(dir), "$dir/other").contains("has notes.txt in it")
+        std.sys.Fs.symlink("/etc/hostname", "$dir/romfs/data/link")?
+        assert problem_with(base_of(dir), "$dir/out").contains("data/link is a link")
+    }
+}
+
+test "an update replaces the program and the files, if it fits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        make_game(dir)?
+        build_fixture("program", SOURCES, "$dir/new/exefs")?
+        for (path, text) in [("a.txt", "newer"), ("data/b.bin", "two2")] { put("$dir/new/romfs/$path", std.bytes.of_str(text))? }
+        let both = GameFolders { update_exefs: "$dir/new/exefs", update_romfs: "$dir/new/romfs", ..base_of(dir) }
+        assert pack_game(both, .Android, "$dir/out", [])?.contains("1 of the base's 3 files aren't in the update's romfs")
+        assert std.sys.Fs.read_text("$dir/out/rom/a.txt")? == "newer"
+        assert pack_game(GameFolders { update_exefs: "$dir/new/exefs", ..base_of(dir) }, .Android, "$dir/out", [])?.contains("runs with the base's files")
+        assert problem_with(GameFolders { update_romfs: "$dir/new/romfs", ..base_of(dir) }, "$dir/out").contains("without its exefs")
+        std.sys.Fs.remove("$dir/new/romfs/a.txt")?
+        assert problem_with(both, "$dir/out").contains("lacks 2 of the 3 files")
+        let npdm = std.sys.Fs.read("$dir/new/exefs/main.npdm")?
+        let title = find_bytes(npdm, b"ACI0") + 0x10
+        npdm[title] ^= 1
+        std.sys.Fs.write("$dir/new/exefs/main.npdm", npdm)?
+        assert problem_with(both, "$dir/out").contains("belongs to another game")
+    }
+}
+
+priv fn find_bytes(b: [u8], what: [u8]) -> u64 {
+    for i in 0..b.len() - what.len() { if b[i..i + what.len()].eq(what) { return i } }
+    assert false
+    0
+}
+
+test "free space is read from df" {
+    assert free_bytes("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 600 400 60% /\n") == .Some(400 * 1024)
+    assert free_bytes("nothing") is .None
+}

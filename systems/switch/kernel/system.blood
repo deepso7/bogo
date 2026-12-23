@@ -39,10 +39,12 @@ priv const DEFAULT_PRIORITY: i32 = 44
 
 /// Gives a loaded program its memory and its first thread, for `host.run` to start.
 pub fn start(p: host.Program) -> host.System needs { host.Native, Entry } fails { host.Error } {
-    let k = new_kernel(p.info, MEMORY_LIMIT, p.host)?
+    if p.system != switch.formats.SYSTEM { fail host.bad("the pack is for '${p.system}', which this version of bogo doesn't know") }
+    let npdm = switch.formats.npdm_of(p.details) catch { e => fail host.bad("$e") }
+    let k = new_kernel(npdm, MEMORY_LIMIT, p.host)?
     if p.exports.lookup(MAIN) is .None { mark_relocated(p.modules[0]) }
     for m in p.modules { add_module(mut k, m)? }
-    start_main(mut k, p)?
+    start_main(mut k, p, npdm)?
     let data = host.allocate(std.mem.size_of<Kernel>())?
     host.at<Kernel>(data).write(k)
     host.System {
@@ -52,7 +54,7 @@ pub fn start(p: host.Program) -> host.System needs { host.Native, Entry } fails 
 }
 
 /// `host_at` is the address of the `host.Host`.
-priv fn new_kernel(program: Option<pack.ProgramInfo>, memory_limit: u64, host_at: u64) -> Kernel needs { host.Native, Entry } fails { host.Error } {
+priv fn new_kernel(program: Option<switch.formats.Npdm>, memory_limit: u64, host_at: u64) -> Kernel needs { host.Native, Entry } fails { host.Error } {
     let k = Kernel.new()
     let from = host.reserve(ALIAS_SIZE + HEAP_SIZE + STACK_SIZE + THREAD_LOCAL_AREA)?
     let alias = Area { from, to: from + ALIAS_SIZE }
@@ -68,9 +70,9 @@ priv fn new_kernel(program: Option<pack.ProgramInfo>, memory_limit: u64, host_at
     }
     k.routines = host.at<host.Host>(host_at).read().routines
     if program is .Some(i) {
-        k.program_id = std.num.parse_u64_radix(i.title_id, 16) catch { _ => fail host.bad("the title ID '${i.title_id}' isn't a number") }
-        if i.main_thread_core.to_i32() >= CORES { fail host.bad("the program starts on core ${i.main_thread_core}, but there are only $CORES") }
-        k.default_core = i.main_thread_core.to_i32()
+        k.program_id = i.title_id
+        if i.core.to_i32() >= CORES { fail host.bad("the program starts on core ${i.core}, but there are only $CORES") }
+        k.default_core = i.core.to_i32()
         k.system_resource = i.system_resource_size.to_u64()
     }
     k
@@ -84,12 +86,12 @@ priv fn add_module(mut k: Kernel, m: host.Loaded) needs { host.Native } fails { 
     if k.protect(m.from, m.to) != SUCCESS { fail host.bad("${m.name}: the system doesn't allow its code to run") }
 }
 
-priv fn start_main(mut k: Kernel, p: host.Program) needs { host.Native } fails { host.Error } {
+priv fn start_main(mut k: Kernel, p: host.Program, npdm: Option<switch.formats.Npdm>) needs { host.Native } fails { host.Error } {
     let size = DEFAULT_MAIN_STACK
     let priority = DEFAULT_PRIORITY
-    if p.info is .Some(i) {
-        size = image.align_up(i.main_thread_stack_size.to_u64(), image.GUEST_PAGE)
-        priority = i.main_thread_priority.to_i32()
+    if npdm is .Some(i) {
+        size = image.align_up(i.stack_size.to_u64(), image.GUEST_PAGE)
+        priority = i.priority.to_i32()
     }
     let stack = k.regions.stack
     if size == 0 || size > (stack.to - stack.from) / 2 { fail host.bad("the program asks for a stack of $size bytes") }

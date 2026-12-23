@@ -19,14 +19,14 @@ start_qemu() {
     status=0
     # Only the app has pictures, input and sound, which scene3d doesn't use while it checks itself.
     lenient=
-    case $1 in scene3d | vulkan) lenient=--lenient ;; esac
+    case $1 in scene3d | vulkan | load) lenient=--lenient ;; esac
     output=$(
         if [ -n "$VULKAN" ]; then
             export QEMU_SET_ENV="LD_LIBRARY_PATH=$VULKAN/usr/lib/aarch64-linux-gnu" VK_LOADER_LAYERS_DISABLE="~implicit~"
             export VK_DRIVER_FILES="$VULKAN/usr/share/vulkan/icd.d/lvp_icd.json" VK_LAYER_PATH="$VULKAN/usr/share/vulkan/explicit_layer.d" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
         fi
         timeout $limit "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
-            --rom "$WORK/files/rom" --save "$WORK/files/save" --cache "$WORK/files/cache" --argument "$2" $lenient 2>&1
+            --rom "$WORK/files/rom" --save "$WORK/files/save" --cache "$WORK/files/cache" --argument "$2" --report "$WORK/files/report.txt" $lenient 2>&1
     ) || status=$?
 }
 
@@ -37,6 +37,11 @@ prepare_qemu() {
     case $output in
     "warning: bogo_nobody_provides was called at main+0x"*"warning: system call 0x7f at main+0x"*"result: returned 0") ;;
     *) fail "qemu missing --lenient" "$output" ;;
+    esac
+    output=$("$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/missing" --incomplete 2>&1) || status=$?
+    case $status$output in
+    "70warning: nothing provides:"*"main needs bogo_nobody_provides"*"result: stopped: bogo_nobody_provides was called at main+0x"*) ;;
+    *) fail "qemu missing --incomplete" "$output" ;;
     esac
 }
 
@@ -49,14 +54,17 @@ test_place() {
     [ "$place" = shell ] || test_killed_save "$place"
     expect "$place" memory 0 0 'result: returned 0' || true
     test_endings "$place"
+    [ "$place" = shell ] || test_report "$place"
     expect "$place" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
     repeat "$place" threads "$rounds"
     repeat "$place" functions "$rounds"
     # Programs in the adb shell have no picture, input or sound.
     if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' && test_nvn shell; else test_graphics "$place" && test_vulkan "$place"; fi
+    case $place in qemu) expect qemu load 2002 0 "*scene: all right 0 0*result: returned 0" || true ;; app) test_load app "$LOAD_SECONDS" 2000 ;; esac
     expect "$place" bench 0 0 '*result: returned 0' && echo "$output" | grep ' ns' | sed "s/^/$place ($(processor "$place")): /"
     if [ "$place" = app ]; then
         test_controller
+        test_install
         ADB=$ADB python3 "$root/tests/scene.py" scene "$APP_TIMES" </dev/null || fail "app scene" "see above"
         ADB=$ADB python3 "$root/tests/scene.py" vulkan "$APP_TIMES" </dev/null || fail "app vulkan" "see above"
         ADB=$ADB python3 "$root/tests/scene.py" scene3d "$APP_TIMES" ${SCREENSHOT:+"$SCREENSHOT"} </dev/null || fail "app scene3d" "see above"
@@ -71,15 +79,17 @@ case " $places " in *" qemu "*)
     BLOOD_CC=$WORK/cc-linux build bogo.main --target linux-arm64 -o "$WORK/bogo-arm64"
     pack linux-test
     rm -rf "$WORK/files/rom" && cp -r "$root/tests/fixtures/rom" "$WORK/files/rom"
-    (cd "$WORK/files" && eval "$link_out")
+    (cd "$WORK/files" && eval "$link_out && $make_stream")
     ;;
 esac
 case " $places " in *" shell "* | *" app "*)
-    build_android
+    build_app
+    pack android
     ;;
 esac
 
 for place in $places; do
+    [ "$place" = qemu ] || lock_device
     case $place in
     app) test_place app "$APP_ROUNDS" ;;
     qemu | shell) test_place "$place" "$ROUNDS" ;;

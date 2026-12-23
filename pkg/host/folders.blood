@@ -215,28 +215,28 @@ pub fn below(parts: [str], name: str) -> Vec<str> {
 /// Bytes copied at a time.
 priv const COPY_SIZE: u64 = 0x4_0000
 
-/// Copies a folder and everything in it, except links. `to` must not exist. With `keep`, everything
-/// is on the disk when this returns, so not even a loss of power undoes it.
-pub fn Root.copy_all(r: Root, from: [str], to: [str], keep: bool) -> bool needs { C, std.Unsafe } {
+/// Copies a folder and everything in it, except links. `to` must not exist. See `keep_all`
+/// for a copy that not even a loss of power undoes.
+pub fn Root.copy_all(r: Root, from: [str], to: [str]) -> bool needs { C, std.Unsafe } {
     let room = C.mmap(0, COPY_SIZE, PROT_RW, MAP_PRIVATE_ANON, -1, 0)
     if room == MAP_FAILED { return false }
-    let copied = r.copy_folder(from, to, keep, room)
+    let copied = r.copy_folder(from, to, room)
     let _ = C.munmap(room, COPY_SIZE)
     copied
 }
 
-priv fn Root.copy_folder(r: Root, from: [str], to: [str], keep: bool, room: u64) -> bool needs { C, std.Unsafe } {
+priv fn Root.copy_folder(r: Root, from: [str], to: [str], room: u64) -> bool needs { C, std.Unsafe } {
     let items = r.list(from) ?? return false
     if !r.make_folder(to) { return false }
     for i in items {
         let (a, b) = (below(from, i.name), below(to, i.name))
-        let copied = if i.found == .Folder { r.copy_folder(a, b, keep, room) } else { r.copy_file(a, b, keep, room) }
+        let copied = if i.found == .Folder { r.copy_folder(a, b, room) } else { r.copy_file(a, b, room) }
         if !copied { return false }
     }
-    !keep || r.keep_folder(to)
+    true
 }
 
-priv fn Root.copy_file(r: Root, from: [str], to: [str], keep: bool, room: u64) -> bool needs { C } {
+priv fn Root.copy_file(r: Root, from: [str], to: [str], room: u64) -> bool needs { C } {
     let source = r.open(from, .Read)
     if source < 0 { return false }
     let target = r.open(to, .Replace)
@@ -248,10 +248,55 @@ priv fn Root.copy_file(r: Root, from: [str], to: [str], keep: bool, room: u64) -
         copied = n > 0 && C.pwrite(target, room, n.to_u64(), at) == n
         at += n
     }
-    if copied && keep { copied = C.fsync(target) == 0 }
     let _ = C.close(source)
     if target >= 0 { let _ = C.close(target) }
     copied
+}
+
+/// Puts everything below a folder on the disk. False if the disk refuses.
+pub fn Root.keep_all(r: Root, parts: [str]) -> bool needs { C, std.Unsafe } {
+    let items = r.list(parts) ?? return false
+    for i in items {
+        let kept = if i.found == .Folder { r.keep_all(below(parts, i.name)) } else { r.keep_file(below(parts, i.name)) }
+        if !kept { return false }
+    }
+    r.keep_folder(parts)
+}
+
+priv fn Root.keep_file(r: Root, parts: [str]) -> bool needs { C } {
+    let file = r.open(parts, .Read)
+    if file < 0 { return false }
+    let kept = C.fsync(file) == 0
+    let _ = C.close(file)
+    kept
+}
+
+/// A number that stands for every name and byte below a folder. `.None` if something can't be read.
+pub fn Root.digest(r: Root, parts: [str]) -> Option<u64> needs { C, std.Unsafe } { r.digest_below(parts, "") }
+
+@overflow(wrap)
+priv fn Root.digest_below(r: Root, parts: [str], path: str) -> Option<u64> needs { C, std.Unsafe } {
+    let sum = std.hash.xxh64(std.bytes.of_str(path), 0)
+    let items = r.list(parts) ?? return .None
+    for i in items {
+        let (there, name) = (below(parts, i.name), "$path/${i.name}")
+        sum += if i.found == .Folder { r.digest_below(there, name) ?? return .None } else { r.digest_file(there, name) ?? return .None }
+    }
+    .Some(sum)
+}
+
+priv fn Root.digest_file(r: Root, parts: [str], path: str) -> Option<u64> needs { C } {
+    let file = r.open(parts, .Read)
+    if file < 0 { return .None }
+    let hash = std.hash.Xxh64.new(std.hash.xxh64(std.bytes.of_str(path), 1))
+    let bytes = Vec.zeroed_u8(COPY_SIZE)
+    let n: i64 = 1
+    while n > 0 {
+        n = C.read(file, mut bytes)
+        if n > 0 { hash.update(bytes[..n.to_u64()]) }
+    }
+    let _ = C.close(file)
+    if n < 0 { .None } else { .Some(hash.finish()) }
 }
 
 /// Puts a folder's own list of names on the disk. Some file systems can't, and then answer that they

@@ -1,0 +1,32 @@
+namespace host
+
+/// Starts as thread 3 of the program, and waits until the test has looked.
+@c_fn("bogo_test_nice")
+priv fn be_thread(state: u64) -> u64 {
+    provide { C, std.Unsafe } {
+        note_start(at<Host>(at<u64>(state).read()).read(), 3)
+        let _ = C.sem_post(state + 64)
+        let _ = C.sem_wait(state + 128)
+    }
+    0
+}
+
+shareable extern service Threads { @c_symbol("bogo_test_nice") fn entry() -> std.ffi.CFn<fn(u64) -> u64> }
+
+test "a thread gets its nice value when it starts, and later ones at once" {
+    provide { std.Unsafe, C, Entry, Threads } { provide { Call } {
+        let host = new_host(Options { functions: [] })?
+        let state = allocate(image.HOST_PAGE)?
+        at<u64>(state).write(host)
+        for semaphore in [state + 64, state + 128] { let _ = C.sem_init(semaphore, 0, 0) }
+        set_nice(host, 3, 4)
+        let id: u64 = 0
+        assert C.pthread_create(mut id, 0, Threads.entry(), state) == 0
+        let _ = C.sem_wait(state + 64)
+        let t = at<LinuxThread>(at<Host>(host).read().threads).read_at(3)
+        assert t.id != C.gettid() && C.getpriority(ONE_THREAD, t.id.to_u32()) == 4
+        set_nice(host, 3, 9)
+        assert C.getpriority(ONE_THREAD, t.id.to_u32()) == 9 && C.getpriority(ONE_THREAD, 0) < 4
+        let _ = C.sem_post(state + 128)
+    } }
+}

@@ -25,6 +25,7 @@ results=$WORK/doom-$(printf %s "$1" | tr -c 'A-Za-z0-9._-' _)
 
 on_device() { "$ADB" shell "$1" </dev/null; }
 
+lock_device
 state=$("$ADB" get-state 2>&1) || stop "adb can't use $ANDROID_SERIAL: $state"
 [ "$(on_device 'getprop ro.build.version.sdk')" -ge 28 ] || stop "the app needs Android API 28"
 case $(on_device 'getprop ro.product.cpu.abilist') in *arm64-v8a*) ;; *) stop "this device can't run arm64 programs" ;; esac

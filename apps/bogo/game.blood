@@ -1,0 +1,145 @@
+/// `bogo pack` with a game's files: a folder with everything a device needs, `pack` and `rom`.
+namespace bogo
+
+priv const PACK: str = "pack"
+priv const ROM: str = "rom"
+
+/// Returns what to tell the user.
+pub fn pack_game(g: GameFolders, target: image.Target, out: str, provided: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let to = std.path.normalize(out)
+    check_game_destination(to, g)?
+    let chosen = choose_folders(g)?
+    let program = load(chosen.exefs)?
+    std.sys.Fs.make_dir_all(to)?
+    let said = ""
+    for n in chosen.notes { said.push("note: $n\n") }
+    let by_link = can_link(chosen.files, to)?
+    check_space(to, space_needed(program, chosen.files, by_link))?
+
+    let picked = choose_modules(program, provided)
+    gather_files(chosen.files, by_link, to)?
+    let count = pack_program(picked.program, target, std.path.join(to, PACK))?
+    replace_folder(std.path.join(to, "$ROM.partial"), std.path.join(to, ROM))?
+    if picked.left_out.len() > 0 { said.push("left out ${std.text.join(picked.left_out, ", ")}: nothing needs them\n") }
+    said.push("packed $count modules and ${chosen.files.files.len()} files (${megabytes(chosen.files.bytes)}, ${if by_link { "shared with ${chosen.files.folder}, so don't change them there" } else { "copied" }}) into $to\n")
+    said.push(describe_open(picked.program, provided))
+    said
+}
+
+/// The functions that stop the program, if it calls them.
+priv fn describe_open(p: Program, provided: [str]) -> str {
+    let open: Vec<str> = []
+    for l in list_needs(p, provided) { for n in l.imports { if !n.by_bogo && n.by_module is .None && !n.optional { open.push(n.name.clone()) } } }
+    if open.is_empty() { return "every function the program needs has an answer\n" }
+    let shown = std.num.min(open.len(), 20)
+    let more = if open.len() > shown { "\n  and ${open.len() - shown} more, which `bogo inspect` lists" } else { "" }
+    "${open.len()} functions the program needs have no answer yet:\n  ${std.text.join([n.clone() for n in open[..shown]], "\n  ")}$more\n"
+}
+
+/// Only an earlier game or an empty folder may be replaced, and never what the game comes from.
+priv fn check_game_destination(out: str, g: GameFolders) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if !std.sys.Fs.exists(out)? { return }
+    let real = std.sys.Fs.resolve(out)?
+    for folder in [g.exefs.clone(), g.romfs.clone(), g.update_exefs.clone(), g.update_romfs.clone()] {
+        if folder.is_empty() || !std.sys.Fs.exists(folder)? { continue }
+        let from = "${std.sys.Fs.resolve(folder)?}/"
+        if from.starts_with("$real/") || "$real/".starts_with(from) { fail Failure { message: "$out and $folder are inside one another: choose another folder for the pack" } }
+    }
+    for e in std.sys.Fs.list(out)? {
+        if ![PACK, ROM, "$ROM.partial", "$ROM.old", "$PACK.partial", "$PACK.old"].any({ n => n == e.name }) {
+            fail Failure { message: "$out has ${e.name} in it, so it isn't a pack of a game and won't be replaced" }
+        }
+    }
+}
+
+/// Files on the same disk needn't be copied: another name for each is enough.
+priv fn can_link(g: GameFiles, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe = std.path.join(to, "$ROM.partial")
+    remove_if_present("$probe.link")?
+    let linked = try_link(std.path.join(g.folder, g.files[0].path), "$probe.link")
+    remove_if_present("$probe.link")?
+    linked
+}
+
+priv fn try_link(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+        true
+    } catch { _ => false }
+}
+
+/// A module can be packed twice its size, and the pack before stays until the new one is there.
+priv fn space_needed(p: Program, g: GameFiles, by_link: bool) -> u64 {
+    let modules: u64 = 0
+    for s in p.modules { modules += s.module.bytes.len() }
+    modules * 2 + if by_link { 0 } else { g.bytes }
+}
+
+priv fn check_space(to: str, needed: u64) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let command = std.sys.command("df")
+    command.args = ["-Pk", to.clone()]
+    let said = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { .. } => return
+        _ => ?
+    }
+    let free = free_bytes(said.stdout) ?? return
+    if free < needed { fail Failure { message: "there isn't enough room for $to: it needs ${megabytes(needed)}, and ${megabytes(free)} are free" } }
+}
+
+/// From the second line of `df -Pk`: the disk, its size, what is used, and what is free.
+priv fn free_bytes(df: str) -> Option<u64> {
+    let lines: Vec<str> = [l.clone() for l in df.split("\n")]
+    if lines.len() < 2 { return .None }
+    let numbers: Vec<u64> = []
+    for word in lines[1].split(" ") { numbers.push(std.num.parse_u64(word) catch { _ => continue }) }
+    if numbers.len() < 3 { .None } else { .Some(numbers[2] * 1024) }
+}
+
+priv fn megabytes(n: u64) -> str { "${(n + 0xF_FFFF) / 0x10_0000} MB" }
+
+/// Fills `rom.partial`. What an earlier try has finished stays.
+priv fn gather_files(g: GameFiles, by_link: bool, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let partial = std.path.join(to, "$ROM.partial")
+    // Links cost nothing to make again, and nobody can tell from which folder old ones are.
+    if by_link { remove_if_present(partial)? }
+    std.sys.Fs.make_dir_all(partial)?
+    let wanted: Set<str> = Set.new()
+    for f in g.folders {
+        let _ = wanted.insert(f.clone())
+        std.sys.Fs.make_dir_all(std.path.join(partial, f))?
+    }
+    for f in g.files {
+        let _ = wanted.insert(f.path.clone())
+        let (from, target) = (std.path.join(g.folder, f.path), std.path.join(partial, f.path))
+        if by_link {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(target))?
+            continue
+        }
+        if is_copied(from, target)? { continue }
+        // Under another name until it is whole.
+        let _ = std.sys.Fs.copy_file_with(from, "$partial.file", std.sys.CopyOptions {})?
+        std.sys.Fs.rename("$partial.file", target)?
+    }
+    remove_others(partial, "", wanted)?
+}
+
+/// The same size, and not older than what it was copied from.
+priv fn is_copied(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(to)? { return false }
+    let (a, b) = (std.sys.Fs.stat(from)?, std.sys.Fs.stat(to)?)
+    b.kind is .File && a.len == b.len && b.modified.ns >= a.modified.ns
+}
+
+priv fn remove_others(dir: str, below: str, wanted: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(std.path.join(dir, below))? {
+        let path = if below.is_empty() { e.name.clone() } else { "$below/${e.name}" }
+        if !wanted.contains(path) { std.sys.Fs.remove_tree(std.path.join(dir, path))? } else if e.kind is .Dir { remove_others(dir, path, wanted)? }
+    }
+}
+
+priv fn replace_folder(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    remove_if_present("$to.old")?
+    if std.sys.Fs.exists(to)? { std.sys.Fs.rename(to, "$to.old")? }
+    std.sys.Fs.rename(from, to)?
+    remove_if_present("$to.old")?
+}

@@ -24,6 +24,7 @@ put_program() {
     "$ADB" push "$WORK/homebrew-android/$1" "$on_device/pack" >/dev/null
     [ ! -e "$folder/nro/$1.romfs" ] || "$ADB" push "$folder/nro/$1.romfs" "$on_device/rom/romfs.bin" >/dev/null
     # The app makes its own folder when it starts. It may still have the last program in it.
+    # The report goes, because the next start would warn that this one was cut off.
     "$ADB" shell "am start -W -n $app/android.app.NativeActivity >/dev/null; sleep 1; am force-stop $app
-        cd $app_files && rm -rf pack rom && cp -r $on_device/* . && rm -rf $on_device && mkdir -p save"
+        cd $app_files && rm -rf pack rom report.txt && cp -r $on_device/* . && rm -rf $on_device && mkdir -p save"
 }

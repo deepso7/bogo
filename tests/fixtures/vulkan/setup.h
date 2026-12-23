@@ -116,7 +116,7 @@ struct buffer { VkBuffer buffer; VkDeviceMemory memory; u8 *bytes; };
 
 // A buffer that both sides can use.
 static int make_buffer(struct buffer *b, u64 size) {
-    VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0};
+    VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0};
     CHECK(vkCreateBuffer(device, &info, 0, &b->buffer) == VK_SUCCESS);
     VkMemoryRequirements needs;
     vkGetBufferMemoryRequirements(device, b->buffer, &needs);
@@ -208,12 +208,11 @@ static int make_module(VkShaderModule *out, const u32 *code, u64 size) {
     return 1;
 }
 
-static int make_pipeline(VkPipeline *out, VkRenderPass in, const u32 *code, u64 size, int with_depth) {
-    VkShaderModule modules[2];
-    if (!make_module(&modules[0], full_code, sizeof full_code) || !make_module(&modules[1], code, size)) return 0;
+// `constants` are for the second shader, or null.
+static int link_pipeline(VkPipeline *out, VkRenderPass in, const VkShaderModule *modules, const VkSpecializationInfo *constants, int with_depth) {
     VkPipelineShaderStageCreateInfo stages[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_VERTEX_BIT, modules[0], "main", 0},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT, modules[1], "main", 0}};
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT, modules[1], "main", constants}};
     VkPipelineVertexInputStateCreateInfo vertices = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo shapes = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, 0, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0};
     VkPipelineViewportStateCreateInfo view = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, 0, 0, 1, 0, 1, 0};
@@ -226,8 +225,15 @@ static int make_pipeline(VkPipeline *out, VkRenderPass in, const u32 *code, u64 
     VkPipelineDynamicStateCreateInfo dynamic = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, 0, 0, 3, changing};
     VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, 0, 0, 2, stages, &vertices, &shapes, 0, &view, &raster, &samples, with_depth ? &depth : 0, &blend, &dynamic, layout, in, 0, 0, -1};
     CHECK(vkCreateGraphicsPipelines(device, 0, 1, &info, &ALLOCATOR, out) == VK_SUCCESS);
-    vkDestroyShaderModule(device, modules[0], 0), vkDestroyShaderModule(device, modules[1], 0);
     return 1;
+}
+
+static int make_pipeline(VkPipeline *out, VkRenderPass in, const u32 *code, u64 size, int with_depth) {
+    VkShaderModule modules[2];
+    if (!make_module(&modules[0], full_code, sizeof full_code) || !make_module(&modules[1], code, size)) return 0;
+    int made = link_pipeline(out, in, modules, 0, with_depth);
+    vkDestroyShaderModule(device, modules[0], 0), vkDestroyShaderModule(device, modules[1], 0);
+    return made;
 }
 
 static struct image texture;

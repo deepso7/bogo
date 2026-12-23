@@ -14,19 +14,53 @@ Background and evidence: `docs/research/01` to `04`. Working prototypes: `spikes
 6. `image`, `formats`, `a64`, `rewrite` and `pack` are pure: bytes in, value or error out, no `ffi`. Raw pointers belong only in `host`.
 7. Input files are untrusted: check every range before using it.
 
-## Packages
+## Layout
 
-| Package | Job |
+```
+pkg/               shared: knows nothing about any one system
+systems/<name>/    everything about one system
+apps/              the command line tool and the Android app, which connect them
+```
+
+Shared code may never depend on, name or special-case a system. A system may depend on shared code, but not on another system. `package.blood` enforces the dependencies; names and special cases need review.
+
+| Shared package | Job |
 |---|---|
 | `pkg/image` | The shared types and constants below |
-| `pkg/formats` | NSO, NRO, NPDM and dynamic-section readers; NSO/NRO writers for fixtures |
 | `pkg/a64` | Decode and encode the AArch64 instructions we need |
 | `pkg/rewrite` | Find sites, generate stubs and the gate, verify the result |
 | `pkg/pack` | The `.bmod` file and the pack directory |
 | `pkg/spirv` | SPIR-V module writer |
-| `pkg/maxwell` | Maxwell shader decoder and translator to SPIR-V |
-| `pkg/host` | Loader, threads, system calls, named host functions |
-| `apps/bogo` | The command line tool |
+| `pkg/gfx` | Draws recorded graphics commands with Vulkan |
+| `pkg/host` | Loader, threads, gate dispatch, host functions, crash reports, window, input and audio |
+
+| Switch package | Job |
+|---|---|
+| `systems/switch/formats` | NSO, NRO, NPDM and dynamic-section readers; NSO/NRO writers for fixtures |
+| `systems/switch/maxwell` | Shader translator for the Switch's GPU |
+| `systems/switch/kernel` | Planned: the system calls, handles, memory states and result codes now in `pkg/host` |
+
+### What a system provides
+
+1. **Reader:** its files to `image.Module`.
+2. **Rewrite policy:** facts the rewriter can't know, such as the counter's rate.
+3. **Kernel:** what each system call does, given the registers and the shared host's threads, memory and waiting.
+4. **Host functions:** its libraries by name.
+5. **Graphics:** its commands to `pkg/gfx` records, and its shaders to SPIR-V.
+6. **Pack details:** its own data, stored in the pack under its name.
+
+There is one system today, so this list is a direction, not an interface to build ahead of need. The second system decides the exact shape.
+
+Systems whose programs are ARM64 can reuse everything here. Programs for another processor, such as x86 PC games, would also need a real translator from that processor to ARM64 in place of `pkg/rewrite`. The loader, packs, graphics and app would still apply.
+
+### Switch details still in shared code
+
+To be moved, by whoever next works on each package:
+
+- [ ] `pkg/host`: kernel, system calls, memory states, result codes, thread-local layout, counter rate, title details
+- [ ] `pkg/rewrite`: the 19.2 MHz counter rate becomes an argument
+- [ ] `pkg/image`: `Kind { Nso, Nro }`
+- [ ] `pkg/pack`: `ProgramInfo` and the source kind in `.bmod`
 
 ## Module image
 

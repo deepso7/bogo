@@ -196,7 +196,7 @@ struct Found { storage: Vec<Stored>, texels: Vec<TexelsFound>, images: Vec<Image
 @derive(Copy)
 priv struct Stored { buffer: u64, span: Span, slot: StorageSlot }
 @derive(Copy)
-priv struct TexelsFound { buffer: u64, span: Span, format: Format, slot: TextureSlot }
+priv struct TexelsFound { buffer: u64, span: Span, format: Format, binding: u32, image: bool, written: bool }
 @derive(Copy)
 priv struct ImageFound { image: u64, format: Format, range_: Range, slot: ImageSlot }
 @derive(Copy)
@@ -334,12 +334,12 @@ priv fn Gpu.refresh_slots(mut g: Gpu, program: u32, stage: Stage) needs { Native
         let _ = g.buffer(g.bound_storage(stage, slot)?)?
     }
     for n in 0..g.programs[program].shaders[s].shader.images.len() {
-        let slot = g.programs[program].shaders[s].shader.images[n].slot
-        let _ = g.storage_image(g.bound_image(stage, slot)?.texture)?
+        let i = g.programs[program].shaders[s].shader.images[n]
+        if i.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, i.slot, true)?.span)? } else { let _ = g.storage_image(g.bound_image(stage, i.slot)?.texture)? }
     }
     for n in 0..g.programs[program].shaders[s].shader.textures.len() {
         let r = g.programs[program].shaders[s].shader.textures[n]
-        if r.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, r.slot)?.span)? } else { let _ = g.image(g.bound_texture(stage, r.slot)?.view_.texture)? }
+        if r.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, r.slot, false)?.span)? } else { let _ = g.image(g.bound_texture(stage, r.slot)?.view_.texture)? }
     }
 }
 
@@ -358,9 +358,10 @@ priv fn Gpu.bound_image(g: Gpu, stage: Stage, slot: u32) -> View fails { Error }
     fail bad("no image is bound to slot $slot of the $stage shader")
 }
 
-priv fn Gpu.bound_texels(g: Gpu, stage: Stage, slot: u32) -> BoundTexels fails { Error } {
-    for t in g.state.texels { if t.stage == stage && t.slot == slot { return t } }
-    fail bad("no buffer of texels is bound to slot $slot of the $stage shader")
+/// `image` says whether it's an image slot or a texture slot.
+priv fn Gpu.bound_texels(g: Gpu, stage: Stage, slot: u32, image: bool) -> BoundTexels fails { Error } {
+    for t in g.state.texels { if t.stage == stage && t.slot == slot && t.image == image { return t } }
+    fail bad("no buffer of texels is bound to ${if image { "image " } else { "" }}slot $slot of the $stage shader")
 }
 
 priv fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: u32) -> BoundTexture fails { Error } {
@@ -383,17 +384,29 @@ priv fn Gpu.find_slots(mut g: Gpu, program: u32, stage: Stage) -> Found needs { 
         if slot.shape is .Buffer { out.texels.push(g.find_texels(stage, slot)?) } else { out.textures.push(g.find_texture(stage, slot)?) }
     }
     for n in 0..g.programs[program].shaders[s].shader.images.len() {
-        out.images.push(g.find_image(stage, g.programs[program].shaders[s].shader.images[n])?)
+        let slot = g.programs[program].shaders[s].shader.images[n]
+        if slot.shape is .Buffer { out.texels.push(g.find_image_texels(stage, slot)?) } else { out.images.push(g.find_image(stage, slot)?) }
     }
     out
 }
 
 priv fn Gpu.find_texels(mut g: Gpu, stage: Stage, slot: TextureSlot) -> TexelsFound needs { Native, Tiling } fails { Error } {
-    let t = g.bound_texels(stage, slot.slot)?
+    let t = g.bound_texels(stage, slot.slot, false)?
     let f = t.format.storage()
     if f.number != slot.number { fail bad("a buffer of texels is ${t.format}, but the shader reads ${slot.number}") }
     if t.span.bytes / f.bytes.to_u64() > g.d.limits.max_texel_buffer_elements { fail bad("a buffer of ${t.span.bytes} bytes of texels") }
-    TexelsFound { buffer: g.buffer(t.span)?, span: t.span, format: t.format, slot }
+    TexelsFound { buffer: g.buffer(t.span)?, span: t.span, format: t.format, binding: slot.binding, image: false, written: false }
+}
+
+priv fn Gpu.find_image_texels(mut g: Gpu, stage: Stage, slot: ImageSlot) -> TexelsFound needs { Native, Tiling } fails { Error } {
+    let t = g.bound_texels(stage, slot.slot, true)?
+    let format = slot.format ?? t.format
+    let f = format.storage()
+    if f.bytes != t.format.storage().bytes { fail bad("a buffer of ${t.format} texels, which the shader sees as $format") }
+    if f.number != slot.number { fail bad("a buffer of texels is $format, but the shader uses ${slot.number}") }
+    if t.span.bytes / f.bytes.to_u64() > g.d.limits.max_texel_buffer_elements { fail bad("a buffer of ${t.span.bytes} bytes of texels") }
+    if !g.d.stores_texels(f.vk) { fail bad("this GPU's shaders can't use buffers as $format images") }
+    TexelsFound { buffer: g.buffer(t.span)?, span: t.span, format, binding: slot.binding, image: true, written: slot.written }
 }
 
 priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled needs { Native, Tiling } fails { Error } {
@@ -435,7 +448,10 @@ priv fn Gpu.put_resources_in_order(mut g: Gpu, found: [Found], reads: [Access]) 
             all.push(if s.slot.written { Access { span: s.span, ..SHADER_WRITES } } else { Access { span: s.span, ..SHADER_READS } })
             if s.slot.written { g.mark_written(s.buffer, s.span) }
         }
-        for t in f.texels { all.push(Access { span: t.span, ..SHADER_READS }) }
+        for t in f.texels {
+            all.push(if t.written { Access { span: t.span, ..SHADER_WRITES } } else { Access { span: t.span, ..SHADER_READS } })
+            if t.written { g.mark_written(t.buffer, t.span) }
+        }
     }
     g.put_in_order(all)?
 }
@@ -539,11 +555,13 @@ priv fn wrap(w: Wrap) -> u32 {
     }
 }
 
-priv fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, restart: bool) -> PipelineKey needs { Native } {
+priv fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) -> PipelineKey needs { Native } {
     let s = g.state.depth_state
     // These are set while drawing, so they mustn't make a new pipeline.
     s.front = Stencil { reference: 0, read_mask: 0, write_mask: 0, ..s.front }
     s.back = Stencil { reference: 0, read_mask: 0, write_mask: 0, ..s.back }
+    // Games leave this on all the time. A GPU that can't do it in lists draws them as if it was off.
+    let restart = asked && (g.d.list_restart || shape is .LineStrip | .TriangleStrip | .TriangleFan)
     PipelineKey {
         program, shape, restart, attributes: g.state.attributes.clone(), streams: g.state.streams.clone()
         cull: g.state.raster.cull, front_clockwise: g.state.raster.front_clockwise, depth: s, blends: g.state.blends.clone()
@@ -599,7 +617,8 @@ priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, foun
     for t in found.texels {
         let view_ = g.texel_view(t.buffer, t.span, t.format)?
         writes.push(vk.WriteDescriptorSet {
-            dst_binding: t.slot.binding, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, p_texel_buffer_view: g.d.scratch.put(view_)
+            dst_binding: t.binding, descriptor_count: 1, p_texel_buffer_view: g.d.scratch.put(view_)
+            descriptor_type: if t.image { vk.DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER } else { vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER }
         })
         key.push(view_)
     }
@@ -662,7 +681,7 @@ priv fn Gpu.take_set(mut g: Gpu, layout: u64) -> u64 needs { Native } fails { Er
 priv fn Device.make_set_pool(mut d: Device) -> u64 needs { Native } fails { Error } {
     let kinds = [
         vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE
-        vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, vk.DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
     ]
     let sizes = d.scratch.list([vk.DescriptorPoolSize { type_: k, descriptor_count: SETS_IN_POOL * 4 } for k in kinds])
     let info = d.scratch.put(vk.DescriptorPoolCreateInfo { max_sets: SETS_IN_POOL, pool_size_count: kinds.len().to_u32(), p_pool_sizes: sizes })

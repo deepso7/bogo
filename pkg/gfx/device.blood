@@ -7,6 +7,7 @@ pub struct Options {
     /// Pretend the GPU can't sample these, to test what happens then.
     pub without_bc: bool = false
     pub without_astc: bool = false
+    pub without_list_restart: bool = false
     /// What `Gpu.pipeline_cache` gave at the end of an earlier run.
     pub pipeline_cache: Vec<u8> = []
 }
@@ -53,6 +54,10 @@ struct Device {
     fragment_writes: bool
     /// Whether one indirect draw can have several records.
     many_indirect: bool
+    /// Whether the highest index can also start over in a list, not only in a strip.
+    list_restart: bool
+    /// Whether the GPU stopped working. Nothing works after that.
+    lost: bool
     /// What optimally tiled images of a Vulkan format can do.
     features: Map<u32, u32>
     /// Which surfaces the instance can make.
@@ -80,6 +85,12 @@ priv fn ok(result: i32, doing: str) fails { Error } {
         _ => "Vulkan error $result"
     }
     fail bad("$doing: $why")
+}
+
+/// The same for calls that also tell whether the GPU still works.
+fn Device.answer(mut d: Device, result: i32, doing: str) fails { Error } {
+    if result == vk.ERROR_DEVICE_LOST { d.lost = true }
+    ok(result, doing)?
 }
 
 /// Asks for a list the way Vulkan gives them: first its length, then its contents.
@@ -112,7 +123,7 @@ fn Device.open(options: Options) -> Device needs { Native } fails { Error } {
     let d = Device {
         f: vk.Functions {}, instance: 0, physical: 0, at: 0, queue: 0, family: 0
         limits: vk.PhysicalDeviceLimits {}, memory: vk.PhysicalDeviceMemoryProperties {}, can: Abilities {}
-        lacks: [], vertex_writes: false, fragment_writes: false, many_indirect: false, features: Map.new()
+        lacks: [], vertex_writes: false, fragment_writes: false, many_indirect: false, list_restart: false, lost: false, features: Map.new()
         android: false, headless: false, name: "", scratch: Scratch.new(), log: 0, messenger: 0
     }
     d.f.load_global(get, 0)
@@ -207,12 +218,19 @@ fn Device.make_device(mut d: Device, options: Options) needs { Native } fails { 
     }
     let robust = have.contains("VK_EXT_robustness2")
     let past_end = if robust { d.scratch.put(vk.PhysicalDeviceRobustness2FeaturesEXT { p_next: more }) } else { more }
-    let parameters = d.scratch.put(vk.PhysicalDeviceShaderDrawParametersFeatures { p_next: past_end })
+    let restarts = have.contains("VK_EXT_primitive_topology_list_restart") && !options.without_list_restart
+    let restart = if restarts { d.scratch.put(vk.PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT { p_next: past_end }) } else { past_end }
+    let parameters = d.scratch.put(vk.PhysicalDeviceShaderDrawParametersFeatures { p_next: restart })
     let at = d.scratch.put(vk.PhysicalDeviceFeatures2 { p_next: parameters })
     d.f.get_physical_device_features2(d.physical, at)
     if robust {
         let r: vk.PhysicalDeviceRobustness2FeaturesEXT = load(past_end)
         store(past_end, vk.PhysicalDeviceRobustness2FeaturesEXT { null_descriptor: 0, ..r })
+    }
+    if restarts {
+        let r: vk.PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT = load(restart)
+        store(restart, vk.PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT { primitive_topology_patch_list_restart: 0, ..r })
+        d.list_restart = r.primitive_topology_list_restart == 1
     }
     let all: vk.PhysicalDeviceFeatures2 = load(at)
     all.features = d.choose_features(all.features, options)
@@ -225,6 +243,7 @@ fn Device.make_device(mut d: Device, options: Options) needs { Native } fails { 
     let queue = d.scratch.put(vk.DeviceQueueCreateInfo { queue_family_index: d.family, queue_count: 1, p_queue_priorities: d.scratch.list([1.0f32]) })
     let extensions: Vec<u64> = if d.can.window { [d.scratch.text("VK_KHR_swapchain")] } else { [] }
     if robust { extensions.push(d.scratch.text("VK_EXT_robustness2")) }
+    if restarts { extensions.push(d.scratch.text("VK_EXT_primitive_topology_list_restart")) }
     let info = d.scratch.put(vk.DeviceCreateInfo {
         p_next: at, queue_create_info_count: 1, p_queue_create_infos: queue
         enabled_extension_count: extensions.len().to_u32(), pp_enabled_extension_names: d.scratch.list(extensions)
@@ -287,6 +306,13 @@ fn Device.supports(mut d: Device, format: u32, features: u32) -> bool needs { Na
     let known = load<vk.FormatProperties>(at).optimal_tiling_features
     d.features.insert(format, known)
     known & features == features
+}
+
+/// Whether shaders can use buffers as images of a format.
+fn Device.stores_texels(mut d: Device, format: u32) -> bool needs { Native } {
+    let at = d.scratch.put(vk.FormatProperties {})
+    d.f.get_physical_device_format_properties(d.physical, format, at)
+    load<vk.FormatProperties>(at).buffer_features & vk.FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT != 0
 }
 
 fn Device.close(mut d: Device) needs { Native } {

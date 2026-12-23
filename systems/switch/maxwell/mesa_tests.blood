@@ -135,6 +135,9 @@ fn known() -> Vec<Known> {
         Known { word: 0x1F09E3779B170607, op: .Imul, source: .Word, registers: [7, 6] }
         // iscadd $r8 $r13 neg c1[0x90] 0x2
         Known { word: 0x4C19010402470D08, op: .Iscadd, source: .Bank, registers: [8, 13] }
+        // From a comparison of 64-bit numbers.
+        // iset lt u32 x and $r2 $r1 $r5 0x1
+        Known { word: 0x5B520B8000570102, op: .Iset, source: .Register, registers: [2, 1, 5] }
         // iset le u32 and $r1 $r4 c1[0x8] 0x1
         Known { word: 0x4B56038400270401, op: .Iset, source: .Bank, registers: [1, 4] }
         // iset le xor $r3 $r13 -0x1 $p0
@@ -184,4 +187,56 @@ fn known() -> Vec<Known> {
         // xmad psl cbcc $r13 h1 $r4 h1 $r3 $r5
         Known { word: 0x5B3002980037040D, op: .Xmad, source: .Register, registers: [13, 4, 3, 5] }
     ]
+}
+
+/// Mesa's code for sums and comparisons of 64-bit numbers, which go on from the condition codes:
+///
+///     layout(location=0) flat in uvec4 at;
+///     layout(location=0) out uvec4 c;
+///     void main() {
+///         uint64_t a = packUint2x32(at.xy), b = packUint2x32(at.zw);
+///         c = uvec4(unpackUint2x32(a * b + a), uint(a < b), uint(int64_t(a) >= int64_t(b)) + uint(a == b) * 2u);
+///     }
+const MESA_WIDE: [u32; 90] = [
+    0x00025462, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x80000000, 0x00000055, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000
+    0x00000000, 0x00000000, 0x0000000F, 0x00000000, 0xE4200701, 0x001D0400, 0x0FF7FF00, 0xE083FF88
+    0x4FF7FF01, 0xE083FF88, 0x8FF7FF04, 0xE083FF88, 0xFC20076E, 0x013F8406, 0xCFF7FF05, 0xE083FF88
+    0x00170402, 0x5B007FA8, 0x00070503, 0x5B007FA8, 0xFCC207E6, 0x081F9800, 0x00170406, 0x5B000080
+    0x00270402, 0x5B300318, 0x00070502, 0x5B000100, 0xE0C007E1, 0x002404C0, 0x00370502, 0x5B300118
+    0x00470003, 0x5A008000, 0x00470007, 0x5A420100, 0xFCC007E1, 0x001F9802, 0x00370006, 0x5C980780
+    0x004700FF, 0x5C118000, 0x00570102, 0x5B520B80, 0xFCC007E1, 0x001F9800, 0x00170202, 0x38470000
+    0x004700FF, 0x5C118000, 0x00570103, 0x5B5D0B80, 0xFCC007E1, 0x001F9800, 0x00170303, 0x38470000
+    0x004700FF, 0x5C118000, 0x00570100, 0x5B550B80, 0xFC2007E6, 0x001F8400, 0x0027FF00, 0x36440000
+    0x00070303, 0x5C100000, 0x00670000, 0x5C980780, 0xFDE00FE1, 0x0000003F, 0x00770001, 0x5C980780
+    0x0007000F, 0xE3000000
+]
+
+test "Mesa's 64-bit numbers" {
+    let bytes = std.bytes.Bytes.new()
+    for w in MESA_WIDE { bytes.push_u32_le(w) }
+    let program = bytes.into_vec()
+    let scenes: Vec<Scene> = []
+    let want: Vec<[u32; 4]> = []
+    // Pairs that differ in the low word, in the high word, in its sign, or not at all.
+    let (low, high) = (0x3F80_1234u32, 0x4012_3456u32)
+    for p in [
+        (low, high, low + 1, high), (low + 1, high, low, high), (low, high, low, high)
+        (low + 1, high, low, high + 1), (low, high, low, high | 0x8000_0000), (low, high | 0x8000_0000, low + 1, high)
+    ] {
+        let s = pair(pass_through(), program, .Uint)?
+        for corner in [(-1.0f32, -1.0f32), (3.0, -1.0), (-1.0, 3.0)] {
+            for v in [corner.0, corner.1, 0.0, 1.0] { s.vertices.push(v) }
+            for v in [p.0, p.1, p.2, p.3] { s.vertices.push(std.f32.from_bits(v)) }
+        }
+        scenes.push(move s)
+        let a = p.0.to_u64() | (p.1.to_u64() << 32)
+        let b = p.2.to_u64() | (p.3.to_u64() << 32)
+        let v = a.wrapping_mul(b).wrapping_add(a)
+        want.push([v.to_u32(), (v >> 32).to_u32(), if a < b { 1 } else { 0 }, (if a.to_i64() >= b.to_i64() { 1 } else { 0 }) + (if a == b { 2 } else { 0 })])
+    }
+    provide { std.Unsafe, C } { provide { Call } {
+        let images = draw(scenes)
+        for n in 0..want.len() { for k in 0..4u64 { assert "$n.$k ${images[n][k]}" == "$n.$k ${want[n][k]}" } }
+    } }
 }

@@ -14,6 +14,7 @@ priv enum Case {
     AddPair, SubPair, IscaddLong, ImulHigh, ImulHighSigned, Imad, ImadHigh, Lea, LeaHigh, LeaPair
     ShfLeft, ShfRight, ShfRightWord, ShfRightSigned, ShfHigh, ShfWrap, Flo, FloSigned, FloFromTop, Popc, BfeReverse, PrmtFound
     ToUnsigned, ToSigned
+    AddThree, SubThree, AddHalves, AddHalvesLeft, AddHalvesRight, LeaHighMinus, CompareWide, CompareWideSigned, IsetWide
 }
 
 priv const FLOATS: [Case; 26] = [
@@ -22,13 +23,14 @@ priv const FLOATS: [Case; 26] = [
     .Rro, .HalfThere, .HalfBack
 ]
 
-priv const WHOLES: [Case; 59] = [
+priv const WHOLES: [Case; 68] = [
     .Isub, .IaddPlusOne, .Iadd3, .Iadd3Imm, .Iscadd, .Imul, .Xmad, .XmadSigned, .XmadHigh, .Imin, .Umax, .Shl, .Shr
     .ShrSigned, .ShlWrap, .Bfe, .BfeSigned, .Bfi, .BfiBank, .Prmt, .LopXorNot, .LopTest, .Lop3, .Lop3Imm, .Lop3Bank
     .Pset, .Psetp, .Icmp, .IcmpBank, .Iset, .ByteToFloat, .AbsToFloat, .HalfToInt, .Guarded, .Ldc64
     .AddPair, .SubPair, .IscaddLong, .ImulHigh, .ImulHighSigned, .Imad, .ImadHigh, .Lea, .LeaHigh, .LeaPair
     .ShfLeft, .ShfRight, .ShfRightWord, .ShfRightSigned, .ShfHigh, .ShfWrap, .Flo, .FloSigned, .FloFromTop, .Popc
-    .BfeReverse, .PrmtFound, .ToUnsigned, .ToSigned
+    .BfeReverse, .PrmtFound, .ToUnsigned, .ToSigned, .AddThree, .SubThree, .AddHalves, .AddHalvesLeft, .AddHalvesRight
+    .LeaHighMinus, .CompareWide, .CompareWideSigned, .IsetWide
 ]
 
 /// A constant in the constant buffer after the inputs, at `c1[0x4010]`.
@@ -171,7 +173,60 @@ priv fn code_for(c: Case, d: u32) -> Vec<u64> {
         .PrmtFound => [alu(.Prmt, d, 4, 5, [set(.C, 6)])]
         .ToUnsigned => [encode(.I2i, .Register, [set(.Dst, d), set(.SizeDst, 2), set(.B, 4), set(.Size, 2), set(.SignedB), set(.Saturate)])]
         .ToSigned => [encode(.I2i, .Register, [set(.Dst, d), set(.SizeDst, 2), set(.B, 4), set(.Size, 2), set(.SignedDst), set(.Saturate)])]
+        // The high words of r6:r4 + r4:r5 + r5:r6, and of r6:r4 - r4:r5 - r5:r6.
+        .AddThree => [
+            alu(.Iadd3, RZ, 4, 5, [set(.C, 6), set(.CarryOut)]), alu(.Iadd3, d, 6, 4, [set(.C, 5), set(.CarryIn)])
+        ]
+        .SubThree => [
+            alu(.Iadd3, RZ, 4, 5, [set(.C, 6), set(.NegB), set(.NegC), set(.CarryOut)])
+            alu(.Iadd3, d, 6, 4, [set(.C, 5), set(.NegB), set(.NegC), set(.CarryIn)])
+        ]
+        .AddHalves => [alu(.Iadd3, d, 4, 5, [set(.C, 6), set(.PartA, 1), set(.PartB, 2), set(.PartC, 2), set(.NegB)])]
+        .AddHalvesLeft => [alu(.Iadd3, d, 4, 5, [set(.C, 6), set(.PartA, 2), set(.Shift, 2)])]
+        .AddHalvesRight => [alu(.Iadd3, d, 4, 5, [set(.C, 6), set(.PartA, 1), set(.PartB, 1), set(.Shift, 1), set(.NegC)])]
+        .LeaHighMinus => [alu(.LeaHigh, d, 4, 5, [set(.C, 6), set(.Shift, 7), set(.NegA)])]
+        .CompareWide => compare_wide(d, 0)
+        .CompareWideSigned => compare_wide(d, 1)
+        .IsetWide => {
+            let out = near_pairs()
+            out.push(alu(.Iset, d, 9, 11, [set(.CarryIn), set(.Compare, 3), set(.PredC, PT)]))
+            out
+        }
     }
+}
+
+/// Two numbers of two words that often share one: r9:r8 and r11:r10. Sets the condition codes to what
+/// their low words' difference says.
+priv fn near_pairs() -> Vec<u64> {
+    [
+        encode(.Lop, .Int, [set(.Dst, 8), set(.A, 4), set(.Imm, 3), set(.P, PT)])
+        encode(.Shl, .Int, [set(.Dst, 9), set(.A, 6), set(.Imm, 30)])
+        encode(.Lop, .Int, [set(.Dst, 10), set(.A, 5), set(.Imm, 3), set(.P, PT)])
+        encode(.Shl, .Int, [set(.Dst, 11), set(.A, 4), set(.Imm, 28)])
+        encode(.Lop, .Word, [set(.Dst, 11), set(.A, 11), set(.Word, 0xC000_0000)])
+        alu(.Iadd, RZ, 8, 10, [set(.NegB), set(.CarryOut)])
+    ]
+}
+
+priv fn first_of_pair(a: u32, c: u32) -> u64 { wide(a & 3, c << 30) }
+priv fn second_of_pair(a: u32, b: u32) -> u64 { wide(b & 3, (a << 28) & 0xC000_0000) }
+
+/// Bit `k` of `d` is what comparison `k` says about `near_pairs`.
+priv fn compare_wide(d: u32, signed: u32) -> Vec<u64> {
+    let out = near_pairs()
+    out.push(mov_imm(d, 0))
+    for how in 0..8u32 {
+        out.push(encode(.Isetp, .Register, [
+            set(.P, 0), set(.Q, PT), set(.A, 9), set(.B, 11), set(.Compare, how), set(.SignedA, signed), set(.PredC, PT), set(.CarryIn)
+        ]))
+        out.push(encode(.Iadd, .Int, [set(.Dst, d), set(.A, d), set(.Imm, 1 << how), set(.Guard, 0)]))
+    }
+    out
+}
+
+/// What `compare_wide` should give, for the order of two numbers.
+priv fn told(less: bool, same: bool) -> u32 {
+    0x80 | (if same { 0x4C } else if less { 0x2A } else { 0x70 })
 }
 
 /// `d = r5 & 127`, for shifts beyond two registers.
@@ -320,6 +375,19 @@ priv fn expected(k: Case, a: u32, b: u32, c: u32) -> u32 {
         }
         .ToUnsigned => if a.to_i32() < 0 { 0 } else { a }
         .ToSigned => if a > 0x7FFF_FFFF { 0x7FFF_FFFF } else { a }
+        .AddThree => (wide(a, c).wrapping_add(wide(b, a)).wrapping_add(wide(c, b)) >> 32).to_u32()
+        .SubThree => (wide(a, c).wrapping_sub(wide(b, a)).wrapping_sub(wide(c, b)) >> 32).to_u32()
+        .AddHalves => (a & 0xFFFF).wrapping_sub(b >> 16).wrapping_add(c >> 16)
+        .AddHalvesLeft => ((a >> 16).wrapping_add(b) << 16).wrapping_add(c)
+        .AddHalvesRight => (((a & 0xFFFF) + (b & 0xFFFF)) >> 16).wrapping_sub(c)
+        .LeaHighMinus => b.wrapping_sub((wide(a, c) >> 25).to_u32())
+        .CompareWide => told(first_of_pair(a, c) < second_of_pair(a, b), first_of_pair(a, c) == second_of_pair(a, b))
+        .CompareWideSigned => {
+            let x = first_of_pair(a, c)
+            let y = second_of_pair(a, b)
+            told(x.to_i64() < y.to_i64(), x == y)
+        }
+        .IsetWide => all_ones(first_of_pair(a, c) <= second_of_pair(a, b))
     }
 }
 

@@ -118,6 +118,8 @@ test "a texture is read again when the guest or a copy changes it" {
             .CopyToTexture { from: Pixels { at: RESULT, stride: 16 }, to: Slice { texture: picture }, area: Area { x: 2, y: 3, width: 4, height: 4 } }
             draw(0, 6), .Signal(77)
         ])?
+        // One that nobody sent isn't waited for, whatever else still runs.
+        assert b.g.is_done(76)?
         let image = b.g.read(Slice { texture: target() })?
         b.g.wait(77)?
         assert b.g.is_done(77)?
@@ -336,5 +338,29 @@ test "a draw that only has another target or shape than the one before" {
         for y in 0..SIDE { for x in 0..SIDE { if pixel(image, x, y)[0] == 255 { red += 1 } } }
         assert red > 20 && red < 70
         b.close()?
+    } }
+}
+
+test "the highest index starts over in lists too" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for without in [false, true] {
+            let b = Bench.open(Options { without_list_restart: without })?
+            let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+            b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+            // Two corners that never become a triangle, and then a whole one.
+            let indices: Vec<u8> = []
+            for n in [3u8, 4, 255, 0, 1, 2] { for v in [n, if n == 255 { 255u8 } else { 0 }] { indices.push(v) } }
+            b.write(VERTICES + 0x1000, indices)
+            let commands = setup(target(), p, 192)
+            add(mut commands, [
+                .ClearColor { target: 0, value: BLACK }, .SetIndexBuffer { span: Span { at: VERTICES + 0x1000, bytes: 12 }, wide: false }
+                .DrawIndexed { shape: .Triangles, first: if without { 3 } else { 0 }, count: if without { 3 } else { 6 }, base: 0, instances: 1, first_instance: 0, restart: true }
+            ])
+            b.g.submit(commands)?
+            let image = b.g.read(Slice { texture: target() })?
+            assert pixel(image, 2, 2)[0] == 255 && pixel(image, SIDE - 3, SIDE - 3)[0] == 0
+            // Validation refuses the pipeline of the second round if it still asks for a restart.
+            b.close()?
+        }
     } }
 }

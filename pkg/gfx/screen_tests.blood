@@ -31,6 +31,7 @@ priv shareable extern service Fakes {
     @c_symbol("bogo_gfx_fake_images") fn images() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
     @c_symbol("bogo_gfx_fake_acquire") fn acquire() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> i32>
     @c_symbol("bogo_gfx_fake_present") fn present() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_submit") fn submit() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
     @c_symbol("bogo_gfx_test_drawer") fn drawer() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_gfx_test_shower") fn shower() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_gfx_test_app") fn app() -> std.ffi.CFn<fn(u64) -> u64>
@@ -162,6 +163,9 @@ fn fake_present(queue: u64, info: u64) -> i32 {
         result
     } }
 }
+
+@c_fn("bogo_gfx_fake_submit")
+fn fake_submit(_queue: u64, _count: u32, _info: u64, _fence: u64) -> i32 { vk.ERROR_DEVICE_LOST }
 
 /// Makes a `Gpu` take these windows for Android's.
 priv fn Gpu.take_fakes(mut g: Gpu, windows: [u64]) needs { std.Unsafe, Fakes } {
@@ -499,4 +503,30 @@ test "memory that can't be had is an error" {
         let result = try zeroed(1 << 62)
         assert result is .Err(_)
     }
+}
+
+test "a lost GPU says so, and still gives memory back" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None, Fakes } {
+        let b = Bench.open()?
+        let t = Slice { texture: target() }
+        let clear: Vec<Command> = [.SetTargets { colors: [t], depth: .None }, .ClearColor { target: 0, value: BLACK }, .Signal(1)]
+        b.g.submit(clear)?
+        b.g.wait(1)?
+        let wrong = try b.g.submit([.Draw { shape: .Triangles, first: 0, count: 3, instances: 1, first_instance: 0 }])
+        assert wrong is .Err(_)
+        assert !b.g.is_lost()
+
+        let real = b.g.d.f.queue_submit_at
+        b.g.d.f.queue_submit_at = Fakes.submit().raw()
+        let lost = try b.g.submit(clear)
+        assert lost is .Err(_) && b.g.is_lost()
+        // It stays so, even if the driver thinks otherwise.
+        b.g.d.f.queue_submit_at = real
+        let after = try b.g.submit(clear)
+        assert after is .Err(_)
+        b.g.remove_memory(Span { at: BASE, bytes: MEMORY })?
+        C.free(b.host)
+        assert b.g.messages() == ""
+        b.g.close()
+    } }
 }

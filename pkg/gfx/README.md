@@ -28,9 +28,12 @@ What to know when recording:
 - What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil.
 - `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
 - Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.
+- `remove_memory` takes back a range given to `add_memory`. Guest memory then has all that the GPU did there.
+- When `is_lost` says the GPU stopped working, nothing works any more but `remove_memory` and `close`. Open a new `Gpu` and give it everything again.
+- Restarting strips in lists of points, lines and triangles needs `VK_EXT_primitive_topology_list_restart`. Without it, the highest index is an ordinary one there.
 - ASTC, BC and D24S8 textures are converted on the CPU for GPUs that lack them.
 
-Not supported, and refused with an error: storage images in buffers, sampling a depth texture while testing against it, and resolving depth. There is no way to ask for alpha to coverage or sample masks.
+Not supported, and refused with an error: sampling a depth texture while testing against it, and resolving depth. There is no way to ask for alpha to coverage or sample masks.
 
 ## An app's window
 

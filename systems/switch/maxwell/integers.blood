@@ -7,31 +7,47 @@ priv fn Emitter.negate(mut e: Emitter, v: spirv.Id, on: bool) -> spirv.Id {
     e.uint(.ISub, [zero, v])
 }
 
-/// Adds, and stores the sum and whether it didn't fit. `minus` says which sources are negated: that
-/// means flipping their bits and adding one, or adding the carry instead when that's asked for.
-priv fn Emitter.add(mut e: Emitter, i: Instruction, a: spirv.Id, b: spirv.Id, minus: (bool, bool)) {
-    let x = if minus.0 { e.uint(.Not, [a]) } else { a }
-    let y = if minus.1 { e.uint(.Not, [b]) } else { b }
-    let sum = e.uint(.IAdd, [x, y])
-    let v = sum
-    let one_more = minus.0 != minus.1
+/// Adds, and stores the sum and what's said about it. A term marked to be negated has its bits flipped
+/// and one added, or for `CarryIn` only the flip, because the low words' sum already had the one.
+priv fn Emitter.sum(mut e: Emitter, i: Instruction, terms: [(spirv.Id, bool)]) {
+    let parts: Vec<spirv.Id> = []
+    let ones: u32 = 0
+    for (term, minus) in terms {
+        parts.push(if minus { e.uint(.Not, [term]) } else { term })
+        if minus { ones += 1 }
+    }
     if i.has(.CarryIn) {
-        let flag = e.carry_flag()
-        let carried = e.truth(.Load, [flag])
-        let more = e.choose(carried, 1, 0)
-        v = e.uint(.IAdd, [sum, more])
-    } else if one_more {
-        let one = e.n(1)
-        v = e.uint(.IAdd, [sum, one])
+        let carry = e.carry_count()
+        parts.push(e.uint(.Load, [carry]))
+    } else if ones > 0 { parts.push(e.n(ones)) }
+    let v = parts[0]
+    let wraps: Vec<spirv.Id> = []
+    for part in parts[1..] {
+        v = e.uint(.IAdd, [v, part])
+        if i.has(.CarryOut) { wraps.push(e.truth(.ULessThan, [v, part])) }
     }
-    if i.has(.CarryOut) {
-        let first = e.truth(.ULessThan, [sum, x])
-        let second = e.truth(.ULessThan, [v, sum])
-        let carried = e.truth(.LogicalOr, [first, second])
-        let flag = e.carry_flag()
-        e.write_flag(flag, carried)
-    }
+    if i.has(.CarryOut) { e.write_flags(i, v, wraps) }
     e.write(i.get(.Dst), v)
+}
+
+/// Keeps how often a sum wrapped around, and whether it's zero. After `CarryIn` that's whether all words
+/// so far are.
+priv fn Emitter.write_flags(mut e: Emitter, i: Instruction, v: spirv.Id, wraps: [spirv.Id]) {
+    let count = e.n(0)
+    for w in wraps {
+        let one = e.choose(w, 1, 0)
+        count = e.uint(.IAdd, [count, one])
+    }
+    let none = e.n(0)
+    let zero = e.truth(.IEqual, [v, none])
+    let zero_flag = e.zero_flag()
+    if i.has(.CarryIn) {
+        let before = e.truth(.Load, [zero_flag])
+        zero = e.truth(.LogicalAnd, [zero, before])
+    }
+    e.write_flag(zero_flag, zero)
+    let carry = e.carry_count()
+    e.set_word(carry, count)
 }
 
 /// `Iadd`, and `Iscadd`, which shifts its first source left before adding.
@@ -51,14 +67,15 @@ fn Emitter.iadd(mut e: Emitter, i: Instruction) fails { Error } {
         e.write(i.get(.Dst), v)
         return
     }
-    e.add(i, a, b, (i.has(.NegA), i.has(.NegB)))
+    e.sum(i, [(a, i.has(.NegA)), (b, i.has(.NegB))])
 }
 
 /// Shifts the first source left and adds the second. `LeaHigh` takes the high word of the shift; the
 /// third source is the high word of what's shifted.
-fn Emitter.lea(mut e: Emitter, i: Instruction) fails { Error } {
-    // Sources disagree on whether this negates the high word or all 64 bits.
-    if i.op is .LeaHigh && i.has(.NegA) && !i.has(.CarryIn) { fail e.refuse("LEA.HI of a negated number isn't supported") }
+///
+/// `LeaHigh` negates only that high word, as NAK's tests found on the next generation of this hardware.
+/// Ryujinx negates all 64 bits, which is one less if the low word isn't 0.
+fn Emitter.lea(mut e: Emitter, i: Instruction) {
     let a = e.read(i.get(.A))
     let by = i.get(.Shift)
     let left = e.n(by)
@@ -73,7 +90,7 @@ fn Emitter.lea(mut e: Emitter, i: Instruction) fails { Error } {
         }
     }
     let b = e.value(i.b())
-    e.add(i, moved, b, (i.has(.NegA), false))
+    e.sum(i, [(moved, i.has(.NegA)), (b, false)])
 }
 
 /// The low or high word of a product.
@@ -101,22 +118,42 @@ fn Emitter.imad(mut e: Emitter, i: Instruction) fails { Error } {
     let b = e.value(i.b())
     let c = e.value(i.c())
     let product = e.product(i, a, b)?
-    let x = e.negate(product, i.has(.NegB))
-    let y = e.negate(c, i.has(.NegC))
-    let v = e.uint(.IAdd, [x, y])
-    e.write(i.get(.Dst), v)
+    e.sum(i, [(product, i.has(.NegB)), (c, i.has(.NegC))])
 }
 
-fn Emitter.iadd3(mut e: Emitter, i: Instruction) {
-    let a = e.read(i.get(.A))
-    let b = e.value(i.b())
-    let c = e.value(i.c())
+/// Adds three numbers, each perhaps one half of its source. The first two can be shifted by a half
+/// before the third is added.
+fn Emitter.iadd3(mut e: Emitter, i: Instruction) fails { Error } {
+    let from_a = e.read(i.get(.A))
+    let from_b = e.value(i.b())
+    let from_c = e.value(i.c())
+    let a = e.chosen_half(from_a, i.get(.PartA))?
+    let b = e.chosen_half(from_b, i.get(.PartB))?
+    let c = e.chosen_half(from_c, i.get(.PartC))?
+    let shift = i.get(.Shift)
+    if shift == 0 {
+        e.sum(i, [(a, i.has(.NegA)), (b, i.has(.NegB)), (c, i.has(.NegC))])
+        return
+    }
+    if i.has(.CarryIn) || i.has(.CarryOut) { fail e.refuse("IADD3 with a shift and a carry isn't supported") }
+    // Nothing tells whether the sum's 33rd bit comes back here. Halves don't have one.
+    let small = i.has(.PartA) && i.has(.PartB) && !i.has(.NegA) && !i.has(.NegB)
+    if shift != 2 && !small { fail e.refuse("IADD3.RS of whole words isn't supported") }
     let x = e.negate(a, i.has(.NegA))
     let y = e.negate(b, i.has(.NegB))
-    let z = e.negate(c, i.has(.NegC))
-    let xy = e.uint(.IAdd, [x, y])
-    let v = e.uint(.IAdd, [xy, z])
-    e.write(i.get(.Dst), v)
+    let both = e.uint(.IAdd, [x, y])
+    let sixteen = e.n(16)
+    let moved = e.uint(if shift == 2 { .ShiftLeftLogical } else { .ShiftRightLogical }, [both, sixteen])
+    e.sum(i, [(moved, false), (c, i.has(.NegC))])
+}
+
+priv fn Emitter.chosen_half(mut e: Emitter, v: spirv.Id, part: u32) -> spirv.Id fails { Error } {
+    match part {
+        0 => v
+        1 => e.half(v, false, false)
+        2 => e.half(v, true, false)
+        _ => { fail e.refuse("unknown half of an IADD3 source") }
+    }
 }
 
 fn Emitter.imnmx(mut e: Emitter, i: Instruction) {
@@ -144,6 +181,26 @@ priv fn Emitter.compare_integers(mut e: Emitter, how: u32, signed: bool, a: spir
     e.truth(code, [a, b])
 }
 
+/// Compares the high words of numbers whose low words were subtracted before. If the high words are
+/// equal, what's left of that decides.
+priv fn Emitter.compare_high(mut e: Emitter, how: u32, a: spirv.Id, b: spirv.Id, high: spirv.Id) -> spirv.Id {
+    if how == 0 || how == 7 { return high }
+    let zero_flag = e.zero_flag()
+    let equal = e.truth(.Load, [zero_flag])
+    let carry = e.carry_count()
+    let count = e.uint(.Load, [carry])
+    let none = e.n(0)
+    let below = e.truth(.IEqual, [count, none])
+    let low = match how {
+        1 | 6 => below
+        3 | 4 => e.truth(.LogicalOr, [below, equal])
+        _ => equal
+    }
+    if how > 3 { low = e.truth(.LogicalNot, [low]) }
+    let same = e.truth(.IEqual, [a, b])
+    e.truth(.Select, [same, low, high])
+}
+
 fn Emitter.icompare(mut e: Emitter, i: Instruction) fails { Error } {
     if i.op is .Icmp {
         let c = e.value(i.c())
@@ -155,6 +212,11 @@ fn Emitter.icompare(mut e: Emitter, i: Instruction) fails { Error } {
     let a = e.read(i.get(.A))
     let b = e.value(i.b())
     let v = e.compare_integers(i.get(.Compare), i.has(.SignedA), a, b)
+    if i.has(.CarryIn) {
+        // The third predicate then changes more than the result, and nobody knows how.
+        if i.get(.PredC) != PT || i.has(.PredCNot) { fail e.refuse("a comparison with both .X and a predicate isn't supported") }
+        v = e.compare_high(i.get(.Compare), a, b, v)
+    }
     if i.op is .Iset { e.set_register(i, v)? } else { e.set_predicates(i, v)? }
 }
 

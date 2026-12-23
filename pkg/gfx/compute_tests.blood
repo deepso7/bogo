@@ -158,6 +158,35 @@ test "images that shaders write and read, then sampled, drawn to and copied" {
     } }
 }
 
+priv fn copy_texels(from: u64, to: u64) -> Vec<Command> {
+    [
+        .SetImageTexels { stage: .Compute, slot: 5, span: Span { at: from, bytes: 256 }, format: .Rgba8 }
+        .SetImageTexels { stage: .Compute, slot: 6, span: Span { at: to, bytes: 160 }, format: .Rgba8 }, .Dispatch([40, 1, 1])
+    ]
+}
+
+test "buffers that shaders use as images" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let copy_ = b.g.add_compute(copying_texels_compute())?
+        let numbers = squares(0)
+        b.write(SOURCE, numbers)
+        // Twice, so that the second reads what the first wrote. Only 40 of the 64 texels are bound.
+        let commands: Vec<Command> = [.SetComputeProgram(copy_)]
+        add(mut commands, copy_texels(SOURCE, OTHER_TARGET))
+        add(mut commands, copy_texels(OTHER_TARGET, RESULT))
+        commands.push(.Signal(1))
+        b.g.submit(commands)?
+        b.g.wait(1)?
+        assert b.read(RESULT, 160) == numbers[..160].to_vec()
+        // A texture's slot of the same number is another one.
+        b.g.submit([.SetTexels { stage: .Compute, slot: 5, span: Span { at: RESULT, bytes: 64 }, format: .R8 }, .Dispatch([1, 1, 1])])?
+        let result = try b.g.submit([.SetImageTexels { stage: .Compute, slot: 5, span: Span { at: RESULT, bytes: 256 }, format: .R16Float }, .Dispatch([1, 1, 1])])
+        assert result is .Err(e) && e.problem.contains("R16Float texels")
+        b.close()?
+    } }
+}
+
 test "a dispatch that needs something nobody set or can't be done fails" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?
@@ -179,6 +208,42 @@ test "a dispatch that needs something nobody set or can't be done fails" {
             let .Err(e) = result else { fail bad("this should have failed: ${c.1}") }
             if !e.problem.contains(c.1) { assert e.problem == c.1 }
         }
+        b.close()?
+    } }
+}
+
+test "memory taken back has what the GPU did, and can come again" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let adds = b.g.add_compute(adding_compute())?
+        let span = Span { at: BASE + MEMORY, bytes: 0x1_0000 }
+        let (picture, numbers, corners_): (u64, u64, u64) = (span.at, span.at + 0x8000, span.at + 0xC000)
+        b.write(SOURCE, squares(0))
+        b.write(UNIFORMS, words([3]))
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+        for round in 0..3u32 {
+            let host = zeroed(span.bytes)?
+            b.g.add_memory(Memory { span, host })?
+            let _ = C.copy_in(host + 0xC000, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, round.to_f32(), 1.0]))
+            let commands = setup(target(picture), p, 192)
+            add(mut commands, [.SetVertexBuffer { index: 0, span: Span { at: corners_, bytes: 192 } }, draw(0, 6), .SetComputeProgram(adds)])
+            add(mut commands, add_to(SOURCE, numbers, 256, UNIFORMS))
+            b.g.submit(commands)?
+            b.g.remove_memory(span)?
+            let image = read_bytes(host, (SIDE * SIDE * 4).to_u64())
+            assert pixel(image, 9, 9) == [0, 255, if round == 0 { 0 } else { 255 }, 255]
+            assert read_bytes(host + 0x8000, 256) == squares(3)
+            C.free(host)
+            assert b.g.images.len() <= 2 && b.g.memory.len() == 1
+            // Nothing of it is left behind.
+            let gone = try b.g.submit([draw(0, 3)])
+            assert gone is .Err(_)
+            let unknown = try b.g.submit([.SetVertexBuffer { index: 0, span: Span { at: corners_, bytes: 192 } }])
+            assert unknown is .Err(_)
+        }
+        let part = try b.g.remove_memory(Span { at: BASE, bytes: 4096 })
+        assert part is .Err(_)
         b.close()?
     } }
 }

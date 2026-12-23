@@ -13,8 +13,6 @@ pub struct Gpu {
     slots: Vec<Slot>
     /// The number of the submission being recorded, or of the last one.
     submission: u64
-    /// Signals the GPU has reached.
-    reached: Set<u64>
     /// What `read` waits for.
     kept: Vec<u8>
     /// The samples counted by finished submissions.
@@ -139,7 +137,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 /// Opens the GPU. `vk.Calls` must be provided inside the other services.
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
-        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, reached: Set.new(), kept: [], counted: 0
+        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
         images: [], known: Map.new(), stored: Set.new(), ahead: [], buffers: [], order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}
     }
@@ -160,13 +158,38 @@ pub fn Gpu.is_validating(g: Gpu) -> bool { g.d.log != 0 }
 pub fn Gpu.messages(g: Gpu) -> str needs { C, std.Unsafe } { read_log(g.d.log) }
 
 /// Lets commands use a range of guest memory. Ranges may not overlap, and must stay valid until
-/// `close`. Contents are read when a submission first uses them, so the guest may only change what
+/// `remove_memory` or `close`. Contents are read when a submission first uses them, so the guest may only change what
 /// submitted commands use after `wait`.
 pub fn Gpu.add_memory(mut g: Gpu, m: Memory) fails { Error } {
     if m.span.at % MEMORY_STEP != 0 { fail bad("guest memory that doesn't start at a multiple of $MEMORY_STEP") }
     if m.span.bytes == 0 || m.span.bytes > std.u64.MAX - m.span.at { fail bad("an empty or endless range of memory") }
     for other in g.memory { if other.span.overlaps(m.span) { fail bad("ranges of guest memory overlap") } }
     g.memory.push(m)
+}
+
+/// Takes back a range given to `add_memory`. Waits for the GPU, and leaves everything it did to the
+/// range in guest memory. What commands had set from the range is no longer set.
+pub fn Gpu.remove_memory(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
+    let k: u64 = 0
+    while k < g.memory.len() && g.memory[k].span != span { k += 1 }
+    if k == g.memory.len() { fail bad("${span.bytes} bytes at ${span.at} weren't added as one range") }
+    let left = try g.leave_memory(span)
+    // The caller may free it whatever happened, and a lost GPU has nothing more to give.
+    if left is .Err(e) && !g.d.lost { fail e.clone() }
+    for i in 0..g.images.len() { if g.images[i].live && g.images[i].span.overlaps(span) { g.retire_image(i) } }
+    for b in 0..g.buffers.len() { if g.buffers[b].live && g.buffers[b].span.overlaps(span) { g.retire_buffer(b) } }
+    g.ahead = [i for i in g.ahead if g.images[i].live]
+    if !g.d.lost { g.destroy_retired(g.slot()) }
+    g.state.forget(span)
+    let _ = try g.memory.swap_remove(k)
+}
+
+priv fn Gpu.leave_memory(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
+    g.begin()?
+    let result = try g.settle(span, .None)
+    g.end()?
+    result?
+    g.finish(g.submission)?
 }
 
 priv fn Device.make_slot(mut d: Device) -> Slot needs { Native } fails { Error } {
@@ -255,7 +278,6 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
         .WriteCount { at } => { g.write_count(at)? }
         .Signal(n) => {
             g.return_buffers()?
-            let _ = g.reached.remove(n)
             let s = g.slot()
             g.slots[s].signals.push(n)
         }
@@ -264,26 +286,30 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
     }
 }
 
-/// Whether the GPU has done everything before a signal in a submitted list.
+/// Whether the GPU has done everything before a signal, however often it was submitted. Signals aren't
+/// remembered after that, so this also holds for one that never was.
 pub fn Gpu.is_done(mut g: Gpu, signal: u64) -> bool needs { Native, Tiling } fails { Error } {
     for k in 0..SLOTS {
         if !g.slots[k].running { continue }
         let result = g.d.f.get_fence_status(g.d.at, g.slots[k].fence)
-        if result == vk.SUCCESS { g.finish(g.slots[k].submission)? } else if result != vk.NOT_READY { ok(result, "asking the GPU")? }
+        if result == vk.SUCCESS { g.finish(g.slots[k].submission)? } else if result != vk.NOT_READY { g.d.answer(result, "asking the GPU")? }
     }
-    g.reached.contains(signal)
+    g.last_with(signal) == 0
 }
 
 /// Waits until `is_done`.
-pub fn Gpu.wait(mut g: Gpu, signal: u64) needs { Native, Tiling } fails { Error } {
-    for s in g.slots {
-        if s.running && s.signals.contains(signal) {
-            g.finish(s.submission)?
-            return
-        }
-    }
-    if !g.reached.contains(signal) { fail bad("nothing submitted signals $signal") }
+pub fn Gpu.wait(mut g: Gpu, signal: u64) needs { Native, Tiling } fails { Error } { g.finish(g.last_with(signal))? }
+
+/// The last submission that a signal waits for, or 0.
+priv fn Gpu.last_with(g: Gpu, signal: u64) -> u64 {
+    let last: u64 = 0
+    for s in g.slots { if s.signals.contains(signal) { last = std.num.max(last, s.submission) } }
+    last
 }
+
+/// Whether the GPU stopped working. Everything fails from then on, and only a new `Gpu` helps. What
+/// was drawn and not read back is gone.
+pub fn Gpu.is_lost(g: Gpu) -> bool { g.d.lost }
 
 /// Waits for everything submitted. Guest memory then has the results of all copies to buffers.
 pub fn Gpu.wait_all(mut g: Gpu) needs { Native, Tiling } fails { Error } { g.finish(g.submission)? }
@@ -333,6 +359,7 @@ fn Gpu.slot(g: Gpu) -> u64 { g.submission % SLOTS }
 fn Gpu.commands(g: Gpu) -> u64 { g.slots[g.slot()].commands }
 
 fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if g.d.lost { fail bad("the GPU stopped working") }
     g.d.scratch.clear()
     let next = (g.submission + 1) % SLOTS
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
@@ -373,7 +400,7 @@ fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } 
     let start = g.now()
     let result = g.d.f.queue_submit(g.d.queue, 1, info, g.slots[k].fence)
     g.times.submission += g.now() - start
-    ok(result, "sending work")?
+    g.d.answer(result, "sending work")?
     g.slots[k].running = true
 }
 
@@ -393,11 +420,13 @@ fn Gpu.finish(mut g: Gpu, submission: u64) needs { Native, Tiling } fails { Erro
         let start = g.now()
         let result = g.d.f.wait_for_fences(g.d.at, 1, fences, 1, WAIT_NS)
         g.times.waiting += g.now() - start
-        ok(result, "waiting for the GPU")?
+        // So long that it won't come back.
+        if result == vk.TIMEOUT { g.d.lost = true }
+        g.d.answer(result, "waiting for the GPU")?
         g.slots[k].running = false
         let landings = std.mem.take(mut g.slots[k].landings)
         for l in landings { g.land(l) }
-        for s in std.mem.take(mut g.slots[k].signals) { let _ = g.reached.insert(s) }
+        g.slots[k].signals.clear()
         g.destroy_retired(k)
     }
 }

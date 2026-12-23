@@ -6,7 +6,7 @@
 /// Every row was compared bit by bit with envydis, a separate disassembler, and field by field with
 /// the decoder of the Ryujinx emulator. About 130 of the 188 rows were also met in what Mesa's two
 /// compilers write. These weren't:
-/// - All forms of `Fcmp`, `Iadd3`, `Lea`, `Lop3`, `ShfLeft`, `ShfRight`, `Pset`, `Cal`, `Pret`, `Ret`,
+/// - All forms of `Fcmp`, `Iadd3` (whose carry and halves only Ryujinx has), `Lea`, `Lop3`, `ShfLeft`, `ShfRight`, `Pset`, `Cal`, `Pret`, `Ret`,
 ///   `Brx` and `Depbar`.
 /// - `Bank` or `BankThird` of some others, and `Int` or `Float` of `Mov`, `Rro` and most conversions.
 /// - `Suld` and `Sust` with the handle in the instruction, and the short `S2r`.
@@ -61,7 +61,9 @@ pub enum Field {
     Test
     Table, Shift, Wrap
     HighA, HighB, Merge, Carry
-    /// Add the carry flag, and set it.
+    /// Which half of a source `Iadd3` takes: 1 for the low one, 2 for the high one.
+    PartA, PartB, PartC
+    /// Go on from the condition codes of the word below, and set them.
     CarryIn, CarryOut
     /// Take the high word of a two-word result.
     HighWord
@@ -225,12 +227,16 @@ fn Table.integers(mut t: Table) {
     let sets = bit(.CarryOut, 47)
     t.alu(.Iadd, [0x5C10, 0x4C10, 0x3810], .Int, [dst, a, bit(.CarryIn, 43), sets], negs)
     t.row(.Iadd, .Word, 0x1C00, [g, gn, dst, a, bit(.CarryOut, 52), bit(.CarryIn, 53), bit(.NegA, 56)])
-    t.alu(.Iadd3, [0x5CC0, 0x4CC0, 0x38C0], .Int, [dst, a, c], [bit(.NegA, 51), bit(.NegB, 50), bit(.NegC, 49)])
+    let three: Vec<Slot> = [g, gn, dst, a, c, bit(.CarryIn, 48), sets, bit(.NegA, 51), bit(.NegB, 50), bit(.NegC, 49)]
+    t.row(.Iadd3, .Bank, 0x4CC0, three)
+    t.row(.Iadd3, .Int, 0x38C0, three)
+    add(mut three, [bits(.Shift, 37, 2), bits(.PartA, 35, 2), bits(.PartB, 33, 2), bits(.PartC, 31, 2)])
+    t.row(.Iadd3, .Register, 0x5CC0, three)
     t.alu(.Imul, [0x5C38, 0x4C38, 0x3838], .Int, [dst, a], [bit(.HighWord, 39), bit(.SignedA, 40), bit(.SignedB, 41)])
     t.row(.Imul, .Word, 0x1F00, [g, gn, dst, a, bit(.HighWord, 53), bit(.SignedA, 54), bit(.SignedB, 55)])
-    let mad = [signed, bit(.NegB, 51), bit(.NegC, 52), bit(.SignedB, 53), bit(.HighWord, 54)]
-    t.alu(.Imad, [0x5A00, 0x4A00, 0x3400], .Int, [dst, a, c], mad)
-    t.row(.Imad, .BankThird, 0x5200, [g, gn, dst, a, c, mad[0], mad[1], mad[2], mad[3], mad[4]])
+    let mad: Vec<Slot> = [g, gn, dst, a, c, sets, bit(.CarryIn, 49), signed, bit(.NegB, 51), bit(.NegC, 52), bit(.SignedB, 53), bit(.HighWord, 54)]
+    t.alu(.Imad, [0x5A00, 0x4A00, 0x3400], .Int, mad[2..], [])
+    t.row(.Imad, .BankThird, 0x5200, mad)
     t.alu(.Iscadd, [0x5C18, 0x4C18, 0x3818], .Int, [dst, a, bits(.Shift, 39, 5), sets], negs)
     t.row(.Iscadd, .Word, 0x1400, [g, gn, dst, a, bit(.CarryOut, 52), bits(.Shift, 53, 5)])
     t.alu(.Lea, [0x5BD0, 0x4BD0, 0x36D0], .Int, [dst, a, bits(.Shift, 39, 5), sets], [bit(.NegA, 45), bit(.CarryIn, 46)], PT_48)
@@ -260,8 +266,8 @@ fn Table.integers(mut t: Table) {
 
     let compare = bits(.Compare, 49, 3)
     let logic = bits(.Logic, 45, 2)
-    t.alu(.Iset, [0x5B50, 0x4B50, 0x3650], .Int, [dst, a, signed, compare, logic, bit(.BoolFloat, 44)], PRED_C)
-    t.alu(.Isetp, [0x5B60, 0x4B60, 0x3660], .Int, [bits(.P, 3, 3), bits(.Q, 0, 3), a, signed, compare, logic], PRED_C)
+    t.alu(.Iset, [0x5B50, 0x4B50, 0x3650], .Int, [dst, a, signed, compare, logic, bit(.CarryIn, 43), bit(.BoolFloat, 44)], PRED_C)
+    t.alu(.Isetp, [0x5B60, 0x4B60, 0x3660], .Int, [bits(.P, 3, 3), bits(.Q, 0, 3), a, signed, compare, logic, bit(.CarryIn, 43)], PRED_C)
     t.alu(.Icmp, [0x5B40, 0x4B40, 0x3640], .Int, [dst, a, c, signed], [compare])
     t.row(.Icmp, .BankThird, 0x5340, [g, gn, dst, a, c, signed, compare])
 }
@@ -336,7 +342,8 @@ fn Table.jumps(mut t: Table) {
     let g = GUARD[0]
     let gn = GUARD[1]
     let jump = bits(.Jump, 20, 24)
-    // The condition code test; we only take "always".
+    // The condition code test. We only take "always": Mesa writes nothing else, and Ryujinx doesn't
+    // look at it, with nobody missing it.
     let always: u64 = 0xF
     t.plain(.Bra, 0xE240, [g, gn, jump], always)
     t.plain(.Exit, 0xE300, [g, gn], always)

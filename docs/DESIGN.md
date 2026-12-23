@@ -6,7 +6,7 @@ Background and evidence: `docs/research/01` to `04`. Working prototypes: `spikes
 
 ## Rules
 
-1. Blood only. C or assembly needs a test showing Blood can't do it, and an entry under "Exceptions" below. Test programs in `tests/fixtures/` may be C or assembly, because they stand in for games.
+1. Blood first, and Rust where Blood can't do the job. Each use of Rust needs a test or a short repro showing what Blood can't do, and an entry under "Exceptions" below. Keep it small and behind a C interface, so it can move to Blood later. C, assembly or Java only where Rust can't do it either. Test programs in `tests/fixtures/` may be C or assembly, because they stand in for games.
 2. No code translated or copied from Peanuts Native, including its tables, comments and per-game data. Write from public format documentation, the Arm manual, and the research reports' description of the problem.
 3. No game data, keys, or anything extracted from a game, anywhere in this folder. No instructions for getting them.
 4. Fail closed. Anything the tool can't prove safe is an error naming the offset. An unknown system call or import stops the program in strict mode, which is the default.

@@ -67,6 +67,8 @@ dispatch(ctx: *Context, code: u32, user: u64)
 | 1 | Call to an imported function | Index into `Rewritten.imports` |
 | 2 | Read of `cntpct_el0` or `cntvct_el0` | Destination register, 0 to 31 |
 
+Reads of `cntfrq_el0` never reach dispatch: a stub answers 19,200,000, the Switch's rate.
+
 When dispatch returns, the gate reloads every register from the context, so the host can change any of them. `sp` is reloaded too. After a system call or counter read, the guest continues at the next instruction; after an import, at the caller's `x30`.
 
 Import indices are per module, so the index alone doesn't say which module called. For an import, `ctx.pc` is therefore the run-time address of the import stub, which the host maps to a module by its code range. For the other kinds, `ctx.pc` is where the guest continues. The gate never reads `ctx.pc` back, so the host can't redirect the guest by changing it. After an import it can change `ctx.x[30]`; to stop the guest it uses `leave`.
@@ -80,7 +82,7 @@ Rules for generated code:
 
 Two limits follow from this:
 
-- `blr x18` loses the guest's `x17`. The call standard allows it.
+- `blr x18`, and tail calls and returns through `x18`, lose the guest's `x17`. The call standard allows it.
 - Guest data in the 32 bytes below `sp` may be lost at any rewritten instruction.
 
 ## Entering and leaving the guest

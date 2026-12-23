@@ -6,8 +6,20 @@ namespace rewrite
 pub enum Reason {
     /// A branch or address doesn't reach its target.
     TooFar
-    /// `br x18` or `ret x18`. See `x18_stub` for why there is no safe stub.
-    JumpThroughX18
+    /// A jump or call through a signed address in `x18`.
+    SignedJump
+    /// The jump's target is computed, but no table with a provable size was found, or the target is
+    /// a pointer that might lead back into this function.
+    JumpTargetUnknown
+    /// The jump goes through a pointer, but the stack pointer or a register that the caller relies
+    /// on has not been put back, so it isn't a call in tail position.
+    NotATailCall
+    /// All targets are known and too many to compare with, and each register is needed at one.
+    NoFreeRegister
+    /// Another jump in the same function could go anywhere, so nothing about this one is certain.
+    OtherJumpUnknown
+    /// The function around this jump is too big to analyse.
+    FunctionTooBig
     /// The word names `x18` as part of a register pair or block.
     X18InGroup
     /// No `load-exclusive` was found on some path to this `store-exclusive`.
@@ -21,6 +33,29 @@ pub enum Reason {
     ExclusiveNotMovable
     /// Another instruction loads this word as data. It belongs in `text_data`.
     ReadAsData
+}
+
+/// An instruction that can't be rewritten.
+@derive(Copy, Eq, Show)
+pub struct Refusal { pub at: u64, pub reason: Reason }
+
+/// The reason in words, to follow "the instruction can't be rewritten because".
+pub fn Reason.explain(r: Reason) -> str {
+    match r {
+        .TooFar => "the generated code is too far away"
+        .SignedJump => "it jumps through a signed address in x18"
+        .JumpTargetUnknown => "it jumps to an address that can't be determined"
+        .NotATailCall => "it jumps through a pointer in the middle of a function"
+        .NoFreeRegister => "it jumps to many places that together need every register"
+        .OtherJumpUnknown => "another jump in the same function can't be followed"
+        .FunctionTooBig => "the function around it is too big to analyse"
+        .X18InGroup => "it uses x18 as part of a group of registers"
+        .UnpairedStoreExclusive => "no load-exclusive was found for this store-exclusive"
+        .CallInExclusive => "there is a call between its load-exclusive and store-exclusive"
+        .ExclusiveEnteredMidway => "other code can jump into this exclusive sequence"
+        .ExclusiveNotMovable => "this exclusive sequence does more than a copy of it can"
+        .ReadAsData => "the program also reads it as data"
+    }
 }
 
 pub enum Fault {
@@ -43,14 +78,36 @@ priv struct Scan {
     literals: Vec<Literal>
     /// Targets of `adr`.
     addresses: Vec<u64>
+    /// Jumps through `x18`.
+    jumps: Vec<u64>
 }
 
 pub fn rewrite(m: image.Module, target: image.Target) -> image.Rewritten fails { Fault } {
+    let (out, refused) = attempt(m, target)?
+    if refused.len() > 0 { fail Fault.Refused { at: refused[0].at, reason: refused[0].reason } }
+    out
+}
+
+/// Every instruction that `rewrite` would refuse, in order. When there is none, `rewrite` succeeds.
+pub fn refusals(m: image.Module, target: image.Target) -> Vec<Refusal> fails { Fault } {
+    let (_, refused) = attempt(m, target)?
+    refused
+}
+
+/// The rewritten module, which is only complete if nothing was refused.
+priv fn attempt(m: image.Module, target: image.Target) -> (image.Rewritten, Vec<Refusal>) fails { Fault } {
     let code = code_spans(m)?
     let scan = scan_text(m.bytes, code)
+    let refused: Vec<Refusal> = []
     let found: Vec<u64> = [f.at for f in scan.sites]
-    refuse_loaded_words(found, scan.literals)?
-    let copies = exclusive_copies(m, code, scan)?
+    note_loaded_words(mut refused, found, scan.literals)
+
+    let text = Text { code: code.clone(), branches: Branches { first: [], from: [] } }
+    if !scan.store_exclusives.is_empty() || !scan.jumps.is_empty() { text.branches = index_branches(m.bytes, code, m.text.to) }
+    let copies = exclusive_copies(m, text, scan, mut refused)?
+    let plans = if scan.jumps.is_empty() { Plans { plans: Map.new(), refused: [], targets: [], tables: [] } } else { plan_jumps(m, find_flow(m, move text), scan.jumps) }
+    refuse_entries(m, scan, copies, plans.targets, mut refused)
+    for r in plans.refused { refused.push(r) }
 
     let code_off = image.code_offset(m)
     let o = Out { code: std.bytes.Bytes.with_capacity(scan.sites.len() * 40 + 1024), base: code_off, slot: image.block_slot(target), site: 0 }
@@ -62,28 +119,54 @@ pub fn rewrite(m: image.Module, target: image.Target) -> image.Rewritten fails {
     let sites: Vec<image.Site> = Vec.with_capacity(scan.sites.len())
     let in_copy: Set<u64> = Set.new()
     for g in copies {
-        copy_window(mut o, m.bytes, g, trap, mut sites)?
+        try { copy_window(mut o, m.bytes, g, trap, mut sites)? } catch { e => note(mut refused, e)? }
         for n in g.nodes { let _ = in_copy.insert(n) }
     }
     for f in scan.sites {
         if in_copy.contains(f.at) { continue }
         o.site = f.at
         let stub = here(o)
-        emit_stub(mut o, word_at(m.bytes, f.at), f, gate)?
+        let w = word_at(m.bytes, f.at)
+        if f.kind == .X18 && is_jump(w) {
+            // Without a plan it is already among the refused.
+            let .Some(plan) = plans.plans.get_view(f.at) else { continue }
+            try { emit_jump(mut o, plan)? } catch { e => note(mut refused, e)? }
+        } else { try { emit_stub(mut o, w, f, gate)? } catch { e => note(mut refused, e)? } }
         sites.push(image.Site { at: f.at, stub, kind: f.kind })
     }
     let imports = emit_imports(mut o, m.symbols, gate)?
     sites.sort_by { a, b => a.at.cmp(b.at) }
     // Copying a sequence adds sites the scan didn't have.
     let changed: Vec<u64> = [s.at for s in sites]
-    refuse_loaded_words(changed, scan.literals)?
+    note_loaded_words(mut refused, changed, scan.literals)
+    note_loaded_words(mut refused, changed, plans.tables)
 
     let bytes = std.bytes.Bytes.from_vec(m.bytes.clone())
     for s in sites {
         o.site = s.at
-        bytes.put_u32_le(s.at, branch(o, s.at, s.stub)?)
+        let w = branch(o, s.at, s.stub) catch { e => {
+            note(mut refused, e)?
+            a64.NOP
+        } }
+        bytes.put_u32_le(s.at, w)
     }
-    image.Rewritten { target, bytes: bytes.into_vec(), code: o.code.into_vec(), code_off, sites, imports }
+    (image.Rewritten { target, bytes: bytes.into_vec(), code: o.code.into_vec(), code_off, sites, imports }, in_order(refused))
+}
+
+/// Files a refusal. Any other fault still ends the attempt.
+priv fn note(mut refused: Vec<Refusal>, e: Fault) fails { Fault } {
+    match e {
+        .Refused { at, reason } => refused.push(Refusal { at, reason })
+        .Range { what } => fail Fault.Range { what: what.clone() }
+    }
+}
+
+priv fn in_order(refused: Vec<Refusal>) -> Vec<Refusal> {
+    let all = refused.clone()
+    all.sort_by { a, b => a.at.cmp(b.at) }
+    let out: Vec<Refusal> = []
+    for r in all { if !out.contains(r) { out.push(r) } }
+    out
 }
 
 @inline priv fn word_at(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
@@ -111,12 +194,12 @@ priv fn code_spans(m: image.Module) -> Vec<image.Span> fails { Fault } {
 }
 
 priv fn scan_text(bytes: [u8], code: [image.Span]) -> Scan {
-    let out = Scan { sites: [], store_exclusives: [], literals: [], addresses: [] }
+    let out = Scan { sites: [], store_exclusives: [], literals: [], addresses: [], jumps: [] }
     for s in code {
         let at = s.from
         while at < s.to {
             let w = word_at(bytes, at)
-            if may_matter(w) { note(mut out, at, w) }
+            if may_matter(w) { scan_word(mut out, at, w) }
             at += 4
         }
     }
@@ -129,7 +212,7 @@ priv fn may_matter(w: u32) -> bool {
     (w & 0xFE00_0000) == 0xD400_0000 || a64.may_name(w, 18) || (w & 0x3FC0_0000) == 0x0800_0000 || (w & 0x3B00_0000) == 0x1800_0000 || (w & 0x9F00_0000) == 0x1000_0000
 }
 
-priv fn note(mut out: Scan, at: u64, w: u32) {
+priv fn scan_word(mut out: Scan, at: u64, w: u32) {
     let i = a64.decode(w)
     match i.op {
         .StoreExclusive => out.store_exclusives.push(at)
@@ -144,6 +227,7 @@ priv fn note(mut out: Scan, at: u64, w: u32) {
         .Adr(d) => if at.to_i64() + d >= 0 { out.addresses.push((at.to_i64() + d).to_u64()) }
         _ => {}
     }
+    if i.names(18) && is_jump(w) { out.jumps.push(at) }
     if kind_of(i) is .Some(kind) { out.sites.push(Found { at, kind }) }
 }
 
@@ -154,16 +238,19 @@ priv fn kind_of(i: a64.Insn) -> Option<image.SiteKind> {
         .Mrs(a64.TPIDRRO_EL0) => .Some(.ReadTpidrro)
         .Mrs(a64.TPIDR_EL0) => .Some(.ReadTpidr)
         .Msr(a64.TPIDR_EL0) => .Some(.WriteTpidr)
-        .Mrs(a64.CNTPCT_EL0 | a64.CNTVCT_EL0) => .Some(.Counter)
+        .Mrs(a64.CNTPCT_EL0 | a64.CNTVCT_EL0 | a64.CNTFRQ_EL0) => .Some(.Counter)
         _ => if i.names(18) { .Some(.X18) } else { .None }
     }
 }
 
 /// A word that code loads as a literal is data, however much it looks like an instruction.
 /// Changing it would corrupt a constant, so the caller must say which it is.
-priv fn refuse_loaded_words(sites: [u64], literals: [Literal]) fails { Fault } {
+priv fn note_loaded_words(mut refused: Vec<Refusal>, sites: [u64], literals: [Literal]) {
     for l in literals {
         let i = std.slice.partition_point(sites, { at => at < l.from })
-        if i < sites.len() && sites[i] < l.to { fail Fault.Refused { at: sites[i], reason: .ReadAsData } }
+        while i < sites.len() && sites[i] < l.to {
+            refused.push(Refusal { at: sites[i], reason: .ReadAsData })
+            i += 1
+        }
     }
 }

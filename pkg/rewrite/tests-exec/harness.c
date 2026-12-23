@@ -4,6 +4,7 @@
 //
 //   harness cases IMAGE CASES     random instructions, original against rewritten
 //   harness guest IMAGE SECOND    the programs in guest.s, with second.s beside them
+//   harness switches IMAGE        the functions in switches.c and shapes.s, original against rewritten
 #include <stddef.h>
 #include <stdint.h>
 #include "labels.h"
@@ -15,6 +16,7 @@ typedef uint8_t u8;
 // The same addresses as tool.blood.
 #define TEXT 0x40000000ul
 #define SECOND 0x50000000ul
+#define ORIGINAL 0x60000000ul
 #define DATA 0x10000000ul
 #define STACK 0x20000000ul
 #define DATA_SIZE 8192
@@ -432,6 +434,21 @@ static int thread_pointers(void) {
     return bad;
 }
 
+// The counter's rate is the Switch's, and reading it changes nothing else and asks no one.
+static int frequency(void) {
+    struct state s, want_state, out;
+    prepare(&s, r_frequency);
+    want_state = s;
+    want_state.x[5] = want_state.x[6] = want_state.x[18] = 19200000;
+    want_state.pc += 16;
+    script.calls = 0;
+    reset_memory();
+    run(&s, &out, 1);
+    save_memory(got_memory);
+    if (compare(&want_state, &out, 0) || compare_memory(pattern, got_memory, s.sp, 0) || script.calls) { say("  in r_frequency\n"); return 1; }
+    return 0;
+}
+
 static u8 guest_stack[1 << 16] __attribute__((aligned(16)));
 static struct context guest;
 
@@ -505,6 +522,7 @@ static int guest_programs(void) {
     bad |= host_call("r_counter_zero", r_counter_zero, 2u << 24 | 31, 0, r_counter_zero + 4);
     bad |= host_call("the third import", imports[2], 1u << 24 | 2, 1, r_svc + 4);
     bad |= thread_pointers();
+    bad |= frequency();
     bad |= calls_and_leave();
     bad |= imports_of_two_modules();
     bad |= contended_counter();
@@ -512,10 +530,56 @@ static int guest_programs(void) {
     return bad;
 }
 
+#ifdef SWITCHES
+// Calls the function in both forms with the same numbers. `m` holds eight numbers and two functions.
+static int same_result(const char *name, u64 at, u64 x, u64 a) {
+    static u64 want[8], m[10];
+    u64 r[2], broken, seed_was = seed;
+    for (int form = 0; form < 2; form++) {
+        u64 base = form ? TEXT : ORIGINAL;
+        seed = seed_was;
+        for (int i = 0; i < 8; i++) m[i] = next() >> (i * 5);
+        m[8] = base + f_one;
+        m[9] = base + f_two;
+        call_guest(&guest, base + at, x, a, (u64)guest_stack + sizeof guest_stack);
+        guest.x[2] = (u64)m;
+        write_tp((u64)thread_area);
+        if (form) {
+            r[1] = call_checked(enter_code, (u64)&block, (u64)&guest, &broken);
+            if (broken) return mismatch(name, x, 0, broken);
+        } else {
+            r[0] = ((u64 (*)(u64, u64, u64 *))(base + at))(x, a, m);
+            memcpy(want, m, sizeof want);
+        }
+    }
+    if (r[0] != r[1]) return mismatch(name, x, r[0], r[1]);
+    for (int i = 0; i < 8; i++) if (want[i] != m[i]) return mismatch(name, x, want[i], m[i]);
+    return 0;
+}
+
+static int switches(void) {
+    static const struct { const char *name; u64 at; } all[] = { SWITCHES };
+    u64 calls = 0, count = sizeof all / sizeof *all;
+    map(ORIGINAL, text_size, 7);
+    memcpy((void *)ORIGINAL, original, text_size);
+    sync_code(ORIGINAL, text_size);
+    put_text(changed, 0, text_size);
+    for (u64 k = 0; k < count; k++) {
+        for (u64 x = 0; x < 330; x++, calls++) if (same_result(all[k].name, all[k].at, x - 8, next())) return 1;
+        static const u64 far[] = { 1000, 5000, 5001, 0x100000003, 0xffffffff00000005, 0x7fffffff, 0x8000000000000000, 0x10009 };
+        for (u64 i = 0; i < sizeof far / sizeof *far; i++, calls++) if (same_result(all[k].name, all[k].at, far[i], next())) return 1;
+    }
+    say_num(count); say(" functions agree over "); say_num(calls); say(" calls\n");
+    return 0;
+}
+#else
+static int switches(void) { return 1; }
+#endif
+
 void start(u64 *sp) {
     u64 argc = sp[0];
     char **argv = (char **)(sp + 1);
-    if (argc < 4) fail("usage: harness cases IMAGE CASES | guest IMAGE SECOND");
+    if (argc < 3 || (argc < 4 && argv[1][0] != 's')) fail("usage: harness cases IMAGE CASES | guest IMAGE SECOND | switches IMAGE");
     struct { void *sp; u64 flags, size; } alternate = { signal_stack, 0, sizeof signal_stack };
     syscall6(132, &alternate, 0, 0, 0, 0, 0);
     struct action a = { on_signal, 4 | 0x08000000 | 0x04000000 | 0x40000000, restorer, 0 };
@@ -531,5 +595,6 @@ void start(u64 *sp) {
     block.user = 0x7573657200ul;
     block.host_sp = (u64)host_stack + sizeof host_stack;
     if (argv[1][0] == 'g') load_second(argv[3]);
+    if (argv[1][0] == 's') quit(switches());
     quit(argv[1][0] == 'c' ? random_cases(argv[3]) : guest_programs());
 }

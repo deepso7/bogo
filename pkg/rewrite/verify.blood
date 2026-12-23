@@ -16,7 +16,8 @@ pub fn verify(m: image.Module, r: image.Rewritten) fails { Unsound } {
     check_text(r, code)?
     check_generated(r)?
     let gate = r.code_off
-    for s in r.sites { check_site(m, r, s, gate)? }
+    let facts = study_jumps(m, code, r)
+    for s in r.sites { check_site(m, r, s, gate, facts)? }
     check_imports(m, r, gate)?
     check_windows(r, code)?
 }
@@ -79,7 +80,7 @@ priv fn check_text(r: image.Rewritten, code: [image.Span]) fails { Unsound } {
 priv fn forbidden(i: a64.Insn) -> bool {
     match i.op {
         .Svc(_) => true
-        .Mrs(reg) if reg == a64.TPIDRRO_EL0 || reg == a64.TPIDR_EL0 || reg == a64.CNTPCT_EL0 || reg == a64.CNTVCT_EL0 => true
+        .Mrs(reg) if reg == a64.TPIDRRO_EL0 || reg == a64.TPIDR_EL0 || reg == a64.CNTPCT_EL0 || reg == a64.CNTVCT_EL0 || reg == a64.CNTFRQ_EL0 => true
         .Msr(a64.TPIDR_EL0) => true
         _ => i.names(18)
     }
@@ -95,14 +96,16 @@ priv fn check_generated(r: image.Rewritten) fails { Unsound } {
     }
 }
 
-priv fn check_site(m: image.Module, r: image.Rewritten, s: image.Site, gate: u64) fails { Unsound } {
+priv fn check_site(m: image.Module, r: image.Rewritten, s: image.Site, gate: u64, facts: JumpFacts) fails { Unsound } {
     let w = word_at(m.bytes, s.at)
     let i = a64.decode(w)
     match (s.kind, i.op) {
         (.Svc, .Svc(n)) => check_host_call(r, s.stub, image.code_of(image.CODE_SVC, n), .Some(s.at + 4), gate)?
+        (.Counter, .Mrs(a64.CNTFRQ_EL0)) => follow(m, r, s)?
         (.Counter, .Mrs(_)) => check_host_call(r, s.stub, image.code_of(image.CODE_COUNTER, a64.field(w, 0)), .Some(s.at + 4), gate)?
         (.ReadTpidrro, .Mrs(a64.TPIDRRO_EL0)) => follow(m, r, s)?
         (.ReadTpidr, .Mrs(a64.TPIDR_EL0)) | (.WriteTpidr, .Msr(a64.TPIDR_EL0)) | (.Exclusive, .LoadExclusive) => follow(m, r, s)?
+        (.X18, _) if i.names(18) && is_jump(w) => check_jump(r, s, facts)?
         (.X18, _) if i.names(18) => follow(m, r, s)?
         // Reached only by a jump this tool could not see, so it must stop.
         (.Exclusive, _) => if new_word(r, s.stub)? != a64.brk(TRAP) { fail Unsound { at: s.at, what: "the middle of a copied sequence is not a trap" } }
@@ -113,23 +116,23 @@ priv fn check_site(m: image.Module, r: image.Rewritten, s: image.Site, gate: u64
 /// A stub that passes `code` to the gate and leaves for `next`, or returns when there is none.
 priv fn check_host_call(r: image.Rewritten, stub: u64, code: u32, next: Option<u64>, gate: u64) fails { Unsound } {
     let enter = [0xA93F_47F0u32, 0xF81E_83FE, a64.movz_w(16, code & 0xFFFF), a64.movk_w16(16, code >> 16)]
-    expect_words(r, stub, enter)?
+    expect_words(r, stub, enter, "a host call stub is damaged")?
     let at = stub + 16
     if built_address(r, at, 17)? != .Some(next ?? stub) { fail Unsound { at, what: "a host call reports the wrong place" } }
     at += 8
     let .Call(d) = a64.decode(new_word(r, at)?).op else { fail Unsound { at, what: "a host call misses the gate" } }
     if target_of(at, d)? != gate { fail Unsound { at, what: "a host call misses the gate" } }
     let load_block = a64.ldr_x(30, 30, image.block_slot(r.target))
-    expect_words(r, at + 4, [a64.mrs(30, a64.TPIDR_EL0), load_block, a64.ldp(17, 30, 30, image.BLOCK_SCRATCH.to_i32())])?
+    expect_words(r, at + 4, [a64.mrs(30, a64.TPIDR_EL0), load_block, a64.ldp(17, 30, 30, image.BLOCK_SCRATCH.to_i32())], "a host call stub is damaged")?
     at += 16
-    let .Some(to) = next else { return expect_words(r, at, [a64.RET])? }
+    let .Some(to) = next else { return expect_words(r, at, [a64.RET], "a host call stub is damaged")? }
     let .Jump(d) = a64.decode(new_word(r, at)?).op else { fail Unsound { at, what: "a host call returns to the wrong place" } }
     if target_of(at, d)? != to { fail Unsound { at, what: "a host call returns to the wrong place" } }
 }
 
-priv fn expect_words(r: image.Rewritten, at: u64, words: [u32]) fails { Unsound } {
+priv fn expect_words(r: image.Rewritten, at: u64, words: [u32], what: str) fails { Unsound } {
     for i in 0..words.len() {
-        if new_word(r, at + i * 4)? != words[i] { fail Unsound { at: at + i * 4, what: "a host call stub is damaged" } }
+        if new_word(r, at + i * 4)? != words[i] { fail Unsound { at: at + i * 4, what: what.clone() } }
     }
 }
 
@@ -215,7 +218,7 @@ priv fn advance(m: image.Module, r: image.Rewritten, t: Step) -> Vec<Step> fails
     let was: u32 = if old + 4 <= m.bytes.len() { word_at(m.bytes, old) } else { 0 }
     let op = a64.decode(was).op
     // A read into the zero register has no effect to look for.
-    if !t.ran && a64.field(was, 0) == 31 && op is .Mrs(a64.TPIDRRO_EL0 | a64.TPIDR_EL0) { return [Step { old: old + 4, ran: true, ..t }] }
+    if !t.ran && a64.field(was, 0) == 31 && op is .Mrs(a64.TPIDRRO_EL0 | a64.TPIDR_EL0 | a64.CNTFRQ_EL0) { return [Step { old: old + 4, ran: true, ..t }] }
     if a64.decode(now).op is .Jump(d) { return [Step { new: target_of(t.new, d)?, ..t }] }
     if op == .CallRegister && a64.decode(now).op == .JumpRegister {
         check_call(r, t, now, old + 4)?
@@ -257,6 +260,8 @@ priv fn same_effect(r: image.Rewritten, was: u32, old: u64, now: u32, new: u64, 
         }
         .Mrs(a64.TPIDRRO_EL0) => if takes(h, now, GUEST_TPIDRRO, image.BLOCK_TPIDRRO) { 4 } else { 0 }
         .Mrs(a64.TPIDR_EL0) => if takes(h, now, GUEST_TPIDR, image.BLOCK_TPIDR) { 4 } else { 0 }
+        // 0x124F800 is 19,200,000.
+        .Mrs(a64.CNTFRQ_EL0) => if now == a64.movz_w(d, 0xF800) && new_word(r, new + 4)? == a64.movk_w16(d, 0x124) { 8 } else { 0 }
         .Msr(a64.TPIDR_EL0) => {
             let from = a64.field(was, 0)
             let into_slot = (now & 0xFFFF_FC00) == a64.str_x(0, 0, image.BLOCK_TPIDR) && h.regs[a64.field(now, 5)] == BLOCK

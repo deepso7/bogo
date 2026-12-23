@@ -22,21 +22,19 @@ priv struct Branches { first: Vec<u32>, from: Vec<u32> }
 priv struct Text { code: Vec<image.Span>, branches: Branches }
 
 /// The sequences that must be copied, in order.
-priv fn exclusive_copies(m: image.Module, code: Vec<image.Span>, scan: Scan) -> Vec<Window> fails { Fault } {
+priv fn exclusive_copies(m: image.Module, t: Text, scan: Scan, mut refused: Vec<Refusal>) -> Vec<Window> fails { Fault } {
     if scan.store_exclusives.is_empty() { return [] }
-    let t = Text { code: code.clone(), branches: index_branches(m.bytes, code, m.text.to) }
     let windows: Vec<Window> = []
     let owner: Map<u64, u64> = Map.new()
-    for s in scan.store_exclusives { join(mut windows, mut owner, trace_back(m.bytes, t, s)?) }
+    for s in scan.store_exclusives { try { join(mut windows, mut owner, trace_back(m.bytes, t, s)?) } catch { e => note(mut refused, e)? } }
 
     let out: Vec<Window> = []
     for w in windows {
         if !w.nodes.any({ n => kind_of(a64.decode(word_at(m.bytes, n))) is .Some(_) }) { continue }
-        check_movable(m.bytes, w)?
+        try { check_movable(m.bytes, w)? } catch { e => note(mut refused, e)? }
         out.push(Window { nodes: w.nodes.clone(), open: w.open })
     }
     out.sort_by { a, b => a.nodes[0].cmp(b.nodes[0]) }
-    refuse_entries(m, scan, out)?
     out
 }
 
@@ -186,21 +184,20 @@ priv fn check_movable(bytes: [u8], w: Window) fails { Fault } {
 }
 
 /// Indirect branches can't be followed, but the addresses they could use can be checked: no
-/// symbol, relocation, function start or `adr` may point past the start of a copied sequence.
-priv fn refuse_entries(m: image.Module, scan: Scan, windows: [Window]) fails { Fault } {
+/// symbol, relocation, function start, `adr` or jump table may point past the start of a copied
+/// sequence.
+priv fn refuse_entries(m: image.Module, scan: Scan, windows: [Window], table_targets: [u64], mut refused: Vec<Refusal>) {
     let inside: Set<u64> = Set.new()
     for w in windows {
         for n in w.nodes { if a64.decode(word_at(m.bytes, n)).op != .LoadExclusive { let _ = inside.insert(n) } }
     }
     if inside.is_empty() { return }
-    for s in m.symbols { if s.defined { refuse_entry(inside, s.value)? } }
-    for f in m.functions { refuse_entry(inside, f.from)? }
-    for r in m.relocs { if r.kind == .Relative { refuse_entry(inside, r.addend.to_u64())? } }
-    for a in scan.addresses { refuse_entry(inside, a)? }
-}
-
-priv fn refuse_entry(inside: Set<u64>, at: u64) fails { Fault } {
-    if inside.contains(at) { fail Fault.Refused { at, reason: .ExclusiveEnteredMidway } }
+    let entries: Vec<u64> = [s.value for s in m.symbols if s.defined]
+    for f in m.functions { entries.push(f.from) }
+    for r in m.relocs { if r.kind == .Relative { entries.push(r.addend.to_u64()) } }
+    for a in scan.addresses { entries.push(a) }
+    for t in table_targets { entries.push(t) }
+    for at in entries { if inside.contains(at) { refused.push(Refusal { at, reason: .ExclusiveEnteredMidway }) } }
 }
 
 /// Registers that stand in for guest values throughout a copied sequence.

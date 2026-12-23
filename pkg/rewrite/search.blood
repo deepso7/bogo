@@ -1,0 +1,198 @@
+/// Follows a value backwards from one instruction, over every path that leads there.
+///
+/// The value starts as "what `x18` holds here". Each instruction stepped over replaces the
+/// registers it writes with what it computed. Nothing depends on the order or the choice of
+/// instructions, only on what they do.
+namespace rewrite
+
+/// On this path, the value of `subject` is known to be at most that of `last`.
+@derive(Copy, Eq, Hash)
+priv struct Bound { subject: u32, last: u32 }
+priv const NO_BOUND: Bound = Bound { subject: UNKNOWN, last: UNKNOWN }
+
+/// What the flags must have said for the path to come this way.
+@derive(Copy, Eq, Hash)
+priv enum Flags { Any, LowerOrSame, Lower }
+
+/// The value as it stands just before the instruction at `at`.
+@derive(Copy, Eq, Hash)
+priv struct Track { at: u64, term: u32, bounds: [Bound; 3], flags: Flags }
+
+@derive(Copy, Eq)
+priv enum Goal {
+    /// Constants alone, with one bounded index. With `eager`, a mask bounds the index as soon as
+    /// it is seen; without, only a comparison does, which may be a closer bound.
+    Constant { eager: bool }
+    /// A whole pointer: loaded, passed in or returned by a call, and not computed.
+    Pointer
+    /// What this register held when the function began.
+    AtEntry(u32)
+}
+
+priv struct Trail {
+    /// Some path doesn't meet the goal.
+    failed: bool
+    /// Some path starts at a place nothing is known to lead to.
+    orphan: bool
+    /// For `Constant`, the expression each path ends with.
+    ends: Vec<u32>
+    /// The instructions whose addresses the value is made of.
+    used: Vec<u64>
+}
+
+/// What is known about the jumps in a region so far.
+priv struct Known {
+    area: Region
+    /// Where each solved jump goes, and the same by target.
+    targets: Map<u64, Vec<u64>>
+    sources: Map<u64, Vec<u64>>
+}
+
+/// Without `eager`, a masked index in a loop looks different on every turn, so that search stops early.
+priv const MAX_STEPS: u64 = 2_000_000
+priv const MAX_PATIENT_STEPS: u64 = 100_000
+priv const MAX_TERMS: u64 = 1_000_000
+
+/// Follows register `reg` as it is before the instruction at `at`.
+priv fn follow_back(mut ts: Terms, f: Flow, bytes: [u8], k: Known, at: u64, reg: u32, goal: Goal) -> Trail {
+    let out = Trail { failed: false, orphan: false, ends: [], used: [] }
+    let first = Track { at, term: intern(mut ts, .Reg(reg)), bounds: [NO_BOUND; 3], flags: .Any }
+    let most = if goal is .Constant { eager: false } { MAX_PATIENT_STEPS } else { MAX_STEPS }
+    let work: Vec<Track> = [first]
+    let seen: Set<Track> = Set.new()
+    while !work.is_empty() && !out.failed {
+        let t = work[work.len() - 1]
+        work.items.truncate(work.len() - 1)
+        if !seen.insert(t) { continue }
+        if seen.len() > most || ts.all.len() > MAX_TERMS { out.failed = true }
+        if is_start(f, t.at) || k.area.entries.contains(t.at) {
+            let met = match goal {
+                .Constant { .. } => false
+                .Pointer => true
+                .AtEntry(r) => is_start(f, t.at) && ts.all[t.term] == .Reg(r)
+            }
+            if !met { out.failed = true }
+            continue
+        }
+        let sources = before(bytes, f.text, t.at)
+        for from in sources {
+            // The word before leads here by falling through, unless it is a branch to here.
+            let next = step_back(mut ts, f, bytes, t, from, goal, mut out.used)
+            arrive(mut ts, next, goal, mut out, mut work)
+        }
+        let jumps = k.sources.get_cloned(t.at) ?? []
+        for from in jumps { work.push(Track { at: from, ..t }) }
+        if sources.is_empty() && jumps.is_empty() { out.orphan = true }
+    }
+    out
+}
+
+/// Files a new track under finished, failed or still to follow.
+priv fn arrive(mut ts: Terms, t: Track, goal: Goal, mut out: Trail, mut work: Vec<Track>) {
+    match goal {
+        .Constant { .. } => {
+            if has_opaque(ts, t.term) || loads_through_load(ts, t.term) { out.failed = true } else if has_reg(ts, t.term) { work.push(t) } else if !out.ends.contains(t.term) { out.ends.push(t.term) }
+        }
+        .Pointer => match ts.all[t.term] {
+            .Load { size: 8, .. } => {}
+            .Reg(_) => work.push(t)
+            _ => out.failed = true
+        }
+        .AtEntry(_) => if has_opaque(ts, t.term) || loads_through_load(ts, t.term) { out.failed = true } else { work.push(t) }
+    }
+}
+
+/// The track from before the instruction at `from`, which leads to `t.at`.
+priv fn step_back(mut ts: Terms, f: Flow, bytes: [u8], t: Track, from: u64, goal: Goal, mut used: Vec<u64>) -> Track {
+    let w = word_at(bytes, from)
+    let op = a64.decode(w).op
+    let out = Track { at: from, ..t }
+    let bounding = goal is .Constant { .. } && !has_index(ts, t.term)
+    if op is .Branch(d) {
+        if bounding && t.flags == .Any && d != 4 { out.flags = condition(w, t.at != from + 4) }
+        return out
+    }
+    let compared: Option<Bound> = if t.flags == .Any { .None } else { compare(mut ts, w, t.flags) }
+    if compared is .Some(_) || !a64.keeps_flags(w) { out.flags = .Any }
+    // The result of a call is a whole pointer as far as the caller can tell.
+    if goal == .Pointer && (op is .Call(_) | .CallRegister) && ts.all[t.term] == .Reg(0) { return Track { term: load_from(mut ts, UNKNOWN, 8), ..out } }
+
+    let pairs = effects(mut ts, w, from)
+    let makes_address = op is .Adr(_) || (w & 0xFF80_0000) == 0x9100_0000
+    if makes_address && pairs.any({ p => has_part(ts, t.term, p.0) }) { used.push(from) }
+    out.term = swap(mut ts, t.term, pairs)
+    if goal is .AtEntry(_) && a64.decode(w).memory != .None { out.term = unsaved(mut ts, w, out.term) }
+    for n in 0..3 {
+        let b = t.bounds[n]
+        if b.subject != UNKNOWN { out.bounds[n] = Bound { subject: swap(mut ts, b.subject, pairs), last: swap(mut ts, b.last, pairs) } }
+    }
+    if compared is .Some(b) { for n in 0..3 { if out.bounds[n].subject == UNKNOWN {
+        out.bounds[n] = b
+        break
+    } } }
+    if bounding { put_index(mut ts, mut out, goal is .Constant { eager: true }) }
+    out
+}
+
+/// What a conditional branch says about the flags, when it is an unsigned upper bound.
+priv fn condition(w: u32, taken: bool) -> Flags {
+    if (w & 0xFF00_0010) != 0x5400_0000 { return .Any }
+    match (w & 15) ^ (if taken { 0u32 } else { 1 }) {
+        9 => .LowerOrSame
+        3 => .Lower
+        _ => .Any
+    }
+}
+
+/// The bound that a comparison sets when the flags after it say `flags`.
+priv fn compare(mut ts: Terms, w: u32, flags: Flags) -> Option<Bound> {
+    let wide = w >> 31 == 1
+    let n = a64.field(w, 5)
+    if n == 31 { return .None }
+    let last = if (w & 0x7F80_0000) == 0x7100_0000 {
+        constant(mut ts, ((w >> 10) & 0xFFF).to_u64() << (if (w >> 22) & 1 == 1 { 12 } else { 0 }))
+    } else if (w & 0x7FE0_FC00) == 0x6B00_0000 { operand(mut ts, a64.field(w, 16), wide, false) } else { return .None }
+    if flags == .Lower {
+        if ts.all[last] == .Const(0) { return .None }
+        let less = constant(mut ts, MAX64)
+        last = sum(mut ts, last, less)
+    }
+    .Some(Bound { subject: operand(mut ts, n, wide, false), last })
+}
+
+/// Once the value depends on something bounded, what that was made of no longer matters.
+priv fn put_index(mut ts: Terms, mut t: Track, eager: bool) {
+    for b in t.bounds {
+        if b.subject == UNKNOWN || !has_part(ts, t.term, b.subject) { continue }
+        t.term = swap(mut ts, t.term, [(b.subject, intern(mut ts, .Index { last: b.last }))])
+        break
+    }
+    if eager && !has_index(ts, t.term) && small_index(ts, t.term, false) is .Some(part) {
+        let last = constant(mut ts, limit_of(ts, part))
+        t.term = swap(mut ts, t.term, [(part, intern(mut ts, .Index { last }))])
+    }
+    let done = has_index(ts, t.term)
+    if done { t.flags = .Any }
+    for n in 0..3 {
+        // A result or a load is only the same value while the walk stands right before it. Met
+        // again on an earlier turn of a loop, it would be another value under the same name.
+        let s = t.bounds[n].subject
+        if done || has_opaque(ts, s) || has_load(ts, s) { t.bounds[n] = NO_BOUND }
+    }
+}
+
+/// If the instruction stored what the value was loaded from, the register it stored.
+priv fn unsaved(mut ts: Terms, w: u32, term: u32) -> u32 {
+    let .Some(load) = find_part(ts, term, { t => t is .Load { .. } }) else { return term }
+    let .Load { addr, size } = ts.all[load] else { return term }
+    let .Some(a) = access(mut ts, w) else { return term }
+    let (base, at) = split(ts, addr)
+    let (to, first) = split(ts, a.addr)
+    let past = distance(first, at)
+    if a.load || base != to || past <= -(size.to_i64()) || past >= (a.size * a.count).to_i64() { return term }
+    if a.vector || a.size != 8 || size != 8 || past % 8 != 0 { return UNKNOWN }
+    let saved = operand(mut ts, a64.field(w, if past == 0 { 0 } else { 10 }), true, false)
+    swap(mut ts, term, [(load, saved)])
+}
+
+@overflow(wrap) priv fn distance(from: u64, to: u64) -> i64 { (to - from).to_i64() }

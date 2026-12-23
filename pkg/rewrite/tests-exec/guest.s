@@ -142,6 +142,12 @@ case r_counter_x18
 case r_counter_zero
     mrs xzr, cntpct_el0
     brk #1
+case r_frequency
+    mrs x5, cntfrq_el0
+    mrs x18, cntfrq_el0
+    mov x6, x18
+    mrs xzr, cntfrq_el0
+    brk #1
 case r_tls
     mrs x3, tpidrro_el0
     mrs x18, tpidrro_el0

@@ -85,6 +85,21 @@ priv fn either_width(m: u64) -> u64 { (m | (m >> 32)) & 0xFFFF_FFFF }
 @derive(Copy)
 priv struct Tally { seen: u64, agree: u64, wrong: u64, refused_only_here: u64, accepted_only_here: u64 }
 
+/// Whether an instruction by this name can change the condition flags.
+priv fn sets_flags(name: str, operands: str) -> bool {
+    let whole = ["adds", "subs", "cmp", "cmn", "cmpp", "negs", "ands", "bics", "tst", "adcs", "sbcs", "ngcs", "ccmp", "ccmn", "fcmp", "fcmpe", "fccmp", "fccmpe", "setf8", "setf16", "rmif", "cfinv", "axflag", "xaflag", "subps"]
+    for n in whole { if n == name { return true } }
+    name.starts_with("cpy") || (name.starts_with("set") && name != "setf8") || (name == "msr" && operands.contains("NZCV")) || (name == "mrs" && operands.contains("RNDR"))
+}
+
+/// Whether a logical instruction's constant is the one llvm prints.
+priv fn same_mask(name: str, operands: str, w: u32) -> bool {
+    if (w & 0x1F80_0000) != 0x1200_0000 || !(name == "and" || name == "orr" || name == "eor" || name == "ands" || name == "tst") { return true }
+    let b = std.bytes.Bytes.new()
+    b.push_hex(a64.logical_mask(w), 1, .Lower)
+    operands.trim().ends_with("#0x${b.to_str() ?? "?"}")
+}
+
 /// Reads `llvm-objdump` output and checks each line. In `base` mode every word llvm knows
 /// must be known here; with extensions on, every word known here must be known to llvm.
 priv fn compare(listing: str, base: bool) -> Tally needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -115,10 +130,11 @@ priv fn compare(listing: str, base: bool) -> Tally needs { std.sys.Stdio } fails
         let ours = decoded(i)
         // `ic iallu` and some `tlbi` forms are printed without the register their word still has.
         let unprinted = theirs == 0 && (parts[1] == "ic" || parts[1] == "tlbi")
-        let same = if unprinted { true } else if alias(parts[1]) { either_width(theirs) == either_width(ours) } else { theirs == ours }
+        let quiet = !a64.keeps_flags(w) || !sets_flags(parts[1], text)
+        let same = if !quiet || !same_mask(parts[1], text, w) { false } else if unprinted { true } else if alias(parts[1]) { either_width(theirs) == either_width(ours) } else { theirs == ours }
         if same { t.agree += 1 } else {
             t.wrong += 1
-            if t.wrong <= 40 { std.sys.Stdio.write_out("registers differ: $line\n")? }
+            if t.wrong <= 40 { std.sys.Stdio.write_out("registers, flags or mask differ: $line\n")? }
         }
     }
     t

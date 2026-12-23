@@ -152,14 +152,122 @@ test "nothing may point into the middle of a copied sequence" {
     assert outcome(module([LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, 0x10FF_FFA1, RET])) == "Reason.ExclusiveEnteredMidway at 4"
 }
 
-test "jumps through x18 and register blocks that hold it are refused" {
-    assert outcome(module([0xD61F_0240])) == "Reason.JumpThroughX18 at 0"
-    assert outcome(module([NOP, 0xD65F_0240])) == "Reason.JumpThroughX18 at 4"
-    // blraa x18, x1
-    assert outcome(module([0xD73F_0A41, RET])) == "Reason.JumpThroughX18 at 0"
+test "signed jumps and register blocks that hold x18 are refused" {
+    // blraa x18, x1; braa x9, x18
+    assert outcome(module([0xD73F_0A41, RET])) == "Reason.SignedJump at 0"
+    assert outcome(module([0xD71F_0932, RET])) == "Reason.SignedJump at 0"
     // casp x18, x19, x2, x3, [x0]
     assert outcome(module([0x4832_7C02, RET])) == "Reason.X18InGroup at 0"
     assert outcome(module([0xD63F_0240, RET])) == "1 sites"
+}
+
+const BR_X18: u32 = 0xD61F_0240
+
+/// `switch (x0)` over three cases, from clang. `one` and `two` are the first words of two cases.
+fn switch_words(one: u32, two: u32) -> Vec<u32> {
+    // cmp x0, #3; b.hi; adr x9, table; ldrb w18, [x9, x0]; adr x9, first; add x18, x9, x18, lsl #2; br x18
+    [0xF100_0C1F, 0x5400_0168, 0x1000_0169, 0x3860_6932, 0x1000_0089, 0x8B12_0932, BR_X18, NOP, one, RET, two, RET, RET, 0x0202_0000]
+}
+// add x0, x0, x17; add x0, x0, x16
+const READS_X17: u32 = 0x8B11_0000
+const READS_X16: u32 = 0x8B10_0000
+
+fn first_of(m: image.Module, r: image.Rewritten, at: u64) -> u32 {
+    for s in r.sites { if s.at == at { return words_of(r.code, s.stub - r.code_off, 1)[0] } }
+    0
+}
+
+test "a jump goes through a register that no case reads, or compares when all are read" {
+    // mrs x17, tpidr_el0; mrs x16, tpidr_el0; stp x16, x17, [sp, #-16]
+    for (one, two, first) in [(NOP, NOP, 0xD53B_D051u32), (READS_X17, NOP, 0xD53B_D050), (NOP, READS_X17, 0xD53B_D050), (READS_X17, READS_X16, 0xA93F_47F0)] {
+        let m = module(switch_words(one, two))
+        let r = rewrite.rewrite(m, .Android)?
+        assert damage(m, r) == "accepted"
+        assert first_of(m, r, 24) == first
+    }
+}
+
+test "verify notices a jump that loses a register a case reads" {
+    let m = module(switch_words(READS_X17, NOP))
+    let r = rewrite.rewrite(m, .Android)?
+    let at = r.sites[r.sites.len() - 1].stub - r.code_off
+    // The same stub through x17 instead of x16.
+    for (k, w) in [(0u64, a64.mrs(17, a64.TPIDR_EL0)), (1, a64.ldr_x(17, 17, image.block_slot(.Android))), (2, a64.ldr_x(17, 17, image.BLOCK_X18)), (3, a64.br(17))] { put(mut r.code, at + k * 4, w) }
+    assert damage(m, r) == "a jump stub loses a register that may be needed"
+}
+
+test "verify notices the loss of any instruction in a jump stub" {
+    for two in [NOP, READS_X16] {
+        let m = module(switch_words(READS_X17, two))
+        let r = rewrite.rewrite(m, .Android)?
+        let from = (r.sites[r.sites.len() - 1].stub - r.code_off) / 4
+        for i in from..r.code.len() / 4 {
+            let bad = rewrite.rewrite(m, .Android)?
+            put(mut bad.code, i * 4, NOP)
+            assert (i, damage(m, bad) != "accepted") == (i, true)
+        }
+    }
+}
+
+test "a table counts only if it can't change and its size is checked" {
+    let m = module(switch_words(NOP, NOP))
+    assert outcome(m) == "3 sites"
+    m.relocs = [image.Reloc { at: 48, kind: .Relative, symbol: 0, addend: 0 }]
+    assert outcome(m) == "Reason.JumpTargetUnknown at 24"
+    let unchecked = switch_words(NOP, NOP)
+    unchecked[1] = NOP
+    assert outcome(module(unchecked)) == "Reason.JumpTargetUnknown at 24"
+    // The table is declared as data, so no case may lead there.
+    let declared = module(switch_words(NOP, NOP))
+    declared.text_data = [image.Span { from: 52, to: 56 }]
+    assert outcome(declared) == "3 sites"
+    declared.text_data = [image.Span { from: 40, to: 56 }]
+    assert outcome(declared) == "Reason.JumpTargetUnknown at 24"
+}
+
+test "a table that looks like an instruction with x18 must be declared as data" {
+    let words = switch_words(NOP, NOP)
+    // mov x0, x18
+    words[13] = 0xAA12_03E0
+    for _ in 0..240 { words.push(RET) }
+    assert outcome(module(words)) == "Reason.ReadAsData at 52"
+}
+
+test "a table may not lead into a copied sequence" {
+    let words = switch_words(NOP, NOP)
+    let entry = words.len().to_u32() - 8
+    for w in [LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET] { words.push(w) }
+    words[13] = entry
+    assert outcome(module(words.clone())) == "6 sites"
+    words[13] = entry + 1
+    assert outcome(module(words)) == "Reason.ExclusiveEnteredMidway at 60"
+}
+
+test "every refusal is listed, in order, with its reason" {
+    // add x18, x0, #8; br x18; ret; casp x18, x19, x2, x3, [x0]; ret; blraa x18, x1; ret
+    let m = module([0x9100_2012, BR_X18, RET, 0x4832_7C02, RET, 0xD73F_0A41, RET])
+    let all = rewrite.refusals(m, .Android)?
+    let want: Vec<rewrite.Refusal> = [
+        rewrite.Refusal { at: 4, reason: .JumpTargetUnknown },
+        rewrite.Refusal { at: 12, reason: .X18InGroup },
+        rewrite.Refusal { at: 20, reason: .SignedJump },
+    ]
+    assert all == want
+    assert outcome(m) == "Reason.JumpTargetUnknown at 4"
+    assert all[0].reason.explain() == "it jumps to an address that can't be determined"
+    assert rewrite.refusals(module([NOP, ADD_X18, RET]), .Android)?.is_empty()
+}
+
+test "the counter's frequency is the Switch's" {
+    // mrs x5, cntfrq_el0; mrs x18, cntfrq_el0; mrs xzr, cntfrq_el0
+    let m = module([0xD53B_E005, 0xD53B_E012, 0xD53B_E01F, RET])
+    let r = rewrite.rewrite(m, .Android)?
+    assert damage(m, r) == "accepted"
+    let stub = r.sites[0].stub - r.code_off
+    // mov w5, #0xf800; movk w5, #0x124, lsl #16
+    assert r.sites[0].kind == .Counter && words_of(r.code, stub, 2) == [0x529F_0005, 0x72A0_2485]
+    put(mut r.code, stub, 0x529F_0025)
+    assert damage(m, r) == "a stub holds an unexpected instruction"
 }
 
 test "a stub out of branch range is refused" {

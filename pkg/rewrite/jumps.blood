@@ -1,0 +1,218 @@
+/// `br x18` and `ret x18`. A64 can only jump to an address in a register, so the stub has to
+/// leave the target in one, and what that register held is lost. This finds where each jump can
+/// go, and a register that nothing there needs.
+///
+/// The proof assumes that:
+/// - words in the text and outside `text_data` are instructions;
+/// - calls keep `x19` to `x29` and `sp`, and code is reached from outside its function only at a
+///   start, or at an address that a symbol, a relocation, an `adr` or an `adrp` and `add` gives;
+/// - an exception handler placed right after a call finds the registers that calls keep as that
+///   call left them; any other code that nothing visibly leads to could start with anything;
+/// - a code label used to reach a recovered table is used for nothing else;
+/// - the stack slots where a function saves registers are written only to save them;
+/// - `x16` and `x17` carry nothing into or out of a function, as the call standard says and as
+///   linkers rely on. No other register is assumed dead at a call or a return.
+namespace rewrite
+
+/// Most targets that a stub compares with, one by one.
+priv const MAX_COMPARED: u64 = 64
+/// Largest table read.
+priv const MAX_TABLE: u64 = 16384
+
+/// How to make a jump through `x18`.
+priv enum Plan {
+    /// Through this register, which nothing needs afterwards.
+    Through(u32)
+    /// By comparing `x18` with each of these, losing nothing.
+    Compare(Vec<u64>)
+}
+
+priv struct Plans {
+    /// By the offset of the jump.
+    plans: Map<u64, Plan>
+    refused: Vec<Refusal>
+    /// Every target of a recovered table.
+    targets: Vec<u64>
+    /// The bytes that recovered tables occupy.
+    tables: Vec<Literal>
+}
+
+/// Where a jump goes.
+priv enum Way {
+    Table { to: Vec<u64>, read: Vec<Literal> }
+    /// To another function.
+    Away
+    Unknown(Reason)
+}
+
+priv fn plan_jumps(m: image.Module, f: Flow, jumps: [u64]) -> Plans {
+    let out = Plans { plans: Map.new(), refused: [], targets: [], tables: [] }
+    let done: Set<u64> = Set.new()
+    for at in jumps {
+        if done.contains(at) { continue }
+        let ts = new_terms()
+        let k = Known { area: Region { spans: [], bytes: 0, jumps: [], entries: Set.new() }, targets: Map.new(), sources: Map.new() }
+        let ways = solve(mut ts, m, f, mut k, at)
+        let (_, inside) = (done.insert(at), k.area.jumps.clone())
+        for j in inside {
+            if ways.get_view(j) is .Some(.Table { to, read }) {
+                for t in to { out.targets.push(t) }
+                for b in read { out.tables.push(b) }
+            }
+            if !a64.decode(word_at(m.bytes, j)).names(18) { continue }
+            let _ = done.insert(j)
+            match plan_jump(mut ts, m, f, k, ways, j) {
+                .Ok(p) => out.plans.insert(j, p)
+                .Err(reason) => out.refused.push(Refusal { at: j, reason })
+            }
+        }
+        if ways.len() == 0 { out.refused.push(Refusal { at, reason: .FunctionTooBig }) }
+    }
+    out
+}
+
+/// Finds where every jump in the function around `at` goes. Empty when it is too big.
+priv fn solve(mut ts: Terms, m: image.Module, f: Flow, mut k: Known, at: u64) -> Map<u64, Way> {
+    if !grow(f, m.bytes, mut k.area, at) { return Map.new() }
+    loop {
+        if !find_tables(mut ts, m, f, mut k) { return Map.new() }
+        let ways: Map<u64, Way> = Map.new()
+        let explained: Set<u64> = Set.new()
+        for j in k.area.jumps { ways.insert(j, way_of(mut ts, m, f, k, j, mut explained)) }
+        let entries = k.area.entries.len()
+        for l in loose_labels(f, k.area, explained) { let _ = k.area.entries.insert(l) }
+        if k.area.entries.len() > entries {
+            // The code can be entered in more places than assumed, so start over.
+            k.targets = Map.new()
+            k.sources = Map.new()
+            continue
+        }
+        if !is_private(f, k.area) {
+            for j in k.area.jumps { if ways.get_view(j) is .Some(.Away) { ways.insert(j, .Unknown(.JumpTargetUnknown)) } }
+        }
+        return ways
+    }
+}
+
+/// Solves tables until nothing new turns up. A table can lead to code that leads to another, or
+/// back to itself, so paths from places not yet reached are left out at first; `way_of` then
+/// checks each answer with nothing left out.
+priv fn find_tables(mut ts: Terms, m: image.Module, f: Flow, mut k: Known) -> bool {
+    let changed = true
+    while changed {
+        changed = false
+        let n: u64 = 0
+        while n < k.area.jumps.len() {
+            let j = k.area.jumps[n]
+            n += 1
+            let .Some((to, _)) = table_at(mut ts, m, f, k, j, false, mut Set.new()) else { continue }
+            let known = k.targets.get_cloned(j) ?? []
+            for x in to {
+                if known.contains(x) { continue }
+                known.push(x)
+                changed = true
+                let sources = k.sources.get_cloned(x) ?? []
+                sources.push(j)
+                k.sources.insert(x, sources)
+                if !is_start(f, x) && !grow(f, m.bytes, mut k.area, x) { return false }
+            }
+            k.targets.insert(j, known)
+        }
+    }
+    true
+}
+
+/// The targets of the jump at `j`, and the bytes they are read from. With `strict`, every path to it
+/// must be known. Notes in `explained` the instructions that make the addresses it uses.
+priv fn table_at(mut ts: Terms, m: image.Module, f: Flow, k: Known, j: u64, strict: bool, mut explained: Set<u64>) -> Option<(Vec<u64>, Vec<Literal>)> {
+    for eager in [false, true] {
+        let t = follow_back(mut ts, f, m.bytes, k, j, a64.field(word_at(m.bytes, j), 5), .Constant { eager })
+        if t.failed || t.ends.is_empty() || (strict && t.orphan) { continue }
+        let .Some(found) = table_targets(ts, f, m.bytes, t.ends) else { continue }
+        for x in t.used { let _ = explained.insert(x) }
+        return .Some(found)
+    }
+    .None
+}
+
+/// Every address the solved expressions can give and the bytes they are read from, or None if one is not an instruction in the text.
+priv fn table_targets(ts: Terms, f: Flow, bytes: [u8], ends: [u32]) -> Option<(Vec<u64>, Vec<Literal>)> {
+    let out: Vec<u64> = []
+    let read: Vec<Literal> = []
+    for e in ends {
+        let last: u64 = 0
+        if find_part(ts, e, { t => t is .Index { .. } }) is .Some(n) && ts.all[n] is .Index { last: l } { last = evaluate(ts, f, bytes, l, 0, mut read) ?? MAX64 }
+        if last >= MAX_TABLE { return .None }
+        for i in 0..last + 1 {
+            let .Some(to) = evaluate(ts, f, bytes, e, i, mut read) else { return .None }
+            if to % 4 != 0 || !is_code(f.text.code, to) { return .None }
+            out.push(to)
+        }
+    }
+    .Some((sorted(out), read))
+}
+
+priv fn way_of(mut ts: Terms, m: image.Module, f: Flow, k: Known, j: u64, mut explained: Set<u64>) -> Way {
+    let w = word_at(m.bytes, j)
+    if (w & 0xFFDF_FC1F) != 0xD61F_0000 && (w & 0xFFFF_FC1F) != 0xD65F_0000 { return .Unknown(.SignedJump) }
+    let reg = a64.field(w, 5)
+    if table_at(mut ts, m, f, k, j, true, mut explained) is .Some((to, read)) { return .Table { to, read } }
+    let p = follow_back(mut ts, f, m.bytes, k, j, reg, .Pointer)
+    if p.failed || p.orphan { .Unknown(.JumpTargetUnknown) } else { .Away }
+}
+
+priv fn plan_jump(mut ts: Terms, m: image.Module, f: Flow, k: Known, ways: Map<u64, Way>, j: u64) -> Result<Plan, Reason> {
+    let .Some(way) = ways.get_view(j) else { return .Err(.JumpTargetUnknown) }
+    if way is .Unknown(reason) { return .Err(reason) }
+    for other in k.area.jumps { if ways.get_view(other) is .Some(.Unknown(_)) { return .Err(.OtherJumpUnknown) } }
+    if way is .Table { to, .. } {
+        for r in [17u32, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0] { if is_dead(f, m.bytes, k, to, r) { return .Ok(.Through(r)) } }
+        return if to.len() <= MAX_COMPARED { .Ok(.Compare(to.clone())) } else { .Err(.NoFreeRegister) }
+    }
+    if leaves_function(mut ts, m, f, k, j) { .Ok(.Through(17)) } else { .Err(.NotATailCall) }
+}
+
+/// Whether the function has put back everything its caller relies on, so that the jump can only
+/// be a call in tail position or a return.
+priv fn leaves_function(mut ts: Terms, m: image.Module, f: Flow, k: Known, j: u64) -> bool {
+    let returns = kept(mut ts, m, f, k, j, 18, 30)
+    for r in 19..32u32 { if !(r == 30 && returns) && !kept(mut ts, m, f, k, j, r, r) { return false } }
+    true
+}
+
+/// Whether `reg` holds at `at` what `original` held when the function began.
+priv fn kept(mut ts: Terms, m: image.Module, f: Flow, k: Known, at: u64, reg: u32, original: u32) -> bool {
+    let t = follow_back(mut ts, f, m.bytes, k, at, reg, .AtEntry(original))
+    !t.failed && !t.orphan
+}
+
+/// Whether nothing reads what `r` holds at any of `targets` before it is replaced.
+priv fn is_dead(f: Flow, bytes: [u8], k: Known, targets: [u64], r: u32) -> bool {
+    let work: Vec<u64> = [t for t in targets]
+    let seen: Set<u64> = Set.new()
+    let lost_in_calls = r == 16 || r == 17
+    while !work.is_empty() {
+        let at = work[work.len() - 1]
+        work.items.truncate(work.len() - 1)
+        if !seen.insert(at) { continue }
+        if !is_code(f.text.code, at) || (is_start(f, at) && !lost_in_calls) { return false }
+        if is_start(f, at) { continue }
+        let i = a64.decode(word_at(bytes, at))
+        if (i.reads() >> r) & 1 == 1 { return false }
+        if (i.writes() >> r) & 1 == 1 && !(i.op is .Call(_)) { continue }
+        match i.op {
+            .Trap | .Unknown => {}
+            .Svc(_) => return false
+            .Call(_) | .CallRegister | .JumpRegister | .Return => {
+                if k.targets.get_cloned(at) is .Some(to) { for t in to { work.push(t) } } else if !lost_in_calls { return false }
+            }
+            .Jump(d) => work.push(wrapping_add(at, d.to_u64()))
+            .Branch(d) => {
+                work.push(at + 4)
+                work.push(wrapping_add(at, d.to_u64()))
+            }
+            _ => work.push(at + 4)
+        }
+    }
+    true
+}

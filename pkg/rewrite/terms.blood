@@ -1,0 +1,417 @@
+/// Values as expressions over the registers at one point of the program. Equal expressions get the
+/// same number, so comparing two expressions is comparing two numbers.
+namespace rewrite
+
+@derive(Copy, Eq, Hash)
+priv enum Term {
+    /// Nothing is known but that it fits in this many bits.
+    Opaque(u32)
+    Const(u64)
+    /// All 64 bits of a register; 31 is `sp`.
+    Reg(u32)
+    /// Any number from 0 to the value of `last`.
+    Index { last: u32 }
+    Add { a: u32, b: u32 }
+    And { a: u32, mask: u64 }
+    Shl { a: u32, by: u32 }
+    Lsr { a: u32, by: u32 }
+    /// The low `bits` bits, sign-extended to 64.
+    Sext { a: u32, bits: u32 }
+    /// `size` bytes of memory, zero-extended.
+    Load { addr: u32, size: u32 }
+}
+
+/// The number of `Opaque(64)`.
+priv const UNKNOWN: u32 = 0
+priv const LOW32: u64 = 0xFFFF_FFFF
+priv const MAX64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Expressions with more parts than this become `UNKNOWN`. A jump target needs about ten.
+priv const MAX_PARTS: u32 = 40
+
+priv struct Terms { all: Vec<Term>, parts: Vec<u32>, numbers: Map<Term, u32> }
+
+priv fn new_terms() -> Terms {
+    let ts = Terms { all: [], parts: [], numbers: Map.new() }
+    let _ = intern(mut ts, .Opaque(64))
+    ts
+}
+
+priv fn intern(mut ts: Terms, t: Term) -> u32 {
+    if ts.numbers.lookup(t) is .Some(n) { return n }
+    let parts: u32 = 1 + match t {
+        .Opaque(_) | .Const(_) | .Reg(_) => 0
+        .Add { a, b } => ts.parts[a] + ts.parts[b]
+        .Index { last: a } | .And { a, .. } | .Shl { a, .. } | .Lsr { a, .. } | .Sext { a, .. } | .Load { addr: a, .. } => ts.parts[a]
+    }
+    if parts > MAX_PARTS { return UNKNOWN }
+    let n = ts.all.len().to_u32()
+    ts.all.push(t)
+    ts.parts.push(parts)
+    ts.numbers.insert(t, n)
+    n
+}
+
+priv fn constant(mut ts: Terms, v: u64) -> u32 { intern(mut ts, .Const(v)) }
+
+@overflow(wrap) priv fn wrapping_add(a: u64, b: u64) -> u64 { a + b }
+
+/// Sums keep their constant outermost and the rest in one order, so that equal sums look equal.
+priv fn sum(mut ts: Terms, a: u32, b: u32) -> u32 {
+    let (x, c) = split(ts, a)
+    let (y, d) = split(ts, b)
+    let rest = wrapping_add(c, d)
+    let base = if x == NOTHING { y } else if y == NOTHING { x } else { intern(mut ts, .Add { a: std.num.min(x, y), b: std.num.max(x, y) }) }
+    if base == NOTHING { return constant(mut ts, rest) }
+    if rest == 0 { return base }
+    let last = constant(mut ts, rest)
+    intern(mut ts, .Add { a: base, b: last })
+}
+
+/// Stands for the missing part of an expression that is only a constant.
+priv const NOTHING: u32 = 0xFFFF_FFFF
+
+/// An expression as something variable plus a constant.
+priv fn split(ts: Terms, n: u32) -> (u32, u64) {
+    if ts.all[n] is .Const(c) { return (NOTHING, c) }
+    if ts.all[n] is .Add { a, b } && ts.all[b] is .Const(c) { (a, c) } else { (n, 0) }
+}
+
+priv fn masked(mut ts: Terms, a: u32, mask: u64) -> u32 {
+    match ts.all[a] {
+        .Const(x) => return constant(mut ts, x & mask)
+        .And { a: x, mask: inner } => return masked(mut ts, x, inner & mask)
+        _ => {}
+    }
+    let all_ones = mask == MAX64 || mask & (mask + 1) == 0
+    if all_ones && limit_of(ts, a) <= mask { a } else { intern(mut ts, .And { a, mask }) }
+}
+
+priv fn shifted_left(mut ts: Terms, a: u32, by: u32) -> u32 {
+    if by == 0 { return a }
+    if ts.all[a] is .Const(x) { constant(mut ts, x << by) } else { intern(mut ts, .Shl { a, by }) }
+}
+
+priv fn shifted_right(mut ts: Terms, a: u32, by: u32) -> u32 {
+    if by == 0 { return a }
+    if ts.all[a] is .Const(x) { constant(mut ts, x >> by) } else { intern(mut ts, .Lsr { a, by }) }
+}
+
+priv fn extend(v: u64, bits: u32) -> u64 {
+    let up: i64 = 64 - bits.to_i64()
+    ((v << up.to_u32()).to_i64() >> up).to_u64()
+}
+
+priv fn sign_extended(mut ts: Terms, a: u32, bits: u32) -> u32 {
+    if bits >= 64 { return a }
+    if ts.all[a] is .Const(x) { constant(mut ts, extend(x, bits)) } else { intern(mut ts, .Sext { a, bits }) }
+}
+
+priv fn load_from(mut ts: Terms, addr: u32, size: u32) -> u32 { intern(mut ts, .Load { addr, size }) }
+
+priv fn low_bits(n: u32) -> u64 { if n >= 64 { MAX64 } else { (1u64 << n) - 1 } }
+
+/// The largest value the expression can have.
+priv fn limit_of(ts: Terms, n: u32) -> u64 {
+    match ts.all[n] {
+        .Opaque(bits) => low_bits(bits)
+        .Const(x) => x
+        .Reg(_) | .Sext { .. } => MAX64
+        .Index { last } => limit_of(ts, last)
+        .Add { a, b } => {
+            let (x, y) = (limit_of(ts, a), limit_of(ts, b))
+            if x > MAX64 - y { MAX64 } else { x + y }
+        }
+        .And { a, mask } => std.num.min(limit_of(ts, a), mask)
+        .Shl { a, by } => {
+            let x = limit_of(ts, a)
+            if x > MAX64 >> by { MAX64 } else { x << by }
+        }
+        .Lsr { a, by } => limit_of(ts, a) >> by
+        .Load { size, .. } => low_bits(size * 8)
+    }
+}
+
+/// The first part, the whole included, that `want` accepts.
+priv fn find_part(ts: Terms, n: u32, want: Term -> bool) -> Option<u32> {
+    if want(ts.all[n]) { return .Some(n) }
+    match ts.all[n] {
+        .Opaque(_) | .Const(_) | .Reg(_) => .None
+        .Add { a, b } => {
+            let first = find_part(ts, a, want)
+            if first is .Some(_) { first } else { find_part(ts, b, want) }
+        }
+        .Index { last: a } | .And { a, .. } | .Shl { a, .. } | .Lsr { a, .. } | .Sext { a, .. } | .Load { addr: a, .. } => find_part(ts, a, want)
+    }
+}
+
+priv fn has_kind(ts: Terms, n: u32, want: Term -> bool) -> bool { find_part(ts, n, want) is .Some(_) }
+priv fn has_opaque(ts: Terms, n: u32) -> bool { has_kind(ts, n) { t => t is .Opaque(_) } }
+priv fn has_reg(ts: Terms, n: u32) -> bool { has_kind(ts, n) { t => t is .Reg(_) } }
+priv fn has_index(ts: Terms, n: u32) -> bool { has_kind(ts, n) { t => t is .Index { .. } } }
+priv fn has_load(ts: Terms, n: u32) -> bool { has_kind(ts, n) { t => t is .Load { .. } } }
+priv fn has_part(ts: Terms, n: u32, part: u32) -> bool { has_kind(ts, n) { t => t == ts.all[part] } }
+priv fn loads_through_load(ts: Terms, n: u32) -> bool { has_kind(ts, n) { t => t is .Load { addr, .. } && has_load(ts, addr) } }
+
+/// The value when every index is `i`. None if it depends on a register or on memory that can change.
+@overflow(wrap)
+priv fn evaluate(ts: Terms, f: Flow, bytes: [u8], n: u32, i: u64, mut read: Vec<Literal>) -> Option<u64> {
+    let v: u64 = match ts.all[n] {
+        .Opaque(_) | .Reg(_) => return .None
+        .Const(x) => x
+        .Index { .. } => i
+        .Add { a, b } => {
+            let .Some(x) = evaluate(ts, f, bytes, a, i, mut read) else { return .None }
+            let .Some(y) = evaluate(ts, f, bytes, b, i, mut read) else { return .None }
+            x + y
+        }
+        .And { a, .. } | .Shl { a, .. } | .Lsr { a, .. } | .Sext { a, .. } | .Load { addr: a, .. } => {
+            let .Some(x) = evaluate(ts, f, bytes, a, i, mut read) else { return .None }
+            match ts.all[n] {
+                .And { mask, .. } => x & mask
+                .Shl { by, .. } => x << by
+                .Lsr { by, .. } => x >> by
+                .Sext { bits, .. } => extend(x, bits)
+                .Load { size, .. } => {
+                    read.push(Literal { from: x, to: x + size.to_u64() })
+                    return read_constant(f, bytes, x, size.to_u64())
+                }
+                _ => x
+            }
+        }
+    }
+    .Some(v)
+}
+
+/// Replaces every part that is the first of a pair with the second, all at once.
+priv fn swap(mut ts: Terms, n: u32, pairs: [(u32, u32)]) -> u32 {
+    for (from, to) in pairs { if from == n { return to } }
+    match ts.all[n] {
+        .Opaque(_) | .Const(_) | .Reg(_) => n
+        .Index { last } => {
+            let x = swap(mut ts, last, pairs)
+            intern(mut ts, .Index { last: x })
+        }
+        .Add { a, b } => {
+            let x = swap(mut ts, a, pairs)
+            let y = swap(mut ts, b, pairs)
+            sum(mut ts, x, y)
+        }
+        .And { a, mask } => {
+            let x = swap(mut ts, a, pairs)
+            masked(mut ts, x, mask)
+        }
+        .Shl { a, by } => {
+            let x = swap(mut ts, a, pairs)
+            shifted_left(mut ts, x, by)
+        }
+        .Lsr { a, by } => {
+            let x = swap(mut ts, a, pairs)
+            shifted_right(mut ts, x, by)
+        }
+        .Sext { a, bits } => {
+            let x = swap(mut ts, a, pairs)
+            sign_extended(mut ts, x, bits)
+        }
+        .Load { addr, size } => {
+            let x = swap(mut ts, addr, pairs)
+            load_from(mut ts, x, size)
+        }
+    }
+}
+
+/// A part of a loaded address that is small whatever the registers hold, as after `and w8, w8, #7`.
+priv fn small_index(ts: Terms, n: u32, in_address: bool) -> Option<u32> {
+    let t = ts.all[n]
+    if t is .Const(_) | .Reg(_) | .Opaque(_) | .Index { .. } { return .None }
+    // A scaled index only takes every other value, or fewer, so it is the unscaled one that counts.
+    if in_address && !(t is .Shl { .. }) && limit_of(ts, n) < SMALL_INDEX { return .Some(n) }
+    match t {
+        .Load { addr, .. } => small_index(ts, addr, true)
+        .Add { a, b } => {
+            let first = small_index(ts, a, in_address)
+            if first is .Some(_) { first } else { small_index(ts, b, in_address) }
+        }
+        .And { a, .. } | .Shl { a, .. } | .Lsr { a, .. } | .Sext { a, .. } => small_index(ts, a, in_address)
+        _ => .None
+    }
+}
+
+priv const SMALL_INDEX: u64 = 4096
+
+/// How one load or store reaches memory.
+@derive(Copy)
+priv struct Access {
+    addr: u32
+    /// Bytes for each register, and how many registers.
+    size: u32
+    count: u32
+    load: bool
+    vector: bool
+    /// What the base register holds afterwards, if it changes.
+    after: Option<u32>
+}
+
+/// A register operand. 31 is `sp` if `sp`, else zero.
+priv fn operand(mut ts: Terms, r: u32, wide: bool, sp: bool) -> u32 {
+    if r == 31 && !sp { return constant(mut ts, 0) }
+    let n = intern(mut ts, .Reg(r))
+    if wide { n } else { masked(mut ts, n, LOW32) }
+}
+
+/// A register shifted or extended the way `add` and register-offset loads do it.
+priv fn extended(mut ts: Terms, r: u32, option: u32, by: u32) -> u32 {
+    let n = operand(mut ts, r, true, false)
+    let bits: u32 = 8u32 << (option & 3)
+    let v = if option >= 4 { sign_extended(mut ts, n, bits) } else { masked(mut ts, n, low_bits(bits)) }
+    shifted_left(mut ts, v, by)
+}
+
+/// The plain loads and stores. Exclusives, atomics and structure loads are left out.
+priv fn access(mut ts: Terms, w: u32) -> Option<Access> {
+    let base = operand(mut ts, a64.field(w, 5), true, true)
+    let vector = (w >> 26) & 1 == 1
+    let load = (w >> 22) & 1 == 1
+    if (w & 0x3A00_0000) == 0x2800_0000 {
+        let size: u32 = if vector { 4u32 << (w >> 30) } else if w >> 31 == 1 { 8 } else { 4 }
+        let imm = constant(mut ts, (((w << 10).to_i32() >> 25) * size.to_i32()).to_i64().to_u64())
+        let moved = sum(mut ts, base, imm)
+        let mode = (w >> 23) & 3
+        return .Some(Access { addr: if mode == 1 { base } else { moved }, size, count: 2, load, vector, after: if mode & 1 == 1 { .Some(moved) } else { .None } })
+    }
+    let scale: u32 = if vector && (w >> 23) & 1 == 1 { 4 } else { w >> 30 }
+    let any_load = if vector { load } else { (w >> 22) & 3 != 0 }
+    let out = Access { addr: base, size: 1u32 << scale, count: 1, load: any_load, vector, after: .None }
+    if (w & 0x3B00_0000) == 0x3900_0000 {
+        let imm = constant(mut ts, ((w >> 10) & 0xFFF).to_u64() << scale)
+        return .Some(Access { addr: sum(mut ts, base, imm), ..out })
+    }
+    if (w & 0x3B20_0000) == 0x3800_0000 {
+        let imm = constant(mut ts, ((w << 11).to_i32() >> 23).to_i64().to_u64())
+        let moved = sum(mut ts, base, imm)
+        return match (w >> 10) & 3 {
+            1 => .Some(Access { after: .Some(moved), ..out })
+            3 => .Some(Access { addr: moved, after: .Some(moved), ..out })
+            _ => .Some(Access { addr: moved, ..out })
+        }
+    }
+    if (w & 0x3B20_0C00) == 0x3820_0800 {
+        let index = extended(mut ts, a64.field(w, 16), (w >> 13) & 7, if (w >> 12) & 1 == 1 { scale } else { 0 })
+        return .Some(Access { addr: sum(mut ts, base, index), ..out })
+    }
+    .None
+}
+
+/// What a single-register load leaves in its register.
+priv fn loaded(mut ts: Terms, w: u32, a: Access) -> u32 {
+    let raw = load_from(mut ts, a.addr, a.size)
+    if a.count == 2 { return if (w >> 30) & 3 == 1 { UNKNOWN } else { raw } }
+    let signed = (w >> 22) & 3
+    if signed < 2 { return raw }
+    let v = sign_extended(mut ts, raw, a.size * 8)
+    if signed == 3 { masked(mut ts, v, LOW32) } else { v }
+}
+
+/// The result of the arithmetic, moves and address forms that jump tables and stack frames use.
+priv fn computed(mut ts: Terms, w: u32, at: u64) -> Option<u32> {
+    let wide = w >> 31 == 1
+    let (n, m) = (a64.field(w, 5), a64.field(w, 16))
+    let kind = (w >> 29) & 3
+    let v: u32 = match a64.decode(w).op {
+        .Adr(d) => return .Some(constant(mut ts, (at.to_i64() + d).to_u64()))
+        .Adrp(d) => return .Some(constant(mut ts, ((at / 4096 * 4096).to_i64() + d).to_u64()))
+        .LoadLiteral(d) => {
+            let addr = constant(mut ts, (at.to_i64() + d).to_u64())
+            return match w >> 30 {
+                0 => .Some(load_from(mut ts, addr, 4))
+                1 => .Some(load_from(mut ts, addr, 8))
+                _ => {
+                    let raw = load_from(mut ts, addr, 4)
+                    .Some(sign_extended(mut ts, raw, 32))
+                }
+            }
+        }
+        _ => if (w & 0x1F80_0000) == 0x1100_0000 {
+            let imm = ((w >> 10) & 0xFFF).to_u64() << (if (w >> 22) & 1 == 1 { 12 } else { 0 })
+            let c = constant(mut ts, if kind >= 2 { negate(imm) } else { imm })
+            let a = operand(mut ts, n, wide, true)
+            sum(mut ts, a, c)
+        } else if (w & 0x5FE0_0000) == 0x0B00_0000 {
+            let a = operand(mut ts, n, wide, false)
+            let b = operand(mut ts, m, wide, false)
+            let shifted = shifted_left(mut ts, b, (w >> 10) & 63)
+            sum(mut ts, a, shifted)
+        } else if (w & 0x5FE0_0000) == 0x0B20_0000 {
+            let a = operand(mut ts, n, wide, true)
+            let b = extended(mut ts, m, (w >> 13) & 7, (w >> 10) & 7)
+            sum(mut ts, a, b)
+        } else if (w & 0x1F80_0000) == 0x1200_0000 && (kind == 0 || kind == 3 || (kind == 1 && n == 31)) {
+            let mask = a64.logical_mask(w)
+            let a = operand(mut ts, n, wide, false)
+            if kind == 1 { constant(mut ts, mask) } else { masked(mut ts, a, mask) }
+        } else if (w & 0x7FE0_03E0) == 0x2A00_03E0 {
+            let a = operand(mut ts, m, wide, false)
+            shifted_left(mut ts, a, (w >> 10) & 63)
+        } else if (w & 0x1F80_0000) == 0x1280_0000 {
+            let by = ((w >> 21) & 3) * 16
+            let imm = ((w >> 5) & 0xFFFF).to_u64() << by
+            if kind == 3 {
+                let old = operand(mut ts, a64.field(w, 0), wide, false)
+                let kept = masked(mut ts, old, ~(0xFFFFu64 << by))
+                let c = constant(mut ts, imm)
+                sum(mut ts, kept, c)
+            } else { constant(mut ts, if kind == 0 { ~imm } else { imm }) }
+        } else if (w & 0x1F80_0000) == 0x1300_0000 && kind & 1 == 0 {
+            bit_field(mut ts, w, wide)
+        } else { return .None }
+    }
+    .Some(if wide { v } else { masked(mut ts, v, LOW32) })
+}
+
+priv fn negate(v: u64) -> u64 { wrapping_add(~v, 1) }
+
+/// `ubfm` and `sbfm`, which are also every shift and extension by a constant.
+priv fn bit_field(mut ts: Terms, w: u32, wide: bool) -> u32 {
+    let signed = (w >> 30) & 1 == 0
+    let (from, last) = ((w >> 16) & 63, (w >> 10) & 63)
+    let a = operand(mut ts, a64.field(w, 5), wide, false)
+    let (part, width, up) = if last >= from { (shifted_right(mut ts, a, from), last - from + 1, 0u32) } else { (a, last + 1, (if wide { 64u32 } else { 32 }) - from) }
+    let v = if signed { sign_extended(mut ts, part, width) } else { masked(mut ts, part, low_bits(width)) }
+    shifted_left(mut ts, v, up)
+}
+
+/// What the instruction at `at` leaves in each register it writes, over the registers before it.
+priv fn effects(mut ts: Terms, w: u32, at: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let i = a64.decode(w)
+    if i.op is .Call(_) | .CallRegister | .Svc(_) {
+        for r in 0..19u32 { out.push((intern(mut ts, .Reg(r)), UNKNOWN)) }
+        if !(i.op is .Svc(_)) { out.push((intern(mut ts, .Reg(30)), UNKNOWN)) }
+        return out
+    }
+    for k in 0..i.used {
+        let u = i.slots[k]
+        if !u.writes { continue }
+        for r in u.reg.to_u32()..(u.reg + u.count).to_u32() {
+            if r < 31 || (r == 31 && u.sp) { out.push((intern(mut ts, .Reg(r)), intern(mut ts, .Opaque(if u.wide { 64 } else { 32 })))) }
+        }
+    }
+    if out.is_empty() { return out }
+    if computed(mut ts, w, at) is .Some(v) { give(mut ts, mut out, a64.field(w, 0), v) } else if access(mut ts, w) is .Some(a) {
+        if a.after is .Some(v) { give(mut ts, mut out, a64.field(w, 5), v) }
+        if !a.load || a.vector { return out }
+        let first = loaded(mut ts, w, a)
+        give(mut ts, mut out, a64.field(w, 0), first)
+        if a.count == 2 {
+            let step = constant(mut ts, a.size.to_u64())
+            let addr = sum(mut ts, a.addr, step)
+            let second = loaded(mut ts, w, Access { addr, ..a })
+            give(mut ts, mut out, a64.field(w, 10), second)
+        }
+    }
+    out
+}
+
+priv fn give(mut ts: Terms, mut out: Vec<(u32, u32)>, r: u32, v: u32) {
+    let n = intern(mut ts, .Reg(r))
+    for k in 0..out.len() { if out[k].0 == n { out[k] = (n, v) } }
+}

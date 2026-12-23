@@ -11,6 +11,7 @@ priv fn emit_stub(mut o: Out, w: u32, f: Found, gate: u64) fails { Fault } {
     let next = f.at + 4
     match (f.kind, i.op) {
         (.Svc, .Svc(n)) => host_call(mut o, image.code_of(image.CODE_SVC, n), .Some(next), gate)?
+        (.Counter, .Mrs(a64.CNTFRQ_EL0)) => read_frequency(mut o, a64.field(w, 0), next)?
         (.Counter, _) => host_call(mut o, image.code_of(image.CODE_COUNTER, a64.field(w, 0)), .Some(next), gate)?
         (.ReadTpidrro, _) => read_slot(mut o, a64.field(w, 0), image.BLOCK_TPIDRRO, next)?
         (.ReadTpidr, _) => read_slot(mut o, a64.field(w, 0), image.BLOCK_TPIDR, next)?
@@ -49,6 +50,25 @@ priv fn read_slot(mut o: Out, d: u32, slot: u32, next: u64) fails { Fault } {
     jump(mut o, next)?
 }
 
+/// How often the Switch's counter ticks each second. The host answers counter reads at this rate.
+priv const COUNTER_HZ: u32 = 19_200_000
+
+priv fn read_frequency(mut o: Out, d: u32, next: u64) fails { Fault } {
+    if d == 18 {
+        word(mut o, a64.stp(16, 17, SP, -16))
+        load_block(mut o, 17)
+        set_frequency(mut o, 16)
+        word(mut o, a64.str_x(16, 17, image.BLOCK_X18))
+        word(mut o, a64.ldp(16, 17, SP, -16))
+    } else if d != a64.ZR { set_frequency(mut o, d) }
+    jump(mut o, next)?
+}
+
+priv fn set_frequency(mut o: Out, d: u32) {
+    word(mut o, a64.movz_w(d, COUNTER_HZ & 0xFFFF))
+    word(mut o, a64.movk_w16(d, COUNTER_HZ >> 16))
+}
+
 priv fn write_tpidr(mut o: Out, t: u32, next: u64) fails { Fault } {
     if t == 18 {
         word(mut o, a64.stp(16, 17, SP, -16))
@@ -66,24 +86,50 @@ priv fn write_tpidr(mut o: Out, t: u32, next: u64) fails { Fault } {
     jump(mut o, next)?
 }
 
-/// `br x18` and `ret x18` are refused. A64 can only jump to an address held in a register, so a
-/// stub must leave the target in one it has not restored. At a jump table every register may be
-/// live at the target, and the target isn't known here. Only recovering the table, or proving a
-/// register dead at every target, would make it safe. `blr x18` is a call, and the procedure call
-/// standard lets any call lose `x17`.
 priv fn x18_stub(mut o: Out, w: u32, i: a64.Insn, at: u64) fails { Fault } {
     match i.op {
-        .JumpRegister | .Return => fail Fault.Refused { at, reason: .JumpThroughX18 }
+        // Signed forms only: `plan_jumps` deals with the others.
+        .JumpRegister | .Return => fail Fault.Refused { at, reason: .SignedJump }
         .CallRegister => call_x18(mut o, w, at)?
         .Branch(d) => branch_on_x18(mut o, w, at, relative(o, at, d)?)?
         _ => with_x18(mut o, w, i, at)?
     }
 }
 
+priv fn emit_jump(mut o: Out, plan: Plan) fails { Fault } {
+    match plan {
+        .Through(r) => {
+            load_x18(mut o, r)
+            word(mut o, a64.br(r))
+        }
+        .Compare(targets) => compare_and_jump(mut o, targets)?
+    }
+}
+
+/// Subtracting and testing for zero compares without touching the flags.
+priv fn compare_and_jump(mut o: Out, targets: [u64]) fails { Fault } {
+    word(mut o, a64.stp(16, 17, SP, -16))
+    load_x18(mut o, 16)
+    let tests: Vec<u64> = []
+    for t in targets {
+        address(mut o, 17, t)?
+        word(mut o, a64.sub(17, 16, 17))
+        tests.push(here(o))
+        word(mut o, a64.cbz_x(17))
+    }
+    word(mut o, a64.brk(TRAP))
+    for k in 0..targets.len() {
+        let there = here(o)
+        repoint(mut o, tests[k], there)?
+        word(mut o, a64.ldp(16, 17, SP, -16))
+        jump(mut o, targets[k])?
+    }
+}
+
 /// The return address must be the original one: unwinders and stack traces look it up.
 priv fn call_x18(mut o: Out, w: u32, at: u64) fails { Fault } {
     // The authenticated forms sign and check addresses, which a copy would not reproduce.
-    if w != a64.blr(18) { fail Fault.Refused { at, reason: .JumpThroughX18 } }
+    if w != a64.blr(18) { fail Fault.Refused { at, reason: .SignedJump } }
     load_x18(mut o, 17)
     address(mut o, 30, at + 4)?
     word(mut o, a64.br(17))

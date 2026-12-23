@@ -33,6 +33,7 @@ Shared code may never depend on, name or special-case a system. A system may dep
 | `pkg/rewrite` | Find sites, generate stubs and the gate, verify the result |
 | `pkg/pack` | The `.bmod` file and the pack directory |
 | `pkg/spirv` | SPIR-V module writer |
+| `pkg/demangle` | Turns the linker names of C++ functions back into source form |
 | `pkg/gfx` | Draws recorded graphics commands with Vulkan |
 | `pkg/host` | Loader, threads, gate dispatch, host functions, crash reports, window, input and audio |
 
@@ -59,7 +60,7 @@ Systems whose programs are ARM64 can reuse everything here. Programs for another
 
 ### First game: Hades
 
-Chosen because, by nxnative's notes on build 1.0.38233 (SDK 9.3.0), it draws with Vulkan 1.1 and ships SPIR-V shaders. So it needs neither NVN nor the Maxwell translator. Only `main` and `sdk` are loaded; the host answers the SDK's and Vulkan's functions by name. Not yet checked against a real copy.
+Chosen because, by nxnative's notes on build 1.0.38233 (SDK 9.3.0), it draws with Vulkan 1.1 and ships SPIR-V shaders. So it needs neither NVN nor the Maxwell translator. Only `main` and `sdk` are loaded; the host answers the SDK's and Vulkan's functions by name. Not yet checked against a real copy. `docs/research/07-hades.md` has what it needs, what is missing and our choices.
 
 ### Windows, later
 

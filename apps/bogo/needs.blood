@@ -1,0 +1,121 @@
+/// What a program needs from outside its modules, by library, and who answers it: the work list for
+/// a program seen for the first time. It holds names and nothing else of the program.
+namespace bogo
+
+@derive(std.Json, Eq, Show)
+pub struct Library {
+    pub name: str
+    pub imports: Vec<Need>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Need {
+    /// As the source has it, when the symbol can be read.
+    pub name: str
+    pub symbol: str
+    pub used_by: Vec<str>
+    /// Whether one of our host functions has this name.
+    pub by_bogo: bool
+    /// The first module that exports it.
+    pub by_module: Option<str>
+    /// The program can do without it.
+    pub optional: bool
+}
+
+/// The libraries with the most work left come first.
+priv fn list_needs(p: Program, provided: [str]) -> Vec<Library> {
+    let exports = export_table(p)
+    let ours: Set<str> = Set.new()
+    for name in provided { let _ = ours.insert(name.clone()) }
+    let needs: Map<str, Need> = Map.new()
+    for s in p.modules {
+        for symbol in s.module.symbols {
+            if symbol.defined || symbol.name.is_empty() { continue }
+            let need = needs.lookup(symbol.name) ?? Need {
+                name: readable(symbol.name), symbol: printable(symbol.name), used_by: [], by_bogo: ours.contains(symbol.name)
+                by_module: exports.lookup(symbol.name), optional: true
+            }
+            if !need.used_by.contains(s.module.name) { need.used_by.push(s.module.name.clone()) }
+            need.optional = need.optional && symbol.weak
+            needs.insert(symbol.name.clone(), need)
+        }
+    }
+    let libraries: Map<str, Vec<Need>> = Map.new()
+    for symbol in needs.keys_view() {
+        let name = library_of(symbol)
+        let imports = libraries.lookup(name) ?? []
+        if needs.lookup(symbol) is .Some(need) { imports.push(need) }
+        libraries.insert(name, imports)
+    }
+    let out: Vec<Library> = []
+    for name in libraries.keys_view() {
+        let imports = libraries.lookup(name) ?? []
+        imports.sort_by { a, b => a.name.cmp(b.name) }
+        out.push(Library { name: name.clone(), imports })
+    }
+    out.sort_by { a, b => count_open(b).cmp(count_open(a)).then(a.name.cmp(b.name)) }
+    out
+}
+
+/// How many names we don't answer.
+priv fn count_open(l: Library) -> u64 {
+    let n: u64 = 0
+    for i in l.imports { if !i.by_bogo { n += 1 } }
+    n
+}
+
+priv fn readable(symbol: str) -> str { if demangle.demangle(symbol) is .Some(n) { n.text } else { printable(symbol) } }
+
+/// Names come from the program, so they may hold characters that do things to a terminal.
+priv fn printable(symbol: str) -> str {
+    let out: str = ""
+    for c in symbol.chars() { if c >= ' ' && c != 0x7F && (c < 0x80 || c > 0x9F) { out.push_char(c) } else { out.push("?") } }
+    out
+}
+
+/// Starts of C names, and the library they mean. What follows must begin with a capital letter
+/// where `true` says so: `vkCreateDevice`, but not `vkx`.
+priv const C_LIBRARIES: [(str, bool, str); 12] = [
+    ("vk", true, "Vulkan"), ("nvn", true, "NVN"), ("egl", true, "EGL"), ("gl", true, "OpenGL"), ("EOS_", false, "Epic Online Services")
+    ("FMOD_", false, "FMOD"), ("Bink", false, "Bink"), ("__cxa_", false, "C++ runtime"), ("_Unwind_", false, "C++ runtime")
+    ("__gxx_", false, "C++ runtime"), ("bogo_", false, "bogo"), ("nn", false, "nn, C names")
+]
+
+priv fn library_of(symbol: str) -> str {
+    if demangle.demangle(symbol) is .Some(n) { return library_of_scope(n) }
+    for (start, capital, library) in C_LIBRARIES {
+        if !symbol.starts_with(start) || symbol.len() == start.len() { continue }
+        let next = symbol.byte(start.len())
+        if !capital || next >= 'A' && next <= 'Z' { return library.clone() }
+    }
+    if symbol.starts_with("_Z") { "C++, unreadable" } else { "C" }
+}
+
+/// `nn` holds the whole SDK, so its parts count as libraries.
+priv fn library_of_scope(n: demangle.Name) -> str {
+    let parts = n.scope.split("::")
+    if n.scope.is_empty() { return if n.text.contains("operator ") { "C++ runtime" } else { "C++ without a namespace" } }
+    if parts[0] == "std" || parts[0] == "__cxxabiv1" || parts[0] == "__gnu_cxx" { return "C++ runtime" }
+    if parts[0] == "nn" && parts.len() > 1 { "nn::${parts[1]}" } else { parts[0].clone() }
+}
+
+priv fn push_needs(mut out: str, libraries: Vec<Library>) {
+    let all: u64 = 0
+    let ours: u64 = 0
+    for l in libraries {
+        all += l.imports.len()
+        ours += l.imports.len() - count_open(l)
+    }
+    if all == 0 { return }
+    out.push("\n$all imports, $ours answered by bogo\n")
+    for l in libraries {
+        out.push("\n${l.name}: ${l.imports.len()}, ${l.imports.len() - count_open(l)} answered\n")
+        for i in l.imports { out.push("  ${who_answers(i)} ${i.name}\n") }
+    }
+}
+
+priv fn who_answers(i: Need) -> str {
+    if i.by_bogo { return "[bogo]" }
+    if i.by_module is .Some(name) { return "[only $name]" }
+    if i.optional { "[nobody, optional]" } else { "[nobody]" }
+}

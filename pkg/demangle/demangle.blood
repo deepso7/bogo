@@ -1,0 +1,573 @@
+/// Reads names in the form of the Itanium C++ ABI, section 5.1
+/// (https://itanium-cxx-abi.github.io/cxx-abi/abi.html#mangling), and prints them as `c++filt` does.
+///
+/// Expressions, such as the ones `decltype` leaves behind, aren't read: such a name has no answer.
+/// Names come from files nobody checked, so nesting and the length of the result have limits.
+namespace demangle
+
+@derive(Eq, Show)
+pub struct Name {
+    pub text: str
+    /// The namespace or class it's in, such as `std` or `app::Window`. Empty for a global name.
+    pub scope: str
+}
+
+priv const MAX_LENGTH: u64 = 4096
+priv const MAX_DEPTH: u64 = 48
+
+/// `.None` for a name that isn't a mangled C++ name, or one this can't read.
+pub fn demangle(name: str) -> Option<Name> {
+    if !name.starts_with("_Z") || name.len() > MAX_LENGTH || !is_plain(name) { return .None }
+    let p = Parser { text: name.clone(), at: 2, depth: 0, substitutions: [], arguments: [], pack_index: .None }
+    try {
+        let whole = p.encoding()?
+        // Compilers add endings such as `.part.0` to copies of a function.
+        if p.at < name.len() && p.peek() != '.' { return .None }
+        .Some(Name { text: whole.text, scope: whole.scope })
+    } catch { Unreadable { .. } => .None }
+}
+
+priv fn is_plain(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) <= ' ' || name.byte(i) > '~' { return false } }
+    true
+}
+
+priv struct Unreadable {}
+
+/// A type is written around what it declares: `void (*` before and `)(int)` after.
+@derive(Eq)
+priv struct Type {
+    left: str
+    right: str
+    /// A function or array, which needs parentheses around a pointer to it.
+    wraps: bool
+}
+
+priv struct Entity {
+    text: str
+    scope: str
+    /// The last part without template arguments, which constructors repeat.
+    last: str
+    /// `const` and the like, which go after the parameters.
+    ending: str
+    /// Those directly at the end of the name. A template's symbol also holds its return type.
+    arguments: Vec<Vec<Type>>
+    is_template: bool
+    /// A constructor, destructor or conversion, which has no return type.
+    returns_nothing: bool
+}
+
+priv struct Parser {
+    text: str
+    at: u64
+    depth: u64
+    substitutions: Vec<Type>
+    /// What `T_`, `T0_` and so on mean. A parameter pack has any number of types.
+    arguments: Vec<Vec<Type>>
+    /// Which type of a pack is being written.
+    pack_index: Option<u64>
+}
+
+priv fn plain(text: str) -> Type { Type { left: text.clone(), right: "", wraps: false } }
+priv fn spaced(text: str) -> str { if text.ends_with(" ") { text.clone() } else { "$text " } }
+priv fn Type.text(t: Type) -> str { "${t.left}${t.right}" }
+priv fn Type.is_empty(t: Type) -> bool { t.left.is_empty() && t.right.is_empty() }
+
+priv fn entity(text: str, scope: str, last: str) -> Entity {
+    Entity { text: text.clone(), scope: scope.clone(), last: last.clone(), ending: "", arguments: [], is_template: false, returns_nothing: false }
+}
+
+// Reading characters
+
+/// 0 at the end.
+priv fn Parser.peek_at(p: Parser, ahead: u64) -> u8 { if p.at + ahead < p.text.len() { p.text.byte(p.at + ahead) } else { 0 } }
+priv fn Parser.peek(p: Parser) -> u8 { p.peek_at(0) }
+
+priv fn Parser.take(mut p: Parser, what: str) -> bool {
+    if !p.text[p.at..].starts_with(what) { return false }
+    p.at += what.len()
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, what: str) fails { Unreadable } { if !p.take(what) { fail Unreadable {} } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn Parser.number(mut p: Parser) -> u64 fails { Unreadable } {
+    let from = p.at
+    let n: u64 = 0
+    while is_digit(p.peek()) && p.at - from < 9 {
+        n = n * 10 + (p.peek() - '0').to_u64()
+        p.at += 1
+    }
+    if p.at == from || is_digit(p.peek()) { fail Unreadable {} }
+    n
+}
+
+/// `_` is 0, `0_` is 1, `1_` is 2, in base 36 for substitutions and base 10 elsewhere.
+priv fn Parser.sequence(mut p: Parser, base: u64) -> u64 fails { Unreadable } {
+    if p.take("_") { return 0 }
+    let n: u64 = 0
+    while !p.take("_") {
+        let c = p.peek()
+        let digit = if is_digit(c) { (c - '0').to_u64() } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 } else { fail Unreadable {} }
+        if digit >= base || n > MAX_LENGTH { fail Unreadable {} }
+        n = n * base + digit
+        p.at += 1
+    }
+    n + 1
+}
+
+/// Every nested rule goes through here or `leave`.
+priv fn Parser.enter(mut p: Parser) fails { Unreadable } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail Unreadable {} }
+}
+
+priv fn Parser.remember(mut p: Parser, t: Type) fails { Unreadable } {
+    if t.left.len() + t.right.len() > MAX_LENGTH { fail Unreadable {} }
+    p.substitutions.push(t.clone())
+}
+
+// Whole symbols
+
+priv const SPECIAL: [(str, str); 5] = [
+    ("TV", "vtable for "), ("TT", "VTT for "), ("TI", "typeinfo for "), ("TS", "typeinfo name for "), ("GV", "guard variable for ")
+]
+
+priv fn Parser.encoding(mut p: Parser) -> Entity fails { Unreadable } {
+    p.enter()?
+    let e = if p.peek() == 'T' || p.peek() == 'G' { p.special()? } else { p.function_or_data()? }
+    p.depth -= 1
+    if e.text.len() > MAX_LENGTH { fail Unreadable {} }
+    e
+}
+
+priv fn Parser.special(mut p: Parser) -> Entity fails { Unreadable } {
+    for (code, words) in SPECIAL {
+        if !p.take(code) { continue }
+        let of = if code == "GV" { p.name()? } else { p.named_type()? }
+        return entity("$words${of.text}", of.scope, of.last)
+    }
+    let words = if p.take("Th") { "non-virtual thunk to " } else if p.take("Tv") { "virtual thunk to " } else { fail Unreadable {} }
+    let offsets: u64 = if words.starts_with("non") { 1 } else { 2 }
+    for _ in 0..offsets {
+        let _ = p.take("n")
+        let _ = p.number()?
+        p.expect("_")?
+    }
+    let of = p.encoding()?
+    entity("$words${of.text}", of.scope, of.last)
+}
+
+/// The class a table belongs to, with its scope.
+priv fn Parser.named_type(mut p: Parser) -> Entity fails { Unreadable } {
+    let c = p.peek()
+    if c == 'N' || is_digit(c) || c == 'S' && p.peek_at(1) == 't' { return p.name()? }
+    let text = p.type_()?.text()
+    entity(text, "", text)
+}
+
+priv fn Parser.function_or_data(mut p: Parser) -> Entity fails { Unreadable } {
+    let e = p.name()?
+    if p.at_end() { return e }
+    p.arguments = std.mem.take(mut e.arguments)
+    let result: Option<Type> = if e.is_template && !e.returns_nothing { .Some(p.type_()?) } else { .None }
+    let parameters = p.parameters()?
+    e.text = "${e.text}($parameters)${e.ending}"
+    if result is .Some(r) {
+        let space = if r.wraps || r.left.ends_with("(*") { "" } else { " " }
+        e.text = "${r.left}$space${e.text}${r.right}"
+    }
+    e
+}
+
+priv fn Parser.at_end(p: Parser) -> bool { p.at >= p.text.len() || p.peek() == 'E' || p.peek() == '.' }
+
+priv fn Parser.parameters(mut p: Parser) -> str fails { Unreadable } {
+    if p.take("v") { return "" }
+    let out: Vec<str> = []
+    while !p.at_end() {
+        let t = p.type_()?
+        if !t.is_empty() { out.push(t.text()) }
+    }
+    std.text.join(out, ", ")
+}
+
+// Names
+
+priv fn Parser.name(mut p: Parser) -> Entity fails { Unreadable } {
+    p.enter()?
+    let e = if p.take("N") { p.nested()? } else if p.take("Z") { p.local()? } else { p.unscoped()? }
+    p.depth -= 1
+    e
+}
+
+priv fn Parser.unscoped(mut p: Parser) -> Entity fails { Unreadable } {
+    let e = if p.peek() == 'S' && p.peek_at(1) != 't' {
+        let t = p.substitution()?.text()
+        entity(t, scope_of(t), "")
+    } else {
+        let scope = if p.take("St") { "std" } else { "" }
+        let e = p.part(scope, "")?
+        if p.peek() == 'I' { p.remember(plain(e.text))? }
+        e
+    }
+    if p.peek() == 'I' { p.add_arguments(mut e)? }
+    e
+}
+
+/// Up to the last `::` outside template arguments.
+priv fn scope_of(text: str) -> str {
+    let end: u64 = 0
+    let inside: u64 = 0
+    for i in 0..text.len() {
+        match text.byte(i) {
+            '<' => inside += 1
+            '>' => if inside > 0 { inside -= 1 }
+            ':' => if inside == 0 && i > 0 && text.byte(i - 1) != ':' { end = i }
+            _ => {}
+        }
+    }
+    text[..end].clone()
+}
+
+/// After `N`: parts up to `E`. Each shorter form of the name can be referred to later.
+priv fn Parser.nested(mut p: Parser) -> Entity fails { Unreadable } {
+    let qualifiers = p.qualifiers()
+    let reference = if p.take("R") { " &" } else if p.take("O") { " &&" } else { "" }
+    let e = entity("", "", "")
+    let first = true
+    while !p.take("E") {
+        let known = false
+        match p.peek() {
+            'I' => {
+                if first { fail Unreadable {} }
+                p.add_arguments(mut e)?
+            }
+            'S' => if first && p.peek_at(1) == 't' {
+                p.at += 2
+                e = entity("std", "", "std")
+                known = true
+            } else if first {
+                let t = p.substitution()?.text()
+                e = entity(t, scope_of(t), last_of(t))
+                known = true
+            } else { fail Unreadable {} }
+            'T' => if first { e = entity(p.parameter()?.text(), "", "") } else { fail Unreadable {} }
+            _ => e = p.part(e.text, e.last)?
+        }
+        first = false
+        if !known && p.peek() != 'E' { p.remember(plain(e.text))? }
+    }
+    if first { fail Unreadable {} }
+    e.ending = "$qualifiers$reference"
+    e
+}
+
+priv fn last_of(text: str) -> str {
+    let scope = scope_of(text)
+    let last = if scope.is_empty() { text } else { text[scope.len() + 2..] }
+    let end = last.find("<") catch { NotFound { .. } => last.len() }
+    last[..end].clone()
+}
+
+priv fn Parser.qualifiers(mut p: Parser) -> str {
+    let restrict = p.take("r")
+    let volatile = p.take("V")
+    let constant = p.take("K")
+    "${if constant { " const" } else { "" }}${if volatile { " volatile" } else { "" }}${if restrict { " restrict" } else { "" }}"
+}
+
+/// After `Z`: something inside a function.
+priv fn Parser.local(mut p: Parser) -> Entity fails { Unreadable } {
+    let outside = p.encoding()?
+    p.expect("E")?
+    if p.take("s") {
+        p.discriminator()
+        return entity("${outside.text}::string literal", outside.scope, "")
+    }
+    let e = p.name()?
+    p.discriminator()
+    e.text = "${outside.text}::${e.text}"
+    e.scope = outside.scope.clone()
+    e
+}
+
+priv fn Parser.discriminator(mut p: Parser) {
+    if p.peek() != '_' { return }
+    if is_digit(p.peek_at(1)) { p.at += 2 } else if p.peek_at(1) == '_' {
+        p.at += 2
+        while is_digit(p.peek()) { p.at += 1 }
+        let _ = p.take("_")
+    }
+}
+
+/// One part of a name inside `scope`. `class` is the name of what holds it.
+priv fn Parser.part(mut p: Parser, scope: str, class: str) -> Entity fails { Unreadable } {
+    let _ = p.take("L")
+    let c = p.peek()
+    let ends = false
+    let last = if is_digit(c) { p.source_name()? } else if c == 'C' || c == 'D' && p.peek_at(1) != 'C' {
+        if class.is_empty() || !is_digit(p.peek_at(1)) { fail Unreadable {} }
+        p.at += 2
+        ends = true
+        if c == 'C' { class.clone() } else { "~$class" }
+    } else if c == 'U' { p.unnamed()? } else if p.take("cv") {
+        ends = true
+        "operator ${p.type_()?.text()}"
+    } else { p.operator()? }
+    while p.take("B") { last.push("[abi:${p.source_name()?}]") }
+    let text = if scope.is_empty() { last.clone() } else { "$scope::$last" }
+    if text.len() > MAX_LENGTH { fail Unreadable {} }
+    let e = entity(text, scope, last)
+    e.returns_nothing = ends
+    e
+}
+
+priv fn Parser.source_name(mut p: Parser) -> str fails { Unreadable } {
+    let size = p.number()?
+    if size == 0 || size > p.text.len() - p.at { fail Unreadable {} }
+    let name = p.text[p.at..p.at + size].clone()
+    p.at += size
+    if name.starts_with("_GLOBAL__N") { "(anonymous namespace)" } else { name }
+}
+
+/// A type without a name, or a lambda.
+priv fn Parser.unnamed(mut p: Parser) -> str fails { Unreadable } {
+    if p.take("Ut") { return "{unnamed type#${p.unnamed_number()?}}" }
+    p.expect("Ul")?
+    let parameters = p.parameters()?
+    p.expect("E")?
+    "{lambda($parameters)#${p.unnamed_number()?}}"
+}
+
+priv fn Parser.unnamed_number(mut p: Parser) -> u64 fails { Unreadable } { p.sequence(10)? + 1 }
+
+priv const OPERATORS: [(str, str); 47] = [
+    ("nw", " new"), ("na", " new[]"), ("dl", " delete"), ("da", " delete[]"), ("ps", "+"), ("ng", "-"), ("ad", "&"), ("de", "*")
+    ("co", "~"), ("pl", "+"), ("mi", "-"), ("ml", "*"), ("dv", "/"), ("rm", "%"), ("an", "&"), ("or", "|"), ("eo", "^"), ("aS", "=")
+    ("pL", "+="), ("mI", "-="), ("mL", "*="), ("dV", "/="), ("rM", "%="), ("aN", "&="), ("oR", "|="), ("eO", "^="), ("ls", "<<")
+    ("rs", ">>"), ("lS", "<<="), ("rS", ">>="), ("eq", "=="), ("ne", "!="), ("lt", "<"), ("gt", ">"), ("le", "<="), ("ge", ">=")
+    ("ss", "<=>"), ("nt", "!"), ("aa", "&&"), ("oo", "||"), ("pp", "++"), ("mm", "--"), ("cm", ","), ("pm", "->*"), ("pt", "->")
+    ("cl", "()"), ("ix", "[]")
+]
+
+priv fn Parser.operator(mut p: Parser) -> str fails { Unreadable } {
+    for (code, words) in OPERATORS { if p.take(code) { return "operator$words" } }
+    p.expect("li")?
+    "operator\"\" ${p.source_name()?}"
+}
+
+// Templates
+
+priv fn Parser.add_arguments(mut p: Parser, mut e: Entity) fails { Unreadable } {
+    e.arguments = p.template_arguments()?
+    e.is_template = true
+    e.text.push(written(e.text, e.arguments))
+    if e.text.len() > MAX_LENGTH { fail Unreadable {} }
+}
+
+/// `<a, b>`. Two closing brackets are kept apart, as C++ once needed.
+priv fn written(after: str, arguments: Vec<Vec<Type>>) -> str {
+    let all: Vec<str> = []
+    for a in arguments { for t in a { all.push(t.text()) } }
+    let inside = std.text.join(all, ", ")
+    let before = if after.ends_with("<") { " " } else { "" }
+    "$before<$inside${if inside.ends_with(">") { " " } else { "" }}>"
+}
+
+priv fn Parser.template_arguments(mut p: Parser) -> Vec<Vec<Type>> fails { Unreadable } {
+    p.enter()?
+    p.expect("I")?
+    let out: Vec<Vec<Type>> = []
+    let size: u64 = 0
+    while !p.take("E") {
+        let pack: Vec<Type> = []
+        if p.take("J") { while !p.take("E") { pack.push(p.template_argument()?) } } else { pack.push(p.template_argument()?) }
+        for t in pack { size += t.left.len() + t.right.len() }
+        if size > MAX_LENGTH { fail Unreadable {} }
+        out.push(pack)
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn Parser.template_argument(mut p: Parser) -> Type fails { Unreadable } { if p.take("L") { p.literal()? } else { p.type_()? } }
+
+priv const LITERAL_ENDINGS: [(u8, str); 6] = [('i', ""), ('j', "u"), ('l', "l"), ('m', "ul"), ('x', "ll"), ('y', "ull")]
+
+/// After `L`: a number or the name of something.
+priv fn Parser.literal(mut p: Parser) -> Type fails { Unreadable } {
+    if p.take("_Z") {
+        let e = p.encoding()?
+        p.expect("E")?
+        return plain(e.text)
+    }
+    let kind = p.peek()
+    let type_ = p.type_()?.text()
+    let sign = if p.take("n") { "-" } else { "" }
+    let from = p.at
+    while p.peek() != 'E' {
+        if !is_digit(p.peek()) { fail Unreadable {} }
+        p.at += 1
+    }
+    let digits = p.text[from..p.at].clone()
+    p.expect("E")?
+    if type_ == "bool" && (digits == "0" || digits == "1") { return plain(if digits == "1" { "true" } else { "false" }) }
+    for (code, ending) in LITERAL_ENDINGS { if code == kind { return plain("$sign$digits$ending") } }
+    plain("($type_)$sign$digits")
+}
+
+/// `T_`, `T0_` and so on.
+priv fn Parser.parameter(mut p: Parser) -> Type fails { Unreadable } {
+    p.expect("T")?
+    let n = p.sequence(10)?
+    if n >= p.arguments.len() { fail Unreadable {} }
+    let all = p.arguments[n].clone()
+    if p.pack_index is .Some(i) { if i < all.len() { return all[i].clone() } }
+    if all.len() == 1 { return all[0].clone() }
+    plain(std.text.join([t.text() for t in all], ", "))
+}
+
+/// After `Dp`: the pattern, once for every type of the pack it uses.
+priv fn Parser.expansion(mut p: Parser) -> Type fails { Unreadable } {
+    let from = p.at
+    let known = p.substitutions.len()
+    let first = p.type_()?
+    let to = p.at
+    let after = p.substitutions.len()
+    let size = p.pack_size(from, to)
+    if size == 1 { return first }
+    let all: Vec<str> = []
+    for i in 0..size {
+        p.at = from
+        p.pack_index = .Some(i)
+        all.push(p.type_()?.text())
+        while p.substitutions.len() > after { let _ = p.substitutions.pop() catch { NotFound { .. } => break } }
+        if all.len() * all[0].len() > MAX_LENGTH { fail Unreadable {} }
+    }
+    p.pack_index = .None
+    p.at = to
+    if known > after { fail Unreadable {} }
+    plain(std.text.join(all, ", "))
+}
+
+/// How many types the first pack named in a pattern has.
+priv fn Parser.pack_size(p: Parser, from: u64, to: u64) -> u64 {
+    for i in from..to {
+        if p.text.byte(i) != 'T' { continue }
+        let q = Parser { text: p.text.clone(), at: i + 1, depth: 0, substitutions: [], arguments: [], pack_index: .None }
+        let n = q.sequence(10) catch { Unreadable { .. } => continue }
+        if n < p.arguments.len() && p.arguments[n].len() != 1 { return p.arguments[n].len() }
+    }
+    1
+}
+
+// Types
+
+priv const BUILTIN: [(str, str); 27] = [
+    ("v", "void"), ("w", "wchar_t"), ("b", "bool"), ("c", "char"), ("a", "signed char"), ("h", "unsigned char"), ("s", "short")
+    ("t", "unsigned short"), ("i", "int"), ("j", "unsigned int"), ("l", "long"), ("m", "unsigned long"), ("x", "long long")
+    ("y", "unsigned long long"), ("n", "__int128"), ("o", "unsigned __int128"), ("f", "float"), ("d", "double"), ("e", "long double")
+    ("g", "__float128"), ("z", "..."), ("Dn", "decltype(nullptr)"), ("Di", "char32_t"), ("Ds", "char16_t"), ("Du", "char8_t")
+    ("Da", "auto"), ("Dh", "half")
+]
+
+priv const STANDARD: [(str, str); 6] = [
+    ("Sa", "std::allocator"), ("Sb", "std::basic_string"), ("Ss", "std::string"), ("Si", "std::istream"), ("So", "std::ostream"), ("Sd", "std::iostream")
+]
+
+priv fn Parser.type_(mut p: Parser) -> Type fails { Unreadable } {
+    p.enter()?
+    let t = p.any_type()?
+    p.depth -= 1
+    t
+}
+
+priv fn Parser.any_type(mut p: Parser) -> Type fails { Unreadable } {
+    for (code, words) in BUILTIN { if p.take(code) { return plain(words) } }
+    if p.take("Dp") { return p.expansion()? }
+    let c = p.peek()
+    if c == 'S' && p.peek_at(1) != 't' {
+        let known = p.substitution()?
+        if p.peek() != 'I' { return known }
+        let t = plain(p.with_arguments(known.text())?)
+        p.remember(t)?
+        return t
+    }
+    let t = match c {
+        'r' | 'V' | 'K' => {
+            let words = p.qualifiers()
+            p.type_()?.with(words)
+        }
+        'P' | 'R' | 'O' => {
+            p.at += 1
+            p.type_()?.with(if c == 'P' { "*" } else if c == 'R' { "&" } else { "&&" })
+        }
+        'F' => p.function()?
+        'A' => p.array()?
+        'M' => p.member_pointer()?
+        'T' => {
+            let t = p.parameter()?
+            if p.peek() == 'I' {
+                p.remember(t)?
+                plain(p.with_arguments(t.text())?)
+            } else { t }
+        }
+        'u' => {
+            p.at += 1
+            plain(p.source_name()?)
+        }
+        _ => plain(p.name()?.text)
+    }
+    p.remember(t)?
+    t
+}
+
+priv fn Parser.with_arguments(mut p: Parser, text: str) -> str fails { Unreadable } { "$text${written(text, p.template_arguments()?)}" }
+
+/// Adds `*`, `&` or a qualifier. A reference to a reference is the one on the inside, unless that's `&&`.
+priv fn Type.with(t: Type, words: str) -> Type {
+    if words.starts_with("&") && !t.wraps {
+        if t.left.ends_with("&&") { return if words == "&&" { t.clone() } else { Type { left: t.left[..t.left.len() - 1].clone(), ..t.clone() } } }
+        if t.left.ends_with("&") { return t.clone() }
+    }
+    if t.wraps && !words.starts_with(" ") { return Type { left: "${spaced(t.left)}($words", right: ")${t.right}", wraps: false } }
+    Type { left: "${t.left}$words", ..t.clone() }
+}
+
+priv fn Parser.function(mut p: Parser) -> Type fails { Unreadable } {
+    p.expect("F")?
+    let _ = p.take("Y")
+    let result = p.type_()?
+    let parameters = p.parameters()?
+    p.expect("E")?
+    Type { left: "${result.left} ", right: "($parameters)${result.right}", wraps: true }
+}
+
+priv fn Parser.array(mut p: Parser) -> Type fails { Unreadable } {
+    p.expect("A")?
+    let size = if is_digit(p.peek()) { "${p.number()?}" } else { "" }
+    p.expect("_")?
+    let of = p.type_()?
+    Type { left: of.left.clone(), right: " [$size]${of.right.trim()}", wraps: true }
+}
+
+priv fn Parser.member_pointer(mut p: Parser) -> Type fails { Unreadable } {
+    p.expect("M")?
+    let class = p.type_()?.text()
+    // A `const` member function is a qualified function type, whose qualifier goes last.
+    let qualifiers = if p.peek() == 'K' && p.peek_at(1) == 'F' { p.qualifiers() } else { "" }
+    let t = p.type_()?
+    if t.wraps && !qualifiers.is_empty() { p.remember(Type { right: "${t.right}$qualifiers", ..t.clone() })? }
+    if t.wraps { Type { left: "${spaced(t.left)}($class::*", right: ")${t.right}$qualifiers", wraps: false } } else { Type { left: "${t.left} $class::*", ..t } }
+}
+
+priv fn Parser.substitution(mut p: Parser) -> Type fails { Unreadable } {
+    for (code, words) in STANDARD { if p.take(code) { return plain(words) } }
+    p.expect("S")?
+    let n = p.sequence(36)?
+    if n >= p.substitutions.len() { fail Unreadable {} }
+    p.substitutions[n].clone()
+}

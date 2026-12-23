@@ -1,0 +1,210 @@
+# Hades: what it needs, and how we'll meet it
+
+Written 2026-12-23, without a copy of the game. The facts about the game come from nxnative (MIT, commit `90b7cef`): its notes on build 1.0.38233, a recorded list of the calls the game made in a 60-second run (`dm/games/0100535012974000/usage.tsv`), and its host code.
+
+**[N]** is measured or stated by nxnative. **[M]** is measured here. **[S]** is read in another source, linked at the end. **[G]** is a guess until we see the real import list.
+
+## Verdict
+
+- **Most of the work is one layer: about 100 Vulkan functions, 72 of which the run used.** [N] Android's Vulkan can answer nearly all of them directly.
+- **Our kernel already answers 18 of the 19 system calls the run made.** [N, M] Only `MapPhysicalMemory` (0x2C) is missing.
+- **71 other functions were answered by nxnative's host in that run.** [N] We have none of them. Most are small.
+- **The target device reads the game's textures itself.** Its own driver passes the check for BC textures. [S]
+- **Two things can't be settled from here:** the exact import list, and whether 1080p at 60 frames per second holds on the device.
+
+`bogo inspect` prints the exact list once there is a copy: every import by library, and which ones we answer.
+
+## The target
+
+AYANEO KONKR Pocket FIT, 1920x1080, 144 Hz, 8 to 24 GB, built-in controls. It comes in two versions.
+
+| | Snapdragon 8 Elite | Snapdragon G3 Gen 3 |
+|---|---|---|
+| Cores | 2 + 6, all large | 1 + 5 + 2, the last two small |
+| Android | 16 | 14 |
+| GPU | Adreno 830 | Adreno A33 (some sources say A32) |
+| Vulkan | 1.3.284 [S] | probably 1.3.128, as on the Adreno 750 [G] |
+| BC textures | Pass, on a report from this very device [S] | Probably: all 13 stock Adreno 750 drivers with a report pass [S], and AYANEO says its compatibility equals the 8 Gen 3 [S]. No report from an A33 found |
+| `robustBufferAccess2`, `synchronization2`, `dynamicRendering`, geometry shaders | Yes [S] | Yes on the Adreno 750 [S] |
+
+Every stock Adreno 750 driver with a report, and the Pocket FIT Elite's own, **fails one check: copying from a buffer with a very wide row length** (`copy_wide_row_length`). [S] Hades makes such copies all the time (8,614 in the run), but whether any has wide rows is unknown. The layer should be ready to split them.
+
+## What the game needs
+
+### Modules and memory
+
+| Need | Source | State |
+|---|---|---|
+| Load `main` and `sdk`; leave out `rtld`, `subsdk0` (Vulkan loader) and `subsdk1` (NVIDIA's driver) | [N] | Missing: `bogo pack` takes every module it finds |
+| Start without `rtld` (see below) | [N] | Missing |
+| Our functions in place of ones that `sdk` exports, also for calls inside `sdk` | [N] | Half: `overrides` works between modules only |
+| 39-bit address space, heap set once with `SetHeapSize` | [N] | Have. We offer 3 GB, nxnative 3.2 GB, a value it didn't measure for this game |
+| `MapPhysicalMemory` in the alias range, called once by the SDK | [N] | Missing |
+| About 4.4 million small allocations a minute, inside `sdk` | [N] | Nothing to do: the game's own code |
+
+### Start-up, in order
+
+`rtld` normally does steps 1 and 2. The order is nxnative's (`dm/host/main.c`).
+
+| Step | Calls | State |
+|---|---|---|
+| 1 | `_init_libc0`, `nnosInitialize(main thread, 0)`, `_init_libc1`, `nninitInitializeSdkModule` | Missing |
+| 2 | `SetHostArgc`, `SetHostArgv`, `nninitStartup`, `_init_libc2`, each module's initialisers, `nnMain` | Missing |
+| 3 | `nndiagStartup`, `diag::InitializeApplicationAbortObserver`, `oe::Initialize`, `fs::InitializeForApplication`, `aoc::Initialize`, `pctl::Initialize` | Missing |
+| 4 | `account::Initialize`, `TryOpenPreselectedUser`, `GetLastOpenedUser` | Missing |
+| 5 | `fs::QueryMountRomCacheSize`, `MountRom`, `EnsureSaveData`, `MountSaveData`, then files | Missing by these names; the files behind them work |
+| 6 | `oe`: language, notifications, performance and boost mode | Missing |
+| 7 | `ro::Initialize`, `RegisterModuleInfo` for the online library, which may be refused | Missing |
+| 8 | `nv::SetGraphicsAllocator`, `InitializeGraphics`, `vi::OpenDefaultDisplay`, `CreateLayer`, `GetNativeWindow` | Missing |
+| 9 | `vkCreateInstance` to `vkCreateSwapchainKHR` | Missing |
+| 10 | `hid` set-up, `audio` output, `time`, `socket::Initialize`, `nifm::Initialize` | Missing |
+
+Steps 1 and 2 are known; the order from 3 on is a guess, since the run only recorded counts. [G]
+
+### Per frame
+
+The run showed 3,525 frames, so on average: [N]
+
+| Calls per frame | Number | At 171 ns each [M] |
+|---|---|---|
+| Vulkan | 830, of which 801 are `vkCmd*` | 0.14 ms |
+| Files, input, audio and the rest | 37 | 0.01 ms |
+| Allocations and system calls | about 1,250 and 94 | inside the game, and 0.02 ms |
+
+171 ns is our cost for a call to the host under the emulator's translation, so a real processor should do better. **At 60 frames per second a frame has 16.7 ms, so entering the host costs about 1% of it.**
+
+One thread breaks this picture. `NetworkPollThread` asked 952 million times in a minute whether its network request was still on hold. [N] Answering "on hold" once and then "finished" is enough to calm it. [N]
+
+### By subject
+
+| Subject | What is known | State |
+|---|---|---|
+| Threads | 16 created; `nn::os` runs inside `sdk` on system calls | Have |
+| Files | 1,625 opened and 86,909 reads a minute, folders listed 42 times | Have the operations except folders and sizes by path |
+| Saves | Write, flush, `Commit`; three files in the run | Missing: `Commit` as one step that a crash can't tear |
+| Input | `GetNpadState` and styles each frame, vibration often | Have the controller; missing by these names, and vibration |
+| Audio | FMOD mixes in the game and fills four buffers through `AudioOut`, 45 a second | Have the output; missing by these names |
+| Video | `.bik` and `.bik_atlas` files. The decoder seems to be inside `main` | Probably nothing to do [G] |
+| Online | Epic's login and cross-save (`EOS_*`) | Stays offline |
+| Shaders | 74 SPIR-V files, given to `vkCreateShaderModule` as they are | Nothing to translate |
+| Vulkan extensions | `VK_NN_vi_surface`, swapchain, and five that are part of Vulkan 1.1 | See Choices |
+| Pipelines | 1,856 made in the run, and 1,861 render passes | A risk of stutter: see Choices |
+
+nxnative implements 134 Vulkan functions for all its games. The 62 that Hades didn't call in the run are the first candidates for the rest of its 100 imports. [G]
+
+## Choices
+
+### Vulkan: pass calls on, or record and replay
+
+| | Pass on | Record and replay |
+|---|---|---|
+| Call cost | One host call, 0.14 ms a frame [M] | The same, plus copying every argument and a second pass |
+| Structures | Same layout on both sides: both are 64-bit Arm with C's rules. The driver reads the game's memory in place | Every structure and its `pNext` chain must be understood and copied |
+| Mapped memory | The game writes straight into the driver's memory. It maps 3 times and then keeps the pointers [N] | Impossible to delay: such writes can't be seen |
+| Missing features | Changed in the few functions that ask or create | Could be changed anywhere |
+| Lost GPU | The game sees the error and probably stops | Could be rebuilt, if everything was recorded |
+
+**Choice: pass on**, with a short list of functions of our own: instance and device creation, everything that reports abilities, function lookup, the surface and swapchain, present, submit and waiting for idle, pipelines (for the cache), and debug callbacks. nxnative replays because Metal isn't Vulkan; that reason doesn't exist here.
+
+**Changes our mind:** a driver fault that needs commands reordered or split across many functions.
+
+**Where checking ends:** we check what our own functions read. Everything else goes to the driver as it is, so a broken program can crash the process, and the crash report says where. Validating Vulkan is the validation layer's job, and our tests use it.
+
+### The window: the game's own swapchain, or images of ours
+
+Android takes the window away on every pause, and the app's main thread must not wait for the game.
+
+| | A real swapchain in the game's hands | Ordinary images, shown by our thread |
+|---|---|---|
+| Pause | The main thread waits until the game's threads let go. They may be stopped | Only our thread touches the window |
+| New window | The game must rebuild its swapchain; unknown whether it does so later than at start | The game notices nothing |
+| Size | The game's size or the screen's, scaled by Android | Scaled in our copy, 720p or 1080p |
+| Cost | None | One full-screen copy a frame. 8 MB at 1080p; expected well under 1 ms, to be measured on the device |
+
+**Choice: images of ours.** It is the rule `gfx.Screen` already has: one thread owns the window. The copy uses the game's `VkDevice`, so `Screen` can't be used as it is; the layer needs the same rules on its own thread.
+
+**Changes our mind:** a copy that costs over 1 ms on the device. Then the images could be the swapchain's while the window lasts.
+
+### Where to cut between the game and us
+
+| | A. Everything by name, no `sdk` | B. The game's `sdk`, with its service functions replaced | C. The game's `sdk`, services below it |
+|---|---|---|---|
+| Work for Hades | Every import, `nn::os` and the C library included | 71 functions and one system call [N] | Every service the SDK talks to, with its message formats, and NVIDIA's driver interface |
+| Accuracy | Our reading of each function | Locks, threads and allocation are the original code | Best: only the lowest layer is ours |
+| Next games | All of it again for new names | Only names not met before. nxnative reached over 100 games this way, with about 1,070 replaced functions [N] | Most of it, but formats change with the SDK's version |
+
+**Choice: B.** It is the smallest step, and it uses the kernel we have. A function we don't replace stays the original and stops at the first service it wants, which tells us its name. That's also nxnative's cut.
+
+**Changes our mind:** a game whose `main` talks to services itself. nxnative met this in at least two games and answered at the message level for those only.
+
+### Threads
+
+Hades' locks and events run inside `sdk` and reach us as system calls, about 94 a frame. At that rate one lock around the kernel's records is no bottleneck.
+
+| | One Linux thread each, Linux schedules | The same, but only the best thread per guest core runs |
+|---|---|---|
+| Work | Done | A scheduler of our own |
+| Speed | Uses all 8 cores | At most 3, and a hand-over at every switch |
+| Accuracy | Two threads the game expects in turn may run together | As the original |
+
+**Choice: as now, one Linux thread each.** Add three things:
+
+- **Hints, not pinning.** Android's documentation advises against choosing cores, because devices ignore it and heat changes the best answer. [S] `APerformanceHint` (Android 13 and newer, so both versions) tells the system the frame's goal and its threads, which keeps them off the two small cores of the G3 when it matters.
+- **Yields that repeat without progress sleep briefly**, longer each time.
+- **Priorities** become Linux's nice values, as far as an app may set them.
+
+**Changes our mind:** a hang or a race on the device. nxnative found games that rely on a more important thread on the same core running first, so waiting for that hand-over is the first thing to add. [N]
+
+### Textures the GPU can't read
+
+| | Cost |
+|---|---|
+| Decode on the processor while loading | `pkg/gfx` has the decoder. 4 to 8 times the memory |
+| Decode in a compute shader | Fast, but a new path to test on every driver |
+| Convert to ASTC in the pack | Best at run time, but we'd have to understand the game's own package files |
+
+**Choice: none of them now.** Both versions of the target should read BC themselves. A device that can't gets a clear message at start, before the game.
+
+**Changes our mind:** the A33 turning out not to have it, or a wish for Mali phones. Then the processor first, since it exists.
+
+### Files and start-up time
+
+Measured in the emulator, warm, native code: [M]
+
+| | Open, size and close | Read 4 KB |
+|---|---|---|
+| Shared storage (`Android/data`), a file each | 55 to 69 µs | 13 µs |
+| The app's own storage, a file each | 3.4 µs | 11 µs |
+| One large file, either place | | 3.7 µs |
+| One large file, mapped | | 0.5 to 1.4 µs |
+
+The run's opens and reads would take about 0.1 s and 1.1 s of its 60 s, if each read 4 KB. [M, N]
+
+**Choice: the folder of files we have, in shared storage**, where `adb` can put it. One mapped image is faster but saves about a second a minute, spread over loading threads.
+
+**Changes our mind:** a start on the device in which reading takes over a tenth of the time. Then one image, mapped.
+
+### Pipelines
+
+The game makes 1,856 pipelines in a minute, and the usage list shows no pipeline cache. [N] Each is compiled when first needed, on a thread of the game.
+
+**Choice: put a `VkPipelineCache` of ours into every call and keep it on disk.** The game can't tell. The alternative, preparing pipelines in the pack, needs the device's own driver.
+
+**Changes our mind:** first-use pauses that remain visible on the device. Then we could remember what was made and make it at the next start.
+
+## Work list
+
+1. Start `main` and `sdk` without `rtld`; choose the modules in `bogo pack`; replace functions inside the module that exports them; `MapPhysicalMemory`.
+2. `systems/switch/vulkan`, with our own test program and the validation layer.
+3. `systems/switch/sdk`: start-up and `diag`, files and saves, `oe`, account, `vi` and `nv`, `hid`, audio, time, then offline `nifm`, `socket`, `ro`, `aoc`, `pctl`.
+4. The pipeline cache, performance hints and quiet yields.
+5. With a copy: `bogo inspect`, compare with this file, and fill the gaps in the order the game meets them.
+
+**Risks:** drivers compile pipelines on the calling thread, and our host threads have 512 KB of stack, which may be too little. On the 8 GB version, 3 GB of heap plus textures leaves little room.
+
+## Sources
+
+- nxnative: https://github.com/seedds/nxnative, MIT.
+- FauxVkDB, driver reports: [Adreno 830](https://fauxvkdb.canonspike.com/gpu/5143-44050001), [the Pocket FIT Elite's driver](https://fauxvkdb.canonspike.com/gpu/5143-44050001/504b8e5fed15662f), [Adreno 750](https://fauxvkdb.canonspike.com/gpu/5143-43051401).
+- AYANEO: [Pocket FIT](https://ayaneo.co/blog/konkr-pocket-fit-review/), [G3 Gen 3 and 8 Gen 3](https://www.ayaneo.com/product/AYANEO-Pocket-S2).
+- Android: [performance hints and core choice](https://source.android.google.cn/docs/core/perf/performance-hint-api), [NDK interface](https://developer.android.com/ndk/reference/group/a-performance-hint).

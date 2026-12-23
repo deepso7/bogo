@@ -13,7 +13,7 @@ priv fn folder_with(name: str) -> std.r#test.TempDir needs { std.sys.Env, std.sy
 
 priv fn failure_of(action: Action) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     try {
-        run(action)?
+        run(action, [])?
         "no failure"
     } catch {
         Failure { message } => message
@@ -21,13 +21,11 @@ priv fn failure_of(action: Action) -> str needs { std.sys.Env, std.sys.Fs, std.s
     }
 }
 
-priv fn call(number: u32, sites: u64) -> SystemCall { SystemCall { number, sites } }
+priv fn call(number: u32, sites: u64) -> SystemCall { SystemCall { number, sites, answered: number != 0 } }
 
-priv fn provider(m: ModuleReport, name: str) -> str {
-    for i in m.imports {
-        if i.name == name { return i.provided_by.clone() ?? "nobody" }
-    }
-    "not imported"
+priv fn need(r: Report, name: str) -> Option<Need> {
+    for l in r.libraries { for i in l.imports { if i.name == name { return .Some(i.clone()) } } }
+    .None
 }
 
 test "inspect describes the two-module fixture" {
@@ -35,19 +33,19 @@ test "inspect describes the two-module fixture" {
         let temp = folder_with("program")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = temp.path()
-        let r = inspect(load("$dir/in")?)
+        let r = inspect(load("$dir/in")?, ["bogo_host_add"])
         assert r.program is .Some(p) && p.title_id == "0100b06000001000" && p.address_space == "39-bit"
         assert r.modules.len() == 2 && r.modules[0].name == "main" && r.modules[1].name == "sdk"
         let main = r.modules[0]
         assert main.x18_instructions >= 6
         assert main.system_calls.len() == 1 && main.system_calls[0].number == 0x0B
-        assert main.imports.len() == 10 && main.exports == 0 && main.relocations == 14
-        assert provider(main, "sdk_mix") == "sdk" && provider(main, "bogo_host_add") == "nobody"
+        assert main.imports == 10 && main.exports == 0 && main.relocations == 14
+        assert need(r, "sdk_mix") is .Some(n) && n.by_module == .Some("sdk") && !n.by_bogo && n.used_by == ["main"]
         assert main.functions > 5 && main.problem is .None
         let sdk = r.modules[1]
         assert sdk.system_calls == [call(0x0B, 1), call(0x1E, 1), call(0x27, 1)]
-        assert sdk.exports == 7 && sdk.imports.len() == 0 && sdk.relocations == 4 && sdk.x18_instructions == 0
-        assert report_text(r).contains("bogo_host_add: needs the host")
+        assert sdk.exports == 7 && sdk.imports == 0 && sdk.relocations == 4 && sdk.x18_instructions == 0
+        assert report_text(r).contains("  [bogo] bogo_host_add\n") && report_text(r).contains("  [only sdk] sdk_mix\n")
         assert std.json.decode<Report>(report_json(r))? == r
     }
 }
@@ -72,10 +70,40 @@ test "inspect counts instructions, not data" {
         dynamic: .None
         relocs: []
         symbols: []
-    }, Map.new())
+    })
     assert r.system_calls == [call(0, 1), call(0x27, 2)]
     assert r.x18_instructions == 2
     assert r.problem is .Some(p) && p.contains("same 16 KB page")
+}
+
+priv fn module_with(name: str, symbols: Vec<image.Symbol>) -> Source {
+    let nothing = image.Span { from: 0, to: 0 }
+    Source { sha256: "", module: image.Module {
+        name: name.clone(), kind: .Nso, build_id: [], bytes: [], text: nothing, ro: nothing, data: nothing, bss: nothing, text_data: [], functions: []
+        dynamic: .None, relocs: [], symbols: symbols.clone()
+    } }
+}
+
+priv fn symbol(name: str, defined: bool, weak: bool) -> image.Symbol {
+    image.Symbol { name: name.clone(), value: 0, size: 0, defined, weak, is_function: true }
+}
+
+test "imports are grouped by library, the most work first" {
+    let wanted = ["_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "vkCreateDevice", "vkCmdDraw", "vkQueueSubmit", "memcpy", "_Znwm", "EOS_Auth_Login", "nnosInitialize"]
+    let main = [symbol(name, false, name == "EOS_Auth_Login") for name in wanted]
+    main.push(symbol("bad\u{1b}[2Jname", false, false))
+    let p = Program { npdm: .None, modules: [
+        module_with("main", main)
+        module_with("sdk", [symbol(wanted[0], true, false), symbol("vkCmdDraw", false, false)])
+    ] }
+    let r = inspect(p, ["vkCreateDevice", "memcpy"])
+    assert [l.name.clone() for l in r.libraries] == ["Vulkan", "C", "C++ runtime", "Epic Online Services", "nn, C names", "nn::fs"]
+    assert need(r, "nn::fs::OpenFile(nn::fs::FileHandle*, char const*, int)") is .Some(open) && open.by_module == .Some("sdk") && open.symbol == wanted[0]
+    assert need(r, "vkCreateDevice") is .Some(device) && device.by_bogo && device.by_module is .None
+    assert need(r, "vkCmdDraw") is .Some(draw) && draw.used_by == ["main", "sdk"]
+    let text = report_text(r)
+    assert text.contains("9 imports, 2 answered by bogo\n") && text.contains("Vulkan: 3, 1 answered\n  [nobody] vkCmdDraw\n  [bogo] vkCreateDevice\n")
+    assert text.contains("  [nobody, optional] EOS_Auth_Login\n") && text.contains("  [nobody] bad?[2Jname\n")
 }
 
 test "all containers hold the same program" {

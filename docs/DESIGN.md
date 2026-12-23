@@ -53,6 +53,14 @@ There is one system today, so this list is a direction, not an interface to buil
 
 Systems whose programs are ARM64 can reuse everything here. Programs for another processor, such as x86 PC games, would also need a real translator from that processor to ARM64 in place of `pkg/rewrite`. The loader, packs, graphics and app would still apply.
 
+### Windows, later
+
+Not started; the Switch path comes first. `docs/research/06-windows.md` has the evidence.
+
+- It may begin with existing projects (Wine, DXVK, vkd3d-proton, FEX) and Rust. Blood versions replace them one at a time, each only once it passes the same tests as what it replaces.
+- Each outside project is a separate program or library behind an interface of ours, never mixed into our source. That keeps it replaceable. Its licence is checked and recorded in `NOTICE` before it ships; Wine and vkd3d-proton are LGPL.
+- It lives in `systems/windows/`. Shared packages stay Blood.
+
 ### Switch details still in shared code
 
 To be moved, by whoever next works on each package:

@@ -1,0 +1,502 @@
+/// Threads that draw with a `Gpu` of their own, in windows that notice when they are used too long.
+namespace gfx
+
+// A window is C memory that takes the place of an `ANativeWindow`. The functions that Vulkan has for
+// windows are replaced by ones that find this memory behind the surface or swapchain, note what
+// happens, and pass the call on for a headless surface. These numbers are at the start of it.
+priv const SURFACE: u64 = 0
+priv const SURFACES_MADE: u64 = 8
+priv const CHAINS: u64 = 16
+priv const CHAINS_MADE: u64 = 24
+priv const SHOWN: u64 = 32
+/// The test sets this once `close_window` has returned, and calls after that are counted.
+priv const CLOSED: u64 = 40
+priv const LATE: u64 = 48
+priv const WIDTH: u64 = 56
+/// Whether showing a frame loses the GPU.
+priv const LOSES_GPU: u64 = 64
+/// For each swapchain the window and the real swapchain.
+priv const CHAIN_LIST: u64 = 1024
+priv const REAL: u64 = 4096
+priv const WINDOW_HEIGHT: u32 = 40
+
+priv shareable extern service Fakes {
+    @c_symbol("bogo_gfx_fake_surface") fn surface() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_end_surface") fn end_surface() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_gfx_fake_support") fn support() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_facts") fn facts() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_formats") fn formats() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_chain") fn chain() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_end_chain") fn end_chain() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_gfx_fake_images") fn images() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_acquire") fn acquire() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_present") fn present() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bogo_gfx_test_drawer") fn drawer() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_gfx_test_shower") fn shower() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_gfx_test_app") fn app() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_gfx_test_closer") fn closer() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+priv fn count(at: u64, change: u64) needs { std.Unsafe } { store(at, load<u64>(at).wrapping_add(change)) }
+
+priv fn real_functions(w: u64) -> vk.Functions needs { std.Unsafe } {
+    let a: [u64; 10] = load(w + REAL)
+    vk.Functions {
+        create_headless_surface_ext_at: a[0]
+        destroy_surface_khr_at: a[1]
+        get_physical_device_surface_support_khr_at: a[2]
+        get_physical_device_surface_capabilities_khr_at: a[3]
+        get_physical_device_surface_formats_khr_at: a[4]
+        create_swapchain_khr_at: a[5]
+        destroy_swapchain_khr_at: a[6]
+        get_swapchain_images_khr_at: a[7]
+        acquire_next_image_khr_at: a[8]
+        queue_present_khr_at: a[9]
+    }
+}
+
+/// Passes a call on, and counts it if the test took the window back before or during it.
+priv fn using<T>(w: u64, call: |vk.Functions| -> T) -> T needs { std.Unsafe } {
+    let early: u64 = load(w + CLOSED)
+    let out = call(real_functions(w))
+    if early + load<u64>(w + CLOSED) != 0 { count(w + LATE, 1) }
+    out
+}
+
+@c_fn("bogo_gfx_fake_surface")
+fn fake_surface(instance: u64, info: u64, _allocator: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        let w = load<vk.AndroidSurfaceCreateInfoKHR>(info).window
+        // As Android does.
+        if load<u64>(w + SURFACE) != 0 { return vk.ERROR_NATIVE_WINDOW_IN_USE_KHR }
+        let own = C.calloc(64, 1)
+        store(own, vk.HeadlessSurfaceCreateInfoEXT {})
+        let result = using(w) { f => f.create_headless_surface_ext(instance, own, 0, w + SURFACE) }
+        C.free(own)
+        count(w + SURFACES_MADE, 1)
+        store(out, w)
+        result
+    } }
+}
+
+@c_fn("bogo_gfx_fake_end_surface")
+fn fake_end_surface(instance: u64, w: u64, _allocator: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        using(w) { f => f.destroy_surface_khr(instance, load(w + SURFACE), 0) }
+        store(w + SURFACE, 0u64)
+    } }
+    0
+}
+
+@c_fn("bogo_gfx_fake_support")
+fn fake_support(physical: u64, family: u32, w: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } { using(w) { f => f.get_physical_device_surface_support_khr(physical, family, load(w + SURFACE), out) } } }
+}
+
+@c_fn("bogo_gfx_fake_facts")
+fn fake_facts(physical: u64, w: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        let result = using(w) { f => f.get_physical_device_surface_capabilities_khr(physical, load(w + SURFACE), out) }
+        let facts: vk.SurfaceCapabilitiesKHR = load(out)
+        store(out, vk.SurfaceCapabilitiesKHR { current_extent: vk.Extent2D { width: load<u64>(w + WIDTH).to_u32(), height: WINDOW_HEIGHT }, ..facts })
+        result
+    } }
+}
+
+@c_fn("bogo_gfx_fake_formats")
+fn fake_formats(physical: u64, w: u64, n: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } { using(w) { f => f.get_physical_device_surface_formats_khr(physical, load(w + SURFACE), n, out) } } }
+}
+
+@c_fn("bogo_gfx_fake_chain")
+fn fake_chain(device: u64, info: u64, _allocator: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        let i: vk.SwapchainCreateInfoKHR = load(info)
+        let w = i.surface
+        let old: u64 = if i.old_swapchain == 0 { 0 } else { load(i.old_swapchain + 8) }
+        store(info, vk.SwapchainCreateInfoKHR { surface: load(w + SURFACE), old_swapchain: old, ..i })
+        // A window only ever has two at a time.
+        let entry = w + CHAIN_LIST + load<u64>(w + CHAINS_MADE) % 4 * 16
+        store(entry, w)
+        let result = using(w) { f => f.create_swapchain_khr(device, info, 0, entry + 8) }
+        count(w + CHAINS_MADE, 1)
+        count(w + CHAINS, 1)
+        store(out, entry)
+        result
+    } }
+}
+
+@c_fn("bogo_gfx_fake_end_chain")
+fn fake_end_chain(device: u64, entry: u64, _allocator: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        let w: u64 = load(entry)
+        using(w) { f => f.destroy_swapchain_khr(device, load(entry + 8), 0) }
+        count(w + CHAINS, 0xFFFF_FFFF_FFFF_FFFF)
+    } }
+    0
+}
+
+@c_fn("bogo_gfx_fake_images")
+fn fake_images(device: u64, entry: u64, n: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } { using(load(entry)) { f => f.get_swapchain_images_khr(device, load(entry + 8), n, out) } } }
+}
+
+@c_fn("bogo_gfx_fake_acquire")
+fn fake_acquire(device: u64, entry: u64, timeout: u64, semaphore: u64, fence: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } { using(load(entry)) { f => f.acquire_next_image_khr(device, load(entry + 8), timeout, semaphore, fence, out) } } }
+}
+
+@c_fn("bogo_gfx_fake_present")
+fn fake_present(queue: u64, info: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        let entry: u64 = load(load<vk.PresentInfoKHR>(info).p_swapchains)
+        let w: u64 = load(entry)
+        if load<u64>(w + LOSES_GPU) != 0 { return vk.ERROR_DEVICE_LOST }
+        store(load<vk.PresentInfoKHR>(info).p_swapchains, load<u64>(entry + 8))
+        let result = using(w) { f =>
+            // Long enough for the window to be closed meanwhile.
+            let _ = C.usleep(300)
+            f.queue_present_khr(queue, info)
+        }
+        count(w + SHOWN, 1)
+        result
+    } }
+}
+
+/// Makes a `Gpu` take these windows for Android's.
+priv fn Gpu.take_fakes(mut g: Gpu, windows: [u64]) needs { std.Unsafe, Fakes } {
+    let f = g.d.f.clone()
+    let real: [u64; 10] = [
+        g.d.f.create_headless_surface_ext_at, g.d.f.destroy_surface_khr_at, g.d.f.get_physical_device_surface_support_khr_at
+        g.d.f.get_physical_device_surface_capabilities_khr_at, g.d.f.get_physical_device_surface_formats_khr_at, g.d.f.create_swapchain_khr_at
+        g.d.f.destroy_swapchain_khr_at, g.d.f.get_swapchain_images_khr_at, g.d.f.acquire_next_image_khr_at
+        g.d.f.queue_present_khr_at
+    ]
+    for w in windows { store(w + REAL, real) }
+    g.d.android = true
+    g.d.f.create_android_surface_khr_at = Fakes.surface().raw()
+    g.d.f.destroy_surface_khr_at = Fakes.end_surface().raw()
+    g.d.f.get_physical_device_surface_support_khr_at = Fakes.support().raw()
+    g.d.f.get_physical_device_surface_capabilities_khr_at = Fakes.facts().raw()
+    g.d.f.get_physical_device_surface_formats_khr_at = Fakes.formats().raw()
+    g.d.f.create_swapchain_khr_at = Fakes.chain().raw()
+    g.d.f.destroy_swapchain_khr_at = Fakes.end_chain().raw()
+    g.d.f.get_swapchain_images_khr_at = Fakes.images().raw()
+    g.d.f.acquire_next_image_khr_at = Fakes.acquire().raw()
+    g.d.f.queue_present_khr_at = Fakes.present().raw()
+}
+
+/// A thread that draws in one of two windows, and what the test and it tell each other.
+@repr(C) @derive(Copy)
+priv struct Drawer { at: u64 }
+
+// In the drawer's memory, after its two windows.
+priv const WINDOW_BYTES: u64 = 0x4000
+priv const SCREEN: u64 = WINDOW_BYTES * 2
+priv const FRAMES: u64 = SCREEN + 8
+priv const ENOUGH: u64 = SCREEN + 16
+priv const JOIN: u64 = SCREEN + 24
+priv const QUIET: u64 = SCREEN + 32
+priv const SHOWER: u64 = SCREEN + 40
+priv const APP: u64 = SCREEN + 48
+
+priv fn Drawer.new(s: Screen) -> Drawer needs { C, std.Unsafe } fails { Error } {
+    let d = Drawer { at: zeroed(WINDOW_BYTES * 2 + 256)? }
+    store(d.at + SCREEN, s)
+    d
+}
+
+priv fn Drawer.window(d: Drawer, k: u64) -> u64 { d.at + k * WINDOW_BYTES }
+priv fn Drawer.screen(d: Drawer) -> Screen needs { std.Unsafe } { load(d.at + SCREEN) }
+
+priv fn Drawer.start(d: Drawer) needs { C, std.Unsafe, Fakes } { assert C.pthread_create(d.at + JOIN, 0, Fakes.drawer(), d.at) == 0 }
+priv fn Drawer.join(d: Drawer) needs { C, std.Unsafe } { let _ = C.pthread_join(load(d.at + JOIN), 0) }
+
+/// Waits for a number to grow by `more`.
+priv fn grows(at: u64, more: u64) -> bool needs { C, std.Unsafe } { reaches(at, load<u64>(at) + more) }
+
+priv fn reaches(at: u64, value: u64) -> bool needs { C, std.Unsafe } {
+    for _ in 0..10_000u32 {
+        if load<u64>(at) >= value { return true }
+        let _ = C.usleep(1000)
+    }
+    false
+}
+
+priv fn Drawer.open(d: Drawer, k: u64, width: u64) -> u64 needs { C, std.Unsafe } {
+    let w = d.window(k)
+    store(w + CLOSED, 0u64)
+    store(w + WIDTH, width)
+    d.screen().open_window(.Android(w))
+    w
+}
+
+/// Closes a window, and then nothing of it may be left.
+priv fn Drawer.close(d: Drawer, w: u64) needs { C, std.Unsafe } {
+    d.screen().close_window()
+    store(w + CLOSED, 1u64)
+    assert load<u64>(w + SURFACE) == 0
+    assert load<u64>(w + CHAINS) == 0
+}
+
+@c_fn("bogo_gfx_test_drawer")
+fn drawer_thread(at: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None, Fakes } {
+        let d = Drawer { at }
+        d.run() catch { Error { problem, .. } => d.screen().report(problem) }
+    } }
+    0
+}
+
+/// A program that shows pictures as fast as it can.
+@c_fn("bogo_gfx_test_shower")
+fn shower_thread(at: u64) -> u64 {
+    provide { C, std.Unsafe } {
+        while load<u64>(at + QUIET) == 0 {
+            load<Screen>(at + SCREEN).show(at, 8, 8)
+            let _ = C.usleep(100)
+        }
+    }
+    0
+}
+
+/// An app whose window closes and opens all the time, and is open at the end.
+@c_fn("bogo_gfx_test_app")
+fn app_thread(at: u64) -> u64 {
+    provide { C, std.Unsafe } {
+        let d = Drawer { at }
+        let n: u64 = 0
+        while load<u64>(at + QUIET) == 0 {
+            let w = d.open(if n % 5 == 4 { 1 } else { 0 }, 50 + n % 100)
+            let _ = C.usleep((n * 137 % 3000).to_u32())
+            if n % 3 == 0 { d.screen().window_resized() }
+            d.close(w)
+            n += 1
+        }
+        let _ = d.open(0, 64)
+    }
+    0
+}
+
+@c_fn("bogo_gfx_test_closer")
+fn closer_thread(at: u64) -> u64 {
+    provide { C, std.Unsafe } { Screen { at }.close_window() }
+    0
+}
+
+priv fn Drawer.run(d: Drawer) needs { Native, Tiling, Fakes } fails { Error } {
+    let s = d.screen()
+    if s.now().threaded {
+        // What the thread of `start` does, but with these windows.
+        let g = Gpu.open(Options { validate: true })?
+        g.take_fakes([d.window(0), d.window(1)])
+        s.draw_pictures(move g)?
+        return
+    }
+    let b = Bench.open()?
+    b.g.take_fakes([d.window(0), d.window(1)])
+    let result = try d.draw(mut b.g)
+    s.leave(mut b.g)
+    b.close()?
+    result?
+}
+
+priv fn Drawer.draw(d: Drawer, mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    let t = Slice { texture: target() }
+    while load<u64>(d.at + ENOUGH) == 0 {
+        let _ = d.screen().follow(mut g)?
+        g.submit([.SetTargets { colors: [t], depth: .None }, .ClearColor { target: 0, value: BLACK }, .Present(t)])?
+        count(d.at + FRAMES, 1)
+    }
+}
+
+test "a thread with its own Gpu draws in windows that come and go" {
+    provide { C, std.Unsafe } { provide { Fakes } {
+        let s = Screen.without_thread()?
+        // Nobody draws yet, so nobody has to be waited for.
+        s.open_window(.Headless { width: 8, height: 8 })
+        s.close_window()
+        let d = Drawer.new(s)?
+        d.start()
+        assert grows(d.at + FRAMES, 1)
+        for n in 0..300u64 {
+            // Mostly the same address again.
+            let w = d.open(if n % 5 == 4 { 1 } else { 0 }, 50 + n)
+            if n % 3 == 0 { assert grows(w + SHOWN, 1) }
+            if n % 6 == 0 {
+                store(w + WIDTH, 400 + n)
+                s.window_resized()
+                assert grows(w + SHOWN, 3)
+                assert s.size() == ((400 + n).to_u32(), WINDOW_HEIGHT)
+            }
+            if n % 7 == 0 { let _ = C.usleep((n * 37 % 900).to_u32()) }
+            d.close(w)
+            if n % 10 == 0 { assert grows(d.at + FRAMES, 2) }
+        }
+        assert grows(d.at + FRAMES, 20)
+        for k in 0..2u64 {
+            assert load<u64>(d.window(k) + LATE) == 0
+            assert load<u64>(d.window(k) + SHOWN) > 20
+        }
+        assert s.problem() == ""
+        s.show(d.at, 8, 8)
+        assert s.problem() == "this Screen has no thread to show pictures"
+        // The window is still open when the thread ends.
+        let w = d.open(0, 64)
+        assert grows(w + SHOWN, 1)
+        store(d.at + ENOUGH, 1u64)
+        d.join()
+        d.close(w)
+        let _ = s.stop()
+        C.free(d.at)
+    } }
+}
+
+test "a window that is opened again at the same address while it closes" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None, Fakes } {
+        let s = Screen.without_thread()?
+        let d = Drawer.new(s)?
+        let b = Bench.open()?
+        b.g.take_fakes([d.window(0)])
+        let w = d.open(0, 64)
+        assert s.follow(mut b.g)? && !s.follow(mut b.g)?
+        b.g.submit([.Present(Slice { texture: target() })])?
+        s.window_resized()
+        assert s.follow(mut b.g)?
+        assert load<u64>(w + SURFACES_MADE) == 1
+
+        assert C.pthread_create(d.at + JOIN, 0, Fakes.closer(), s.at) == 0
+        while s.now().window.is_some() { let _ = C.usleep(100) }
+        s.open_window(.Android(w))
+        assert s.follow(mut b.g)?
+        // The next change hasn't been followed, and `close_window` returns anyway.
+        s.window_resized()
+        d.join()
+        assert load<u64>(w + SURFACES_MADE) == 2
+        assert load<u64>(w + CHAINS) == 0
+
+        s.leave(mut b.g)
+        d.close(w)
+        b.close()?
+        assert s.stop() == ""
+        C.free(d.at)
+    } }
+}
+
+test "a window has one owner, and the next takes over when it leaves" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let s = Screen.without_thread()?
+        let a = Bench.open()?
+        let b = Bench.open()?
+        s.open_window(.Headless { width: 64, height: 48 })
+        assert s.follow(mut a.g)?
+        let refused = try s.follow(mut b.g)
+        assert refused is .Err(_)
+        // Only the owner can leave.
+        s.leave(mut b.g)
+        assert a.g.has_window() && !b.g.has_window() && s.now().owner == a.g.d.at
+        s.leave(mut a.g)
+        assert s.follow(mut b.g)?
+        assert !a.g.has_window() && b.g.has_window()
+        // A window that can't be used is a problem, but not the end.
+        s.open_window(.Android(1))
+        assert s.follow(mut b.g)? && !b.g.has_window()
+        assert s.problem() == "this Vulkan driver has no Android windows"
+        s.leave(mut b.g)
+        a.close()?
+        b.close()?
+        let _ = s.stop()
+
+        let own = Screen.start()?
+        let c = Bench.open()?
+        let also_refused = try own.follow(mut c.g)
+        assert also_refused is .Err(_)
+        own.open_window(.Headless { width: 64, height: 48 })
+        own.hand_over()
+        assert own.follow(mut c.g)? && c.g.has_window()
+        own.leave(mut c.g)
+        c.close()?
+        assert own.stop() == ""
+    } }
+}
+
+test "pictures give way to a thread with its own Gpu, whatever the window does" {
+    provide { C, std.Unsafe } { provide { Fakes } {
+        for round in 0..16u64 {
+            let changing = round % 2 == 1
+            let s = Screen.make(true, false)?
+            let d = Drawer.new(s)?
+            assert C.pthread_create(d.at + SHOWER, 0, Fakes.shower(), d.at) == 0
+            if changing { assert C.pthread_create(d.at + APP, 0, Fakes.app(), d.at) == 0 } else { let _ = d.open(0, 64) }
+            d.start()
+            store(s.at + THREAD, load<u64>(d.at + JOIN))
+            // Once before the GPU is open.
+            if round != 3 { assert reaches(d.window(0) + SHOWN, 2) }
+            let _ = C.usleep((round * 211 % 1500).to_u32())
+
+            s.hand_over()
+            let made: u64 = load(d.window(0) + SURFACES_MADE)
+            for _ in 0..20u32 {
+                for k in 0..2u64 { assert load<u64>(d.window(k) + SURFACE) == 0 && load<u64>(d.window(k) + CHAINS) == 0 }
+                let _ = C.usleep(200)
+            }
+            assert load<u64>(d.window(0) + SURFACES_MADE) == made
+            s.hand_over()
+
+            let shown: u64 = load(d.window(0) + SHOWN)
+            d.start()
+            assert reaches(d.window(0) + SHOWN, shown + 5)
+            store(d.at + QUIET, 1u64)
+            let _ = C.pthread_join(load(d.at + SHOWER), 0)
+            if changing { let _ = C.pthread_join(load(d.at + APP), 0) }
+            // It draws in the window that is open now.
+            assert grows(d.window(0) + SHOWN, 3)
+            d.close(d.window(0))
+            store(d.at + ENOUGH, 1u64)
+            d.join()
+            assert s.stop() == "this Screen has no thread to show pictures"
+            assert load<u64>(d.window(0) + LATE) == 0 && load<u64>(d.window(1) + LATE) == 0
+            C.free(d.at)
+        }
+    } }
+}
+
+test "a window can be closed after the GPU failed" {
+    provide { C, std.Unsafe } { provide { Fakes } {
+        for threaded in [false, true] {
+            let s = Screen.make(threaded, false)?
+            let d = Drawer.new(s)?
+            d.start()
+            let w = d.open(0, 64)
+            if threaded { s.show(d.at, 8, 8) }
+            assert reaches(w + SHOWN, 1)
+            store(w + LOSES_GPU, 1u64)
+            s.window_resized()
+            d.join()
+            assert s.problem().contains("showing a frame")
+            assert load<u64>(w + SURFACE) == 0
+            // Another `Gpu` finds the window that is still open.
+            store(w + LOSES_GPU, 0u64)
+            let shown: u64 = load(w + SHOWN)
+            if threaded { s.show(d.at, 8, 8) }
+            d.start()
+            assert reaches(w + SHOWN, shown + 1)
+            store(w + LOSES_GPU, 1u64)
+            s.window_resized()
+            d.close(w)
+            // It may have seen the window go before it could fail again.
+            store(d.at + ENOUGH, 1u64)
+            if threaded { store(s.at + THREAD, load<u64>(d.at + JOIN)) } else { d.join() }
+            let _ = s.stop()
+            assert load<u64>(w + LATE) == 0
+            C.free(d.at)
+        }
+    } }
+}
+
+test "memory that can't be had is an error" {
+    provide { C } {
+        let result = try zeroed(1 << 62)
+        assert result is .Err(_)
+    }
+}

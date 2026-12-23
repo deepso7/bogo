@@ -46,7 +46,18 @@ screen.close_window()                           // onNativeWindowDestroyed; wait
 let why = screen.problem()                      // not empty if the GPU can't be used
 ```
 
-A thread that draws with its own `Gpu` calls `screen.follow(mut g)` between lists instead, and then uses `Present`.
+A thread that draws with its own `Gpu` needs a `Screen` without a thread. The app's side stays the same, except for `show`:
+
+```blood
+let screen = gfx.Screen.without_thread()?       // once
+let again = screen.follow(mut g)?               // drawing thread, before every frame; true if the last frame must be shown again
+g.submit(commands)?                             // with a `Present`
+screen.leave(mut g)                             // drawing thread, when it ends or fails, before `g.close()`
+```
+
+One `Gpu` owns the window at a time, and others are refused until it leaves. `close_window` waits for the owner to follow or leave, so the drawing thread must not call it.
+
+A program that called `show` can start to draw with its own `Gpu` later: `screen.hand_over()` ends the thread of `Screen.start`, and when it returns, nothing uses the window until the program's thread follows. The app needn't open the window again. There is no way back, except to `stop` this `Screen` and start another.
 
 `systems/switch/gfx_tests/card` is a small app that does this. Build it like `scenes` below, as `gfx_tests.card.main`, with `cc-app` and `build_apk` from `tests/run.sh`.
 

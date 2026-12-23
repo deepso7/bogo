@@ -1,10 +1,10 @@
 /// What the Switch's kernel would remember about the program: memory, threads, events and handles.
 ///
-/// There is one `Kernel`, in raw memory. A thread changes it only inside `bogo_kernel_*`, which it
-/// calls holding the host's lock, so those functions can take it as an ordinary `mut` value.
-namespace host
+/// There is one `Kernel`, in raw memory. A thread changes it only inside the C functions
+/// `step`, `resume_step` and `finish`, holding the host's lock, so they can take it as an ordinary
+/// `mut` value.
+namespace switch.kernel
 
-pub const MAX_THREADS: u64 = 256
 pub const MAX_EVENTS: u64 = 1024
 pub const MAX_HANDLES: u64 = 4096
 pub const MAX_WAIT: u64 = 64
@@ -81,8 +81,23 @@ pub struct Area { pub from: u64, pub to: u64 }
 @repr(C) @derive(Copy)
 pub struct Regions { pub alias: Area, pub heap: Area, pub stack: Area, pub thread_local: Area }
 
+/// What doesn't change once the program runs.
+@repr(C) @derive(Copy)
+priv struct Fixed {
+    /// Address of the `host.Host`.
+    host: u64
+    /// One condition variable for each thread, `host.CONDITION_SIZE` apart.
+    conditions: u64
+    /// Addresses of `step` and `resume_step`.
+    step: u64
+    resume: u64
+}
+
 @repr(C) @derive(Copy)
 pub struct Kernel {
+    /// First, so that threads can read it without the lock and without the rest.
+    fixed: Fixed
+    routines: host.Routines
     pub memory: MemoryMap
     pub regions: Regions
     pub heap_size: u64
@@ -98,18 +113,13 @@ pub struct Kernel {
     pub threads: [Thread; 256]
     pub events: [Event; 1024]
     pub handles: [Handle; 4096]
-    routines: Routines
-    /// One condition variable for each thread, `CONDITION_SIZE` apart.
-    conditions: u64
-    /// Address of the `Host`.
-    host: u64
 }
-
-priv const CONDITION_SIZE: u64 = 64
 
 pub fn Kernel.new() -> Kernel {
     let nowhere = Area { from: 0, to: 0 }
     Kernel {
+        fixed: Fixed { host: 0, conditions: 0, step: 0, resume: 0 }
+        routines: host.NO_ROUTINES
         memory: MemoryMap { count: 0, blocks: [Block { from: 0, to: 0, state: STATE_FREE, permission: 0, attribute: 0 }; 4096] }
         regions: Regions { alias: nowhere, heap: nowhere, stack: nowhere, thread_local: nowhere }
         heap_size: 0, memory_limit: 0, program_id: 0, page: image.HOST_PAGE, default_core: 0
@@ -117,13 +127,8 @@ pub fn Kernel.new() -> Kernel {
         threads: [NO_THREAD; 256]
         events: [Event { references: 0, signaled: 0 }; 1024]
         handles: [Handle { kind: KIND_NOTHING, index: 0, generation: 0 }; 4096]
-        routines: NO_ROUTINES
-        conditions: 0, host: 0
     }
 }
-
-/// Rounds down. `to` is a power of two.
-priv fn align_down(v: u64, to: u64) -> u64 { v / to * to }
 
 // Handles
 
@@ -190,18 +195,18 @@ pub fn Kernel.thread(k: Kernel, handle: u32, me: u64) -> Option<u64> {
 // Threads
 
 /// A new thread and its handle.
-pub fn Kernel.create_thread(mut k: Kernel, entry: u64, argument: u64, stack_top: u64, priority: i32, core: i32) -> Result<(u64, u32), u32> needs { Native } {
+pub fn Kernel.create_thread(mut k: Kernel, entry: u64, argument: u64, stack_top: u64, priority: i32, core: i32) -> Result<(u64, u32), u32> needs { host.Native } {
     let on = if core == -2 { k.default_core } else { core }
     if on < 0 || on >= CORES { return .Err(INVALID_CORE) }
     if priority < 0 || priority > LOWEST_PRIORITY { return .Err(INVALID_PRIORITY) }
-    let free: u64 = MAX_THREADS
-    for i in 0..MAX_THREADS {
+    let free: u64 = host.MAX_THREADS
+    for i in 0..host.MAX_THREADS {
         if k.threads[i].stage == UNUSED {
             free = i
             break
         }
     }
-    if free == MAX_THREADS { return .Err(LIMIT_REACHED) }
+    if free == host.MAX_THREADS { return .Err(LIMIT_REACHED) }
     if !k.map_thread_local(free) { return .Err(OUT_OF_RESOURCE) }
     k.threads[free] = Thread { entry, argument, stack_top, priority, core: on, affinity: 1u64 << on.to_u64(), id: k.next_thread_id, stage: CREATED, ..NO_THREAD }
     let handle = k.open(KIND_THREAD, free) ?? return .Err(OUT_OF_RESOURCE)
@@ -215,15 +220,26 @@ priv const NO_THREAD: Thread = Thread {
     stack_top: 0, cancelled: 0, result: 0, signaled_index: 0, waited_count: 0, order: 0, address: 0, key: 0, tag: 0, unused: 0, waited: [0; 64]
 }
 
-pub fn Kernel.start_thread(mut k: Kernel, i: u64) -> u32 needs { Native } {
+pub fn Kernel.start_thread(mut k: Kernel, i: u64) -> u32 needs { host.Native } {
     if k.threads[i].stage != CREATED { return INVALID_STATE }
-    prepare_guest(k, i)
+    k.prepare_thread(i)
     k.threads[i].stage = RUNNING
     k.running += 1
     SUCCESS
 }
 
-pub fn Kernel.end_thread(mut k: Kernel, i: u64) needs { Native } {
+/// Fills in the thread-local region and tells the host where the thread starts.
+priv fn Kernel.prepare_thread(k: Kernel, i: u64) needs { host.Native } {
+    let t = k.threads[i]
+    let region_at = k.thread_local(i)
+    let _ = host.C.set(region_at, 0, THREAD_LOCAL_SIZE)
+    host.at<u32>(region_at + THREAD_LOCAL_HANDLE).write(t.handle)
+    // A program's first thread also gets its own handle.
+    let second = if t.id == 1 { t.handle.to_u64() } else { 0 }
+    host.prepare_thread(k.fixed.host, i, host.Start { entry: t.entry, arguments: (t.argument, second), stack_top: t.stack_top, thread_local: region_at })
+}
+
+pub fn Kernel.end_thread(mut k: Kernel, i: u64) needs { host.Native } {
     k.threads[i].stage = EXITED
     k.running -= 1
     k.wake_waiters(KIND_THREAD, i)
@@ -246,10 +262,10 @@ pub fn Kernel.thread_local(k: Kernel, i: u64) -> u64 {
     k.regions.thread_local.from + i / THREAD_LOCALS_PER_PAGE * image.GUEST_PAGE + (i % THREAD_LOCALS_PER_PAGE + 1) * THREAD_LOCAL_SIZE
 }
 
-pub fn Kernel.map_thread_local(mut k: Kernel, i: u64) -> bool needs { Native } {
-    let page = align_down(k.thread_local(i), image.GUEST_PAGE)
+pub fn Kernel.map_thread_local(mut k: Kernel, i: u64) -> bool needs { host.Native } {
+    let page = host.align_down(k.thread_local(i), image.GUEST_PAGE)
     if !k.memory.is_free(page, page + image.GUEST_PAGE) { return true }
-    k.map(Block { from: page, to: page + image.GUEST_PAGE, state: STATE_THREAD_LOCAL, permission: READ_WRITE, attribute: 0 }) == SUCCESS
+    k.map(Block { from: page, to: page + image.GUEST_PAGE, state: STATE_THREAD_LOCAL, permission: host.READ_WRITE, attribute: 0 }) == SUCCESS
 }
 
 // Events
@@ -276,7 +292,7 @@ pub fn Kernel.event(k: Kernel, handle: u32, kind: u32) -> Option<u64> {
     if is_event && (kind == KIND_NOTHING || kind == h.kind) { .Some(h.index.to_u64()) } else { .None }
 }
 
-pub fn Kernel.signal_event(mut k: Kernel, handle: u32) -> u32 needs { Native } {
+pub fn Kernel.signal_event(mut k: Kernel, handle: u32) -> u32 needs { host.Native } {
     let i = k.event(handle, KIND_WRITER) ?? return INVALID_HANDLE
     k.events[i].signaled = 1
     k.wake_waiters(KIND_READER, i)

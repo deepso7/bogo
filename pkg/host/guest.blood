@@ -3,28 +3,24 @@ namespace host
 
 /// What every host thread can read. It doesn't change once the program runs.
 @repr(C) @derive(Copy)
-priv struct Host {
-    /// Address of the `Kernel`, and of the mutex that guards it.
-    kernel: u64
-    lock: u64
+pub struct Host {
+    pub system: System
+    /// Address of the mutex that guards the system's records and `ending`.
+    pub lock: u64
     /// Address of the `Files`, and of the mutex that guards it.
     files: u64
     files_lock: u64
-    conditions: u64
+    /// Address of a condition variable, signaled when the program has ended.
+    ended: u64
     /// `MAX_THREADS` slots; see `SLOT_SIZE`.
     slots: u64
     alternate_stacks: u64
     /// Attributes for new host threads.
     attributes: u64
-    /// Address of the `Ending`. Guarded by `lock`.
+    /// Address of the `Ending`.
     ending: u64
-    routines: Routines
-    dispatch: u64
+    pub routines: Routines
     thread: u64
-    step: u64
-    resume: u64
-    finish: u64
-    allows: u64
     file_step: u64
     /// Address of an array of `Module`.
     modules: u64
@@ -35,9 +31,29 @@ priv struct Host {
     block_slot: u64
     strict: u64
     argument: u64
-    clock: u64
+    pub clock: u64
     user: u64
 }
+
+/// What runs the program's system calls: a package under systems/. Most of it is addresses of C
+/// functions.
+@repr(C) @derive(Copy)
+pub struct System {
+    /// Address of its records, the first argument of `allows` and `ended`.
+    pub data: u64
+    /// `(ctx, code, guest)`: what the gate calls. It only passes these on to `dispatch`.
+    pub enter: u64
+    /// `(data, address, size | permission << 56) -> 0 or 1`: whether the program may use this
+    /// memory. The caller holds the host's lock.
+    pub allows: u64
+    /// `(data, thread) -> how many threads still run`: thread `thread` has ended, and its number
+    /// can be used again. The caller holds the host's lock.
+    pub ended: u64
+    /// What a call that isn't implemented returns in lenient mode.
+    pub refusal: u64
+}
+
+priv const NO_SYSTEM: System = System { data: 0, enter: 0, allows: 0, ended: 0, refusal: 0 }
 
 @repr(C) @derive(Copy)
 priv struct Ending { done: u64, result: u64 }
@@ -56,6 +72,21 @@ priv struct Guest {
     context: u64
 }
 
+/// Where fields of `Guest` are. `host` is at 0. Most calls need only these.
+priv const GUEST_INDEX: u64 = 16
+priv const GUEST_CONTEXT: u64 = 40
+
+pub const MAX_THREADS: u64 = 256
+
+/// The bits of a memory permission, the same as `mprotect` has.
+pub const READ: u32 = 1
+pub const WRITE: u32 = 2
+pub const READ_WRITE: u32 = 3
+pub const EXECUTE: u32 = 4
+
+/// No guest memory is at or above this address.
+pub const ADDRESS_END: u64 = 1 << 48
+
 /// Each thread's slot holds its block, then its `Guest`, then a register context for each depth.
 priv const SLOT_SIZE: u64 = 0x4000
 priv const SLOT_GUEST: u64 = 0x100
@@ -73,37 +104,39 @@ pub const EXIT_CRASHED: i32 = 71
 /// Raw memory at `address`.
 pub fn at<T>(address: u64) -> std.ffi.MutPtr<T> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(address) }
 
-priv fn empty_context() -> image.Context { image.Context { x: [0; 31], sp: 0, pc: 0, nzcv: 0, fpcr: 0, fpsr: 0, q: [0; 64] } }
+/// Rounds down. `to` is a power of two.
+pub fn align_down(v: u64, to: u64) -> u64 { v / to * to }
 
-/// Fills in thread `i`'s slot and thread-local region, for `run_guest` to use.
-priv fn prepare_guest(k: Kernel, i: u64) needs { Native } {
-    let h = at<Host>(k.host).read()
-    let t = k.threads[i]
+pub fn empty_context() -> image.Context { image.Context { x: [0; 31], sp: 0, pc: 0, nzcv: 0, fpcr: 0, fpsr: 0, q: [0; 64] } }
+
+/// How a new guest thread starts. `arguments` are its x0 and x1.
+pub struct Start { pub entry: u64, pub arguments: (u64, u64), pub stack_top: u64, pub thread_local: u64 }
+
+/// Fills in thread `i`'s slot, for `run_guest` to use. `host` is the address of the `Host`. The
+/// program's first thread is number 0.
+pub fn prepare_thread(host: u64, i: u64, s: Start) needs { std.Unsafe } {
+    let h = at<Host>(host).read()
     let block = h.slots + i * SLOT_SIZE
     let guest = block + SLOT_GUEST
-    let local_region = k.thread_local(i)
-    let _ = C.copy_in(local_region, Vec.zeroed_u8(THREAD_LOCAL_SIZE))
-    at<u32>(local_region + THREAD_LOCAL_HANDLE).write(t.handle)
-
     let words = at<u64>(block)
     for (offset, value) in [
-        (image.BLOCK_MAGIC, image.MAGIC), (image.BLOCK_TPIDRRO, local_region), (image.BLOCK_TPIDR, 0), (image.BLOCK_X18, 0)
-        (image.BLOCK_DISPATCH, h.dispatch), (image.BLOCK_USER, guest), (image.BLOCK_HOST_SP, 0)
+        (image.BLOCK_MAGIC, image.MAGIC), (image.BLOCK_TPIDRRO, s.thread_local), (image.BLOCK_TPIDR, 0), (image.BLOCK_X18, 0)
+        (image.BLOCK_USER, guest), (image.BLOCK_HOST_SP, 0)
     ] { words.write_at((offset / 8).to_u64(), value) }
-    at<Guest>(guest).write(Guest { host: k.host, block, index: i, depth: 0, leaving: 0, context: 0 })
+    at<Guest>(guest).write(Guest { host, block, index: i, depth: 0, leaving: 0, context: 0 })
 
     let c = empty_context()
-    c.x[0] = t.argument
-    // A program's first thread also gets its own handle.
-    if t.id == 1 { c.x[1] = t.handle.to_u64() }
+    c.x[0] = s.arguments.0
+    c.x[1] = s.arguments.1
     c.x[30] = h.routines.enter_return
-    c.sp = align_down(t.stack_top, 16)
-    c.pc = t.entry
+    c.sp = align_down(s.stack_top, 16)
+    c.pc = s.entry
     at<image.Context>(block + SLOT_CONTEXTS).write(c)
 }
 
-/// Creates the host thread for a guest thread that `prepare_guest` has filled in.
-priv fn launch(h: Host, i: u64) -> bool needs { C, std.Unsafe } {
+/// Creates the host thread for a guest thread that `prepare_thread` has filled in.
+pub fn launch(h: Host, i: u64) -> bool needs { C, std.Unsafe } {
+    at<u64>(h.slots + i * SLOT_SIZE + image.BLOCK_DISPATCH.to_u64()).write(h.system.enter)
     let id: u64 = 0
     C.pthread_create(mut id, h.attributes, std.ffi.CFn.from_raw(h.thread), h.slots + i * SLOT_SIZE + SLOT_GUEST) == 0
 }
@@ -131,12 +164,12 @@ priv fn run_guest(guest: u64) needs { Native } {
     let returned = at<Guest>(guest).read().leaving == 0
     let _ = C.mutex_lock(h.lock)
     // From here another thread may take over this one's slot.
-    let running = Call.call(h.finish, h.kernel, g.index, 0)
+    let running = Call.call(h.system.ended, h.system.data, g.index, 0)
     let main_returned = g.index == 0 && returned
     let ending = at<Ending>(h.ending)
     if (main_returned || running == 0) && ending.read().done == 0 {
         ending.write(Ending { done: 1, result: if main_returned { result } else { 0 } })
-        let _ = C.cond_signal(h.conditions + MAX_THREADS * CONDITION_SIZE)
+        let _ = C.cond_signal(h.ended)
     }
     let _ = C.mutex_unlock(h.lock)
 }
@@ -144,106 +177,51 @@ priv fn run_guest(guest: u64) needs { Native } {
 /// Waits until the first thread returns or no thread is left. Answers what the first one returned.
 priv fn wait_for_end(h: Host) -> u64 needs { C, std.Unsafe } {
     let _ = C.mutex_lock(h.lock)
-    while at<Ending>(h.ending).read().done == 0 { let _ = C.cond_wait(h.conditions + MAX_THREADS * CONDITION_SIZE, h.lock) }
+    while at<Ending>(h.ending).read().done == 0 { let _ = C.cond_wait(h.ended, h.lock) }
     let _ = C.mutex_unlock(h.lock)
     at<Ending>(h.ending).read().result
 }
 
-/// The guest's registers are in the context at `ctx`, and `guest` is the thread's `Guest`.
-@c_fn("bogo_host_dispatch")
-priv fn dispatch(ctx: u64, code: u32, guest: u64) {
-    provide { C, std.Unsafe } { provide { Call } {
-        let g = at<Guest>(guest).read()
-        let h = at<Host>(g.host).read()
-        at<Guest>(guest).write(Guest { context: ctx, ..g })
-        wait_while_paused(h.clock)
-        let value = code & 0xFF_FFFF
-        match code >> 24 {
-            image.CODE_SVC => system_call(h, guest, ctx, value)
-            image.CODE_IMPORT => call_import(h, guest, ctx, value.to_u64())
-            image.CODE_COUNTER => if value < 31 { at<u64>(ctx).write_at(value.to_u64(), system_tick(h)) }
-            _ => end_run(h, EXIT_STOPPED, "result: stopped: the gate passed an unknown code, $code")
-        }
-    } }
-}
-
-/// The Switch's counter runs at 19.2 MHz.
-priv fn system_tick(h: Host) -> u64 needs { Native } { clock_time(h.clock) / 625 * 12 }
-
-priv fn system_call(h: Host, guest: u64, ctx: u64, number: u32) needs { Native } {
-    let x = at<u64>(ctx)
-    match number {
-        0x0B => sleep(h, x.read().to_i64())
-        0x1E => x.write(system_tick(h))
-        0x27 => x.write(output_debug_string(h, x.read(), x.read_at(1)).to_u64())
-        _ => locked_call(h, guest, ctx, number)
+/// Does what the gate asks. The guest's registers are in the context at `ctx`, and `guest` is the
+/// thread's `Guest`. `system_call` gets the number of a system call. `counter` turns nanoseconds
+/// into what the processor's counter shows at that time.
+///
+/// Each system has a C function of its own that calls this. A second C function for its system
+/// calls would be simpler, but entering one costs as much as a third of a system call.
+@inline
+pub fn dispatch(ctx: u64, code: u32, guest: u64, system_call: |Host, u32| -> (), counter: u64 -> u64) needs { Native } {
+    let h = at<Host>(at<u64>(guest).read()).read()
+    at<u64>(guest + GUEST_CONTEXT).write(ctx)
+    wait_while_paused(h.clock)
+    let value = code & 0xFF_FFFF
+    match code >> 24 {
+        image.CODE_SVC => system_call(h, value)
+        image.CODE_IMPORT => call_import(h, guest, ctx, value.to_u64())
+        image.CODE_COUNTER => if value < 31 { at<u64>(ctx + value.to_u64() * 8).write(counter(clock_time(h.clock))) }
+        _ => end_run(h, EXIT_STOPPED, "result: stopped: the gate passed an unknown code, $code")
     }
-}
-
-priv fn sleep(h: Host, ns: i64) needs { Native } {
-    // 0, -1 and -2 yield in ways that only differ in which cores take part.
-    if ns > 0 { sleep_on(h.clock, ns.to_u64()) } else { let _ = C.sched_yield() }
-}
-
-priv fn output_debug_string(h: Host, text: u64, size: u64) -> u32 needs { Native } {
-    if size > MAX_TEXT || !guest_allows(h, text, size, READ) { return INVALID_POINTER }
-    print(h, read_bytes(text, size))
-    SUCCESS
-}
-
-/// Runs a system call that needs the kernel's records, and waits for as long as it says.
-priv fn locked_call(h: Host, guest: u64, ctx: u64, number: u32) needs { Native } {
-    let index = at<Guest>(guest).read().index
-    let _ = C.mutex_lock(h.lock)
-    let next = Call.step(h.step, h.kernel, ctx, index.to_u32(), number, clock_time(h.clock))
-    while next & 0xFF == BLOCK { next = wait_once(h, ctx, index, next >> 8) }
-    let started = next & 0xFF != START_THREAD || launch(h, next >> 8)
-    let _ = C.mutex_unlock(h.lock)
-    if !started {
-        end_run(h, EXIT_STOPPED, "result: stopped: can't create a host thread")
-        return
-    }
-    let c = at<image.Context>(ctx).read()
-    match next & 0xFF {
-        EXIT_THREAD => leave_guest(h, guest)
-        EXIT_PROCESS => end_run(h, 0, "result: exited")
-        BREAK => end_run(h, EXIT_STOPPED, "result: stopped: the program called Break at ${call_place(h, c)}, reason ${hex(c.x[0])}, with ${hex(c.x[1])} and ${hex(c.x[2])}")
-        UNKNOWN => refuse(h, ctx, "system call ${hex(number.to_u64())} at ${call_place(h, c)} isn't implemented")
-        UNKNOWN_INFO => refuse(h, ctx, "GetInfo type ${next >> 8} at ${call_place(h, c)} isn't implemented")
-        _ => {}
-    }
-}
-
-/// Blocks thread `index` once. The caller holds the lock.
-priv fn wait_once(h: Host, ctx: u64, index: u64, until: u64) -> u64 needs { Native } {
-    let condition = h.conditions + index * CONDITION_SIZE
-    let failed = if until == FOREVER { C.cond_wait(condition, h.lock) } else { C.cond_timedwait(condition, h.lock, timespec(machine_time(h.clock, until))) }
-    // Holding the lock here is fine: a paused program has nobody else who should take it.
-    if failed != 0 { wait_while_paused(h.clock) }
-    let timed_out: u32 = if until != FOREVER && clock_time(h.clock) >= until { 1 } else { 0 }
-    Call.step(h.resume, h.kernel, ctx, index.to_u32(), timed_out, until)
 }
 
 /// The instruction before the one the guest continues at.
-priv fn call_place(h: Host, c: image.Context) -> str needs { C, std.Unsafe } { describe(h, std.u64.wrapping_sub(c.pc, 4)) }
+pub fn call_place(h: Host, c: image.Context) -> str needs { C, std.Unsafe } { describe(h, std.u64.wrapping_sub(c.pc, 4)) }
 
 /// Ends the run, or in lenient mode tells the guest that the call failed.
-priv fn refuse(h: Host, ctx: u64, what: str) needs { Native } {
+pub fn refuse(h: Host, ctx: u64, what: str) needs { Native } {
     if h.strict != 0 { end_run(h, EXIT_STOPPED, "result: stopped: $what") } else {
         say(h, "warning: $what")
-        at<u64>(ctx).write(NOT_HANDLED.to_u64())
+        at<u64>(ctx).write(h.system.refusal)
     }
 }
 
 /// Ends this thread. A callback inside a host function ends first, then what called it.
-priv fn leave_guest(h: Host, guest: u64) needs { Native } {
+pub fn leave_guest(h: Host, guest: u64) needs { Native } {
     let g = at<Guest>(guest).read()
     at<Guest>(guest).write(Guest { leaving: 1, ..g })
     let _ = Call.call(h.routines.leave, g.block, 0, 0)
 }
 
 /// Says why, and ends the process: other guest threads may be running, and nothing can stop them.
-priv fn end_run(h: Host, code: i32, why: str) needs { Native } {
+pub fn end_run(h: Host, code: i32, why: str) needs { Native } {
     say(h, why)
     C.exit_now(code)
 }
@@ -256,9 +234,16 @@ pub const MAX_TEXT: u64 = 0x1_0000
 priv fn guest_allows(h: Host, address: u64, size: u64, permission: u32) -> bool needs { Native } {
     if size >= ADDRESS_END { return false }
     let _ = C.mutex_lock(h.lock)
-    let allowed = Call.call(h.allows, h.kernel, address, size | permission.to_u64() << 56)
+    let allowed = Call.call(h.system.allows, h.system.data, address, size | permission.to_u64() << 56)
     let _ = C.mutex_unlock(h.lock)
     allowed != 0
+}
+
+/// Prints text that the guest passed. False if it can't read all of it or it is too long.
+pub fn print_text(h: Host, text: u64, size: u64) -> bool needs { Native } {
+    if size > MAX_TEXT || !guest_allows(h, text, size, READ) { return false }
+    print(h, read_bytes(text, size))
+    true
 }
 
 /// Whether the guest itself could access all of `[address, address + size)`. Check every pointer a
@@ -266,7 +251,10 @@ priv fn guest_allows(h: Host, address: u64, size: u64, permission: u32) -> bool 
 pub fn can_read(guest: u64, address: u64, size: u64) -> bool needs { Native } { guest_allows(host_of(guest), address, size, READ) }
 pub fn can_write(guest: u64, address: u64, size: u64) -> bool needs { Native } { guest_allows(host_of(guest), address, size, READ_WRITE) }
 
-priv fn host_of(guest: u64) -> Host needs { std.Unsafe } { at<Host>(at<Guest>(guest).read().host).read() }
+pub fn host_of(guest: u64) -> Host needs { std.Unsafe } { at<Host>(at<Guest>(guest).read().host).read() }
+
+/// The number of the thread that called.
+pub fn thread_of(guest: u64) -> u64 needs { std.Unsafe } { at<u64>(guest + GUEST_INDEX).read() }
 
 /// `Options.user`, for host functions that need more than the guest's registers.
 pub fn user_of(guest: u64) -> u64 needs { std.Unsafe } { host_of(guest).user }

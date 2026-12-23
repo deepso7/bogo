@@ -198,7 +198,7 @@ static int bad_pointers(void) {
         CHECK(call_signal_address(at & -4ul, 0, 0, 0) == INVALID_CURRENT_MEMORY);
         CHECK(call_set_permission(at & -PAGE, PAGE, RW, 0) == INVALID_CURRENT_MEMORY);
         CHECK(call_map_memory(at & -PAGE, at & -PAGE, PAGE, 0) != 0);
-        CHECK(bogo_host_print((const char *)at, 1) == INVALID_POINTER);
+        CHECK(bogo_host_print((const char *)at, 1) == -1ul);
         call_signal_key(at, 0, 0, 0);
     }
     return 1;

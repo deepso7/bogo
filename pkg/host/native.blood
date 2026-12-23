@@ -53,18 +53,12 @@ pub shareable extern service Call {
     @indirect fn load(f: u64, at: u64) -> u32
     @indirect fn store(f: u64, at: u64, value: u32)
     @indirect fn swap(f: u64, at: u64, expected: u32, new: u32) -> u32
-    @indirect fn step(f: u64, kernel: u64, ctx: u64, me: u32, number: u32, now: u64) -> u64
     @indirect fn log(f: u64, level: i32, tag: std.ffi.CStr, @ptr text: [u8]) -> i32
 }
 
 /// Addresses of the functions other code calls.
 pub shareable extern service Entry {
-    @c_symbol("bogo_host_dispatch") fn dispatch() -> std.ffi.CFn<fn(u64, u32, u64)>
     @c_symbol("bogo_host_thread") fn thread() -> std.ffi.CFn<fn(u64) -> u64>
-    @c_symbol("bogo_kernel_step") fn step() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
-    @c_symbol("bogo_kernel_resume") fn resume() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
-    @c_symbol("bogo_kernel_finish") fn finish() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
-    @c_symbol("bogo_kernel_allows") fn allows() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_file_step") fn file_step() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_on_signal") fn on_signal() -> std.ffi.CFn<fn(i32, u64, u64, u64)>
     @c_symbol("bogo_report_crash") fn report_crash() -> std.ffi.CFn<fn(u64)>
@@ -73,14 +67,14 @@ pub shareable extern service Entry {
 /// What nearly everything here needs.
 pub bundle Native = { C, Call, std.Unsafe }
 
-priv const PROT_NONE: u32 = 0
+pub const PROT_NONE: u32 = 0
 priv const PROT_R: u32 = 1
 priv const PROT_X: u32 = 4
 priv const PROT_RW: u32 = 3
-priv const MAP_PRIVATE_ANON: i32 = 0x22
-priv const MAP_FIXED: i32 = 0x10
-priv const MAP_NORESERVE: i32 = 0x4000
-priv const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const MAP_PRIVATE_ANON: i32 = 0x22
+pub const MAP_FIXED: i32 = 0x10
+pub const MAP_NORESERVE: i32 = 0x4000
+pub const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
 priv const CLOCK_REALTIME: i32 = 0
 priv const CLOCK_MONOTONIC: i32 = 1
 priv const SECOND: u64 = 1_000_000_000
@@ -93,10 +87,10 @@ impl std.Show for Error {
     fn show(e: Self, mut s: str) { s.push(e.problem) }
 }
 
-priv fn bad(problem: str) -> Error { Error { problem: problem.clone() } }
+pub fn bad(problem: str) -> Error { Error { problem: problem.clone() } }
 
 /// Address space without memory behind it, at a 16 KB boundary.
-priv fn reserve(len: u64) -> u64 needs { C } fails { Error } {
+pub fn reserve(len: u64) -> u64 needs { C } fails { Error } {
     let at = C.mmap(0, len + image.HOST_PAGE, PROT_NONE, MAP_PRIVATE_ANON | MAP_NORESERVE, -1, 0)
     if at == MAP_FAILED { fail bad("can't reserve $len bytes of address space") }
     image.align_up(at, image.HOST_PAGE)
@@ -134,17 +128,30 @@ pub fn timespec(ns: u64) -> [i64; 2] { [(ns / SECOND).to_i64(), (ns % SECOND).to
 /// `uname` names the real machine when the program is being translated.
 priv fn is_arm64() -> bool needs { C, Entry, std.Unsafe } {
     let info: [u64; 4] = [0; 4]
-    let _ = C.dladdr(Entry.dispatch().raw(), mut info)
+    let _ = C.dladdr(Entry.thread().raw(), mut info)
     std.ffi.Ptr.from_raw<u16>(info[1] + 18).read() == 183
 }
 
 priv fn is_bionic() -> bool needs { C } { C.dlsym(0, c"__system_property_get") != 0 }
 
-priv fn hex(v: u64) -> str {
+pub fn hex(v: u64) -> str {
     let out = std.bytes.Bytes.new()
     let width: u64 = 1
     while width < 16 && v >> (width * 4) != 0 { width += 1 }
     out.push_str("0x")
     out.push_hex(v, width, .Lower)
     out.to_str() ?? ""
+}
+
+/// Bytes from one condition variable to the next.
+pub const CONDITION_SIZE: u64 = 64
+
+/// The address of `count` condition variables. Waits on them are timed by the clock that never
+/// jumps.
+pub fn new_conditions(count: u64) -> u64 needs { C } fails { Error } {
+    let out = allocate((count + 1) * CONDITION_SIZE)?
+    let attributes = out + count * CONDITION_SIZE
+    if C.condattr_init(attributes) != 0 || C.condattr_set_clock(attributes, CLOCK_MONOTONIC) != 0 { fail bad("can't set up timed waits") }
+    for i in 0..count { let _ = C.cond_init(out + i * CONDITION_SIZE, attributes) }
+    out
 }

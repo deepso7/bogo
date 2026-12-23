@@ -3,7 +3,7 @@
 /// A Switch runs one thread on each core, strictly by priority. Here every guest thread is a host
 /// thread and the machine decides who runs, so priorities only choose which waiter wakes first.
 /// Programs that count on a woken thread not running yet, or on never sharing a core, can misbehave.
-namespace host
+namespace switch.kernel
 
 /// What the caller of a kernel function does next: the low byte, with a number above it.
 pub const DONE: u64 = 0
@@ -40,7 +40,7 @@ pub fn Kernel.block(mut k: Kernel, me: u64, wait: u32, until: u64) -> u64 {
     outcome(BLOCK, until)
 }
 
-pub fn Kernel.wake(mut k: Kernel, i: u64, result: u32) needs { Native } {
+pub fn Kernel.wake(mut k: Kernel, i: u64, result: u32) needs { host.Native } {
     if k.threads[i].wait == WAIT_HANDLES {
         for j in 0..k.threads[i].waited_count {
             let (kind, index) = unpack(k.threads[i].waited[j])
@@ -49,14 +49,14 @@ pub fn Kernel.wake(mut k: Kernel, i: u64, result: u32) needs { Native } {
     }
     k.threads[i].wait = WAIT_NOTHING
     k.threads[i].result = result
-    let _ = C.cond_signal(k.conditions + i * CONDITION_SIZE)
+    let _ = host.C.cond_signal(k.fixed.conditions + i * host.CONDITION_SIZE)
 }
 
 /// The waiting thread that `picks` accepts and that goes first: lowest priority number, then the
 /// one that has waited longest.
 pub fn Kernel.first_waiter(k: Kernel, picks: Thread -> bool) -> Option<u64> {
     let best: Option<u64> = .None
-    for i in 0..MAX_THREADS {
+    for i in 0..host.MAX_THREADS {
         if k.threads[i].wait == WAIT_NOTHING || !picks(k.threads[i]) { continue }
         if best is .Some(b) && !goes_before(k.threads[i], k.threads[b]) { continue }
         best = .Some(i)
@@ -83,8 +83,8 @@ pub fn Kernel.is_signaled(k: Kernel, object: u32) -> bool {
     if kind == KIND_THREAD { k.threads[index].stage == EXITED } else { k.events[index].signaled != 0 }
 }
 
-pub fn Kernel.wake_waiters(mut k: Kernel, kind: u32, index: u64) needs { Native } {
-    for i in 0..MAX_THREADS {
+pub fn Kernel.wake_waiters(mut k: Kernel, kind: u32, index: u64) needs { host.Native } {
+    for i in 0..host.MAX_THREADS {
         if k.threads[i].wait != WAIT_HANDLES { continue }
         for j in 0..k.threads[i].waited_count {
             if unpack(k.threads[i].waited[j]) != (kind, index) { continue }
@@ -95,9 +95,9 @@ pub fn Kernel.wake_waiters(mut k: Kernel, kind: u32, index: u64) needs { Native 
     }
 }
 
-pub fn Kernel.wait_synchronization(mut k: Kernel, me: u64, handles: u64, count: u32, now: u64, timeout: i64) -> u64 needs { Native } {
+pub fn Kernel.wait_synchronization(mut k: Kernel, me: u64, handles: u64, count: u32, now: u64, timeout: i64) -> u64 needs { host.Native } {
     if count > MAX_WAIT { return k.answer(me, OUT_OF_RANGE) }
-    if handles % 4 != 0 || !k.memory.allows(handles, count.to_u64() * 4, READ) { return k.answer(me, INVALID_POINTER) }
+    if handles % 4 != 0 || !k.memory.allows(handles, count.to_u64() * 4, host.READ) { return k.answer(me, INVALID_POINTER) }
     for j in 0..count {
         let slot = k.slot_of(k.load(handles + j.to_u64() * 4)) ?? return k.answer(me, INVALID_HANDLE)
         if k.handles[slot].kind == KIND_WRITER { return k.answer(me, INVALID_HANDLE) }
@@ -127,7 +127,7 @@ pub fn Kernel.answer(mut k: Kernel, me: u64, result: u32) -> u64 {
     DONE
 }
 
-pub fn Kernel.cancel_synchronization(mut k: Kernel, me: u64, handle: u32) -> u32 needs { Native } {
+pub fn Kernel.cancel_synchronization(mut k: Kernel, me: u64, handle: u32) -> u32 needs { host.Native } {
     let i = k.thread(handle, me) ?? return INVALID_HANDLE
     if k.threads[i].wait == WAIT_HANDLES { k.wake(i, CANCELLED) } else { k.threads[i].cancelled = 1 }
     SUCCESS
@@ -135,21 +135,21 @@ pub fn Kernel.cancel_synchronization(mut k: Kernel, me: u64, handle: u32) -> u32
 
 // Words in guest memory
 
-pub fn Kernel.load(k: Kernel, at: u64) -> u32 needs { Call } { Call.load(k.routines.load, at) }
-pub fn Kernel.store(k: Kernel, at: u64, value: u32) needs { Call } { Call.store(k.routines.store, at, value) }
+pub fn Kernel.load(k: Kernel, at: u64) -> u32 needs { host.Call } { host.Call.load(k.routines.load, at) }
+pub fn Kernel.store(k: Kernel, at: u64, value: u32) needs { host.Call } { host.Call.store(k.routines.store, at, value) }
 
 /// Whether `new` replaced `expected`.
-pub fn Kernel.swap(k: Kernel, at: u64, expected: u32, new: u32) -> bool needs { Call } { Call.swap(k.routines.swap, at, expected, new) == expected }
+pub fn Kernel.swap(k: Kernel, at: u64, expected: u32, new: u32) -> bool needs { host.Call } { host.Call.swap(k.routines.swap, at, expected, new) == expected }
 
 pub fn Kernel.check_word(k: Kernel, at: u64) -> u32 {
     if at % 4 != 0 { return INVALID_ADDRESS }
-    if !k.memory.allows(at, 4, READ_WRITE) { return INVALID_CURRENT_MEMORY }
+    if !k.memory.allows(at, 4, host.READ_WRITE) { return INVALID_CURRENT_MEMORY }
     SUCCESS
 }
 
 // Locks. The word holds the owner's handle, 0 when the lock is free.
 
-pub fn Kernel.arbitrate_lock(mut k: Kernel, me: u64, owner: u32, address: u64, tag: u32) -> u64 needs { Native } {
+pub fn Kernel.arbitrate_lock(mut k: Kernel, me: u64, owner: u32, address: u64, tag: u32) -> u64 needs { host.Native } {
     let problem = k.check_word(address)
     if problem != SUCCESS { return k.answer(me, problem) }
     // The owner may have let go between the guest's look at the word and this call.
@@ -160,7 +160,7 @@ pub fn Kernel.arbitrate_lock(mut k: Kernel, me: u64, owner: u32, address: u64, t
     k.block(me, WAIT_LOCK, FOREVER)
 }
 
-pub fn Kernel.arbitrate_unlock(mut k: Kernel, address: u64) -> u32 needs { Native } {
+pub fn Kernel.arbitrate_unlock(mut k: Kernel, address: u64) -> u32 needs { host.Native } {
     let problem = k.check_word(address)
     if problem != SUCCESS { return problem }
     k.pass_lock_on(address)
@@ -168,7 +168,7 @@ pub fn Kernel.arbitrate_unlock(mut k: Kernel, address: u64) -> u32 needs { Nativ
 }
 
 /// Gives the lock at `address`, which the caller holds, to the next waiter.
-pub fn Kernel.pass_lock_on(mut k: Kernel, address: u64) needs { Native } {
+pub fn Kernel.pass_lock_on(mut k: Kernel, address: u64) needs { host.Native } {
     let next = k.first_waiter({ t => t.wait == WAIT_LOCK && t.address == address }) ?? {
         k.store(address, 0)
         return
@@ -181,7 +181,7 @@ pub fn Kernel.pass_lock_on(mut k: Kernel, address: u64) needs { Native } {
 
 // Condition variables
 
-pub fn Kernel.wait_key(mut k: Kernel, me: u64, address: u64, key: u64, tag: u32, now: u64, timeout: i64) -> u64 needs { Native } {
+pub fn Kernel.wait_key(mut k: Kernel, me: u64, address: u64, key: u64, tag: u32, now: u64, timeout: i64) -> u64 needs { host.Native } {
     for at in [address, key] {
         let problem = k.check_word(at)
         if problem != SUCCESS { return k.answer(me, problem) }
@@ -197,7 +197,7 @@ pub fn Kernel.wait_key(mut k: Kernel, me: u64, address: u64, key: u64, tag: u32,
 }
 
 /// Wakes up to `count` waiters, or all if it isn't positive.
-pub fn Kernel.signal_key(mut k: Kernel, key: u64, count: i32) needs { Native } {
+pub fn Kernel.signal_key(mut k: Kernel, key: u64, count: i32) needs { host.Native } {
     let woken: i32 = 0
     while count <= 0 || woken < count {
         let next = k.first_waiter({ t => t.wait == WAIT_KEY && t.key == key }) ?? break
@@ -210,7 +210,7 @@ pub fn Kernel.signal_key(mut k: Kernel, key: u64, count: i32) needs { Native } {
 
 /// Takes the lock for a thread that was waiting on a condition variable, or makes it wait for the
 /// lock's owner.
-pub fn Kernel.relock(mut k: Kernel, i: u64) needs { Native } {
+pub fn Kernel.relock(mut k: Kernel, i: u64) needs { host.Native } {
     let address = k.threads[i].address
     let problem = k.check_word(address)
     if problem != SUCCESS {
@@ -228,7 +228,7 @@ pub fn Kernel.relock(mut k: Kernel, i: u64) needs { Native } {
 
 // Address waits
 
-pub fn Kernel.wait_for_address(mut k: Kernel, me: u64, address: u64, how: u32, value: i32, now: u64, timeout: i64) -> u64 needs { Native } {
+pub fn Kernel.wait_for_address(mut k: Kernel, me: u64, address: u64, how: u32, value: i32, now: u64, timeout: i64) -> u64 needs { host.Native } {
     let problem = k.check_word(address)
     if problem != SUCCESS { return k.answer(me, problem) }
     if how > 2 { return k.answer(me, INVALID_ENUM) }
@@ -244,7 +244,7 @@ pub fn Kernel.wait_for_address(mut k: Kernel, me: u64, address: u64, how: u32, v
     k.block(me, WAIT_ADDRESS, deadline(now, timeout))
 }
 
-pub fn Kernel.signal_to_address(mut k: Kernel, address: u64, how: u32, value: i32, count: i32) -> u32 needs { Native } {
+pub fn Kernel.signal_to_address(mut k: Kernel, address: u64, how: u32, value: i32, count: i32) -> u32 needs { host.Native } {
     let problem = k.check_word(address)
     if problem != SUCCESS { return problem }
     if how > 2 { return INVALID_ENUM }
@@ -266,7 +266,7 @@ pub fn Kernel.signal_to_address(mut k: Kernel, address: u64, how: u32, value: i3
 /// wakes everybody, and unchanged when some keep waiting.
 pub fn Kernel.word_after_signal(k: Kernel, address: u64, word: u32, count: i32) -> u32 {
     let waiting: i32 = 0
-    for i in 0..MAX_THREADS { if k.threads[i].wait == WAIT_ADDRESS && k.threads[i].address == address { waiting += 1 } }
+    for i in 0..host.MAX_THREADS { if k.threads[i].wait == WAIT_ADDRESS && k.threads[i].address == address { waiting += 1 } }
     if waiting == 0 { return std.u32.wrapping_add(word, 1) }
     if count <= 0 { return std.u32.wrapping_sub(word, 2) }
     if waiting <= count { std.u32.wrapping_sub(word, 1) } else { word }

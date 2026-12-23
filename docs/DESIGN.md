@@ -38,7 +38,7 @@ Shared code may never depend on, name or special-case a system. A system may dep
 |---|---|
 | `systems/switch/formats` | NSO, NRO, NPDM and dynamic-section readers; NSO/NRO writers for fixtures |
 | `systems/switch/maxwell` | Shader translator for the Switch's GPU |
-| `systems/switch/kernel` | Planned: the system calls, handles, memory states and result codes now in `pkg/host` |
+| `systems/switch/kernel` | System calls, kernel objects, memory states, waiting rules, result codes, the counter and start-up |
 
 ### What a system provides
 
@@ -65,7 +65,7 @@ Not started; the Switch path comes first. `docs/research/06-windows.md` has the 
 
 To be moved, by whoever next works on each package:
 
-- [ ] `pkg/host`: kernel, system calls, memory states, result codes, thread-local layout, counter rate, title details
+- [x] `pkg/host`: kernel, system calls, memory states, result codes, thread-local layout, counter rate, title details
 - [ ] `pkg/rewrite`: the 19.2 MHz counter rate becomes an argument
 - [ ] `pkg/image`: `Kind { Nso, Nro }`
 - [ ] `pkg/pack`: `ProgramInfo` and the source kind in `.bmod`

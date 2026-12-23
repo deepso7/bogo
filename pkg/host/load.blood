@@ -30,8 +30,16 @@ priv fn place_modules(mut modules: Vec<Placed>) needs { C } fails { Error } {
     }
 }
 
-/// Copies a module into memory, relocates it, and only then lets it run.
-priv fn load_module(mut k: Kernel, m: Placed, values: [u64]) needs { Native } fails { Error } {
+/// A module in memory, from `from` to `to`. All of it can be written and none of it can run, until
+/// the system gives every part its permission.
+pub struct Loaded { pub name: str, pub from: u64, pub to: u64, pub parts: Vec<Part> }
+
+/// `permission` is made of `READ`, `WRITE` and `EXECUTE`. What is in no part isn't for the program.
+@derive(Copy)
+pub struct Part { pub from: u64, pub to: u64, pub permission: u32 }
+
+/// Copies a module into memory and relocates it.
+priv fn load_module(m: Placed, values: [u64]) -> Loaded needs { Native } fails { Error } {
     let l = m.module
     let size = l.memory_size()
     if C.mprotect(m.base, size, PROT_RW) != 0 { fail bad("${l.name}: can't get $size bytes of memory") }
@@ -39,21 +47,12 @@ priv fn load_module(mut k: Kernel, m: Placed, values: [u64]) needs { Native } fa
     let _ = C.copy_in(m.base + l.code_off, m.file[l.code.from..l.code.to])
     for r in l.relocs { put_long(m.base + r.at, relocated(m, values, r)) }
 
-    let data_to = std.num.max(l.data.to, l.bss.to)
-    let ends = image.align_up(data_to, image.GUEST_PAGE)
-    let last_code = l.code_off + (l.code.to - l.code.from)
-    let parts = [
-        (l.text.from, l.ro.from, STATE_CODE, READ | EXECUTE)
-        (l.ro.from, l.data.from, STATE_CODE, READ)
-        (l.data.from, ends, STATE_CODE_DATA, READ_WRITE)
-        (l.code_off, image.align_up(last_code, image.GUEST_PAGE), STATE_CODE, READ | EXECUTE)
-    ]
-    for (from, to, state, permission) in parts {
-        if !k.memory.set(Block { from: m.base + from, to: m.base + to, state, permission, attribute: 0 }) { fail bad("${l.name}: too many memory blocks") }
-    }
-    if k.protect(m.base, m.base + size) != SUCCESS { fail bad("${l.name}: the system doesn't allow its code to run") }
-    C.clear_cache(m.base, m.base + l.text.to)
-    C.clear_cache(m.base + l.code_off, m.base + last_code)
+    let ends = image.align_up(std.num.max(l.data.to, l.bss.to), image.GUEST_PAGE)
+    let code_ends = image.align_up(l.code_off + (l.code.to - l.code.from), image.GUEST_PAGE)
+    let parts: Vec<Part> = [Part { from: m.base + from, to: m.base + to, permission } for (from, to, permission) in [
+        (l.text.from, l.ro.from, READ | EXECUTE), (l.ro.from, l.data.from, READ), (l.data.from, ends, READ_WRITE), (l.code_off, code_ends, READ | EXECUTE)
+    ]]
+    Loaded { name: l.name.clone(), from: m.base, to: m.base + size, parts }
 }
 
 /// Writes down what `dispatch` and crash reports need to know about the modules.

@@ -1,4 +1,4 @@
-/// Starts a pack and waits for it.
+/// Loads a pack, starts it and waits for it.
 namespace host
 
 pub struct Options {
@@ -17,40 +17,42 @@ pub struct Options {
     pub clock: u64 = 0
     /// What `user_of` answers.
     pub user: u64 = 0
-    /// Bytes the program may use, as it is told.
-    pub memory_limit: u64 = 0xC000_0000
 }
 
-/// Sizes of the address ranges the program is told about. The alias range is only there to be
-/// asked about.
-priv const ALIAS_SIZE: u64 = 0x4000_0000
-priv const HEAP_SIZE: u64 = 0x1_0000_0000
-priv const STACK_SIZE: u64 = 0x4000_0000
-priv const THREAD_LOCAL_AREA: u64 = 0x4_0000
+/// A pack in memory. A system gets it ready to start.
+pub struct Program {
+    /// Address of the `Host`.
+    pub host: u64
+    /// Where the first thread starts: the first module's first instruction.
+    pub entry: u64
+    pub modules: Vec<Loaded>
+    pub info: Option<pack.ProgramInfo>
+}
 
-priv const DEFAULT_MAIN_STACK: u64 = 0x10_0000
-priv const DEFAULT_PRIORITY: i32 = 44
-
-/// Loads the pack in `dir` and runs it. Answers what its first thread returned. A program that ends
-/// any other way ends the process: with status 0 if it asked to, `EXIT_STOPPED` or `EXIT_CRASHED`.
-/// Only one program can run in a process.
-pub fn run(dir: str, o: Options) -> u64 needs { Native, Entry, std.sys.Fs } fails { Error } {
+/// Loads the pack in `dir`.
+pub fn load(dir: str, o: Options) -> Program needs { Native, Entry, std.sys.Fs } fails { Error } {
     let p = read_pack(dir)?
     check_machine(p.manifest.target)?
     place_modules(mut p.modules)?
     let bindings = bind(p.modules, o.functions, o.strict)?
-    let host_at = allocate(image.HOST_PAGE)?
-    let k = new_kernel(p.manifest.program, o.memory_limit, host_at)?
-    let h = new_host(k, o)?
-    k.routines = h.routines
-    k.conditions = h.conditions
-    for i in 0..p.modules.len() { load_module(mut k, p.modules[i], bindings.values[i])? }
+    let modules: Vec<Loaded> = []
+    for i in 0..p.modules.len() { modules.push(load_module(p.modules[i], bindings.values[i])?) }
+    let host = new_host(o)?
+    let h = at<Host>(host).read()
     h.modules = record_modules(p.modules, bindings.functions)?
     h.module_count = p.modules.len()
-    at<Host>(host_at).write(h)
-    start_main(mut k, p)?
-    at<Kernel>(h.kernel).write(k)
-    install_crash_handler(host_at, is_bionic())?
+    at<Host>(host).write(h)
+    Program { host, entry: p.modules[0].base, modules, info: p.manifest.program }
+}
+
+/// Runs a loaded program whose thread 0 `s` has prepared. Answers what that thread returned. A
+/// program that ends any other way ends the process: with status 0 if it asked to, `EXIT_STOPPED`
+/// or `EXIT_CRASHED`. Only one program can run in a process.
+pub fn run(p: Program, s: System) -> u64 needs { Native, Entry } fails { Error } {
+    for m in p.modules { for part in m.parts { if part.permission & EXECUTE != 0 { C.clear_cache(part.from, part.to) } } }
+    let h = Host { system: s, ..at<Host>(p.host).read() }
+    at<Host>(p.host).write(h)
+    install_crash_handler(p.host, is_bionic())?
     if !launch(h, 0) { fail bad("can't create a thread") }
     wait_for_end(h)
 }
@@ -62,26 +64,8 @@ priv fn check_machine(target: str) needs { C, Entry, std.Unsafe } fails { Error 
     if C.page_size().to_u64() > image.HOST_PAGE { fail bad("memory pages of ${C.page_size()} bytes aren't supported") }
 }
 
-priv fn new_kernel(program: Option<pack.ProgramInfo>, memory_limit: u64, host_at: u64) -> Kernel needs { C } fails { Error } {
-    let k = Kernel.new()
-    let from = reserve(ALIAS_SIZE + HEAP_SIZE + STACK_SIZE + THREAD_LOCAL_AREA)?
-    let alias = Area { from, to: from + ALIAS_SIZE }
-    let heap = Area { from: alias.to, to: alias.to + HEAP_SIZE }
-    let stack = Area { from: heap.to, to: heap.to + STACK_SIZE }
-    k.regions = Regions { alias, heap, stack, thread_local: Area { from: stack.to, to: stack.to + THREAD_LOCAL_AREA } }
-    k.memory_limit = memory_limit
-    k.page = C.page_size().to_u64()
-    k.host = host_at
-    if program is .Some(i) {
-        k.program_id = std.num.parse_u64_radix(i.title_id, 16) catch { _ => fail bad("the title ID '${i.title_id}' isn't a number") }
-        if i.main_thread_core.to_i32() >= CORES { fail bad("the program starts on core ${i.main_thread_core}, but there are only $CORES") }
-        k.default_core = i.main_thread_core.to_i32()
-    }
-    k
-}
-
-/// The host's own memory. What depends on the modules is filled in later.
-priv fn new_host(k: Kernel, o: Options) -> Host needs { Native, Entry } fails { Error } {
+/// The address of a new `Host`. What depends on the modules and the system is filled in later.
+pub fn new_host(o: Options) -> u64 needs { Native, Entry } fails { Error } {
     let bionic = is_bionic()
     let shared = allocate(image.HOST_PAGE)?
     let (lock, files_lock, attributes) = (shared, shared + 128, shared + 256)
@@ -91,16 +75,17 @@ priv fn new_host(k: Kernel, o: Options) -> Host needs { Native, Entry } fails { 
     let arm = is_arm64()
     let clock = if o.clock != 0 { o.clock } else { new_clock()? }
     at<Files>(files).write(Files { rom: open_folder(o.rom, arm)?, save: open_folder(o.save, arm)?, arm: if arm { 1 } else { 0 }, open: [OpenFile { descriptor: -1, writable: 0, generation: 0 }; 64] })
-    Host {
-        kernel: allocate(std.mem.size_of<Kernel>())?, lock, files, files_lock, conditions: new_conditions()?, attributes, ending: shared + 512
+    let out = allocate(image.HOST_PAGE)?
+    at<Host>(out).write(Host {
+        system: NO_SYSTEM, lock, files, files_lock, ended: new_conditions(1)?, attributes, ending: shared + 512
         slots: allocate(MAX_THREADS * SLOT_SIZE)?, alternate_stacks: allocate(MAX_THREADS * ALTERNATE_STACK)?
         routines: routines_of(clock)
-        dispatch: Entry.dispatch().raw(), thread: Entry.thread().raw(), step: Entry.step().raw(), resume: Entry.resume().raw()
-        finish: Entry.finish().raw(), allows: Entry.allows().raw(), file_step: Entry.file_step().raw()
+        thread: Entry.thread().raw(), file_step: Entry.file_step().raw()
         modules: 0, module_count: 0, log: if o.android_log { find_android_log()? } else { 0 }
         block_slot: image.block_slot(if bionic { .Android } else { .LinuxTest }).to_u64()
         strict: if o.strict { 1 } else { 0 }, argument: o.argument, clock, user: o.user
-    }
+    })
+    out
 }
 
 priv fn set_up_attributes(attributes: u64) needs { C } fails { Error } {
@@ -110,37 +95,8 @@ priv fn set_up_attributes(attributes: u64) needs { C } fails { Error } {
     }
 }
 
-/// One for each guest thread and one for the end of the run. Waits are timed by the clock that
-/// never jumps.
-priv fn new_conditions() -> u64 needs { C } fails { Error } {
-    let out = allocate((MAX_THREADS + 2) * CONDITION_SIZE)?
-    let attributes = out + (MAX_THREADS + 1) * CONDITION_SIZE
-    if C.condattr_init(attributes) != 0 || C.condattr_set_clock(attributes, CLOCK_MONOTONIC) != 0 { fail bad("can't set up timed waits") }
-    for i in 0..MAX_THREADS + 1 { let _ = C.cond_init(out + i * CONDITION_SIZE, attributes) }
-    out
-}
-
 priv fn find_android_log() -> u64 needs { C } fails { Error } {
     let f = C.dlsym(C.dlopen(c"liblog.so", 2), c"__android_log_write")
     if f == 0 { fail bad("there is no Android log here") }
     f
-}
-
-/// The first module's first instruction is the program's entry.
-priv fn start_main(mut k: Kernel, p: Pack) needs { Native } fails { Error } {
-    let size = DEFAULT_MAIN_STACK
-    let priority = DEFAULT_PRIORITY
-    if p.manifest.program is .Some(i) {
-        size = image.align_up(i.main_thread_stack_size.to_u64(), image.GUEST_PAGE)
-        priority = i.main_thread_priority.to_i32()
-    }
-    let stack = k.regions.stack
-    if size == 0 || size > (stack.to - stack.from) / 2 { fail bad("the program asks for a stack of $size bytes") }
-    if k.map(Block { from: stack.from, to: stack.from + size, state: STATE_STACK, permission: READ_WRITE, attribute: 0 }) != SUCCESS { fail bad("can't allocate the stack") }
-    match k.create_thread(p.modules[0].base, 0, stack.from + size, priority, -2) {
-        .Ok((i, _)) => {
-            let _ = k.start_thread(i)
-        }
-        .Err(e) => fail bad("can't create the first thread: ${hex(e.to_u64())}")
-    }
 }

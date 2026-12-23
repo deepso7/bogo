@@ -1,0 +1,36 @@
+# switch.kernel
+
+What the Switch's system calls do, on top of `pkg/host`. `start` prepares a loaded program and answers the `host.System` to run it with.
+
+| File | Job |
+|---|---|
+| `system.blood` | Starting, and the functions the host calls |
+| `calls.blood` | Which number does what, GetInfo, priorities and cores |
+| `kernel.blood` | Threads, events, handles and thread-local regions |
+| `waiting.blood` | Handles, locks, condition variables and address waits |
+| `memory.blood`, `blocks.blood` | Memory calls, and the map of memory behind them |
+| `results.blood` | Result codes |
+
+System calls hold the host's lock while they use the records, and each blocked thread waits on a condition variable of its own.
+
+Numbers, registers and results follow [switchbrew.org/wiki/SVC](https://switchbrew.org/wiki/SVC).
+
+Working: `01`-`12`, `16`-`1E`, `25`-`27`, `29`, `34`, `35`, `45`. All others stop a strict run.
+
+These differ from a Switch:
+
+- **Scheduling.** A Switch runs one thread per core, strictly by priority. Here the machine decides who runs. Priorities only choose which waiter wakes first, and core masks are only remembered. A program that relies on a lower thread not running can misbehave. GetCurrentProcessorNumber answers the thread's own core, not where it runs.
+- **Priority inheritance** isn't there: a lock's owner doesn't inherit the priority of those waiting.
+- **MapMemory and UnmapMemory copy.** The guest can't use the source while it is mapped, so it can't tell, but a large mapping costs time.
+- **Guard pages smaller than 16 KB may not guard.** Where the machine's pages are 16 KB, one page gets every permission that any 4 KB block in it has. System calls still check each block.
+- **Memory attributes** are remembered and reported, but change nothing.
+- **GetInfo** types 9, 10, 19 and 24 to 38 stop a strict run. The sizes of the address ranges are this host's own.
+- **Break** ends the run without waiting for a debugger.
+- **SleepThread** treats 0, -1 and -2 alike.
+
+For locks, condition variables and address waits the wiki lists only arguments. These rules are our own reading of what programs need, and no real program has confirmed them yet:
+
+- Bit 30 of a lock word means that somebody waits. ArbitrateLock returns at once if the word isn't the owner plus that bit.
+- WaitProcessWideKeyAtomic writes 1 to the key. SignalProcessWideKey writes 0 once nobody waits.
+- A wait on a condition variable that times out returns without the lock.
+- SignalToAddress type 2 adds 1 when nobody waits, subtracts 1 when it wakes everybody, subtracts 2 when it wakes everybody because the count isn't positive, and otherwise leaves the word alone.

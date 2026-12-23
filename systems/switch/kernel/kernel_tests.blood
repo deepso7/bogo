@@ -1,26 +1,21 @@
 /// System calls as a program makes them, with threads that only exist in the kernel's records.
-namespace host
+namespace switch.kernel
 
 /// A kernel with four running threads and a heap.
 priv struct Rig { k: Kernel, handles: Vec<u32>, heap: u64 }
 
-priv fn rig() -> Rig needs { Native, Entry } fails { Error } {
-    let host_at = allocate(image.HOST_PAGE)?
-    let k = new_kernel(.None, 0x4000_0000, host_at)?
-    let h = new_host(k, Options { functions: [] })?
-    k.routines = h.routines
-    k.conditions = h.conditions
-    at<Host>(host_at).write(h)
+priv fn rig() -> Rig needs { host.Native, host.Entry, Entry } fails { host.Error } {
+    let k = new_kernel(.None, 0x4000_0000, host.new_host(host.Options { functions: [] })?)?
     let handles: Vec<u32> = []
     for i in 0..4u64 {
         let (index, handle) = match k.create_thread(0x1000, i, 0x2000, 44, -2) {
             .Ok(made) => made
-            .Err(_) => fail bad("no thread $i")
+            .Err(_) => fail host.bad("no thread $i")
         }
-        if k.start_thread(index) != SUCCESS { fail bad("thread $i doesn't start") }
+        if k.start_thread(index) != SUCCESS { fail host.bad("thread $i doesn't start") }
         handles.push(handle)
     }
-    if k.set_heap_size(HEAP_UNIT) != SUCCESS { fail bad("no heap") }
+    if k.set_heap_size(HEAP_UNIT) != SUCCESS { fail host.bad("no heap") }
     Rig { heap: k.regions.heap.from, k, handles }
 }
 
@@ -30,32 +25,32 @@ priv struct Outcome { next: u64, x0: u64, x1: u64, x2: u64 }
 
 priv const START_TIME: u64 = 1000
 
-priv fn ask(mut r: Rig, me: u64, number: u32, arguments: [u64]) -> Outcome needs { Native } {
-    let ctx = empty_context()
+priv fn ask(mut r: Rig, me: u64, number: u32, arguments: [u64]) -> Outcome needs { host.Native } {
+    let ctx = host.empty_context()
     for i in 0..arguments.len() { ctx.x[i] = arguments[i] }
     let next = run_call(mut r.k, mut ctx, me, number, START_TIME)
     Outcome { next, x0: ctx.x[0], x1: ctx.x[1], x2: ctx.x[2] }
 }
 
 /// The result code of a call that doesn't block.
-priv fn result_of(mut r: Rig, me: u64, number: u32, arguments: [u64]) -> u32 needs { Native } {
+priv fn result_of(mut r: Rig, me: u64, number: u32, arguments: [u64]) -> u32 needs { host.Native } {
     let o = ask(mut r, me, number, arguments)
     if o.next == DONE { o.x0.to_u32() } else { std.u32.MAX }
 }
 
 /// What a blocked thread sees when its host thread wakes, or `.None` if it goes back to sleep.
-priv fn woken(mut r: Rig, me: u64, timed_out: bool) -> Option<u32> needs { Native } {
-    let ctx = empty_context()
+priv fn woken(mut r: Rig, me: u64, timed_out: bool) -> Option<u32> needs { host.Native } {
+    let ctx = host.empty_context()
     if resume_call(mut r.k, mut ctx, me, timed_out, 7) == DONE { .Some(ctx.x[0].to_u32()) } else { .None }
 }
 
 priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-priv fn put(r: Rig, offset: u64, value: u32) needs { std.Unsafe } { at<u32>(r.heap + offset).write(value) }
-priv fn get(r: Rig, offset: u64) -> u32 needs { std.Unsafe } { at<u32>(r.heap + offset).read() }
+priv fn put(r: Rig, offset: u64, value: u32) needs { std.Unsafe } { host.at<u32>(r.heap + offset).write(value) }
+priv fn get(r: Rig, offset: u64) -> u32 needs { std.Unsafe } { host.at<u32>(r.heap + offset).read() }
 
 test "a lock goes to the waiter with the best priority, then the one that waited longest" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         let owner = r.handles[0]
         put(r, 0, owner | LOCK_CONTENDED)
@@ -72,7 +67,7 @@ test "a lock goes to the waiter with the best priority, then the one that waited
 }
 
 test "waiting for a lock that has changed hands returns at once" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         let owner = r.handles[0].to_u64()
         put(r, 0, r.handles[2] | LOCK_CONTENDED)
@@ -85,7 +80,7 @@ test "waiting for a lock that has changed hands returns at once" {
 }
 
 test "a condition variable lets go of the lock and takes it back" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         let (lock, key) = (r.heap, r.heap + 8)
         for i in 1..4u64 {
@@ -105,7 +100,7 @@ test "a condition variable lets go of the lock and takes it back" {
 }
 
 test "a condition variable wait that times out doesn't get the lock or a later signal" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         put(r, 0, r.handles[1])
         assert ask(mut r, 1, 0x1C, [r.heap, r.heap + 8, r.handles[1].to_u64(), 500]).next == outcome(BLOCK, START_TIME + 500)
@@ -118,7 +113,7 @@ test "a condition variable wait that times out doesn't get the lock or a later s
 }
 
 test "a thread told to stop waiting just as it times out counts as woken" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         put(r, 0, 1)
         assert ask(mut r, 1, 0x34, [r.heap, 2, 1, 500]).next == outcome(BLOCK, START_TIME + 500)
@@ -128,7 +123,7 @@ test "a thread told to stop waiting just as it times out counts as woken" {
 }
 
 test "waiting on handles" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         let first = ask(mut r, 0, 0x45, [])
         let second = ask(mut r, 0, 0x45, [])
@@ -142,7 +137,7 @@ test "waiting on handles" {
         let third = ask(mut r, 0, 0x45, [])
         assert result_of(mut r, 0, 0x11, [third.x1]) == SUCCESS && woken(mut r, 1, false) is .None
         assert result_of(mut r, 0, 0x11, [second.x1]) == SUCCESS
-        let ctx = empty_context()
+        let ctx = host.empty_context()
         assert resume_call(mut r.k, mut ctx, 1, false, 7) == DONE && ctx.x[0] == 0 && ctx.x[1] == 1
         // Nothing is left of the first event now.
         assert r.k.events[0].references == 0 && r.k.events[1].references == 2
@@ -150,7 +145,7 @@ test "waiting on handles" {
 }
 
 test "a thread's handle is signaled when it ends" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         put(r, 0, r.handles[2])
         assert ask(mut r, 1, 0x18, [0, r.heap, 1, NEVER]).next == outcome(BLOCK, FOREVER)
@@ -167,7 +162,7 @@ test "a thread's handle is signaled when it ends" {
 }
 
 test "cancelling a wait" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         assert ask(mut r, 1, 0x18, [0, 0, 0, NEVER]).next == outcome(BLOCK, FOREVER)
         assert result_of(mut r, 0, 0x19, [r.handles[1].to_u64()]) == SUCCESS && woken(mut r, 1, false) == .Some(CANCELLED)
@@ -178,7 +173,7 @@ test "cancelling a wait" {
 }
 
 test "signalling an address and changing the word there" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         // The word after a signal to `count` threads while `waiting` wait. All wake for -1.
         for (waiting, count, after) in [(0u64, 1u64, 8u32), (1, 1, 6), (2, 1, 7), (3, 3, 6), (2, NEVER, 5)] {
@@ -196,7 +191,7 @@ test "signalling an address and changing the word there" {
 }
 
 test "handles don't work after they are closed, even when their place is used again" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         let old = ask(mut r, 0, 0x45, [])
         assert result_of(mut r, 0, 0x16, [old.x1]) == SUCCESS
@@ -212,23 +207,23 @@ test "handles don't work after they are closed, even when their place is used ag
 }
 
 test "running out of threads and events" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
-        for _ in 4..MAX_THREADS { assert result_of(mut r, 0, 0x08, [0, 0, 0, 0x2000, 44, 0]) == SUCCESS }
+        for _ in 4..host.MAX_THREADS { assert result_of(mut r, 0, 0x08, [0, 0, 0, 0x2000, 44, 0]) == SUCCESS }
         assert result_of(mut r, 0, 0x08, [0, 0, 0, 0x2000, 44, 0]) == LIMIT_REACHED
         for _ in 0..MAX_EVENTS { assert result_of(mut r, 0, 0x45, []) == SUCCESS }
         assert result_of(mut r, 0, 0x45, []) == LIMIT_REACHED
         // Every thread has its own thread-local region, inside memory the guest may use.
         let seen: Set<u64> = []
-        for i in 0..MAX_THREADS {
+        for i in 0..host.MAX_THREADS {
             let from = r.k.thread_local(i)
-            assert seen.insert(from) && r.k.memory.allows(from, THREAD_LOCAL_SIZE, READ_WRITE)
+            assert seen.insert(from) && r.k.memory.allows(from, THREAD_LOCAL_SIZE, host.READ_WRITE)
         }
     } }
 }
 
 test "heap memory that comes back is empty, and the limit counts" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         assert ask(mut r, 0, 0x01, [0, 2 * HEAP_UNIT]) == Outcome { next: DONE, x0: 0, x1: r.heap, x2: 0 }
         put(r, HEAP_UNIT, 5)
@@ -242,14 +237,14 @@ test "heap memory that comes back is empty, and the limit counts" {
 }
 
 test "a mapping moves what is in memory there and back" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         let to = r.k.regions.stack.from + 0x10_1000
         put(r, 0, 11)
         put(r, 0x1000, 12)
         assert result_of(mut r, 0, 0x04, [to, r.heap, 0x2000]) == SUCCESS
-        assert at<u32>(to + 0x1000).read() == 12 && !r.k.memory.allows(r.heap, 1, READ)
-        at<u32>(to).write(13)
+        assert host.at<u32>(to + 0x1000).read() == 12 && !r.k.memory.allows(r.heap, 1, host.READ)
+        host.at<u32>(to).write(13)
         assert result_of(mut r, 0, 0x05, [to, r.heap + 0x1000, 0x1000]) == INVALID_CURRENT_MEMORY
         assert result_of(mut r, 0, 0x05, [to, r.heap, 0x2000]) == SUCCESS
         assert get(r, 0) == 13 && get(r, 0x1000) == 12 && r.k.memory.is_free(to, to + 0x2000)
@@ -258,7 +253,7 @@ test "a mapping moves what is in memory there and back" {
 }
 
 test "strange arguments get an answer" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         let strange = [0u64, 1, 4, 0x1000, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x7FFF_FFFF_FFFF_F000, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_F000, NEVER, r.heap, r.heap + 0x1000]
         let seed: u64 = 3
@@ -277,7 +272,7 @@ test "strange arguments get an answer" {
 }
 
 test "calls the host must act on" {
-    provide { std.Unsafe, C, Entry } { provide { Call } {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?
         assert ask(mut r, 0, 0x07, []).next == EXIT_PROCESS && ask(mut r, 0, 0x0A, []).next == EXIT_THREAD
         assert ask(mut r, 0, 0x26, [1]).next == BREAK && ask(mut r, 0, 0x26, [0x8000_0001]).next == DONE
@@ -286,4 +281,9 @@ test "calls the host must act on" {
         let made = ask(mut r, 0, 0x08, [0, 0x1000, 0, 0x2000, 44, 1])
         assert ask(mut r, 0, 0x09, [made.x1]).next == outcome(START_THREAD, 4)
     } }
+}
+
+test "the counter runs at 19.2 MHz" {
+    assert counter_at(0) == 0 && counter_at(1_000_000_000) == 19_200_000
+    assert counter_at(std.u64.MAX) > counter_at(std.u64.MAX / 2)
 }

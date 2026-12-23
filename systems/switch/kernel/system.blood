@@ -1,0 +1,172 @@
+/// Connects the kernel to the host: `start` prepares a loaded program, and the host then calls the
+/// functions named in the `host.System` it answers.
+namespace switch.kernel
+
+/// Addresses of the functions the host and this package call.
+pub shareable extern service Entry {
+    @c_symbol("bogo_kernel_enter") fn enter() -> std.ffi.CFn<fn(u64, u32, u64)>
+    @c_symbol("bogo_kernel_allows") fn allows() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_kernel_finish") fn finish() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_kernel_step") fn step() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
+    @c_symbol("bogo_kernel_resume") fn resume() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
+}
+
+/// Calls to `step` and `resume`, which must see raw memory as a value they alone may change.
+shareable extern service Records {
+    @indirect fn step(f: u64, kernel: u64, ctx: u64, me: u32, number: u32, now: u64) -> u64
+}
+
+// Starting
+
+/// Sizes of the address ranges the program is told about. The alias range is only there to be
+/// asked about.
+priv const ALIAS_SIZE: u64 = 0x4000_0000
+priv const HEAP_SIZE: u64 = 0x1_0000_0000
+priv const STACK_SIZE: u64 = 0x4000_0000
+priv const THREAD_LOCAL_AREA: u64 = 0x4_0000
+
+/// Bytes the program may use, as it is told.
+priv const MEMORY_LIMIT: u64 = 0xC000_0000
+
+priv const DEFAULT_MAIN_STACK: u64 = 0x10_0000
+priv const DEFAULT_PRIORITY: i32 = 44
+
+/// Gives a loaded program its memory and its first thread, for `host.run` to start.
+pub fn start(p: host.Program) -> host.System needs { host.Native, Entry } fails { host.Error } {
+    let k = new_kernel(p.info, MEMORY_LIMIT, p.host)?
+    for m in p.modules { add_module(mut k, m)? }
+    start_main(mut k, p)?
+    let data = host.allocate(std.mem.size_of<Kernel>())?
+    host.at<Kernel>(data).write(k)
+    host.System {
+        data, enter: Entry.enter().raw(), allows: Entry.allows().raw(), ended: Entry.finish().raw()
+        refusal: NOT_HANDLED.to_u64()
+    }
+}
+
+/// `host_at` is the address of the `host.Host`.
+priv fn new_kernel(program: Option<pack.ProgramInfo>, memory_limit: u64, host_at: u64) -> Kernel needs { host.Native, Entry } fails { host.Error } {
+    let k = Kernel.new()
+    let from = host.reserve(ALIAS_SIZE + HEAP_SIZE + STACK_SIZE + THREAD_LOCAL_AREA)?
+    let alias = Area { from, to: from + ALIAS_SIZE }
+    let heap = Area { from: alias.to, to: alias.to + HEAP_SIZE }
+    let stack = Area { from: heap.to, to: heap.to + STACK_SIZE }
+    k.regions = Regions { alias, heap, stack, thread_local: Area { from: stack.to, to: stack.to + THREAD_LOCAL_AREA } }
+    k.memory_limit = memory_limit
+    k.page = host.C.page_size().to_u64()
+    k.fixed = Fixed {
+        host: host_at, conditions: host.new_conditions(host.MAX_THREADS)?, step: Entry.step().raw(), resume: Entry.resume().raw()
+    }
+    k.routines = host.at<host.Host>(host_at).read().routines
+    if program is .Some(i) {
+        k.program_id = std.num.parse_u64_radix(i.title_id, 16) catch { _ => fail host.bad("the title ID '${i.title_id}' isn't a number") }
+        if i.main_thread_core.to_i32() >= CORES { fail host.bad("the program starts on core ${i.main_thread_core}, but there are only $CORES") }
+        k.default_core = i.main_thread_core.to_i32()
+    }
+    k
+}
+
+priv fn add_module(mut k: Kernel, m: host.Loaded) needs { host.Native } fails { host.Error } {
+    for p in m.parts {
+        let state = if p.permission & host.WRITE != 0 { STATE_CODE_DATA } else { STATE_CODE }
+        if !k.memory.set(Block { from: p.from, to: p.to, state, permission: p.permission, attribute: 0 }) { fail host.bad("${m.name}: too many memory blocks") }
+    }
+    if k.protect(m.from, m.to) != SUCCESS { fail host.bad("${m.name}: the system doesn't allow its code to run") }
+}
+
+priv fn start_main(mut k: Kernel, p: host.Program) needs { host.Native } fails { host.Error } {
+    let size = DEFAULT_MAIN_STACK
+    let priority = DEFAULT_PRIORITY
+    if p.info is .Some(i) {
+        size = image.align_up(i.main_thread_stack_size.to_u64(), image.GUEST_PAGE)
+        priority = i.main_thread_priority.to_i32()
+    }
+    let stack = k.regions.stack
+    if size == 0 || size > (stack.to - stack.from) / 2 { fail host.bad("the program asks for a stack of $size bytes") }
+    if k.map(Block { from: stack.from, to: stack.from + size, state: STATE_STACK, permission: host.READ_WRITE, attribute: 0 }) != SUCCESS { fail host.bad("can't allocate the stack") }
+    match k.create_thread(p.entry, 0, stack.from + size, priority, -2) {
+        .Ok((i, _)) => {
+            let _ = k.start_thread(i)
+        }
+        .Err(e) => fail host.bad("can't create the first thread: ${host.hex(e.to_u64())}")
+    }
+}
+
+// Calls from the host
+
+@c_fn("bogo_kernel_enter")
+priv fn enter(ctx: u64, code: u32, guest: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call, Records } {
+        host.dispatch(ctx, code, guest, { h, number => system_call(h, ctx, guest, number) }, { ns => counter_at(ns) })
+    } }
+}
+
+/// Calls that need no records don't take the lock.
+@inline
+priv fn system_call(h: host.Host, ctx: u64, guest: u64, number: u32) needs { host.Native, Records } {
+    let x = host.at<u64>(ctx)
+    match number {
+        0x0B => sleep(h, x.read().to_i64())
+        0x1E => x.write(counter_at(host.clock_time(h.clock)))
+        0x27 => x.write((if host.print_text(h, x.read(), x.read_at(1)) { SUCCESS } else { INVALID_POINTER }).to_u64())
+        _ => locked_call(h, guest, ctx, number)
+    }
+}
+
+/// The counter runs at 19.2 MHz.
+priv fn counter_at(ns: u64) -> u64 { ns / 625 * 12 }
+
+/// Whether the guest may use `size` bytes at `at`. The permission is in the top byte of `size`.
+@c_fn("bogo_kernel_allows")
+priv fn allows(k: Kernel, at: u64, size: u64) -> u64 {
+    if k.memory.allows(at, size & 0xFF_FFFF_FFFF_FFFF, (size >> 56).to_u32()) { 1 } else { 0 }
+}
+
+/// Thread `me` has left the guest. Answers how many are still running.
+@c_fn("bogo_kernel_finish")
+priv fn finish(mut k: Kernel, me: u64, _unused: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } { k.end_thread(me) } }
+    k.running.to_u64()
+}
+
+priv fn sleep(h: host.Host, ns: i64) needs { host.Native } {
+    // 0, -1 and -2 yield in ways that only differ in which cores take part.
+    if ns > 0 { host.sleep_on(h.clock, ns.to_u64()) } else { let _ = host.C.sched_yield() }
+}
+
+/// Runs a system call that needs the records, and waits for as long as it says.
+@inline
+priv fn locked_call(h: host.Host, guest: u64, ctx: u64, number: u32) needs { host.Native, Records } {
+    let kernel = h.system.data
+    let index = host.thread_of(guest)
+    let f = host.at<Fixed>(kernel).read()
+    let _ = host.C.mutex_lock(h.lock)
+    let next = Records.step(f.step, kernel, ctx, index.to_u32(), number, host.clock_time(h.clock))
+    while next & 0xFF == BLOCK { next = wait_once(h, f, kernel, ctx, index, next >> 8) }
+    let started = next & 0xFF != START_THREAD || host.launch(h, next >> 8)
+    let _ = host.C.mutex_unlock(h.lock)
+    if !started {
+        host.end_run(h, host.EXIT_STOPPED, "result: stopped: can't create a host thread")
+        return
+    }
+    if next == DONE { return }
+    let c = host.at<image.Context>(ctx).read()
+    match next & 0xFF {
+        EXIT_THREAD => host.leave_guest(h, guest)
+        EXIT_PROCESS => host.end_run(h, 0, "result: exited")
+        BREAK => host.end_run(h, host.EXIT_STOPPED, "result: stopped: the program called Break at ${host.call_place(h, c)}, reason ${host.hex(c.x[0])}, with ${host.hex(c.x[1])} and ${host.hex(c.x[2])}")
+        UNKNOWN => host.refuse(h, ctx, "system call ${host.hex(number.to_u64())} at ${host.call_place(h, c)} isn't implemented")
+        UNKNOWN_INFO => host.refuse(h, ctx, "GetInfo type ${next >> 8} at ${host.call_place(h, c)} isn't implemented")
+        _ => {}
+    }
+}
+
+/// Blocks thread `index` once. The caller holds the lock.
+priv fn wait_once(h: host.Host, f: Fixed, kernel: u64, ctx: u64, index: u64, until: u64) -> u64 needs { host.Native, Records } {
+    let condition = f.conditions + index * host.CONDITION_SIZE
+    let failed = if until == FOREVER { host.C.cond_wait(condition, h.lock) } else { host.C.cond_timedwait(condition, h.lock, host.timespec(host.machine_time(h.clock, until))) }
+    // Holding the lock here is fine: a paused program has nobody else who should take it.
+    if failed != 0 { host.wait_while_paused(h.clock) }
+    let timed_out: u32 = if until != FOREVER && host.clock_time(h.clock) >= until { 1 } else { 0 }
+    Records.step(f.resume, kernel, ctx, index.to_u32(), timed_out, until)
+}

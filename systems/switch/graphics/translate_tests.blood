@@ -1,0 +1,65 @@
+namespace switch.graphics
+
+test "a new translator needs a new version" {
+    let r = translate(box_source(), [], 0)?
+    // If this fails because the translator changed, raise `VERSION` and put the new hash here.
+    let found = "version $VERSION gives ${std.enc.hex_32(std.crypto.sha256(pack(r)))}"
+    assert found == "version 1 gives 93cd28fc05239fbacb0d104ce8bdde254aba4a2e50a1c05aec5c8f9996b93018"
+}
+
+test "packed translations come back the same, and damaged ones not at all" {
+    let facts = [Fact { about: .Attribute, index: 0, number: .Int }]
+    let r = translate(box_source(), facts, 0)?
+    assert r.vertex.inputs == [gfx.Port { location: 0, number: .Int }]
+    let bytes = pack(r)
+    assert unpack(bytes) == .Some(r)
+    for n in [0u64, 1, 19, 20, 60, bytes.len() / 2, bytes.len() - 1] { assert unpack(bytes[..n]) is .None }
+}
+
+test "a shader asks for exact floats only where the GPU has them" {
+    let can = gfx.Abilities { flushes_denormals: true, keeps_special: true }
+    assert translate(box_source(), [], float_bits(can))?.vertex.words != translate(box_source(), [], 0)?.vertex.words
+}
+
+test "each fact, GPU and shader has its own file" {
+    let s = box_source()
+    let float: Vec<Fact> = []
+    let whole = [Fact { about: .Attribute, index: 0, number: .Int }]
+    let other = Source { vertex: s.vertex.clone(), fragment: [] }
+    assert cache_name(s, float, 0) != cache_name(s, whole, 0) && cache_name(s, float, 0) != cache_name(other, float, 0)
+    assert cache_name(s, float, 1) != cache_name(s, float, 0)
+    assert cache_name(s, whole, 0) == cache_name(box_source(), whole, 0)
+}
+
+test "a second run finds the first one's work, but not if it's damaged" {
+    provide { std.sys.Host } {
+        let folder = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-graphics-test-${provide { host.C } { host.monotonic() }}"
+        std.sys.Fs.create_dir(folder)?
+        let s = box_source()
+        let (first, known) = translated(s, [], 0, folder)?
+        assert !known
+        let (second, known_now) = translated(s, [], 0, folder)?
+        assert known_now && second == first
+        let path = "$folder/${cache_name(s, [], 0)}.shader"
+        let file = std.sys.Fs.read(path)?
+        file[50] = file[50] ^ 1
+        std.sys.Fs.write_atomic(path, file)?
+        let (third, known_damaged) = translated(s, [], 0, folder)?
+        assert !known_damaged && third == first
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "a refused program lists every problem" {
+    let s = box_source()
+    // Two instructions that don't exist, one in each shader.
+    for k in 0..8u64 {
+        s.vertex[0x58 + k] = 0xFF
+        s.fragment[0x58 + k] = 0xFF
+    }
+    let why = try {
+        let _ = translate(s, [], 0)?
+        ""
+    } catch { Refused { why } => why.clone() }
+    assert why.contains("vertex shader, at 0x58") && why.contains("fragment shader, at 0x58")
+}

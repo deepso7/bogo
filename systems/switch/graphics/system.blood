@@ -1,0 +1,251 @@
+/// Starts the graphics, and connects them to the app and to the program.
+namespace switch.graphics
+
+/// The functions that C code calls.
+pub shareable extern service Entry {
+    @c_symbol("bogo_graphics_render") fn render() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_graphics_prepare") fn prepare() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_graphics_record") fn record() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_graphics_memory") fn memory() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_graphics_program") fn program() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_graphics_begin") fn begin() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_graphics_submit") fn submit() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_graphics_wait") fn wait() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_graphics_present") fn present() -> std.ffi.CFn<fn(u64, u64, u64)>
+}
+
+pub struct Options {
+    /// A folder for translated shaders and what the driver compiled. Empty for none.
+    pub cache: str = ""
+    /// The app's window. Without one, `bogo_gfx_present` only paces the program.
+    pub screen: Option<gfx.Screen> = .None
+    /// Checks every Vulkan call, if the validation layer is installed.
+    pub validate: bool = false
+}
+
+/// The graphics of one program, by the address of their records.
+@derive(Copy)
+pub struct System { address: u64 }
+
+/// Prepares the records. The threads and the GPU only start when the program first asks for them.
+pub fn new_graphics(o: Options) -> System needs { host.C, std.Unsafe } fails { host.Error } {
+    // `functions` needs a multiple of `HOST_PAGE`, and the machine's own pages can be smaller.
+    let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
+    let conditions = host.new_conditions(2)?
+    let cache = std.bytes.of_str(o.cache)
+    if cache.len() >= 0x2000 { fail host.bad("the cache folder's name is too long") }
+    let _ = host.C.copy_in(page + 0x2000, cache)
+    let _ = host.C.mutex_init(page + 0x400, 0)
+    host.at<Option<gfx.Screen>>(page + 0x600).write(o.screen)
+    host.at<Graphics>(page).write(Graphics {
+        lock: page + 0x400, work: conditions, progress: conditions + host.CONDITION_SIZE, shared: page + 0x800
+        lists: page + 0xC00, jobs: host.allocate(MAX_JOBS * std.mem.size_of<Job>())?, ranges: page + 0x1000
+        programs: host.allocate(MAX_PROGRAMS * std.mem.size_of<Program>())?, commands: host.allocate(MAX_LISTS * LIST_BYTES)?
+        host: host.allocate(std.mem.size_of<host.Host>())?, cache: page + 0x2000, screen: page + 0x600, validate: if o.validate { 1 } else { 0 }
+    })
+    System { address: page }
+}
+
+/// What the program can call. tests/fixtures/gfx.h declares these for C.
+pub fn functions(s: System) -> Vec<host.Function> needs { Entry } {
+    let data = s.address
+    let out = [
+        host.Function { name: "bogo_gfx_memory", address: Entry.memory().raw(), data }
+        host.Function { name: "bogo_gfx_program", address: Entry.program().raw(), data }
+        host.Function { name: "bogo_gfx_begin", address: Entry.begin().raw(), data }
+        host.Function { name: "bogo_gfx_submit", address: Entry.submit().raw(), data }
+        host.Function { name: "bogo_gfx_wait", address: Entry.wait().raw(), data }
+        host.Function { name: "bogo_gfx_present", address: Entry.present().raw(), data }
+    ]
+    // One function records every kind of command. The records are at a multiple of 0x4000, which
+    // leaves room for the kind.
+    for k in 0..KINDS.len() { out.push(host.Function { name: "bogo_gfx_${KINDS[k].0}", address: Entry.record().raw(), data: data + k }) }
+    out
+}
+
+// For the app.
+
+/// Has pictures shown in this `Screen`, and answers the one before, which nothing uses any more.
+/// Fails once the program has shown something: the render thread then owns the window.
+pub fn use_screen(s: System, screen: gfx.Screen) -> Option<gfx.Screen> needs { host.C, std.Unsafe } fails { host.Error } {
+    let g = graphics_at(s.address)
+    let place = host.at<Option<gfx.Screen>>(g.screen)
+    let _ = host.C.mutex_lock(g.lock)
+    let old = place.read()
+    let shown = host.at<Shared>(g.shared).read().width != 0
+    if !shown { place.write(.Some(screen)) }
+    let _ = host.C.mutex_unlock(g.lock)
+    if shown { fail host.bad("the program already draws with the GPU") }
+    old
+}
+
+pub fn open_window(s: System, window: gfx.Surface) needs { host.C, gfx.C, std.Unsafe } {
+    let g = graphics_at(s.address)
+    if screen_of(g) is .Some(screen) { screen.open_window(window) }
+    tell_render(g, { now => Shared { window_news: 1, ..now } })
+}
+
+/// Says that the window may have another size.
+pub fn window_resized(s: System) needs { host.C, gfx.C, std.Unsafe } {
+    let g = graphics_at(s.address)
+    if screen_of(g) is .Some(screen) { screen.window_resized() }
+    tell_render(g, { now => Shared { window_news: 1, ..now } })
+}
+
+/// Returns once nothing uses the window any more. The render thread may be asleep, because the program
+/// is paused or has nothing to draw. So this wakes it first, and keeps it awake until it has let go.
+pub fn close_window(s: System) needs { host.C, gfx.C, std.Unsafe } {
+    let g = graphics_at(s.address)
+    tell_render(g, { now => Shared { closing: 1, ..now } })
+    if screen_of(g) is .Some(screen) { screen.close_window() }
+    tell_render(g, { now => Shared { closing: 0, ..now } })
+}
+
+priv fn tell_render(g: Graphics, f: Shared -> Shared) needs { host.C, std.Unsafe } {
+    let _ = change(g, f)
+    let _ = host.C.cond_signal(g.work)
+}
+
+fn screen_of(g: Graphics) -> Option<gfx.Screen> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let screen = host.at<Option<gfx.Screen>>(g.screen).read()
+    let _ = host.C.mutex_unlock(g.lock)
+    screen
+}
+
+/// The size of the last picture the program showed, or zeros before the first one.
+pub fn picture_size(s: System) -> (u32, u32) needs { host.C, std.Unsafe } {
+    let now = shared_of(graphics_at(s.address))
+    (now.width, now.height)
+}
+
+/// The window's size when a picture was last shown, or zeros.
+pub fn window_size(s: System) -> (u32, u32) needs { host.C, gfx.C, std.Unsafe } {
+    if screen_of(graphics_at(s.address)) is .Some(screen) { screen.size() } else { (0u32, 0u32) }
+}
+
+// Starting
+
+/// Starts the threads the first time, and answers whether there is a GPU. `h` is for messages.
+fn start(g: Graphics, address: u64, h: host.Host) -> bool needs { host.C, std.Unsafe, Entry } {
+    let _ = host.C.mutex_lock(g.lock)
+    let shared = host.at<Shared>(g.shared)
+    if shared.read().state == STATE_NEW {
+        host.at<host.Host>(g.host).write(h)
+        shared.write(Shared { state: STATE_OPENING, ..shared.read() })
+        let id: u64 = 0
+        if host.C.pthread_create(mut id, 0, Entry.render(), address) != 0 || host.C.pthread_create(mut id, 0, Entry.prepare(), address) != 0 {
+            shared.write(Shared { state: STATE_FAILED, ..shared.read() })
+        }
+    }
+    let _ = wait_until(g, .None, { s => s.state != STATE_OPENING })
+    let ready = shared.read().state == STATE_READY
+    let _ = host.C.mutex_unlock(g.lock)
+    ready
+}
+
+@c_fn("bogo_graphics_render")
+priv fn render_thread(address: u64) -> u64 {
+    provide { host.C, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } { render(graphics_at(address)) } }
+    0
+}
+
+@c_fn("bogo_graphics_prepare")
+priv fn prepare_thread(address: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call, std.sys.Host } { prepare_programs(graphics_at(address)) } }
+    0
+}
+
+// The program's functions. All answer -1 for arguments that make no sense, and if there is no GPU.
+
+priv const FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn is_started(guest: u64, address: u64) -> bool needs { host.C, std.Unsafe, Entry } { start(graphics_at(address), address, host.host_of(guest)) }
+
+/// `bogo_gfx_memory(at, size) -> 0`: lets the GPU use memory, in whole pages, until the end.
+@c_fn("bogo_graphics_memory")
+priv fn memory(mut ctx: image.Context, guest: u64, address: u64) {
+    provide { host.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = Range { at: ctx.x[0], bytes: ctx.x[1] }
+        ctx.x[0] = FAILED
+        if !is_started(guest, address) || !host.lend(guest, r.at, r.bytes) { return }
+        if add_range(graphics_at(address), r) { ctx.x[0] = 0 }
+    } }
+}
+
+/// `bogo_gfx_program(vertex, size, fragment, size) -> number`. The shaders are copied. Without a
+/// fragment shader, its size is 0.
+@c_fn("bogo_graphics_program")
+priv fn program(mut ctx: image.Context, guest: u64, address: u64) {
+    provide { host.C, std.Unsafe, Entry } { provide { host.Call } {
+        let (vertex, fragment) = (Range { at: ctx.x[0], bytes: ctx.x[1] }, Range { at: ctx.x[2], bytes: ctx.x[3] })
+        ctx.x[0] = FAILED
+        for r in [vertex, fragment] { if r.bytes > MAX_SHADER_BYTES || !host.can_read(guest, r.at, r.bytes) { return } }
+        if vertex.bytes == 0 || !is_started(guest, address) { return }
+        if add_program(graphics_at(address), vertex, fragment) is .Some(n) { ctx.x[0] = n.to_u64() }
+    } }
+}
+
+/// `bogo_gfx_begin() -> list`: starts a list of commands. At most 32 can be open.
+@c_fn("bogo_graphics_begin")
+priv fn begin(mut ctx: image.Context, guest: u64, address: u64) {
+    provide { host.C, std.Unsafe, Entry } {
+        ctx.x[0] = if is_started(guest, address) { begin_list(graphics_at(address)) ?? FAILED } else { FAILED }
+    }
+}
+
+/// `bogo_gfx_<command>(list, arguments) -> 0`: adds a command to a list.
+@c_fn("bogo_graphics_record")
+priv fn record(mut ctx: image.Context, guest: u64, data: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let address = host.align_down(data, image.HOST_PAGE)
+        let kind = data - address
+        let from = ctx.x[1]
+        let good = from % 8 == 0 && host.can_read(guest, from, KINDS[kind].1) && add_command(graphics_at(address), ctx.x[0], kind, from)
+        ctx.x[0] = if good { 0 } else { FAILED }
+    } }
+}
+
+/// `bogo_gfx_submit(list) -> fence`: sends a list to the GPU, after which it can't be used any more.
+@c_fn("bogo_graphics_submit")
+priv fn submit(mut ctx: image.Context, _guest: u64, address: u64) {
+    provide { host.C, std.Unsafe } { ctx.x[0] = send_list(graphics_at(address), ctx.x[0]) ?? FAILED }
+}
+
+/// `bogo_gfx_present(texture) -> fence`: shows a texture after everything sent before. Waits if the
+/// program is two frames ahead.
+@c_fn("bogo_graphics_present")
+priv fn present(mut ctx: image.Context, guest: u64, address: u64) {
+    provide { host.C, std.Unsafe, Entry } { provide { host.Call } {
+        let from = ctx.x[0]
+        ctx.x[0] = FAILED
+        if from % 8 != 0 || !host.can_read(guest, from, std.mem.size_of<TextureRecord>()) || !is_started(guest, address) { return }
+        let picture = host.at<TextureRecord>(from).read()
+        if (try picture.slice()).is_err() || picture.level > 15 { return }
+        ctx.x[0] = send_picture(graphics_at(address), picture)
+    } }
+}
+
+/// `bogo_gfx_wait(fence, nanoseconds) -> 0`, or 1 if the GPU hasn't reached the fence by then.
+@c_fn("bogo_graphics_wait")
+priv fn wait(mut ctx: image.Context, guest: u64, address: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let clock = host.host_of(guest).clock
+        let fence = ctx.x[0]
+        let until = std.u64.saturating_add(host.clock_time(clock), ctx.x[1])
+        loop {
+            let done = wait_fence(graphics_at(address), fence, .Some(host.machine_time(clock, until)))
+            // The program's clock may have stood still in between.
+            if done == .Some(false) && host.clock_time(clock) < until {
+                host.wait_while_paused(clock)
+                continue
+            }
+            ctx.x[0] = match done {
+                .None => FAILED
+                .Some(true) => 0
+                .Some(false) => 1
+            }
+            return
+        }
+    } }
+}

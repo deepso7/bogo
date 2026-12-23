@@ -1,0 +1,355 @@
+/// The render thread. It alone has the GPU: it runs lists, shows pictures and says which fences have
+/// been reached.
+namespace switch.graphics
+
+bundle Drawing = { host.Native, gfx.Native, gfx.Tiling, std.sys.Fs }
+
+/// A program as it is used: whole numbers need another translation than floats.
+@derive(Eq, Hash)
+priv struct Variant { program: u32, facts: Vec<Fact> }
+
+struct Renderer {
+    g: Graphics
+    /// The GPU, or nothing while it can't be used. A list, because changes to what a pattern takes out
+    /// of an `Option` are lost.
+    gpu: Vec<gfx.Gpu>
+    ranges: u32
+    /// The numbers pkg/gfx gave, or none for a program that can't be used.
+    variants: Map<Variant, Option<u32>>
+    /// The program the guest chose, and the number pkg/gfx has for it now.
+    program: Option<u32>
+    bound: Option<u32>
+    /// Whether `bound` may be out of date.
+    stale: bool
+    facts: Vec<Fact>
+    /// The last command of each kind that sets something, by what it sets.
+    state: Vec<(u64, gfx.Command)>
+    /// Fences the GPU hasn't reached, oldest first.
+    waiting: Vec<u64>
+    /// The last picture, for a window that opens while the program shows nothing new.
+    shown: Option<gfx.Slice>
+    /// Frames since the driver last got something new to compile, up to `SETTLED`.
+    calm: u64
+    /// How often the GPU was lost since the last frame that worked.
+    losses: u32
+    said: Set<str>
+}
+
+/// After this many frames without new programs, what the driver compiled is worth keeping.
+priv const SETTLED: u64 = 60
+priv const MAX_LOSSES: u32 = 3
+/// pkg/gfx remembers every signal, so their numbers are used again.
+priv const SIGNALS: u64 = 256
+/// How many commands of one list may fail before the rest is dropped.
+priv const MAX_FAILURES: u64 = 16
+
+fn Renderer.new(g: Graphics) -> Renderer {
+    Renderer {
+        g, gpu: [], ranges: 0, variants: Map.new(), program: .None, bound: .None, stale: true, facts: [], state: []
+        waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new()
+    }
+}
+
+/// Runs jobs for as long as the process does.
+fn render(g: Graphics) needs { Drawing } {
+    let r = Renderer.new(g)
+    r.open()
+    let (state, floats) = if r.gpu.is_empty() { (STATE_FAILED, 0u32) } else { (STATE_READY, float_bits(r.gpu[0].abilities())) }
+    let _ = change(g, { s => Shared { state, floats, ..s } })
+    let _ = host.C.cond_broadcast(g.progress)
+    if r.gpu.is_empty() { return }
+    while true {
+        let job = take_job(g, !r.waiting.is_empty())
+        r.follow_window(job.is_none())
+        if job is .Some(j) { r.run(j) }
+        r.pass_fences()
+    }
+}
+
+/// Says something once.
+priv fn Renderer.warn(mut r: Renderer, what: str) needs { host.Native } {
+    if r.said.len() < 100 && r.said.insert(what.clone()) { say(r.g, "warning: graphics: $what") }
+}
+
+priv fn Renderer.cache_path(r: Renderer) -> str needs { std.Unsafe } {
+    let folder = host.read_c_text(r.g.cache)
+    if folder.is_empty() { "" } else { "$folder/pipelines" }
+}
+
+fn Renderer.open(mut r: Renderer) needs { Drawing } {
+    let path = r.cache_path()
+    let options = gfx.Options { validate: r.g.validate != 0, pipeline_cache: if path.is_empty() { [] } else { gfx.load_pipeline_cache(path) } }
+    try {
+        let gpu = gfx.Gpu.open(options)?
+        say(r.g, "graphics: ${gpu.name()}")
+        r.gpu.push(move gpu)
+    } catch { gfx.Error { problem, .. } => { r.warn(problem) } }
+}
+
+// Jobs
+
+fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
+    let commands: Vec<gfx.Command> = []
+    if j.list == NO_LIST { r.show(j.picture, mut commands) } else {
+        commands = r.resolve(read_list(r.g, j.list))
+        free_list(r.g, j.list)
+    }
+    commands.push(.Signal(j.fence % SIGNALS))
+    r.waiting.push(j.fence)
+    r.submit(commands)
+}
+
+/// Runs what it can of a list. A command that fails is left out and said, and the others still run.
+priv fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
+    r.add_ranges()
+    let rest = commands.clone()
+    for tries in 0..=MAX_FAILURES {
+        if r.gpu.is_empty() { return }
+        let failed: Option<gfx.Error> = .None
+        try { r.gpu[0].submit(rest)? } catch { gfx.Error { command, problem } => { failed = .Some(gfx.Error { command, problem: problem.clone() }) } }
+        let .Some(e) = failed else { return }
+        if is_loss(e) {
+            r.recover()
+            return
+        }
+        r.warn(e.problem)
+        let .Some(k) = e.command else { return }
+        // A list that doesn't pass the check hasn't run at all. Any other ran up to the failure.
+        if (try gfx.check(rest, r.spans())).is_ok() { rest = rest[k + 1..].to_vec() } else { let _ = try rest.remove(k) }
+        if tries + 1 == MAX_FAILURES { rest = [commands[commands.len() - 1].clone()] }
+    }
+}
+
+priv fn Renderer.spans(r: Renderer) -> Vec<gfx.Span> needs { std.Unsafe } {
+    let all: Vec<gfx.Span> = []
+    for i in 0..r.ranges.to_u64() {
+        let m = host.at<Range>(r.g.ranges).read_at(i)
+        all.push(gfx.Span { at: m.at, bytes: m.bytes })
+    }
+    all
+}
+
+/// The guest's memory is where the guest says: it runs in this process.
+priv fn Renderer.add_ranges(mut r: Renderer) needs { Drawing } {
+    let count = shared_of(r.g).range_count
+    while r.ranges < count {
+        let m = host.at<Range>(r.g.ranges).read_at(r.ranges.to_u64())
+        r.ranges += 1
+        if !r.gpu.is_empty() && (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at: m.at, bytes: m.bytes }, host: m.at })).is_err() {
+            r.warn("the GPU can't use the memory at ${host.hex(m.at)}")
+        }
+    }
+}
+
+fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
+    let last: u64 = 0
+    while r.waiting.len() > 0 {
+        let fence = r.waiting[0]
+        let failed: Option<gfx.Error> = .None
+        let done = true
+        if !r.gpu.is_empty() {
+            try { done = r.gpu[0].is_done(fence % SIGNALS)? } catch { gfx.Error { command, problem } => { failed = .Some(gfx.Error { command, problem: problem.clone() }) } }
+        }
+        if failed is .Some(e) {
+            r.warn(e.problem)
+            r.recover()
+            continue
+        }
+        if !done { break }
+        last = fence
+        let _ = try r.waiting.remove(0)
+    }
+    if last != 0 { reached(r.g, last) }
+}
+
+// Programs
+
+/// Replaces the guest's programs with pkg/gfx's, and leaves out draws whose program can't be used.
+priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx.Command> needs { Drawing } {
+    let out: Vec<gfx.Command> = []
+    for c in commands {
+        match c {
+            .SetProgram(n) => {
+                r.program = .Some(n)
+                r.stale = true
+            }
+            .Draw { .. } | .DrawIndexed { .. } => {
+                let before = r.bound
+                if r.stale { r.bind() }
+                if r.bound is .Some(n) {
+                    if before != r.bound { out.push(.SetProgram(n)) }
+                    out.push(c.clone())
+                }
+            }
+            _ => {
+                r.remember(c)
+                out.push(c.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Finds the program for the next draws, and makes it the first time it is used this way.
+priv fn Renderer.bind(mut r: Renderer) needs { Drawing } {
+    r.stale = false
+    let .Some(program) = r.program else {
+        r.bound = .None
+        return
+    }
+    let v = Variant { program, facts: r.facts.clone() }
+    if r.variants.lookup(v) is .Some(known) {
+        r.bound = known
+        return
+    }
+    r.calm = 0
+    r.bound = r.make(v)
+    r.variants.insert(move v, r.bound)
+}
+
+priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawing } {
+    let .Some(p) = prepared_program(r.g, v.program) else {
+        r.warn("there is no program ${v.program}")
+        return .None
+    }
+    let bytes = host.read_bytes(p.ready.at, p.ready.bytes)
+    if !v.facts.is_empty() {
+        bytes = try { translated(source_of(p), v.facts, shared_of(r.g).floats, host.read_c_text(r.g.cache))?.0 } catch {
+            Refused { why } => {
+                r.warn("shader program ${v.program} was refused for these formats:\n$why")
+                return .None
+            }
+        }
+    }
+    // An empty one was refused, and the shader thread has said why.
+    let ready = unpack(bytes)?
+    if r.gpu.is_empty() { return .None }
+    let result = try r.gpu[0].add_program(ready.vertex, ready.fragment)
+    match result {
+        .Ok(n) => .Some(n)
+        .Err(gfx.Error { problem, .. }) => {
+            r.warn("shader program ${v.program}: $problem")
+            .None
+        }
+    }
+}
+
+/// Keeps a command for `recover`, and notes what it says about whole numbers.
+priv fn Renderer.remember(mut r: Renderer, c: gfx.Command) {
+    let about = part_of(c) ?? { return }
+    match c {
+        .SetVertexLayout { attributes, .. } => {
+            let numbers: Vec<(u32, gfx.Number)> = [(a.location, a.format.storage().number) for a in attributes]
+            r.learn(.Attribute, .None, numbers)
+        }
+        .SetTargets { colors, .. } => {
+            let numbers: Vec<(u32, gfx.Number)> = []
+            for k in 0..colors.len() { numbers.push((k.to_u32(), colors[k].texture.format.storage().number)) }
+            r.learn(.Color, .None, numbers)
+        }
+        .SetTexture { stage, slot, view_, .. } => {
+            r.learn(if stage == .Vertex { .VertexTexture } else { .FragmentTexture }, .Some(slot), [(slot, view_.texture.format.storage().number)])
+        }
+        _ => {}
+    }
+    for s in mut r.state {
+        if s.0 == about {
+            s.1 = c.clone()
+            return
+        }
+    }
+    r.state.push((about, c.clone()))
+}
+
+/// Which part of the state a command sets. `.None` if it does something at once.
+priv fn part_of(c: gfx.Command) -> Option<u64> {
+    let (kind, stage, slot): (u64, gfx.Stage, u32) = match c {
+        .SetTargets { .. } => (1, .Vertex, 0)
+        .SetViewport(_) => (2, .Vertex, 0)
+        .SetScissor(_) => (3, .Vertex, 0)
+        .SetVertexLayout { .. } => (4, .Vertex, 0)
+        .SetVertexBuffer { index, .. } => (5, .Vertex, index)
+        .SetIndexBuffer { .. } => (6, .Vertex, 0)
+        .SetUniform { stage, slot, .. } => (7, stage, slot)
+        .SetTexture { stage, slot, .. } => (8, stage, slot)
+        .SetRaster(_) => (9, .Vertex, 0)
+        .SetDepth(_) => (10, .Vertex, 0)
+        .SetBlend { .. } => (11, .Vertex, 0)
+        _ => return .None
+    }
+    .Some(kind << 40 | (if stage == .Vertex { 0u64 } else { 1 }) << 32 | slot.to_u64())
+}
+
+/// Replaces the facts about one thing, or about the one with number `only`.
+priv fn Renderer.learn(mut r: Renderer, about: About, only: Option<u32>, numbers: [(u32, gfx.Number)]) {
+    let new: Vec<Fact> = [f for f in r.facts if f.about != about || only.is_some() && only != .Some(f.index)]
+    for n in numbers { if n.1 != .Float { new.push(Fact { about, index: n.0, number: n.1 }) } }
+    if new == r.facts { return }
+    new.sort_by_key({ f => (place_in(ABOUTS, f.about), f.index) })
+    if new != r.facts { r.stale = true }
+    r.facts = new
+}
+
+// The window
+
+/// Uses the window the app has now, once the program has shown a picture. `idle` means that the
+/// program sent nothing new, so a window that changed gets the last picture again.
+fn Renderer.follow_window(mut r: Renderer, idle: bool) needs { Drawing } {
+    let s = change(r.g, { s => Shared { window_news: 0, ..s } })
+    if s.width == 0 || r.gpu.is_empty() { return }
+    let screen = screen_of(r.g) ?? { return }
+    let changed = screen.follow(mut r.gpu[0]) catch { gfx.Error { problem, .. } => {
+        r.warn(problem)
+        return
+    } }
+    if !changed { return }
+    let problem = screen.problem()
+    if !problem.is_empty() { r.warn(problem) }
+    if idle && r.shown is .Some(slice) { r.submit([.Present(slice)]) }
+}
+
+priv fn Renderer.show(mut r: Renderer, picture: TextureRecord, mut commands: Vec<gfx.Command>) needs { Drawing } {
+    let slice = picture.slice() ?? { return }
+    let _ = change(r.g, { s => Shared { width: std.num.max(picture.width >> picture.level, 1), height: std.num.max(picture.height >> picture.level, 1), ..s } })
+    // A program can first show pictures of its own, which the `Screen` draws with its own thread.
+    if r.shown.is_none() && screen_of(r.g) is .Some(screen) { screen.hand_over() }
+    r.shown = .Some(slice)
+    r.follow_window(false)
+    commands.push(.Present(slice))
+    r.losses = 0
+    if r.calm < SETTLED {
+        r.calm += 1
+        if r.calm == SETTLED { r.save_pipelines() }
+    }
+}
+
+priv fn Renderer.save_pipelines(mut r: Renderer) needs { Drawing } {
+    let path = r.cache_path()
+    if path.is_empty() { return }
+    if !r.gpu.is_empty() { let _ = try r.gpu[0].save_pipeline_cache(path) }
+}
+
+// Losing the GPU
+
+priv fn is_loss(e: gfx.Error) -> bool { e.problem.contains("the GPU stopped working") || e.problem.contains("it took too long") }
+
+/// Starts over with a new device. Pictures that only the GPU had are gone, and the lists that were
+/// under way count as done.
+fn Renderer.recover(mut r: Renderer) needs { Drawing } {
+    r.losses += 1
+    say(r.g, "warning: graphics: the GPU stopped working, starting it again")
+    for old in move std.mem.take(mut r.gpu) {
+        if screen_of(r.g) is .Some(screen) { screen.leave(mut old) }
+        old.close()
+    }
+    r.waiting.retain({ _f => false })
+    r.ranges = 0
+    r.variants.clear()
+    r.bound = .None
+    r.stale = true
+    if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {
+        r.open()
+        r.submit([s.1.clone() for s in r.state])
+    }
+    reached(r.g, shared_of(r.g).fence)
+}

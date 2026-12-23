@@ -23,7 +23,7 @@ These differ from a Switch:
 - **Priority inheritance** isn't there: a lock's owner doesn't inherit the priority of those waiting.
 - **MapMemory and UnmapMemory copy.** The guest can't use the source while it is mapped, so it can't tell, but a large mapping costs time.
 - **Guard pages smaller than 16 KB may not guard.** Where the machine's pages are 16 KB, one page gets every permission that any 4 KB block in it has. System calls still check each block.
-- **Memory attributes** are remembered and reported, but change nothing.
+- **Memory attributes** are remembered and reported, but change nothing. The one exception is attribute 4, set by `host.lend` for memory the GPU uses: system calls then refuse to unmap, protect or remap it.
 - **GetInfo** types 9, 10, 19 and 24 to 38 stop a strict run. The sizes of the address ranges are this host's own.
 - **Break** ends the run without waiting for a debugger.
 - **SleepThread** treats 0, -1 and -2 alike.

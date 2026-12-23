@@ -25,7 +25,10 @@
 #   ROUNDS         how often to repeat the threaded fixtures in qemu and shell, 20
 #   APP_ROUNDS     the same for the app, 5
 #   APP_TIMES      how often the app goes home and back, is rotated, and is left and reopened, 20
-#   SCREENSHOT     file for a picture of the `scene` fixture in the app
+#   SCREENSHOT     file for a picture of the `scene3d` fixture in the app
+#   VULKAN         folder with arm64 Vulkan for qemu: Debian's libvulkan1, mesa-vulkan-drivers,
+#                  vulkan-validationlayers and what they depend on, unpacked. Graphics are then drawn
+#                  in software and checked by the validation layer; without it they aren't tested there
 #   WORK           where to build, $HOME/tmp/bogo-test. Kept, because it holds the signing key
 set -eu
 
@@ -46,10 +49,11 @@ ROUNDS=${ROUNDS:-20}
 APP_ROUNDS=${APP_ROUNDS:-5}
 APP_TIMES=${APP_TIMES:-20}
 SCREENSHOT=${SCREENSHOT:-}
+VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 
 places=${*:-qemu shell app}
-fixtures="threads memory functions endings missing bench scene"
+fixtures="threads memory functions endings missing bench scene graphics scene3d"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -75,7 +79,7 @@ build() { (cd "$root" && "$BLOOD" build "$@"); }
 build_fixture() {
     from=$WORK/source/$1
     rm -rf "$from" && mkdir -p "$from"
-    cp "$root"/tests/fixtures/*.h "$root/tests/fixtures/start.S" "$root/tests/fixtures/module.ld" "$root/tests/fixtures/$1"/* "$from"
+    cp -r "$root"/tests/fixtures/*.h "$root/tests/fixtures/start.S" "$root/tests/fixtures/module.ld" "$root/tests/fixtures/$1"/* "$from"
     "$WORK/bogo" fixture program --source "$from" -o "$WORK/modules/$1" >/dev/null
 }
 
@@ -99,13 +103,22 @@ build_apk() {
 start_qemu() {
     rm -rf "$WORK/files/save" && mkdir -p "$WORK/files/save"
     status=0
-    output=$(timeout 120 "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
-        --rom "$WORK/files/rom" --save "$WORK/files/save" --argument "$2" 2>&1) || status=$?
+    # Only the app has pictures, input and sound, which scene3d doesn't use while it checks itself.
+    lenient=
+    [ "$1" = scene3d ] && lenient=--lenient
+    output=$(
+        if [ -n "$VULKAN" ]; then
+            export QEMU_SET_ENV="LD_LIBRARY_PATH=$VULKAN/usr/lib/aarch64-linux-gnu" VK_LOADER_LAYERS_DISABLE="~implicit~"
+            export VK_DRIVER_FILES="$VULKAN/usr/share/vulkan/icd.d/lvp_icd.json" VK_LAYER_PATH="$VULKAN/usr/share/vulkan/explicit_layer.d" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+        fi
+        timeout 600 "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
+            --rom "$WORK/files/rom" --save "$WORK/files/save" --cache "$WORK/files/cache" --argument "$2" $lenient 2>&1
+    ) || status=$?
 }
 
 start_shell() {
     status=0
-    output=$("$ADB" shell "cd $device && rm -rf save && mkdir save && timeout 120 ./runner packs/$1 rom save $2 2>&1") || status=$?
+    output=$("$ADB" shell "cd $device && rm -rf save && mkdir save && timeout 120 ./runner packs/$1 rom save $2 cache 2>&1") || status=$?
 }
 
 start_app() {
@@ -138,13 +151,15 @@ link_out='ln -sf ../secret.txt rom/link.txt && ln -sfn .. rom/linked && echo sec
 prepare_shell() {
     "$ADB" shell "rm -rf $device && mkdir -p $device"
     "$ADB" push "$WORK/runner" "$WORK/packs-android" "$root/tests/fixtures/rom" "$device/" >/dev/null
-    "$ADB" shell "cd $device && mv packs-android packs && $link_out"
+    "$ADB" shell "cd $device && mkdir cache && mv packs-android packs && $link_out"
 }
 
 prepare_app() {
     "$ADB" install -r "$WORK/bogo.apk" >/dev/null 2>&1 || {
         # Signed with another key.
         "$ADB" uninstall "$app" >/dev/null || true
+        # Android removes the old app's folder a little later, and would take the new one's rights too.
+        sleep 3
         "$ADB" install "$WORK/bogo.apk" >/dev/null
     }
     # The app makes its own folder, the first time it starts.
@@ -153,6 +168,10 @@ prepare_app() {
     "$ADB" shell "rm -rf $app_files/packs $app_files/rom"
     "$ADB" push "$WORK/packs-android" "$app_files/packs" >/dev/null
     "$ADB" push "$root/tests/fixtures/rom" "$app_files/rom" >/dev/null
+}
+
+clear_cache() {
+    if [ "$1" = qemu ]; then rm -rf "$WORK/files/cache" && mkdir -p "$WORK/files/cache"; else "$ADB" shell "rm -rf $app_files/cache"; fi
 }
 
 # expect PLACE FIXTURE NUMBER STATUS PATTERN: the output must match, and so must the exit status
@@ -186,6 +205,24 @@ test_endings() {
 TABLE
 }
 
+# The second start must take every shader from the cache that the first one filled.
+test_graphics() {
+    expect "$1" graphics 0 0 '*result: returned 0' || return 0
+    case $output in *skipped*) echo "$1: no GPU, so graphics aren't tested"; return ;; esac
+    clear_cache "$1"
+    test_pictures "$1" "0 of 10" && test_pictures "$1" "10 of 10"
+}
+
+test_pictures() {
+    expect "$1" scene3d 3 0 "*result: returned 0" || return
+    cached=$(echo "$output" | awk '/^graphics: .* programs ready/ { all += $2; cached += $5 } END { print cached " of " all }')
+    [ "$cached" = "$2" ] || { fail "$1 scene3d: $cached shader programs came from the cache, not $2" "$output"; return 1; }
+    case $output in *"Validation Error"*) fail "$1 scene3d: Vulkan's validation layer" "$output"; return 1 ;; esac
+    matched=$(echo "$output" | python3 "$root/tests/pictures.py") || { fail "$1 scene3d" "$matched"; return 1; }
+    echo "$1: $matched"
+    echo "$output" | sed -n "s/^scene: microseconds for \(.*\) \([0-9]*\) 0$/$1 (software graphics): \2 us for \1/p; s/^graphics: \(.* programs ready\)/$1 (software graphics): \1/p"
+}
+
 repeat() {
     place=$1 fixture=$2 rounds=$3 bad=0
     for _ in $(seq "$rounds"); do expect "$place" "$fixture" 0 0 '*result: returned 0' || bad=$((bad + 1)); done
@@ -209,14 +246,17 @@ test_place() {
     expect "$place" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
     repeat "$place" threads "$rounds"
     repeat "$place" functions "$rounds"
+    # Programs in the adb shell have no picture, input or sound.
+    if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' || true; else test_graphics "$place"; fi
     expect "$place" bench 0 0 '*result: returned 0' && echo "$output" | grep ' ns' | sed "s/^/$place ($(processor "$place")): /"
     if [ "$place" = app ]; then
-        ADB=$ADB python3 "$root/tests/scene.py" "$APP_TIMES" ${SCREENSHOT:+"$SCREENSHOT"} </dev/null || fail "app scene" "see above"
+        ADB=$ADB python3 "$root/tests/scene.py" scene "$APP_TIMES" </dev/null || fail "app scene" "see above"
+        ADB=$ADB python3 "$root/tests/scene.py" scene3d "$APP_TIMES" ${SCREENSHOT:+"$SCREENSHOT"} </dev/null || fail "app scene3d" "see above"
     fi
     echo "$place: $((failures - before)) failures"
 }
 
-mkdir -p "$WORK/files"
+rm -rf "$WORK/files/cache" && mkdir -p "$WORK/files/cache"
 build bogo.main -o "$WORK/bogo"
 for f in $fixtures; do build_fixture "$f"; done
 "$WORK/bogo" fixture program --source "$root/tests/fixtures" -o "$WORK/modules/program" >/dev/null

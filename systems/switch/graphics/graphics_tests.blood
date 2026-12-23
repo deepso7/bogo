@@ -1,0 +1,389 @@
+/// Draws through the lists and the render thread's code, with whatever Vulkan driver there is.
+namespace switch.graphics
+
+/// From gfx_tests: a rectangle from a corner with a size (`c1[0]`), in one colour (`c1[16]`).
+priv const BOX_VERTEX: [u32; 58] = [
+    0x00020461, 0x00000000, 0x00000000, 0x00000000, 0x000FF000, 0x00000000, 0x0000000F, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x000FF000, 0x00000000, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xFC2007E1, 0x001C3C00, 0x00070002, 0x4C980784
+    0x00170003, 0x4C980784, 0x0807FF00, 0xEFD8FF80, 0xFC200FE1, 0x001F8400, 0x00270000, 0x49A00104
+    0x00370101, 0x49A00184, 0x0007F002, 0x01000000, 0x1C4007E6, 0x003F8400, 0x0007F003, 0x0103F800
+    0x0707FF00, 0xEFF1FF80, 0x00470000, 0x4C980784, 0xFC2007E1, 0x001F9800, 0x00570001, 0x4C980784
+    0x00670002, 0x4C980784, 0x00770003, 0x4C980784, 0xFDE000E2, 0x0000003F, 0x0807FF00, 0xEFF1FF80
+    0x0007000F, 0xE3000000
+]
+priv const BOX_FRAGMENT: [u32; 34] = [
+    0x00025462, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x80000000, 0x00000055, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000
+    0x00000000, 0x00000000, 0x0000000F, 0x00000000, 0xE4200701, 0x001D0400, 0x0FF7FF00, 0xE083FF88
+    0x4FF7FF01, 0xE083FF88, 0x8FF7FF02, 0xE083FF88, 0xFDE00762, 0x0000003F, 0xCFF7FF03, 0xE083FF88
+    0x0007000F, 0xE3000000
+]
+
+priv fn bytes_of(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in words { out.push_u32_le(w) }
+    out.into_vec()
+}
+
+priv fn box_source() -> Source { Source { vertex: bytes_of(BOX_VERTEX), fragment: bytes_of(BOX_FRAGMENT) } }
+
+priv const MEMORY: u64 = 0x10_0000
+priv const TARGET: u64 = 0
+priv const CORNERS: u64 = 0x4_0000
+priv const BOX: u64 = 0x5_0000
+priv const RESULT: u64 = 0x6_0000
+priv const SIDE: u32 = 64
+
+priv struct Rig { system: System, g: Graphics, memory: u64 }
+
+/// Graphics with some memory. Its threads don't run until `start`.
+priv fn rig(cache: str) -> Rig needs { host.Native, host.Entry } fails { host.Error } {
+    let system = new_graphics(Options { cache: cache.clone(), validate: true })?
+    let g = graphics_at(system.address)
+    let h = host.new_host(host.Options { functions: [] })?
+    host.at<host.Host>(g.host).write(host.at<host.Host>(h).read())
+    let memory = host.allocate(MEMORY)?
+    assert add_range(g, Range { at: memory, bytes: MEMORY })
+    for (k, v) in [(0u64, 0.0f32), (1, 0.0), (2, 1.0), (3, 0.0), (4, 0.0), (5, 1.0), (6, 0.0), (7, 1.0), (8, 1.0), (9, 0.0), (10, 1.0), (11, 1.0)] {
+        host.at<f32>(memory + CORNERS).write_at(k, v)
+    }
+    Rig { system, g, memory }
+}
+
+priv fn put_box(r: Rig, values: [f32; 8]) needs { std.Unsafe } { host.at<[f32; 8]>(r.memory + BOX).write(values) }
+
+priv fn target(r: Rig) -> TextureRecord {
+    TextureRecord { at: r.memory + TARGET, format: 0, width: SIDE, height: SIDE, layers: 1, levels: 1, layout: 1, level: 0, layer: 0 }
+}
+
+/// Adds a command by its name.
+priv fn put<T: std.Copy>(g: Graphics, list: u64, name: str, move value: T) -> bool needs { host.C, std.Unsafe } {
+    let place = host.allocate(std.mem.size_of<T>()) ?? { return false }
+    host.at<T>(place).write(move value)
+    for k in 0..KINDS.len() {
+        if KINDS[k].0 == name {
+            assert KINDS[k].1 == std.mem.size_of<T>()
+            return add_command(g, list, k, place)
+        }
+    }
+    false
+}
+
+/// A list that sets everything a box needs.
+priv fn set_up(r: Rig, program: u32) -> u64 needs { host.C, std.Unsafe } fails { host.Error } {
+    let list = begin_list(r.g) ?? { fail host.bad("no list") }
+    let t = target(r)
+    let layout = LayoutRecord { attribute_count: 1, stream_count: 1, attributes: [AttributeRecord { location: 0, buffer: 0, offset: 0, format: 10 }; 16], streams: [StreamRecord { stride: 8, per_instance: 0 }; 16] }
+    let buffer = BufferRecord { at: r.memory + CORNERS, bytes: 48, number: 0, slot: 0 }
+    let good = put(r.g, list, "targets", TargetsRecord { color_count: 1, has_depth: 0, colors: [t; 8], depth: t })
+        && put(r.g, list, "viewport", ViewportRecord { x: 0.0, y: 0.0, width: SIDE.to_f32(), height: SIDE.to_f32(), near: 0.0, far: 1.0 })
+        && put(r.g, list, "vertex_layout", layout) && put(r.g, list, "vertex_buffer", buffer)
+        && put(r.g, list, "uniform", BufferRecord { at: r.memory + BOX, bytes: 32, number: 0, slot: 1 }) && put(r.g, list, "use_program", program)
+    if !good { fail host.bad("a command was refused") }
+    list
+}
+
+/// Clears, draws the box and reads the target back.
+priv fn paint(r: Rig, list: u64) -> bool needs { host.C, std.Unsafe } {
+    put(r.g, list, "clear_color", ClearRecord { target: 0, color: [0.0, 0.0, 0.0, 1.0] })
+        && put(r.g, list, "draw", DrawRecord { shape: 3, first: 0, count: 6, instances: 1, first_instance: 0 })
+        && put(r.g, list, "read_texture", ReadRecord { texture: target(r), to: r.memory + RESULT, stride: SIDE * 4, unused: 0 })
+}
+
+/// Whether the picture that was read back is `inside` where the box is and black elsewhere. The box
+/// covers the right half.
+priv fn shows(r: Rig, inside: u32) -> bool needs { std.Unsafe } {
+    for y in 0..SIDE.to_u64() {
+        for x in 0..SIDE.to_u64() {
+            let want: u32 = if x >= SIDE.to_u64() / 2 { inside } else { 0xFF00_0000 }
+            if host.at<u32>(r.memory + RESULT).read_at(y * SIDE.to_u64() + x) != want { return false }
+        }
+    }
+    true
+}
+
+priv const RIGHT_HALF_RED: [f32; 8] = [0.0, -1.0, 1.0, 2.0, 1.0, 0.0, 0.0, 1.0]
+priv const RIGHT_HALF_BLUE: [f32; 8] = [0.0, -1.0, 1.0, 2.0, 0.0, 0.0, 1.0, 1.0]
+priv const RED: u32 = 0xFF00_00FF
+priv const BLUE: u32 = 0xFFFF_0000
+
+priv fn add_box(r: Rig) -> u32 needs { host.C, std.Unsafe } fails { host.Error } {
+    let (vertex, fragment) = (bytes_of(BOX_VERTEX), bytes_of(BOX_FRAGMENT))
+    let at = host.allocate(MAX_SHADER_BYTES)?
+    let _ = host.C.copy_in(at, vertex)
+    let _ = host.C.copy_in(at + 0x1000, fragment)
+    add_program(r.g, Range { at, bytes: vertex.len() }, Range { at: at + 0x1000, bytes: fragment.len() }) ?? { fail host.bad("no room for a program") }
+}
+
+priv fn host_copy(g: Graphics) -> host.Host needs { std.Unsafe } { host.at<host.Host>(g.host).read() }
+
+priv fn run_next(mut r: Renderer) needs { Drawing } { if take_job(r.g, true) is .Some(j) { r.run(j) } }
+
+test "draws what lists say, in the order they were sent" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        assert start(r.g, r.system.address, host_copy(r.g))
+        let program = add_box(r)?
+        put_box(r, RIGHT_HALF_RED)
+        let list = set_up(r, program)?
+        assert paint(r, list)
+        let first = send_list(r.g, list) ?? 0
+        assert first == 1 && wait_fence(r.g, first, .None) == .Some(true)
+        assert shows(r, RED)
+        // A sent list is closed, and state stays for the next one.
+        assert !paint(r, list) && send_list(r.g, list) is .None
+        put_box(r, RIGHT_HALF_BLUE)
+        let next = begin_list(r.g) ?? 0
+        assert next != list && paint(r, next)
+        let second = send_list(r.g, next) ?? 0
+        assert wait_fence(r.g, second, .None) == .Some(true)
+        assert shows(r, BLUE)
+        assert wait_fence(r.g, second + 1, .None) is .None
+    } }
+}
+
+test "each function's data names the graphics and the command" {
+    provide { host.C, std.Unsafe, Entry } {
+        for _ in 0..5u32 {
+            let s = new_graphics(Options {})?
+            let all = functions(s)
+            for k in 0..KINDS.len() {
+                let f = all[all.len() - KINDS.len() + k]
+                assert f.name == "bogo_gfx_${KINDS[k].0}" && f.data % image.HOST_PAGE == k && f.data - k == s.address
+            }
+        }
+    }
+}
+
+test "a program that keeps every list open gets no more" {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        for _ in 0..MAX_LISTS { assert begin_list(r.g) is .Some(_) }
+        assert begin_list(r.g) is .None
+    } }
+}
+
+test "a list that is full takes no more, and still runs" {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        let list = begin_list(r.g) ?? 0
+        let place = host.allocate(4096)?
+        let count: u64 = 0
+        while add_command(r.g, list, 9, place) { count += 1 }
+        assert count == LIST_BYTES / 328
+        assert send_list(r.g, list) is .Some(_)
+        assert read_list(r.g, 0).len() == count * 3
+    } }
+}
+
+test "a draw that fails doesn't stop the others" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = Renderer.new(r.g)
+        render.open()
+        let program = add_box(r)?
+        let _ = prepare(r.g, program, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        put_box(r, RIGHT_HALF_RED)
+        let list = set_up(r, program)?
+        // Memory that isn't there, an index buffer that isn't set, and a program that doesn't exist.
+        let bad = BufferRecord { at: 0x1000, bytes: 64, number: 3, slot: 0 }
+        assert put(r.g, list, "vertex_buffer", bad)
+        assert put(r.g, list, "draw_indexed", IndexedRecord { shape: 3, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: 0 })
+        assert put(r.g, list, "use_program", 77u32) && put(r.g, list, "draw", DrawRecord { shape: 3, first: 0, count: 3, instances: 1, first_instance: 0 })
+        assert put(r.g, list, "use_program", program) && paint(r, list)
+        let fence = send_list(r.g, list) ?? 0
+        run_next(mut render)
+        for _ in 0..100_000u32 { if shared_of(r.g).done < fence { render.pass_fences() } }
+        assert shared_of(r.g).done == fence && shows(r, RED)
+        assert render.said.contains("there is no program 77")
+        assert render.gpu[0].messages() == ""
+    } }
+}
+
+test "after losing the GPU, state and programs are there again" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = Renderer.new(r.g)
+        render.open()
+        let program = add_box(r)?
+        let _ = prepare(r.g, program, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        let list = set_up(r, program)?
+        let lost = send_list(r.g, list) ?? 0
+        run_next(mut render)
+        assert is_loss(gfx.Error { problem: "sending work: the GPU stopped working" })
+        render.recover()
+        assert shared_of(r.g).done == lost
+        put_box(r, RIGHT_HALF_BLUE)
+        let next = begin_list(r.g) ?? 0
+        assert paint(r, next)
+        let fence = send_list(r.g, next) ?? 0
+        run_next(mut render)
+        for _ in 0..100_000u32 { if shared_of(r.g).done < fence { render.pass_fences() } }
+        assert shows(r, BLUE)
+        // A GPU that keeps failing is given up, and nobody waits for it.
+        for _ in 0..MAX_LOSSES { render.recover() }
+        assert render.gpu.is_empty()
+        let last = begin_list(r.g) ?? 0
+        assert paint(r, last)
+        let after = send_list(r.g, last) ?? 0
+        run_next(mut render)
+        render.pass_fences()
+        assert shared_of(r.g).done == after
+    } }
+}
+
+priv const WINDOW: gfx.Surface = .Headless { width: 64, height: 48 }
+
+/// Closes the window, and fails if that takes longer than a frame may.
+priv fn close_soon(r: Rig) -> bool needs { host.C, gfx.C, std.Unsafe } {
+    let start = host.monotonic()
+    close_window(r.system)
+    host.monotonic() - start < 3_000_000_000
+}
+
+test "a window can be closed whatever the program does" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        let screen = gfx.Screen.without_thread()?
+        assert use_screen(r.system, screen)? is .None
+        // Before the threads run, and before the program has shown anything.
+        open_window(r.system, WINDOW)
+        assert close_soon(r)
+        assert start(r.g, r.system.address, host_copy(r.g))
+        open_window(r.system, WINDOW)
+        assert close_soon(r)
+        // The last picture was shown long ago, as when the program is paused or waits for something.
+        open_window(r.system, WINDOW)
+        assert wait_fence(r.g, send_picture(r.g, target(r)), .None) == .Some(true)
+        assert window_size(r.system) == (0, 0) || window_size(r.system) == (64, 48)
+        for _ in 0..30u32 {
+            let _ = gfx.C.usleep(3000)
+            assert close_soon(r)
+            open_window(r.system, WINDOW)
+            window_resized(r.system)
+        }
+        // In the middle of pictures nobody waits for.
+        for _ in 0..10u32 {
+            for _ in 0..5u32 { let _ = send_picture(r.g, target(r)) }
+            assert close_soon(r)
+            let last = send_picture(r.g, target(r))
+            open_window(r.system, WINDOW)
+            assert wait_fence(r.g, last, .None) == .Some(true)
+        }
+        // The program holds a list open and never sends it.
+        assert begin_list(r.g) is .Some(_)
+        assert close_soon(r)
+        assert screen.problem() == ""
+        // The GPU has the window for good.
+        assert (try use_screen(r.system, screen)).is_err()
+    } }
+}
+
+test "a picture is shown again in the next window, though the program sleeps" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        let screen = gfx.Screen.without_thread()?
+        let _ = use_screen(r.system, screen)?
+        assert start(r.g, r.system.address, host_copy(r.g))
+        open_window(r.system, WINDOW)
+        assert wait_fence(r.g, send_picture(r.g, target(r)), .None) == .Some(true)
+        assert close_soon(r)
+        open_window(r.system, .Headless { width: 80, height: 40 })
+        // The size is known from the frame before, so ask twice.
+        for _ in 0..200u32 {
+            if window_size(r.system) == (80, 40) { break }
+            let _ = gfx.C.usleep(10_000)
+            window_resized(r.system)
+        }
+        assert window_size(r.system) == (80, 40)
+        assert close_soon(r)
+    } }
+}
+
+test "a program that showed its own pictures can go on with the GPU" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        let screen = gfx.Screen.start()?
+        let _ = use_screen(r.system, screen)?
+        open_window(r.system, WINDOW)
+        screen.show(r.memory, 32, 32)
+        assert start(r.g, r.system.address, host_copy(r.g))
+        assert wait_fence(r.g, send_picture(r.g, target(r)), .None) == .Some(true)
+        // The render thread has it now, and nobody else may show anything.
+        screen.show(r.memory, 32, 32)
+        assert screen.problem().contains("no thread")
+        assert close_soon(r)
+    } }
+}
+
+test "a window can be closed after the GPU was lost for good" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let screen = gfx.Screen.without_thread()?
+        let _ = use_screen(r.system, screen)?
+        let render = Renderer.new(r.g)
+        render.open()
+        open_window(r.system, WINDOW)
+        let _ = send_picture(r.g, target(r))
+        run_next(mut render)
+        assert render.gpu[0].has_window()
+        for n in 0..=MAX_LOSSES {
+            render.recover()
+            // Nobody follows on this thread, so this returns only if the lost GPU has left.
+            assert close_soon(r)
+            open_window(r.system, WINDOW)
+            if n < MAX_LOSSES {
+                render.follow_window(true)
+                assert render.gpu[0].has_window()
+            }
+        }
+        assert render.gpu.is_empty()
+    } }
+}
+
+/// What the validation layer said, without what pkg/gfx is known to do: it draws points without a
+/// size, and starts lists over at the highest index.
+priv fn new_messages(all: str) -> Vec<str> {
+    [l.clone() for l in std.text.split(all, "\n") if !l.is_empty() && !l.contains("PointSize") && !l.contains("RestartEnable") && !l.contains("ListRestart")]
+}
+
+/// The same numbers every time.
+priv fn next_random(mut seed: u64) -> u64 {
+    seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    seed >> 32
+}
+
+test "nothing a program records can stop the host" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = Renderer.new(r.g)
+        render.open()
+        let program = add_box(r)?
+        let _ = prepare(r.g, program, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        let place = host.allocate(4096)?
+        let seed: u64 = 5
+        // Numbers near what is valid get furthest. Commands with too few of those would all be refused.
+        let likely: [u32; 12] = [0, 1, 2, 3, 4, 8, 16, 64, 0x3F80_0000, 0xFFFF_FFFF, 0x8000_0100, 0x7FC0_0000]
+        let taken: u64 = 0
+        for _ in 0..150u32 {
+            let list = set_up(r, program)?
+            for _ in 0..12u32 {
+                let kind = next_random(mut seed) % KINDS.len()
+                for w in 0..128u64 { host.at<u32>(place).write_at(w, likely[next_random(mut seed) % if w % 3 == 0 { 4 } else { 12 }]) }
+                // A draw may take as long as it likes, but the test hasn't that much time.
+                if KINDS[kind].0.starts_with("draw") { for w in 0..8u64 { host.at<u32>(place).write_at(w, host.at<u32>(place).read_at(w) % 50) } }
+                if next_random(mut seed) % 2 == 0 && !KINDS[kind].0.starts_with("draw") { host.at<u64>(place).write(r.memory + next_random(mut seed) % 64 * 512) }
+                if add_command(r.g, list, kind, place) { taken += 1 }
+            }
+            assert send_list(r.g, list) is .Some(_)
+            run_next(mut render)
+            render.pass_fences()
+        }
+        assert taken > 300
+        assert new_messages(render.gpu[0].messages()).is_empty()
+    } }
+}

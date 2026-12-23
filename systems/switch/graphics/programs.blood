@@ -1,0 +1,96 @@
+/// The programs a guest has made, and the thread that translates them as soon as it does. That is
+/// usually long before the first draw, so drawing seldom has to wait.
+namespace switch.graphics
+
+priv const MAX_PROGRAMS: u64 = 8192
+priv const MAX_SHADER_BYTES: u64 = 0x10_0000
+
+/// The shaders are in memory of ours. `ready` is the packed translation, or empty if the program was
+/// refused; it is there once `Shared.prepared` has passed this program.
+@repr(C) @derive(Copy)
+struct Program { vertex: Range, fragment: Range, ready: Range }
+
+fn program_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Program> needs { std.Unsafe } { host.at<Program>(g.programs + n * std.mem.size_of<Program>()) }
+
+/// Copies a program's shaders and answers its number. `.None` if there is no room.
+fn add_program(g: Graphics, vertex: Range, fragment: Range) -> Option<u32> needs { host.C, std.Unsafe } {
+    let copy = store_bytes(vertex, fragment) ?? { return .None }
+    let _ = host.C.mutex_lock(g.lock)
+    let n = host.at<Shared>(g.shared).read().program_count
+    let fits = n.to_u64() < MAX_PROGRAMS
+    if fits {
+        program_place(g, n.to_u64()).write(Program {
+            vertex: Range { at: copy, bytes: vertex.bytes }, fragment: Range { at: copy + vertex.bytes, bytes: fragment.bytes }, ready: Range { at: 0, bytes: 0 }
+        })
+        host.at<Shared>(g.shared).write(Shared { program_count: n + 1, ..host.at<Shared>(g.shared).read() })
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    let _ = host.C.cond_broadcast(g.progress)
+    if fits { .Some(n) } else { .None }
+}
+
+/// The address of a copy of both.
+priv fn store_bytes(a: Range, b: Range) -> Option<u64> needs { host.C } {
+    let to = host.allocate(a.bytes + b.bytes + 1) ?? { return .None }
+    let _ = host.C.copy(to, a.at, a.bytes)
+    if b.bytes > 0 { let _ = host.C.copy(to + a.bytes, b.at, b.bytes) }
+    .Some(to)
+}
+
+fn source_of(p: Program) -> Source needs { host.C } {
+    Source { vertex: host.read_bytes(p.vertex.at, p.vertex.bytes), fragment: host.read_bytes(p.fragment.at, p.fragment.bytes) }
+}
+
+/// Program `n`, once it has been translated. `.None` if there is no such program.
+fn prepared_program(g: Graphics, n: u32) -> Option<Program> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let known = n < host.at<Shared>(g.shared).read().program_count
+    if known { let _ = wait_until(g, .None, { s => s.prepared > n }) }
+    let _ = host.C.mutex_unlock(g.lock)
+    if known { .Some(program_place(g, n.to_u64()).read()) } else { .None }
+}
+
+/// Translates programs for as long as the process runs.
+fn prepare_programs(g: Graphics) needs { host.Native, std.sys.Fs } {
+    let folder = host.read_c_text(g.cache)
+    let (n, loaded, spent): (u32, u32, u64) = (0, 0, 0)
+    let reported: u32 = 0
+    while true {
+        let _ = host.C.mutex_lock(g.lock)
+        let idle = n == host.at<Shared>(g.shared).read().program_count
+        let _ = host.C.mutex_unlock(g.lock)
+        if idle && n > reported {
+            say(g, "graphics: ${n - reported} programs ready, $loaded of them from the cache, in ${spent / 1000} us")
+            reported = n
+            loaded = 0
+            spent = 0
+        }
+        let _ = host.C.mutex_lock(g.lock)
+        let _ = wait_until(g, .None, { s => s.program_count > n })
+        let _ = host.C.mutex_unlock(g.lock)
+        let start = host.monotonic()
+        if prepare(g, n, folder) { loaded += 1 }
+        spent += host.monotonic() - start
+        n += 1
+        let _ = change(g, { s => Shared { prepared: n, ..s } })
+        let _ = host.C.cond_broadcast(g.progress)
+    }
+}
+
+/// Translates program `n` as if everything it reads were floats. Answers whether it was in the cache.
+priv fn prepare(g: Graphics, n: u32, folder: str) -> bool needs { host.Native, std.sys.Fs } {
+    let p = program_place(g, n.to_u64()).read()
+    let none: Vec<Fact> = []
+    let (bytes, known) = try { translated(source_of(p), none, shared_of(g).floats, folder)? } catch {
+        Refused { why } => {
+            say(g, "warning: shader program $n was refused:\n$why")
+            return false
+        }
+    }
+    let at = host.allocate(bytes.len()) ?? { return false }
+    let _ = host.C.copy_in(at, bytes)
+    program_place(g, n.to_u64()).write(Program { ready: Range { at, bytes: bytes.len() }, ..p })
+    known
+}
+
+fn say(g: Graphics, text: str) needs { host.Native } { host.say(host.at<host.Host>(g.host).read(), text) }

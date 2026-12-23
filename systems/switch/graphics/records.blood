@@ -1,0 +1,209 @@
+/// What a program can record, as flat structs that can be copied between threads. The struct of each
+/// kind is also what the program passes; tests/fixtures/gfx.h has the same ones for C.
+///
+/// `decode` is the only place that gives their numbers a meaning, and it refuses any it doesn't know.
+namespace switch.graphics
+
+/// The commands, by name and size. Their numbers are places in this list.
+priv const KINDS: [(str, u64); 15] = [
+    ("targets", 368), ("viewport", 24), ("scissor", 16), ("use_program", 4), ("vertex_layout", 392)
+    ("vertex_buffer", 24), ("index_buffer", 24), ("uniform", 24), ("texture", 96), ("state", 320)
+    ("clear_color", 20), ("clear_depth", 4), ("draw", 20), ("draw_indexed", 28), ("read_texture", 56)
+]
+
+/// A level and layer of a texture. `layout` is 0 to 5 for block-linear with that many doublings of
+/// the block height, or `LINEAR` plus the bytes from row to row.
+@repr(C) @derive(Copy)
+struct TextureRecord { at: u64, format: u32, width: u32, height: u32, layers: u32, levels: u32, layout: u32, level: u32, layer: u32 }
+
+priv const LINEAR: u32 = 0x8000_0000
+
+@repr(C) @derive(Copy)
+priv struct TargetsRecord { color_count: u32, has_depth: u32, colors: [TextureRecord; 8], depth: TextureRecord }
+
+@repr(C) @derive(Copy)
+priv struct ViewportRecord { x: f32, y: f32, width: f32, height: f32, near: f32, far: f32 }
+
+@repr(C) @derive(Copy)
+priv struct ScissorRecord { x: u32, y: u32, width: u32, height: u32 }
+
+@repr(C) @derive(Copy)
+priv struct AttributeRecord { location: u32, buffer: u32, offset: u32, format: u32 }
+
+@repr(C) @derive(Copy)
+priv struct StreamRecord { stride: u32, per_instance: u32 }
+
+@repr(C) @derive(Copy)
+priv struct LayoutRecord { attribute_count: u32, stream_count: u32, attributes: [AttributeRecord; 16], streams: [StreamRecord; 16] }
+
+/// `number` is a vertex buffer's index, or whether indices have 32 bits. `slot` is a uniform's.
+@repr(C) @derive(Copy)
+priv struct BufferRecord { at: u64, bytes: u64, number: u32, slot: u32 }
+
+/// `compare` is 0, or 1 more than the number of a comparison.
+@repr(C) @derive(Copy)
+priv struct SamplerRecord {
+    shrink: u32, grow: u32, mix: u32, wrap_x: u32, wrap_y: u32, border: u32, compare: u32
+    bias: f32, min_level: f32, max_level: f32, anisotropy: f32
+}
+
+@repr(C) @derive(Copy)
+priv struct TextureUse { stage: u32, slot: u32, texture: TextureRecord, sampler: SamplerRecord, unused: u32 }
+
+@repr(C) @derive(Copy)
+priv struct BlendRecord { on: u32, source: u32, target: u32, mix: u32, source_alpha: u32, target_alpha: u32, mix_alpha: u32, write_mask: u32 }
+
+@repr(C) @derive(Copy)
+priv struct StateRecord {
+    cull: u32, front_clockwise: u32, depth_test: u32, depth_write: u32, depth_compare: u32
+    bias: f32, slope_bias: f32, bias_limit: f32
+    blend_count: u32, blend_constant: [f32; 4], unused: [u32; 3], blends: [BlendRecord; 8]
+}
+
+@repr(C) @derive(Copy)
+priv struct ClearRecord { target: u32, color: [f32; 4] }
+
+@repr(C) @derive(Copy)
+priv struct DrawRecord { shape: u32, first: u32, count: u32, instances: u32, first_instance: u32 }
+
+@repr(C) @derive(Copy)
+priv struct IndexedRecord { shape: u32, first: u32, count: u32, base: i32, instances: u32, first_instance: u32, restart: u32 }
+
+@repr(C) @derive(Copy)
+priv struct ReadRecord { texture: TextureRecord, to: u64, stride: u32, unused: u32 }
+
+priv const FORMATS: [gfx.Format; 16] = [
+    .Rgba8, .Rgba8Srgb, .Rgba16Float, .R8, .R11g11b10Float, .Bc1Srgb, .Bc3Srgb, .D24S8, .D32Float
+    .R32Float, .Rg32Float, .Rgb32Float, .Rgba32Float, .Rgba8Snorm, .Rgba8Uint, .Rg16Float
+]
+priv const FILTERS: [gfx.Filter; 2] = [.Nearest, .Linear]
+priv const WRAPS: [gfx.Wrap; 4] = [.Repeat, .Mirror, .Edge, .Border]
+priv const BORDERS: [gfx.Border; 3] = [.Transparent, .Black, .White]
+priv const COMPARES: [gfx.Compare; 8] = [.Never, .Less, .Equal, .LessEqual, .Greater, .NotEqual, .GreaterEqual, .Always]
+priv const STAGES: [gfx.Stage; 2] = [.Vertex, .Fragment]
+priv const SHAPES: [gfx.Shape; 6] = [.Points, .Lines, .LineStrip, .Triangles, .TriangleStrip, .TriangleFan]
+priv const CULLS: [gfx.Cull; 4] = [.None, .Front, .Back, .Both]
+priv const MIXES: [gfx.Mix; 5] = [.Add, .Subtract, .ReverseSubtract, .Min, .Max]
+priv const FACTORS: [gfx.Factor; 15] = [
+    .Zero, .One, .Source, .OneMinusSource, .Target, .OneMinusTarget, .SourceAlpha, .OneMinusSourceAlpha
+    .TargetAlpha, .OneMinusTargetAlpha, .Constant, .OneMinusConstant, .ConstantAlpha, .OneMinusConstantAlpha
+    .SourceAlphaSaturate
+]
+
+priv fn bad(problem: str) -> gfx.Error { gfx.Error { problem: problem.clone() } }
+
+priv fn pick<T: std.Copy>(all: [T], n: u32, what: str) -> T fails { gfx.Error } {
+    if n.to_u64() >= all.len() { fail bad("there is no $what $n") }
+    all[n]
+}
+
+fn TextureRecord.slice(t: TextureRecord) -> gfx.Slice fails { gfx.Error } {
+    let layout = if t.layout & LINEAR != 0 { gfx.Layout.Linear { stride: t.layout & ~LINEAR } } else { textures.block_linear(t.layout) }
+    let texture = gfx.Texture { at: t.at, format: pick(FORMATS, t.format, "format")?, width: t.width, height: t.height, layers: t.layers, levels: t.levels, layout }
+    gfx.Slice { texture, level: t.level, layer: t.layer }
+}
+
+priv fn SamplerRecord.sampler(s: SamplerRecord) -> gfx.Sampler fails { gfx.Error } {
+    gfx.Sampler {
+        shrink: pick(FILTERS, s.shrink, "filter")?, grow: pick(FILTERS, s.grow, "filter")?, mix: pick(FILTERS, s.mix, "filter")?
+        wrap_x: pick(WRAPS, s.wrap_x, "wrap")?, wrap_y: pick(WRAPS, s.wrap_y, "wrap")?, border: pick(BORDERS, s.border, "border")?
+        bias: s.bias, min_level: s.min_level, max_level: s.max_level, anisotropy: s.anisotropy
+        compare: if s.compare == 0 { .None } else { .Some(pick(COMPARES, s.compare - 1, "comparison")?) }
+    }
+}
+
+priv fn BlendRecord.blend(b: BlendRecord) -> gfx.Blend fails { gfx.Error } {
+    gfx.Blend {
+        on: b.on != 0, write_mask: b.write_mask & 15
+        source: pick(FACTORS, b.source, "blend factor")?, target: pick(FACTORS, b.target, "blend factor")?, mix: pick(MIXES, b.mix, "blend")?
+        source_alpha: pick(FACTORS, b.source_alpha, "blend factor")?, target_alpha: pick(FACTORS, b.target_alpha, "blend factor")?
+        mix_alpha: pick(MIXES, b.mix_alpha, "blend")?
+    }
+}
+
+priv fn decode_targets(t: TargetsRecord) -> gfx.Command fails { gfx.Error } {
+    if t.color_count > 8 { fail bad("${t.color_count} colour targets") }
+    let colors: Vec<gfx.Slice> = [t.colors[k].slice()? for k in 0..t.color_count]
+    .SetTargets { colors, depth: if t.has_depth != 0 { .Some(t.depth.slice()?) } else { .None } }
+}
+
+priv fn decode_layout(l: LayoutRecord) -> gfx.Command fails { gfx.Error } {
+    if l.attribute_count > 16 || l.stream_count > 16 { fail bad("a vertex layout with ${l.attribute_count} attributes and ${l.stream_count} buffers") }
+    let attributes: Vec<gfx.Attribute> = []
+    for k in 0..l.attribute_count {
+        let a = l.attributes[k]
+        attributes.push(gfx.Attribute { location: a.location, buffer: a.buffer, offset: a.offset, format: pick(FORMATS, a.format, "format")? })
+    }
+    .SetVertexLayout { attributes, streams: [gfx.Stream { stride: l.streams[k].stride, per_instance: l.streams[k].per_instance != 0 } for k in 0..l.stream_count] }
+}
+
+priv fn decode_texture(t: TextureUse) -> gfx.Command fails { gfx.Error } {
+    let s = t.texture.slice()?
+    let view_ = gfx.View { texture: s.texture, layer: s.layer, first_level: s.level }
+    .SetTexture { stage: pick(STAGES, t.stage, "shader stage")?, slot: t.slot, view_, sampler: t.sampler.sampler()? }
+}
+
+priv fn decode_state(s: StateRecord) -> Vec<gfx.Command> fails { gfx.Error } {
+    if s.blend_count > 8 { fail bad("${s.blend_count} blend states") }
+    [
+        .SetRaster(gfx.Raster { cull: pick(CULLS, s.cull, "cull mode")?, front_clockwise: s.front_clockwise != 0, bias: s.bias, slope_bias: s.slope_bias, bias_limit: s.bias_limit })
+        .SetDepth(gfx.Depth { on: s.depth_test != 0, write: s.depth_write != 0, compare: pick(COMPARES, s.depth_compare, "comparison")? })
+        .SetBlend { targets: [s.blends[k].blend()? for k in 0..s.blend_count], constant: s.blend_constant }
+    ]
+}
+
+priv fn decode_read(r: ReadRecord) -> gfx.Command fails { gfx.Error } {
+    let from = r.texture.slice()?
+    if from.level > 15 { fail bad("there is no level ${from.level}") }
+    let t = from.texture
+    let area = gfx.Area { width: std.num.max(t.width >> from.level, 1), height: std.num.max(t.height >> from.level, 1) }
+    .CopyFromTexture { from, area, to: gfx.Pixels { at: r.to, stride: r.stride } }
+}
+
+/// The commands that the struct of kind `kind` at `at` stands for.
+fn decode(kind: u64, at: u64) -> Vec<gfx.Command> needs { std.Unsafe } fails { gfx.Error } {
+    let one: gfx.Command = match kind {
+        0 => decode_targets(host.at<TargetsRecord>(at).read())?
+        1 => {
+            let v = host.at<ViewportRecord>(at).read()
+            .SetViewport(gfx.Viewport { x: v.x, y: v.y, width: v.width, height: v.height, near: v.near, far: v.far })
+        }
+        2 => {
+            let s = host.at<ScissorRecord>(at).read()
+            .SetScissor(gfx.Area { x: s.x, y: s.y, width: s.width, height: s.height })
+        }
+        // Still the program's own number; `Renderer.resolve` changes it.
+        3 => .SetProgram(host.at<u32>(at).read())
+        4 => decode_layout(host.at<LayoutRecord>(at).read())?
+        5 | 6 | 7 => {
+            let b = host.at<BufferRecord>(at).read()
+            let span = gfx.Span { at: b.at, bytes: b.bytes }
+            match kind {
+                5 => .SetVertexBuffer { index: b.number, span }
+                6 => .SetIndexBuffer { span, wide: b.number != 0 }
+                _ => .SetUniform { stage: pick(STAGES, b.number, "shader stage")?, slot: b.slot, span }
+            }
+        }
+        8 => decode_texture(host.at<TextureUse>(at).read())?
+        9 => return decode_state(host.at<StateRecord>(at).read())?
+        10 => {
+            let c = host.at<ClearRecord>(at).read()
+            .ClearColor { target: c.target, value: [c.color[0].to_bits(), c.color[1].to_bits(), c.color[2].to_bits(), c.color[3].to_bits()] }
+        }
+        11 => .ClearDepth { depth: .Some(host.at<f32>(at).read()), stencil: .None }
+        12 => {
+            let d = host.at<DrawRecord>(at).read()
+            .Draw { shape: pick(SHAPES, d.shape, "shape")?, first: d.first, count: d.count, instances: d.instances, first_instance: d.first_instance }
+        }
+        13 => {
+            let d = host.at<IndexedRecord>(at).read()
+            .DrawIndexed {
+                shape: pick(SHAPES, d.shape, "shape")?, first: d.first, count: d.count, base: d.base
+                instances: d.instances, first_instance: d.first_instance, restart: d.restart != 0
+            }
+        }
+        14 => decode_read(host.at<ReadRecord>(at).read())?
+        _ => fail bad("there is no command $kind")
+    }
+    [one]
+}

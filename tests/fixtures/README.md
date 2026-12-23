@@ -48,5 +48,9 @@ The host must provide:
 | `missing` | An import nobody provides, and an unknown system call |
 | `bench` | The cost of one system call and one import call |
 | `scene` | The Android app: pictures, touch, keys, a gamepad, sound and pausing. A small game by itself; with 1 or 2 as the host's argument it follows the steps in `tests/scene.py`, 2 with a gamepad |
+| `graphics` | The GPU interface: bad arguments, one picture's exact pixels, fences, four threads at once on 4 KB stacks, and a refused shader. With 1 it shows one picture and sleeps, and with 2 it crashes while it draws: an app must give up its window all the same |
+| `scene3d` | A lit island at sunset: shadows, a mirror and bloom drawn to textures, a block-linear texture with levels, blending. 0, 1 and 2 as for `scene`; 3 draws fixed moments for `tests/pictures.py` |
 
-`app.h` declares what the app adds: the picture, input and sound. `calls.h` wraps the system calls, and `sync.h` declares a mutex and condition variable made from them.
+`app.h` declares what the app adds: the picture, input and sound. `gfx.h` declares the GPU interface of `systems/switch/graphics`. `steps.h` and `music.h` are what both scenes share. `calls.h` wraps the system calls, and `sync.h` declares a mutex and condition variable made from them.
+
+The shaders of `scene3d` are our own, in `shaders/`. `build-shaders.sh` says how they became the Maxwell code in `shaders.h`.

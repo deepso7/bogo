@@ -1,10 +1,11 @@
 // A small game for the app: carry a lantern over a lake at night and gather the lights. A finger, a
 // gamepad or the arrow keys move it. Everything is drawn and played by this file.
 //
-// With 1 as the host's argument it checks itself instead, following the steps in tests/run.sh. It
+// With 1 as the host's argument it checks itself instead, following the steps in tests/scene.py. It
 // prints what it sees and returns 0, or the number of the step that went wrong.
 #define MEMORY_FUNCTIONS
-#include "app.h"
+#define MARK_SCALE 1
+#include "steps.h"
 
 #define WIDTH 640
 #define HEIGHT 360
@@ -15,9 +16,6 @@
 
 static u32 picture[WIDTH * HEIGHT], sky[WIDTH * SHORE];
 
-static char line[160];
-static u32 used;
-
 // Numbers
 
 static u32 seed = 7;
@@ -25,17 +23,6 @@ static u32 any(u32 below) {
     seed = seed * 1664525 + 1013904223;
     return (seed >> 8) % below;
 }
-
-// One turn is 1024 steps.
-static float sine(s32 at) {
-    at &= 1023;
-    float sign = at < 512 ? 1.0f : -1.0f, x = (float)(at & 511) / 512.0f;
-    // Close enough to a sine for waves of water and sound.
-    float y = 4.0f * x * (1.0f - x);
-    return sign * (0.775f * y + 0.225f * y * y);
-}
-
-static float clamp(float v, float low, float high) { return v < low ? low : v > high ? high : v; }
 
 static float root(float v) {
     float r;
@@ -154,7 +141,7 @@ static void draw_lake(s32 time) {
 static struct { float x, y; s32 phase; } lights[LIGHTS];
 static struct { float x, y, dx, dy, life; } sparks[SPARKS];
 static float lantern_x = 200, lantern_y = 150, speed_x, speed_y;
-static u32 gathered, next_spark;
+static u32 next_spark;
 
 static void place_light(u32 i) {
     lights[i].x = 30.0f + (float)any(WIDTH - 60);
@@ -167,64 +154,6 @@ static void spark(float x, float y, float push) {
     s32 turn = (s32)any(1024);
     sparks[next_spark].dx = push * sine(turn), sparks[next_spark].dy = push * sine(turn + 256);
     next_spark = (next_spark + 1) % SPARKS;
-}
-
-// Sound
-
-#define RATE 48000
-static short sound[1024 * 2];
-static u32 sound_time, chimed, chime_left, chime_note;
-static float voices[4];
-
-static float note(u32 n) {
-    // A pentatonic scale from A3 up.
-    static const float steps[5] = {220.0f, 246.94f, 277.18f, 329.63f, 369.99f};
-    float f = steps[n % 5];
-    for (n /= 5; n; n--) f *= 2;
-    return f;
-}
-
-static float play_voice(u32 i, float frequency) {
-    voices[i] += frequency * 1024.0f / RATE;
-    if (voices[i] >= 1024.0f) voices[i] -= 1024.0f;
-    return sine((s32)voices[i]);
-}
-
-// Slow notes over a low one, and a chime for each light. Runs on its own thread, so that slow
-// drawing doesn't interrupt it, and keeps a tenth of a second ready.
-static void plays(void *unused) {
-    (void)unused;
-    static const u8 tune[16] = {0, 2, 4, 5, 7, 5, 4, 2, 1, 3, 5, 6, 8, 6, 5, 3};
-    for (;;) {
-        if (bogo_audio_queued() >= RATE / 10) {
-            call_sleep(5 * MILLISECOND, 0, 0, 0);
-            continue;
-        }
-        u32 gather_now = load(&gathered);
-        if (gather_now != chimed) chimed = gather_now, chime_note = 10 + chimed % 5, chime_left = RATE;
-        for (u32 i = 0; i < 1024; i++) {
-            u32 at = sound_time + i, beat = at / (RATE / 3), within = at % (RATE / 3);
-            float fade = 1.0f - (float)within / (RATE / 3), begin = clamp((float)within / 400.0f, 0, 1);
-            float v = 0.16f * play_voice(0, note(tune[beat % 16])) * fade * fade * begin;
-            v += 0.07f * play_voice(1, note(tune[beat / 8 * 8 % 16]) / 2);
-            if (chime_left) {
-                float left = (float)chime_left / RATE;
-                v += 0.2f * left * left * (play_voice(2, note(chime_note)) + 0.4f * play_voice(3, note(chime_note) * 3));
-                chime_left--;
-            }
-            float side = 0.15f * sine((s32)(at / 256));
-            sound[i * 2] = (short)(v * (1 - side) * 30000), sound[i * 2 + 1] = (short)(v * (1 + side) * 30000);
-        }
-        bogo_audio_play(sound, 1024);
-        store(&sound_time, sound_time + 1024);
-    }
-}
-
-static u8 sound_stack[16384] __attribute__((aligned(16)));
-
-static int start_sound(void) {
-    u32 thread;
-    return call_create_thread(&thread, plays, 0, sound_stack + sizeof sound_stack, 40, 1) == 0 && call_start_thread(thread, 0, 0, 0) == 0;
 }
 
 static void move(const struct input *in) {
@@ -297,116 +226,18 @@ static int run_game(void) {
 
 // Checking
 
-
-static void put(const char *text) { while (*text && used < sizeof line - 1) line[used++] = *text++; }
-
-static void put_number(s64 value) {
-    char digits[20];
-    u32 n = 0;
-    if (value < 0) put("-"), value = -value;
-    do digits[n++] = (char)('0' + value % 10), value /= 10; while (value);
-    while (n) line[used++] = digits[--n];
-}
-
-static void say(const char *what, s64 a, s64 b) {
-    used = 0;
-    put("scene: "), put(what), put(" "), put_number(a), put(" "), put_number(b);
-    line[used++] = '\n';
-    bogo_host_print(line, used);
-}
-
-static struct input now;
-
 // The scene with marks that a screenshot can be checked against: a colour in each corner, and a dot
 // for the lantern.
 static void marked_frame(void) {
     static s32 time;
+    lantern_x = (float)mark_x, lantern_y = (float)mark_y;
     draw(time++);
     block(0, 0, 24, color(255, 0, 0)), block(WIDTH - 24, 0, 24, color(0, 255, 0));
     block(0, HEIGHT - 24, 24, color(0, 0, 255)), block(WIDTH - 24, HEIGHT - 24, 24, color(255, 255, 255));
-    block((s32)lantern_x - 6, (s32)lantern_y - 6, 13, color(255, 0, 255));
+    block(mark_x - 6, mark_y - 6, 13, color(255, 0, 255));
     bogo_video_present(picture, WIDTH, HEIGHT);
     bogo_video_wait();
     bogo_input_state(&now);
-}
-
-// Moves the lantern, and says so once that can be seen.
-static void go_to(const char *what, s32 x, s32 y) {
-    lantern_x = (float)x, lantern_y = (float)y;
-    for (u32 i = 0; i < 4; i++) marked_frame();
-    say(what, x, y);
-}
-
-#define MINUTE (60000 * TICKS_PER_MILLISECOND)
-
-static int sees_button(u32 button) {
-    for (u64 start = ticks(); ticks() - start < MINUTE; marked_frame()) if (now.buttons & button) return 1;
-    return 0;
-}
-
-static int check_input(void) {
-    CHECK(sees_button(BUTTON_RIGHT));
-    go_to("right", 420, 180);
-    CHECK(sees_button(BUTTON_A));
-    go_to("a", 420, 100);
-    u64 start = ticks();
-    while (now.touch_count == 0 && ticks() - start < MINUTE) marked_frame();
-    CHECK(now.touch_count == 1);
-    go_to("touch", now.touches[0].x, now.touches[0].y);
-    while (now.touch_count != 0 && ticks() - start < MINUTE) marked_frame();
-    CHECK(now.touch_count == 0);
-    return 1;
-}
-
-// Everything a gamepad has, held at once by the test's virtual one.
-static int check_gamepad(void) {
-    const u32 all = BUTTON_B | BUTTON_X | BUTTON_Y | BUTTON_L1 | BUTTON_R1 | BUTTON_R2 | BUTTON_SELECT | BUTTON_LEFT_STICK | BUTTON_RIGHT_STICK | BUTTON_LEFT | BUTTON_UP;
-    u64 start = ticks();
-    while ((now.buttons & all) != all && ticks() - start < MINUTE) marked_frame();
-    say("buttons", now.buttons, all);
-    CHECK((now.buttons & all) == all);
-    say("left stick", now.left_x, now.left_y);
-    say("right stick", now.right_x, now.right_y);
-    say("triggers", now.left_trigger, now.right_trigger);
-    CHECK(now.left_x > 30000 && now.left_y > 30000 && now.right_x < -30000 && now.right_y < -30000);
-    CHECK(now.left_trigger < 1000 && now.right_trigger > 30000);
-    while (now.buttons != 0 && ticks() - start < MINUTE) marked_frame();
-    CHECK(now.buttons == 0);
-    return 1;
-}
-
-// Two seconds of frames and sound, against the program's own clock.
-static int check_rates(void) {
-    u64 start = ticks(), first = bogo_video_wait(), frames = 0;
-    u64 before = load(&sound_time) - bogo_audio_queued(), gaps = bogo_audio_underruns();
-    while (ticks() - start < 2000 * TICKS_PER_MILLISECOND) marked_frame(), frames++;
-    u64 passed = (ticks() - start) / TICKS_PER_MILLISECOND;
-    say("frames drawn, and shown by the display", (s64)frames, (s64)(bogo_video_wait() - first));
-    say("milliseconds, and sound frames played", (s64)passed, (s64)(load(&sound_time) - bogo_audio_queued() - before));
-    say("sound gaps, and before", (s64)(bogo_audio_underruns() - gaps), (s64)gaps);
-    u64 played = (load(&sound_time) - bogo_audio_queued() - before) * 1000 / passed;
-    // Only that drawing goes on: a busy machine is slow.
-    CHECK(frames > 3);
-    CHECK(played > RATE * 9 / 10 && played < RATE * 11 / 10);
-    return 1;
-}
-
-// Pauses until START. Time outside goes on, but not here.
-static int check_pauses(void) {
-    u64 pauses = 0;
-    for (;;) {
-        u64 inside = ticks(), outside = bogo_host_time();
-        marked_frame();
-        inside = (ticks() - inside) / TICKS_PER_MILLISECOND, outside = (bogo_host_time() - outside) / 1000000;
-        if (outside > 1200) {
-            say("paused, and saw", (s64)outside, (s64)inside);
-            CHECK(inside < 700);
-            pauses++;
-        }
-        if (now.buttons & BUTTON_START) break;
-    }
-    say("pauses, and position", (s64)pauses, (s64)lantern_x);
-    return 1;
 }
 
 static int bad_arguments(void) {
@@ -424,12 +255,5 @@ HIDDEN int fixture_entry(void) {
     u64 mode = bogo_host_argument();
     if (mode == 0) return run_game();
     if (!bad_arguments()) return 1;
-    go_to("ready", 220, 180);
-    if (!check_input()) return 2;
-    if (mode == 2 && !check_gamepad()) return 3;
-    if (!check_rates()) return 4;
-    say("ready to pause", 0, 0);
-    if (!check_pauses()) return 5;
-    if (!check_rates()) return 6;
-    return 0;
+    return follow_steps(mode == 2);
 }

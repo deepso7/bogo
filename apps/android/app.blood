@@ -12,14 +12,15 @@ priv struct App {
     folder: u64
     /// Address of the `Life`, which only the main thread uses.
     life: u64
-    /// Address of the `Surface`. `drawing` guards it and everything done with the window.
-    surface: u64
+    /// Address of the `Video`, guarded by `drawing`.
+    video: u64
     drawing: u64
     /// Address of the `Shared`, guarded by `lock`. Nobody holds that one for long.
     shared: u64
     lock: u64
     vsync: u64
     sound: u64
+    graphics: switch.graphics.System
 }
 
 @repr(C) @derive(Copy)
@@ -32,9 +33,6 @@ priv struct Shared {
     /// The activity is finishing: `CLOSED`, or `ENDED` if the program ended first.
     leaving: u32
     unused: u32
-    window_width: u32
-    window_height: u32
-    layout: Layout
 }
 
 shareable extern service Android {
@@ -98,11 +96,11 @@ priv const ACTIVITY_INSTANCE: u64 = 56
 
 priv const KEEP_SCREEN_ON: u32 = 0x80
 
-bundle Main = { host.Native, Android, Window }
+bundle Main = { host.Native, Android }
 
 @export("ANativeActivity_onCreate")
 pub fn on_create(activity: u64, _saved: u64, _size: u64) {
-    provide { host.C, host.Entry, std.Unsafe, Android, Callbacks } { provide { host.Call } {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, Android, Callbacks } { provide { host.Call } {
         create(activity) catch { host.Error { problem } => {
             host.android_log("bogo: $problem")
             Android.finish(activity)
@@ -110,7 +108,7 @@ pub fn on_create(activity: u64, _saved: u64, _size: u64) {
     } }
 }
 
-priv fn create(activity: u64) needs { host.Native, host.Entry, Android, Callbacks } fails { host.Error } {
+priv fn create(activity: u64) needs { host.Native, host.Entry, gfx.C, Android, Callbacks } fails { host.Error } {
     let clock = host.new_clock()?
     // Until the app is in front.
     host.pause(clock)
@@ -120,14 +118,17 @@ priv fn create(activity: u64) needs { host.Native, host.Entry, Android, Callback
     let _ = host.C.cond_init(locks + 128, 0)
     let sound = new_sound(host.routines_of(clock))?
     set_active(sound, false)
+    let folder = Android.strdup(host.at<u64>(activity + ACTIVITY_EXTERNAL_FILES).read())
+    let screen = gfx.Screen.without_thread() catch { gfx.Error { problem, .. } => fail host.Error { problem } }
+    let graphics = switch.graphics.new_graphics(switch.graphics.Options { screen: .Some(screen), cache: if folder == 0 { "" } else { "${host.read_c_text(folder)}/cache" } })?
     let a = App {
-        activity, clock, folder: Android.strdup(host.at<u64>(activity + ACTIVITY_EXTERNAL_FILES).read()), life: page + 0x100
-        surface: page + 0x140, drawing: locks, shared: page + 0x200, lock: locks + 64, vsync: locks + 128, sound
+        activity, clock, folder, life: page + 0x100
+        video: page + 0x140, drawing: locks, shared: page + 0x200, lock: locks + 64, vsync: locks + 128, sound, graphics
     }
     host.at<App>(page).write(a)
     host.at<Life>(a.life).write(Life {})
-    host.at<Surface>(a.surface).write(NO_SURFACE)
-    host.at<Shared>(a.shared).write(Shared { input: NO_INPUT, vsyncs: 0, asked: 0, running: 0, leaving: 0, unused: 0, window_width: 0, window_height: 0, layout: NO_SURFACE.layout })
+    host.at<Video>(a.video).write(NO_VIDEO)
+    host.at<Shared>(a.shared).write(Shared { input: NO_INPUT, vsyncs: 0, asked: 0, running: 0, leaving: 0, unused: 0 })
     host.at<u64>(activity + ACTIVITY_INSTANCE).write(page)
     Android.set_window_flags(activity, KEEP_SCREEN_ON, 0)
     set_callbacks(host.at<u64>(activity + ACTIVITY_CALLBACKS).read())
@@ -274,9 +275,8 @@ priv fn on_focus(activity: u64, has_focus: i32) {
 
 @c_fn("bogo_app_configuration")
 priv fn on_configuration(activity: u64) {
-    provide { host.C, std.Unsafe, Window } {
-        let a = app_of(activity)
-        change_surface(a, { s => if s.window == 0 { s } else { surface_resized(s) } })
+    provide { host.C, std.Unsafe, gfx.C } {
+        switch.graphics.window_resized(app_of(activity).graphics)
     }
 }
 
@@ -288,41 +288,41 @@ priv fn on_low_memory(_activity: u64) {
 
 // The window
 
-/// Waits for a picture that is being drawn, and for nothing else.
-priv fn change_surface(a: App, f: |Surface| -> Surface) needs { host.C, std.Unsafe, Window } {
+/// Waits for a picture that is being copied, or for the window to be closed.
+priv fn change_video(a: App, f: |Video| -> Video) needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(a.drawing)
-    let new = f(host.at<Surface>(a.surface).read())
-    host.at<Surface>(a.surface).write(new)
+    host.at<Video>(a.video).write(f(host.at<Video>(a.video).read()))
     let _ = host.C.mutex_unlock(a.drawing)
-    change(a, { s => Shared { window_width: new.width, window_height: new.height, layout: new.layout, ..s } })
 }
 
 @c_fn("bogo_app_window_created")
 priv fn on_window_created(activity: u64, window: u64) {
-    provide { host.C, std.Unsafe, Android, Callbacks, Window } { provide { host.Call } {
+    provide { host.C, std.Unsafe, Android, Callbacks, gfx.C } { provide { host.Call } {
         let a = app_of(activity)
-        change_surface(a, { _s => open_surface(window) })
+        change_video(a, { v =>
+            switch.graphics.open_window(a.graphics, .Android(window))
+            Video { window, ..v }
+        })
         happened(a, .WindowCreated)
     } }
 }
 
 @c_fn("bogo_app_window_resized")
 priv fn on_window_resized(activity: u64, _window: u64) {
-    provide { host.C, std.Unsafe, Window } {
-        let a = app_of(activity)
-        change_surface(a, { s => if s.window == 0 { s } else { surface_resized(s) } })
+    provide { host.C, std.Unsafe, gfx.C } {
+        switch.graphics.window_resized(app_of(activity).graphics)
     }
 }
 
 /// Nobody uses the window once this returns.
 @c_fn("bogo_app_window_destroyed")
 priv fn on_window_destroyed(activity: u64, _window: u64) {
-    provide { host.C, std.Unsafe, Android, Callbacks, Window } { provide { host.Call } {
+    provide { host.C, std.Unsafe, Android, Callbacks, gfx.C } { provide { host.Call } {
         let a = app_of(activity)
         happened(a, .WindowDestroyed)
-        change_surface(a, { s =>
-            if s.window != 0 { close_surface(s) }
-            NO_SURFACE
+        change_video(a, { v =>
+            switch.graphics.close_window(a.graphics)
+            Video { window: 0, ..v }
         })
     } }
 }
@@ -354,7 +354,7 @@ priv fn queue_place(a: App) -> u64 { a.life + 32 }
 
 @c_fn("bogo_app_input")
 priv fn on_input(_fd: i32, _events: i32, activity: u64) -> i32 {
-    provide { host.C, std.Unsafe, Android } {
+    provide { host.C, std.Unsafe, gfx.C, Android } {
         let a = app_of(activity)
         let queue = host.at<u64>(queue_place(a)).read()
         let event: u64 = 0
@@ -367,7 +367,7 @@ priv fn on_input(_fd: i32, _events: i32, activity: u64) -> i32 {
 }
 
 /// Whether the event was ours. Android acts on the others, such as the volume keys.
-priv fn handle_event(a: App, event: u64) -> bool needs { host.C, std.Unsafe, Android } {
+priv fn handle_event(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gfx.C, Android } {
     match Android.event_type(event) {
         1 => handle_key(a, event)
         2 => handle_motion(a, event)
@@ -375,7 +375,7 @@ priv fn handle_event(a: App, event: u64) -> bool needs { host.C, std.Unsafe, And
     }
 }
 
-priv fn handle_key(a: App, event: u64) -> bool needs { host.C, std.Unsafe, Android } {
+priv fn handle_key(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gfx.C, Android } {
     let (key, action) = (Android.key_code(event), Android.key_action(event))
     if key == KEY_BACK {
         if action == 1 { leave(a, CLOSED) }
@@ -396,7 +396,7 @@ priv fn handle_key(a: App, event: u64) -> bool needs { host.C, std.Unsafe, Andro
 priv const FROM_POINTER: i32 = 2
 priv const FROM_JOYSTICK: i32 = 0x0100_0010
 
-priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, Android } {
+priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gfx.C, Android } {
     let source = Android.event_source(event)
     if source & FROM_JOYSTICK == FROM_JOYSTICK {
         let p = read_axes(event)
@@ -411,17 +411,17 @@ priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, An
     let action = Android.motion_action(event)
     let pointer = ((action >> 8) & 0xFF).to_u64()
     let count = Android.pointer_count(event)
-    let now = shared_of(a)
-    let input = now.input
+    let place = layout_now(a)
+    let input = shared_of(a).input
     match action & 0xFF {
         // The first finger, or another one.
         0 | 5 => {
-            let (x, y) = touch_place(now, event, pointer)
+            let (x, y) = touch_place(place, event, pointer)
             hold_touch(mut input, Android.pointer_id(event, pointer), x, y, true)
         }
         1 | 6 => lift_touch(mut input, Android.pointer_id(event, pointer))
         2 => for n in 0..count {
-            let (x, y) = touch_place(now, event, n)
+            let (x, y) = touch_place(place, event, n)
             hold_touch(mut input, Android.pointer_id(event, n), x, y, false)
         }
         // Android took the gesture for itself.
@@ -432,8 +432,22 @@ priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, An
     true
 }
 
-priv fn touch_place(s: Shared, event: u64, pointer: u64) -> (i32, i32) needs { Android } {
-    pixel_at(s.layout, Android.pointer_x(event, pointer), Android.pointer_y(event, pointer), s.window_width, s.window_height)
+/// Where the program's picture is in the window, whoever draws it, and the window's size.
+priv fn layout_now(a: App) -> (Layout, u32, u32) needs { host.C, std.Unsafe, gfx.C } {
+    let (width, height) = switch.graphics.picture_size(a.graphics)
+    if width == 0 {
+        change_video(a, { v =>
+            width = v.width
+            height = v.height
+            v
+        })
+    }
+    let (window_width, window_height) = switch.graphics.window_size(a.graphics)
+    (fit(width, height, window_width, window_height), window_width, window_height)
+}
+
+priv fn touch_place(place: (Layout, u32, u32), event: u64, pointer: u64) -> (i32, i32) needs { Android } {
+    pixel_at(place.0, Android.pointer_x(event, pointer), Android.pointer_y(event, pointer), place.1, place.2)
 }
 
 /// Gamepads differ in the axes they use for triggers.
@@ -446,7 +460,7 @@ priv fn read_axes(event: u64) -> PadAxes needs { Android } {
 
 @c_fn("bogo_app_thread")
 priv fn run_thread(page: u64) -> u64 {
-    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, std.Unsafe, Android, Callbacks } { provide { host.Call } {
+    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, std.Unsafe, Android, Callbacks } { provide { host.Call } {
         let a = host.at<App>(page).read()
         provide { std.sys.Host } { run_folder(a, if a.folder == 0 { "" } else { host.read_c_text(a.folder) }, page) }
         leave(a, ENDED)
@@ -455,10 +469,13 @@ priv fn run_thread(page: u64) -> u64 {
 }
 
 /// `folder` holds `pack`, and maybe `rom`, `save` and a file called `argument`.
-priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, Android, Callbacks, std.sys.Fs } {
+priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, Android, Callbacks, std.sys.Fs } {
     keep_errors("$folder/errors.txt")
+    if !(std.sys.Fs.exists("$folder/cache") ?? false) { let _ = try std.sys.Fs.create_dir("$folder/cache") }
+    let functions = app_functions(page)
+    for f in switch.graphics.functions(a.graphics) { functions.push(f.clone()) }
     let options = host.Options {
-        functions: app_functions(), android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock, user: page
+        functions, android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock
     }
     let argument = std.sys.Fs.read_text("$folder/argument") ?? "0"
     options.argument = std.num.parse_u64(argument.trim()) ?? 0

@@ -1,0 +1,205 @@
+/// Turns pairs of Maxwell shaders into what pkg/gfx draws with, and keeps the results in a folder.
+namespace switch.graphics
+
+/// Raise this when the same shader starts to translate differently, or old results stay in use. The
+/// test "a new translator needs a new version" says when.
+priv const VERSION: u32 = 1
+
+/// A program as it gave it to us: the machine code of its shaders, with their headers. Without a
+/// fragment shader only depth is drawn.
+struct Source { vertex: Vec<u8>, fragment: Vec<u8> }
+
+/// Something that changes the translation and isn't in the shaders: that a vertex attribute, colour
+/// target or texture holds whole numbers. Whatever has no fact holds floats.
+@derive(Copy, Eq, Hash)
+struct Fact { about: About, index: u32, number: gfx.Number }
+
+@derive(Copy, Eq, Hash)
+enum About { Attribute, Color, VertexTexture, FragmentTexture }
+
+/// A program that pkg/gfx can use.
+@derive(Eq)
+struct Ready { vertex: gfx.Shader, fragment: Option<gfx.Shader> }
+
+/// Why a program can't be translated: everything that was found, one problem to a line.
+struct Refused { why: str }
+
+priv fn number_of(facts: [Fact], about: About, index: u32) -> gfx.Number {
+    for f in facts { if f.about == about && f.index == index { return f.number } }
+    .Float
+}
+
+priv fn to_maxwell(n: gfx.Number) -> maxwell.Number {
+    match n {
+        .Float => .Float
+        .Int => .Int
+        .Uint => .Uint
+    }
+}
+
+fn translate(s: Source, facts: [Fact], floats: u32) -> Ready fails { Refused } {
+    let problems: Vec<str> = []
+    let vertex = translate_one(s.vertex, .Vertex, facts, floats, mut problems)
+    let fragment = if s.fragment.is_empty() { Option<gfx.Shader>.None } else { translate_one(s.fragment, .Fragment, facts, floats, mut problems) }
+    if problems.is_empty() && vertex is .Some(v) { return Ready { vertex: v.clone(), fragment } }
+    fail Refused { why: std.text.join(problems, "\n") }
+}
+
+/// Adds what is wrong to `problems`.
+priv fn translate_one(program: [u8], stage: gfx.Stage, facts: [Fact], floats: u32, mut problems: Vec<str>) -> Option<gfx.Shader> {
+    let name = if stage == .Vertex { "vertex shader" } else { "fragment shader" }
+    let s = try { maxwell.translate(program, options(stage, facts, floats))? } catch {
+        maxwell.Refused { problems: found } => {
+            for p in found { problems.push("$name, at ${host.hex(p.at.to_u64())}: ${p.why}") }
+            return .None
+        }
+    }
+    if (s.stage is .Vertex) != (stage == .Vertex) {
+        problems.push("$name: this shader is for another stage")
+        return .None
+    }
+    try { .Some(to_gfx(s, stage, facts)?) } catch {
+        Refused { why } => {
+            problems.push("$name: $why")
+            .None
+        }
+    }
+}
+
+/// What the GPU promises about floats, in one number.
+fn float_bits(can: gfx.Abilities) -> u32 {
+    (if can.flushes_denormals { 1u32 } else { 0 }) | (if can.keeps_denormals { 2u32 } else { 0 }) | (if can.keeps_special { 4u32 } else { 0 })
+}
+
+priv fn options(stage: gfx.Stage, facts: [Fact], floats: u32) -> maxwell.Options {
+    let about = if stage == .Vertex { About.VertexTexture } else { About.FragmentTexture }
+    maxwell.Options {
+        // pkg/gfx has a descriptor set for each stage.
+        set: if stage == .Vertex { 0 } else { 1 }
+        attributes: [to_maxwell(number_of(facts, .Attribute, n)) for n in 0..32u32]
+        colors: [to_maxwell(number_of(facts, .Color, n)) for n in 0..8u32]
+        textures: [maxwell.TextureFact { handle: .Bound { index: f.index }, number: to_maxwell(f.number) } for f in facts if f.about == about]
+        floats: maxwell.FloatControls { flushes_denormals: floats & 1 != 0, keeps_denormals: floats & 2 != 0, keeps_special: floats & 4 != 0 }
+    }
+}
+
+priv fn to_gfx(s: maxwell.Shader, stage: gfx.Stage, facts: [Fact]) -> gfx.Shader fails { Refused } {
+    if s.images.len() > 0 || s.buffers.len() > 0 { fail Refused { why: "it uses storage buffers or images, which aren't connected yet" } }
+    let about = if stage == .Vertex { About.VertexTexture } else { About.FragmentTexture }
+    let used: Vec<gfx.TextureSlot> = []
+    for t in s.textures {
+        let .Bound(slot) = t.handle else { fail Refused { why: "it loads a texture's handle itself, which isn't connected yet" } }
+        let shape = match (t.view.shape, t.view.layered) {
+            (.Plane, false) => gfx.TextureShape.Plane
+            (.Plane, true) => gfx.TextureShape.Layers
+            (.Cube, false) => gfx.TextureShape.Cube
+            _ => fail Refused { why: "it samples a kind of texture that isn't connected yet" }
+        }
+        used.push(gfx.TextureSlot { slot, binding: t.binding, shape, number: number_of(facts, about, slot), compares: t.compares })
+    }
+    gfx.Shader {
+        words: s.words.clone(), textures: used
+        uniforms: [gfx.UniformSlot { slot: b.index, binding: b.binding, bytes: b.bytes } for b in s.banks]
+        inputs: [gfx.Port { location: n, number: if stage == .Vertex { number_of(facts, .Attribute, n) } else { .Float } } for n in s.inputs]
+        outputs: [gfx.Port { location: n, number: if stage == .Fragment { number_of(facts, .Color, n) } else { .Float } } for n in s.outputs]
+    }
+}
+
+// Results as bytes, for files and for handing them to the render thread.
+
+priv const NUMBERS: [gfx.Number; 3] = [.Float, .Int, .Uint]
+priv const TEXTURE_SHAPES: [gfx.TextureShape; 3] = [.Plane, .Layers, .Cube]
+
+priv fn place_in<T: std.Eq>(all: [T], v: T) -> u32 {
+    for k in 0..all.len() { if all[k] == v { return k.to_u32() } }
+    0
+}
+
+fn pack(r: Ready) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pack_shader(r.vertex, mut out)
+    if r.fragment is .Some(f) { pack_shader(f, mut out) }
+    out.into_vec()
+}
+
+priv fn pack_shader(s: gfx.Shader, mut out: std.bytes.Bytes) {
+    let all: Vec<u32> = [s.words.len().to_u32(), s.uniforms.len().to_u32(), s.textures.len().to_u32(), s.inputs.len().to_u32(), s.outputs.len().to_u32()]
+    for u in s.uniforms { for v in [u.slot, u.binding, u.bytes] { all.push(v) } }
+    for t in s.textures { for v in [t.slot, t.binding, place_in(TEXTURE_SHAPES, t.shape), place_in(NUMBERS, t.number), if t.compares { 1 } else { 0 }] { all.push(v) } }
+    pack_ports(s.inputs, mut all)
+    pack_ports(s.outputs, mut all)
+    for v in all { out.push_u32_le(v) }
+    for w in s.words { out.push_u32_le(w) }
+}
+
+priv fn pack_ports(ports: [gfx.Port], mut out: Vec<u32>) {
+    for p in ports { for v in [p.location, place_in(NUMBERS, p.number)] { out.push(v) } }
+}
+
+/// `.None` if it isn't something `pack` made.
+fn unpack(bytes: [u8]) -> Option<Ready> {
+    let r = std.bytes.Reader.new(bytes)
+    let vertex = unpack_shader(mut r)?
+    let fragment = if r.is_empty() { Option<gfx.Shader>.None } else { Option.Some(unpack_shader(mut r)?) }
+    if r.is_empty() { .Some(Ready { vertex, fragment }) } else { .None }
+}
+
+priv fn unpack_shader(mut r: std.bytes.Reader) -> Option<gfx.Shader> {
+    let counts: [u64; 5] = [0; 5]
+    for k in 0..5u64 { counts[k] = r.u32_le()?.to_u64() }
+    for n in counts { if n * 4 > r.remaining() { return .None } }
+    let s = gfx.Shader { words: [] }
+    for _ in 0..counts[1] { s.uniforms.push(gfx.UniformSlot { slot: r.u32_le()?, binding: r.u32_le()?, bytes: r.u32_le()? }) }
+    for _ in 0..counts[2] {
+        let (slot, binding) = (r.u32_le()?, r.u32_le()?)
+        let shape = one_of(TEXTURE_SHAPES, r.u32_le()?)?
+        s.textures.push(gfx.TextureSlot { slot, binding, shape, number: one_of(NUMBERS, r.u32_le()?)?, compares: r.u32_le()? != 0 })
+    }
+    for _ in 0..counts[3] { s.inputs.push(gfx.Port { location: r.u32_le()?, number: one_of(NUMBERS, r.u32_le()?)? }) }
+    for _ in 0..counts[4] { s.outputs.push(gfx.Port { location: r.u32_le()?, number: one_of(NUMBERS, r.u32_le()?)? }) }
+    for _ in 0..counts[0] { s.words.push(r.u32_le()?) }
+    .Some(s)
+}
+
+priv fn one_of<T: std.Copy>(all: [T], n: u32) -> Option<T> { if n.to_u64() < all.len() { .Some(all[n]) } else { .None } }
+
+// Files
+
+/// Names a translation by everything it depends on.
+priv fn cache_name(s: Source, facts: [Fact], floats: u32) -> str {
+    let all = std.bytes.Bytes.new()
+    for n in [VERSION, floats, s.vertex.len().to_u32(), facts.len().to_u32()] { all.push_u32_le(n) }
+    for f in facts { for n in [place_in(ABOUTS, f.about), f.index, place_in(NUMBERS, f.number)] { all.push_u32_le(n) } }
+    all.push_bytes(s.vertex)
+    all.push_bytes(s.fragment)
+    std.enc.hex_32(std.crypto.sha256(all))
+}
+
+priv const ABOUTS: [About; 4] = [.Attribute, .Color, .VertexTexture, .FragmentTexture]
+
+/// What an earlier run left, if the file is whole.
+priv fn load_translation(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read(path) ?? { return .None }
+    if file.len() < 32 { return .None }
+    let bytes = file[32..].to_vec()
+    if !file[..32].eq(std.crypto.sha256(bytes)) || unpack(bytes).is_none() { return .None }
+    .Some(bytes)
+}
+
+/// A program that can't be kept is only translated again next time.
+priv fn store_translation(path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(std.crypto.sha256(bytes))
+    file.push_bytes(bytes)
+    let _ = try std.sys.Fs.write_atomic(path, file)
+}
+
+/// The packed translation of a program, and whether it was in `folder`. An empty folder's name means
+/// there is none.
+fn translated(s: Source, facts: [Fact], floats: u32, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Refused } {
+    let path = "$folder/${cache_name(s, facts, floats)}.shader"
+    if !folder.is_empty() && load_translation(path) is .Some(found) { return (found.clone(), true) }
+    let bytes = pack(translate(s, facts, floats)?)
+    if !folder.is_empty() { store_translation(path, bytes) }
+    (bytes, false)
+}

@@ -1,0 +1,289 @@
+/// The records that the program's threads, the render thread and the shader thread share, and the
+/// command lists between them.
+///
+/// Only copyable values can be shared this way, so lists hold the flat structs of `records.blood`.
+/// `lock` guards everything, and nobody holds it while waiting for the GPU.
+namespace switch.graphics
+
+/// Written once, before any thread uses it. Its own address is what other packages get.
+@repr(C) @derive(Copy)
+struct Graphics {
+    lock: u64
+    /// Signaled when the render thread has something to do.
+    work: u64
+    /// Signaled when a list, a program or the window has got further.
+    progress: u64
+    /// Address of the `Shared`.
+    shared: u64
+    /// Addresses of arrays with `MAX_LISTS`, `MAX_JOBS`, `MAX_RANGES` and `MAX_PROGRAMS` entries.
+    lists: u64
+    jobs: u64
+    ranges: u64
+    programs: u64
+    /// `MAX_LISTS` times `LIST_BYTES`.
+    commands: u64
+    /// Address of a copy of the `host.Host`, once `state` says it's there.
+    host: u64
+    /// C text: the folder for caches, or empty.
+    cache: u64
+    /// Address of an `Option<gfx.Screen>`, the app's window. `lock` guards it.
+    screen: u64
+    validate: u64
+}
+
+/// Whether the threads run and the GPU works.
+priv const STATE_NEW: u32 = 0
+priv const STATE_OPENING: u32 = 1
+priv const STATE_READY: u32 = 2
+priv const STATE_FAILED: u32 = 3
+
+@repr(C) @derive(Copy)
+struct Shared {
+    state: u32
+    range_count: u32
+    program_count: u32
+    /// Programs the shader thread has finished with.
+    prepared: u32
+    /// Jobs since the start. The place of job n is n % MAX_JOBS.
+    jobs_added: u64
+    jobs_taken: u64
+    /// The last fence given out, and the last one the GPU has reached.
+    fence: u64
+    done: u64
+    /// The fences of the last two frames.
+    frames: [u64; 2]
+    /// Whether the window opened or changed, and whether the app is waiting to close it.
+    window_news: u32
+    closing: u32
+    /// The size of the last picture shown.
+    width: u32
+    height: u32
+    /// What `float_bits` says of the GPU.
+    floats: u32
+}
+
+priv const MAX_LISTS: u64 = 32
+priv const LIST_BYTES: u64 = 0x40_0000
+priv const MAX_JOBS: u64 = 64
+priv const MAX_RANGES: u64 = 64
+
+@repr(C) @derive(Copy)
+priv struct List {
+    state: u32
+    /// Changes each time the list is used again, so that old handles don't work.
+    generation: u32
+    used: u64
+}
+
+priv const LIST_FREE: u32 = 0
+priv const LIST_OPEN: u32 = 1
+priv const LIST_SENT: u32 = 2
+
+/// Something for the render thread. `list` is the index of a list to run, or `NO_LIST` to show
+/// `picture`.
+@repr(C) @derive(Copy)
+struct Job { list: u64, fence: u64, picture: TextureRecord }
+
+priv const NO_LIST: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@repr(C) @derive(Copy)
+struct Range { at: u64, bytes: u64 }
+
+fn graphics_at(g: u64) -> Graphics needs { std.Unsafe } { host.at<Graphics>(g).read() }
+
+/// Changes the shared records while holding the lock, and answers how they were before.
+fn change(g: Graphics, f: Shared -> Shared) -> Shared needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let before = host.at<Shared>(g.shared).read()
+    host.at<Shared>(g.shared).write(f(before))
+    let _ = host.C.mutex_unlock(g.lock)
+    before
+}
+
+fn shared_of(g: Graphics) -> Shared needs { host.C, std.Unsafe } { change(g, { s => s }) }
+
+/// Waits, holding the lock, until `done` or until the machine's clock shows `until`. Answers whether
+/// it was done.
+fn wait_until(g: Graphics, until: Option<u64>, done: Shared -> bool) -> bool needs { host.C, std.Unsafe } {
+    while !done(host.at<Shared>(g.shared).read()) {
+        let failed = match until {
+            .None => host.C.cond_wait(g.progress, g.lock)
+            .Some(t) => host.C.cond_timedwait(g.progress, g.lock, host.timespec(t))
+        }
+        if failed != 0 && until.is_some() { return done(host.at<Shared>(g.shared).read()) }
+    }
+    true
+}
+
+// Lists
+
+priv fn list_place(g: Graphics, i: u64) -> std.ffi.MutPtr<List> needs { std.Unsafe } { host.at<List>(g.lists + i * std.mem.size_of<List>()) }
+
+/// Starts a list and answers its handle. Waits if the GPU is behind with all of them; `.None` if the
+/// program keeps them all open.
+fn begin_list(g: Graphics) -> Option<u64> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let out: Option<u64> = .None
+    while out.is_none() {
+        let sent = false
+        for i in 0..MAX_LISTS {
+            let l = list_place(g, i).read()
+            if l.state == LIST_SENT { sent = true }
+            if l.state != LIST_FREE || out.is_some() { continue }
+            let generation = (l.generation + 1) & 0xFF_FFFF
+            list_place(g, i).write(List { state: LIST_OPEN, generation, used: 0 })
+            out = .Some(generation.to_u64() * MAX_LISTS + i)
+        }
+        if out.is_some() || !sent { break }
+        let _ = host.C.cond_wait(g.progress, g.lock)
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    out
+}
+
+/// The index of an open list. The caller holds the lock.
+priv fn open_list(g: Graphics, handle: u64) -> Option<u64> needs { std.Unsafe } {
+    let i = handle % MAX_LISTS
+    let l = list_place(g, i).read()
+    if l.state == LIST_OPEN && l.generation.to_u64() == handle / MAX_LISTS { .Some(i) } else { .None }
+}
+
+/// Adds the command of kind `kind` whose struct is at `from`. False if it makes no sense or doesn't
+/// fit.
+fn add_command(g: Graphics, handle: u64, kind: u64, from: u64) -> bool needs { host.C, std.Unsafe } {
+    let size = KINDS[kind].1
+    let _ = host.C.mutex_lock(g.lock)
+    let added = false
+    if open_list(g, handle) is .Some(i) {
+        let l = list_place(g, i).read()
+        let to = g.commands + i * LIST_BYTES + l.used
+        let next = l.used + 8 + image.align_up(size, 8)
+        if next <= LIST_BYTES {
+            host.at<u64>(to).write(kind)
+            let _ = host.C.copy(to + 8, from, size)
+            // Only the copy counts: another thread may be changing the original.
+            added = (try decode(kind, to + 8)).is_ok()
+            if added { list_place(g, i).write(List { used: next, ..l }) }
+        }
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    added
+}
+
+/// The commands of a list that was sent. Nobody changes it any more.
+fn read_list(g: Graphics, i: u64) -> Vec<gfx.Command> needs { std.Unsafe } {
+    let from = g.commands + i * LIST_BYTES
+    let end = from + list_place(g, i).read().used
+    let out: Vec<gfx.Command> = []
+    while from < end {
+        let kind = host.at<u64>(from).read()
+        for c in decode(kind, from + 8) ?? { [] } { out.push(c.clone()) }
+        from += 8 + image.align_up(KINDS[kind].1, 8)
+    }
+    out
+}
+
+fn free_list(g: Graphics, i: u64) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    list_place(g, i).write(List { state: LIST_FREE, ..list_place(g, i).read() })
+    let _ = host.C.mutex_unlock(g.lock)
+    let _ = host.C.cond_broadcast(g.progress)
+}
+
+// Jobs and fences
+
+priv fn job_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Job> needs { std.Unsafe } { host.at<Job>(g.jobs + n % MAX_JOBS * std.mem.size_of<Job>()) }
+
+/// Adds a job once there is room, and answers its fence. The caller holds the lock.
+priv fn add_job(g: Graphics, list: u64, picture: TextureRecord) -> u64 needs { host.C, std.Unsafe } {
+    let _ = wait_until(g, .None, { s => s.jobs_added - s.jobs_taken < MAX_JOBS })
+    let s = host.at<Shared>(g.shared).read()
+    let fence = s.fence + 1
+    job_place(g, s.jobs_added).write(Job { list, fence, picture })
+    host.at<Shared>(g.shared).write(Shared { jobs_added: s.jobs_added + 1, fence, ..s })
+    let _ = host.C.cond_signal(g.work)
+    fence
+}
+
+/// Sends a list to the GPU and answers the fence it reaches when the GPU is done.
+fn send_list(g: Graphics, handle: u64) -> Option<u64> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let out: Option<u64> = .None
+    if open_list(g, handle) is .Some(i) {
+        list_place(g, i).write(List { state: LIST_SENT, ..list_place(g, i).read() })
+        out = .Some(add_job(g, i, NO_TEXTURE))
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    out
+}
+
+priv const NO_TEXTURE: TextureRecord = TextureRecord { at: 0, format: 0, width: 0, height: 0, layers: 0, levels: 0, layout: 0, level: 0, layer: 0 }
+
+/// Shows a picture after everything sent so far, and answers its fence. Returns when the frame before
+/// the last one is done, so that a program is never more than two frames ahead of the display.
+fn send_picture(g: Graphics, picture: TextureRecord) -> u64 needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let fence = add_job(g, NO_LIST, picture)
+    let s = host.at<Shared>(g.shared).read()
+    host.at<Shared>(g.shared).write(Shared { frames: [s.frames[1], fence], ..s })
+    let _ = wait_until(g, .None, { now => now.done >= s.frames[0] })
+    let _ = host.C.mutex_unlock(g.lock)
+    fence
+}
+
+/// Whether the GPU reached a fence before the machine's clock showed `until`. `.None` for a fence
+/// that nobody was given.
+fn wait_fence(g: Graphics, fence: u64, until: Option<u64>) -> Option<bool> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let known = fence <= host.at<Shared>(g.shared).read().fence
+    let done = known && wait_until(g, until, { s => s.done >= fence })
+    let _ = host.C.mutex_unlock(g.lock)
+    if known { .Some(done) } else { .None }
+}
+
+fn reached(g: Graphics, fence: u64) needs { host.C, std.Unsafe } {
+    let _ = change(g, { s => Shared { done: fence, ..s } })
+    let _ = host.C.cond_broadcast(g.progress)
+}
+
+/// The next job. With none, waits until there is one or something about the window, or for `POLL_NS`
+/// if the GPU is still busy. While the app closes the window there are none, only short waits.
+fn take_job(g: Graphics, busy: bool) -> Option<Job> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let s = host.at<Shared>(g.shared).read()
+    let idle = s.jobs_added == s.jobs_taken && s.window_news == 0
+    if idle || s.closing != 0 {
+        if busy || s.closing != 0 { let _ = host.C.cond_timedwait(g.work, g.lock, host.timespec(host.monotonic() + POLL_NS)) } else { let _ = host.C.cond_wait(g.work, g.lock) }
+        s = host.at<Shared>(g.shared).read()
+    }
+    let out: Option<Job> = .None
+    if s.jobs_added > s.jobs_taken && s.closing == 0 {
+        out = .Some(job_place(g, s.jobs_taken).read())
+        host.at<Shared>(g.shared).write(Shared { jobs_taken: s.jobs_taken + 1, ..s })
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    let _ = host.C.cond_broadcast(g.progress)
+    out
+}
+
+priv const POLL_NS: u64 = 500_000
+
+// Guest memory
+
+/// Records memory the GPU may use. False if it overlaps an earlier range or there are too many.
+fn add_range(g: Graphics, r: Range) -> bool needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let s = host.at<Shared>(g.shared).read()
+    let ranges = host.at<Range>(g.ranges)
+    let good = s.range_count.to_u64() < MAX_RANGES
+    for i in 0..s.range_count.to_u64() {
+        let other = ranges.read_at(i)
+        if r.at < other.at + other.bytes && other.at < r.at + r.bytes { good = false }
+    }
+    if good {
+        ranges.write_at(s.range_count.to_u64(), r)
+        host.at<Shared>(g.shared).write(Shared { range_count: s.range_count + 1, ..s })
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    good
+}

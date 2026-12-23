@@ -38,6 +38,8 @@ Shared code may never depend on, name or special-case a system. A system may dep
 |---|---|
 | `systems/switch/formats` | NSO, NRO, NPDM and dynamic-section readers; NSO/NRO writers for fixtures |
 | `systems/switch/maxwell` | Shader translator for the Switch's GPU |
+| `systems/switch/textures` | Block-linear layout, as a `Tiling` for `pkg/gfx` |
+| `systems/switch/graphics` | What programs call to draw, run-time shader translation and its cache, fences and frame pacing |
 | `systems/switch/kernel` | System calls, kernel objects, memory states, waiting rules, result codes, the counter and start-up |
 
 ### What a system provides
@@ -138,6 +140,14 @@ Two limits follow from this:
 ## Imports
 
 Every named undefined symbol gets an import stub in the generated code. The loader binds a symbol in this order: a host override, an export of a loaded module, a host function (through the import stub), zero if the symbol is weak, otherwise an error naming it.
+
+## Graphics at run time
+
+A program records flat structs into command lists from any of its threads. One render thread owns the GPU: it decodes the lists, submits them and shows pictures. Another thread translates shaders as soon as the program hands them over. `systems/switch/graphics/README.md` has the functions.
+
+- The program's numbers get a meaning in one function, `decode`. A bad number is answered when the command is recorded; a bad range is logged when the list runs, and only that command is left out.
+- The GPU reads the program's memory after the call that used it has returned. So that memory is lent: no system call can unmap or protect it afterwards.
+- A translated shader is cached under a hash of its code, everything else that changes the result, and a version number that a test guards.
 
 ## Milestones
 

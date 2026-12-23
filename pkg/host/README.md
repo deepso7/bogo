@@ -29,15 +29,16 @@ let p = host.load(dir, options)?
 let returned = host.run(p, the_system.start(p)?)?
 ```
 
-`host.System` is everything the host asks of a system: three C functions, the address of its records, and what an unknown call returns. `enter` is what the gate calls; it hands everything to `host.dispatch`, along with what to do for a system call and what the counter shows. `allows` says whether the program may use some memory. `ended` notes that a thread has ended.
+`host.System` is everything the host asks of a system: four C functions, the address of its records, and what an unknown call returns. `enter` is what the gate calls; it hands everything to `host.dispatch`, along with what to do for a system call and what the counter shows. `allows` says whether the program may use some memory, and `lend` keeps some in place for good. `ended` notes that a thread has ended.
 
 In return, `start` gives each part of the modules its permission, and calls `prepare_thread` for thread 0. For later threads the system also calls `launch`. One lock, `Host.lock`, guards the system's records and the host's.
 
 ## Host functions
 
-A host function is a `@c_fn` that takes the guest's registers and the address of its `Guest`. Pass it in `Options.functions` with its name. `call_guest` calls back into the program. `functions.blood` has examples.
+A host function is a `@c_fn` that takes the guest's registers, the address of its `Guest`, and the `data` it was listed with in `Options.functions`. `call_guest` calls back into the program. `functions.blood` has examples.
 
 - Check every pointer with `can_read` or `can_write`, and use wrapping arithmetic: a Blood trap ends the process without a report.
+- A pointer checked once may be unmapped later. Copy what it points to at once, or `lend` the memory.
 - A callback may end the thread, and then `call_guest` doesn't return. Hold nothing that needs releasing.
 - `overrides` works only on calls between modules. A call inside one module doesn't pass through an import.
 

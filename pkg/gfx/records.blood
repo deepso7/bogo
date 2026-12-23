@@ -1,0 +1,268 @@
+/// Graphics commands as plain data, independent of the API that recorded them and the one that draws
+/// them. Everything in them may come from the guest, so `check` refuses what makes no sense before
+/// anything runs.
+///
+/// Addresses are the guest's. Colour and depth values, comparison and blending work as in Vulkan.
+/// Clip space has Y pointing down; a viewport with a negative height turns it around.
+namespace gfx
+
+/// A range of guest memory.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span { pub at: u64, pub bytes: u64 }
+
+pub fn Span.end(s: Span) -> u64 { s.at + s.bytes }
+
+pub fn Span.overlaps(a: Span, b: Span) -> bool { a.at < b.end() && b.at < a.end() }
+
+pub fn Span.holds(a: Span, b: Span) -> bool { a.at <= b.at && b.end() <= a.end() }
+
+/// A 2D texture or an array of them. Two textures are the same image if they only differ in sRGB
+/// conversion.
+@derive(Copy, Eq, Hash, Show)
+pub struct Texture {
+    pub at: u64
+    pub format: Format
+    pub width: u32
+    pub height: u32
+    pub layers: u32 = 1
+    pub levels: u32 = 1
+    pub layout: Layout
+}
+
+/// One level of one layer, to draw to or copy.
+@derive(Copy, Eq, Hash, Show)
+pub struct Slice {
+    pub texture: Texture
+    pub level: u32 = 0
+    pub layer: u32 = 0
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Part { R, G, B, A, Zero, One }
+
+/// What a shader samples: some levels and layers, with its parts in any order. The shader decides
+/// how many layers it looks at.
+@derive(Copy, Eq, Hash, Show)
+pub struct View {
+    pub texture: Texture
+    /// The first one.
+    pub layer: u32 = 0
+    pub first_level: u32 = 0
+    /// 0 means all from `first_level`.
+    pub levels: u32 = 0
+    pub parts: [Part; 4] = [.R, .G, .B, .A]
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Filter { Nearest, Linear }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Wrap { Repeat, Mirror, Edge, Border }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Border { Transparent, Black, White }
+
+@derive(Copy, Eq, Show)
+pub struct Sampler {
+    pub shrink: Filter = .Nearest
+    pub grow: Filter = .Nearest
+    /// Between levels.
+    pub mix: Filter = .Nearest
+    pub wrap_x: Wrap = .Repeat
+    pub wrap_y: Wrap = .Repeat
+    pub border: Border = .Transparent
+    pub bias: f32 = 0.0
+    pub min_level: f32 = 0.0
+    pub max_level: f32 = 15.0
+    /// 1 turns it off.
+    pub anisotropy: f32 = 1.0
+    /// For shaders that compare a depth texture with a value instead of reading it.
+    pub compare: Option<Compare> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage { Vertex, Fragment }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Attribute {
+    pub location: u32
+    /// The index of the vertex buffer.
+    pub buffer: u32 = 0
+    pub offset: u32 = 0
+    pub format: Format
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Stream {
+    pub stride: u32
+    /// Whether it moves on for each instance instead of each vertex.
+    pub per_instance: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Shape { Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Cull { None, Front, Back, Both }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Compare { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+
+@derive(Copy, Eq, Show)
+pub struct Raster {
+    pub cull: Cull = .None
+    /// Which way around a front face goes on the screen.
+    pub front_clockwise: bool = false
+    pub bias: f32 = 0.0
+    pub slope_bias: f32 = 0.0
+    pub bias_limit: f32 = 0.0
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StencilAction { Keep, Zero, Replace, IncreaseClamp, DecreaseClamp, Invert, IncreaseWrap, DecreaseWrap }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Stencil {
+    pub compare: Compare = .Always
+    pub fail_: StencilAction = .Keep
+    pub depth_fail: StencilAction = .Keep
+    pub pass: StencilAction = .Keep
+    pub reference: u32 = 0
+    pub read_mask: u32 = 255
+    pub write_mask: u32 = 255
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Depth {
+    pub on: bool = false
+    pub write: bool = false
+    pub compare: Compare = .Less
+    pub stencil_on: bool = false
+    pub front: Stencil = Stencil {}
+    pub back: Stencil = Stencil {}
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Factor {
+    Zero, One, Source, OneMinusSource, Target, OneMinusTarget, SourceAlpha, OneMinusSourceAlpha
+    TargetAlpha, OneMinusTargetAlpha, Constant, OneMinusConstant, ConstantAlpha, OneMinusConstantAlpha
+    SourceAlphaSaturate
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Mix { Add, Subtract, ReverseSubtract, Min, Max }
+
+/// How one colour target combines what is drawn with what is there.
+@derive(Copy, Eq, Hash, Show)
+pub struct Blend {
+    pub on: bool = false
+    pub source: Factor = .One
+    pub target: Factor = .Zero
+    pub mix: Mix = .Add
+    pub source_alpha: Factor = .One
+    pub target_alpha: Factor = .Zero
+    pub mix_alpha: Mix = .Add
+    /// Bit 0 is red.
+    pub write_mask: u32 = 15
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Area { pub x: u32 = 0, pub y: u32 = 0, pub width: u32, pub height: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32
+    /// Negative to have clip space Y point up, with `y` at the bottom edge.
+    pub height: f32
+    pub near: f32 = 0.0
+    pub far: f32 = 1.0
+}
+
+/// Linear pixels in a buffer.
+@derive(Copy, Eq, Show)
+pub struct Pixels {
+    pub at: u64
+    /// From one row of format blocks to the next.
+    pub stride: u32
+}
+
+/// A uniform buffer a shader uses, by the number commands give it and its binding in the SPIR-V.
+@derive(Copy, Eq, Show)
+pub struct UniformSlot {
+    pub slot: u32
+    pub binding: u32
+    /// How much the shader can read. What is past the end of the bound range reads as 0.
+    pub bytes: u32
+}
+
+/// `Layers` has all from the view's first one, and `Cube` has six.
+@derive(Copy, Eq, Hash, Show)
+pub enum TextureShape { Plane, Layers, Cube }
+
+@derive(Copy, Eq, Show)
+pub struct TextureSlot {
+    pub slot: u32
+    pub binding: u32
+    pub shape: TextureShape = .Plane
+    pub number: Number = .Float
+    /// Whether the shader compares instead of reading.
+    pub compares: bool = false
+}
+
+/// A shader input or output.
+@derive(Copy, Eq, Show)
+pub struct Port { pub location: u32, pub number: Number = .Float }
+
+/// A shader and what the pipeline must know about it. Its entry point is `main`. Resources are in
+/// descriptor set 0 for vertex shaders and 1 for fragment shaders; textures are combined with their
+/// samplers. The SPIR-V must be valid: it comes from a translator, never straight from the guest.
+@derive(Eq)
+pub struct Shader {
+    pub words: Vec<u32>
+    pub uniforms: Vec<UniformSlot> = []
+    pub textures: Vec<TextureSlot> = []
+    /// Vertex attributes or varyings read, and varyings or colour targets written.
+    pub inputs: Vec<Port> = []
+    pub outputs: Vec<Port> = []
+}
+
+/// State stays until a command changes it, also from one list to the next. The scissor applies to
+/// clears. Uniforms are read, and buffers written by `Update` and `CopyBuffer` are visible, in the
+/// order of the list.
+@derive(Eq, Show)
+pub enum Command {
+    SetTargets { colors: Vec<Slice>, depth: Option<Slice> }
+    SetViewport(Viewport)
+    SetScissor(Area)
+    /// A number from `Gpu.add_program`.
+    SetProgram(u32)
+    SetVertexLayout { attributes: Vec<Attribute>, streams: Vec<Stream> }
+    SetVertexBuffer { index: u32, span: Span }
+    SetIndexBuffer { span: Span, wide: bool }
+    /// Slots are the numbers in the program's `Shader`s.
+    SetUniform { stage: Stage, slot: u32, span: Span }
+    SetTexture { stage: Stage, slot: u32, view_: View, sampler: Sampler }
+    SetRaster(Raster)
+    SetDepth(Depth)
+    /// One for each colour target; missing ones don't blend.
+    SetBlend { targets: Vec<Blend>, constant: [f32; 4] }
+    /// The bits of the four parts, as floats or whole numbers depending on the target.
+    ClearColor { target: u32, value: [u32; 4] }
+    ClearDepth { depth: Option<f32>, stencil: Option<u32> }
+    Draw { shape: Shape, first: u32, count: u32, instances: u32, first_instance: u32 }
+    /// `restart` makes the highest index start a new strip.
+    DrawIndexed { shape: Shape, first: u32, count: u32, base: i32, instances: u32, first_instance: u32, restart: bool }
+    /// Writes bytes to a buffer.
+    Update { at: u64, bytes: Vec<u8> }
+    CopyBuffer { from: Span, to: u64 }
+    CopyToTexture { from: Pixels, to: Slice, area: Area }
+    CopyFromTexture { from: Slice, area: Area, to: Pixels }
+    /// Scales if the areas differ in size.
+    CopyTexture { from: Slice, from_area: Area, to: Slice, to_area: Area, filter: Filter }
+    /// Marks a point that `Gpu.is_done` and `Gpu.wait` can ask about.
+    Signal(u64)
+    /// Shows a texture in the window, if there is one.
+    Present(Slice)
+}

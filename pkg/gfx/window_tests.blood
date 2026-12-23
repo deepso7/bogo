@@ -1,0 +1,60 @@
+/// Windows nobody sees, and the pipeline cache.
+namespace gfx
+
+test "a frame keeps its shape in a window of another" {
+    assert fit((1280, 720), (1280, 720)) == Area { width: 1280, height: 720 }
+    assert fit((1280, 720), (2400, 1080)) == Area { x: 240, y: 0, width: 1920, height: 1080 }
+    assert fit((1280, 720), (1080, 2400)) == Area { x: 0, y: 896, width: 1080, height: 607 }
+}
+
+test "showing frames, resizing and closing a window" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let t = Slice { texture: target() }
+        let frame: Vec<Command> = [.SetTargets { colors: [t], depth: .None }, .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }, .Present(t), .Signal(5)]
+        // Without a window, nothing happens.
+        b.g.submit(frame)?
+        for size in [(64u32, 64u32), (300, 100), (0, 0)] {
+            b.g.set_window(.Some(.Headless { width: size.0, height: size.1 }))?
+            for k in 0..10u32 {
+                b.g.submit(frame)?
+                if k == 5 { b.g.window_changed() }
+            }
+            assert b.g.has_window()
+            assert (b.g.window.chain != 0) == (size.0 > 0)
+        }
+        b.g.set_window(.None)?
+        assert !b.g.has_window()
+        b.g.submit(frame)?
+        b.g.wait(5)?
+        assert pixel(b.g.read(t)?, 3, 3) == [255, 0, 0, 255]
+        b.close()?
+    } }
+}
+
+/// Draws once and gives the cache at the end.
+priv fn run_with(cache: Vec<u8>) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+    let b = Bench.open(Options { pipeline_cache: cache.clone() })?
+    let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+    let commands = setup(target(), p, 192)
+    commands.push(draw(0, 6))
+    b.g.submit(commands)?
+    let out = b.g.pipeline_cache()
+    b.close()?
+    out
+}
+
+test "the pipeline cache survives a run, and a damaged one is ignored" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let first = run_with([])?
+        assert unsealed(first).len() + 40 == first.len() && first.len() > 40
+        assert run_with(first)?.len() >= first.len()
+        for at in [0u64, 9, first.len() - 1] {
+            let damaged = first.clone()
+            damaged[at] = damaged[at] ^ 1
+            assert unsealed(damaged) == []
+            let _ = run_with(damaged)?
+        }
+        assert unsealed(first[..first.len() - 1]) == []
+    } }
+}

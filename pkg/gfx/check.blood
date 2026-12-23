@@ -1,0 +1,201 @@
+/// Refuses commands that make no sense, before anything runs.
+namespace gfx
+
+/// Why a list of commands, or something else asked of the GPU, didn't work.
+@derive(Eq, Show)
+pub struct Error {
+    /// Which command of the list, if it was one.
+    pub command: Option<u64> = .None
+    pub problem: str
+}
+
+priv fn bad(problem: str) -> Error { Error { problem: problem.clone() } }
+
+const MAX_SIZE: u32 = 16384
+const MAX_LAYERS: u32 = 2048
+const MAX_STREAMS: u32 = 16
+const MAX_COLORS: u64 = 8
+const MAX_UNIFORM_BYTES: u64 = 0x1_0000
+
+/// Checks each command by itself against the guest's memory. What depends on the state before a
+/// draw is checked when it runs.
+pub fn check(commands: [Command], memory: [Span]) needs { Tiling } fails { Error } {
+    for k in 0..commands.len() {
+        try { check_one(commands[k], memory)? } catch {
+            Error { problem, .. } => { fail Error { command: .Some(k), problem: problem.clone() } }
+        }
+    }
+}
+
+priv fn check_one(c: Command, memory: [Span]) needs { Tiling } fails { Error } {
+    match c {
+        .SetTargets { colors, depth } => { check_targets(colors, depth, memory)? }
+        .SetViewport(v) => { check_viewport(v)? }
+        .SetScissor(a) => { check_area(a, MAX_SIZE, MAX_SIZE)? }
+        .SetVertexLayout { attributes, streams } => { check_layout(attributes, streams)? }
+        .SetVertexBuffer { index, span } => {
+            if index >= MAX_STREAMS { fail bad("vertex buffer $index is too high") }
+            check_span(span, memory)?
+        }
+        .SetIndexBuffer { span, wide } => {
+            check_span(span, memory)?
+            if span.at % (if wide { 4 } else { 2 }) != 0 { fail bad("the index buffer isn't aligned") }
+        }
+        .SetUniform { span, .. } => {
+            if span.bytes > MAX_UNIFORM_BYTES { fail bad("a uniform buffer has at most 64 KB") }
+            check_span(span, memory)?
+        }
+        .SetTexture { view_, sampler, .. } => {
+            check_view(view_, memory)?
+            for v in [sampler.bias, sampler.min_level, sampler.max_level, sampler.anisotropy] { check_float(v, 1000.0)? }
+            if sampler.min_level > sampler.max_level { fail bad("the sampler's lowest level is above its highest") }
+        }
+        .SetRaster(r) => { for v in [r.bias, r.slope_bias, r.bias_limit] { check_float(v, 1.0e9)? } }
+        .SetBlend { targets, constant } => {
+            if targets.len() > MAX_COLORS { fail bad("more than $MAX_COLORS blend states") }
+            for v in constant { check_float(v, 1.0e9)? }
+        }
+        .ClearColor { target, .. } => { if target >= MAX_COLORS { fail bad("colour target $target is too high") } }
+        .ClearDepth { depth, .. } => { if depth is .Some(d) { check_unit(d)? } }
+        .Draw { first, count, instances, first_instance, .. } => {
+            check_sum(first, count)?
+            check_sum(first_instance, instances)?
+        }
+        .DrawIndexed { first, count, instances, first_instance, .. } => {
+            check_sum(first, count)?
+            check_sum(first_instance, instances)?
+        }
+        .Update { at, bytes } => { check_span(Span { at, bytes: bytes.len() }, memory)? }
+        .CopyBuffer { from, to } => {
+            check_span(from, memory)?
+            check_span(Span { at: to, bytes: from.bytes }, memory)?
+        }
+        .CopyToTexture { from, to, area } => { check_transfer(from, to, area, memory)? }
+        .CopyFromTexture { from, area, to } => { check_transfer(to, from, area, memory)? }
+        .CopyTexture { from, from_area, to, to_area, .. } => { check_copy(from, from_area, to, to_area, memory)? }
+        .Present(slice) => {
+            check_slice(slice, memory)?
+            if slice.texture.format.storage().kind != .Color { fail bad("only plain colour textures can be shown") }
+        }
+        .SetProgram(_) | .SetDepth(_) | .Signal(_) => {}
+    }
+}
+
+priv fn check_span(s: Span, memory: [Span]) fails { Error } {
+    if s.bytes == 0 { fail bad("an empty range at ${s.at}") }
+    if s.bytes > std.u64.MAX - s.at { fail bad("a range past the end of memory") }
+    for m in memory { if m.holds(s) { return } }
+    fail bad("${s.bytes} bytes at ${s.at} aren't in the guest's memory")
+}
+
+priv fn check_float(v: f32, limit: f32) fails { Error } {
+    if !(v >= 0.0 - limit && v <= limit) { fail bad("a number out of range") }
+}
+
+priv fn check_unit(v: f32) fails { Error } { if !(v >= 0.0 && v <= 1.0) { fail bad("a depth outside 0 to 1") } }
+
+priv fn check_sum(a: u32, b: u32) fails { Error } {
+    if b > std.u32.MAX - a { fail bad("a draw past the highest index") }
+}
+
+priv fn check_area(a: Area, width: u32, height: u32) fails { Error } {
+    let inside = a.width > 0 && a.height > 0 && a.x < width && a.y < height && a.width <= width - a.x && a.height <= height - a.y
+    if !inside { fail bad("an area outside its texture") }
+}
+
+priv fn check_viewport(v: Viewport) fails { Error } {
+    for x in [v.x, v.y] { check_float(x, 32000.0)? }
+    let size = MAX_SIZE.to_f32()
+    if !(v.width > 0.0 && v.width <= size) || v.height == 0.0 { fail bad("a viewport without a size") }
+    check_float(v.height, size)?
+    check_unit(v.near)?
+    check_unit(v.far)?
+}
+
+priv fn check_texture(t: Texture, memory: [Span]) needs { Tiling } fails { Error } {
+    let size = std.num.max(t.width, t.height)
+    if t.width == 0 || t.height == 0 || size > MAX_SIZE { fail bad("a texture of ${t.width} by ${t.height}") }
+    if t.layers == 0 || t.layers > MAX_LAYERS { fail bad("a texture with ${t.layers} layers") }
+    if t.levels == 0 || t.levels > 15 || size >> (t.levels - 1) == 0 { fail bad("a texture of this size can't have ${t.levels} levels") }
+    if t.format is .Rgb32Uint | .Rgb32Sint | .Rgb32Float { fail bad("${t.format} is only for vertices") }
+    check_span(Span { at: t.at, bytes: t.places()?.layer_bytes * t.layers.to_u64() }, memory)?
+}
+
+priv fn check_slice(s: Slice, memory: [Span]) needs { Tiling } fails { Error } {
+    check_texture(s.texture, memory)?
+    if s.level >= s.texture.levels || s.layer >= s.texture.layers { fail bad("level ${s.level} of layer ${s.layer} isn't in the texture") }
+}
+
+priv fn check_view(v: View, memory: [Span]) needs { Tiling } fails { Error } {
+    check_slice(Slice { texture: v.texture, level: v.first_level, layer: v.layer }, memory)?
+    if v.levels > v.texture.levels - v.first_level { fail bad("a view of levels the texture doesn't have") }
+}
+
+priv fn check_targets(colors: [Slice], depth: Option<Slice>, memory: [Span]) needs { Tiling } fails { Error } {
+    if colors.len() > MAX_COLORS { fail bad("more than $MAX_COLORS colour targets") }
+    if colors.len() == 0 && depth is .None { fail bad("no target at all") }
+    for k in 0..colors.len() {
+        check_slice(colors[k], memory)?
+        let format = colors[k].texture.format
+        if format.storage().kind != .Color || format is .Rgb9e5Float { fail bad("$format can't be a colour target") }
+        for other in 0..k { if colors[other] == colors[k] { fail bad("one texture is two colour targets") } }
+    }
+    if depth is .Some(d) {
+        check_slice(d, memory)?
+        if !d.texture.format.is_depth() { fail bad("${d.texture.format} can't be a depth target") }
+    }
+}
+
+priv fn check_layout(attributes: [Attribute], streams: [Stream]) fails { Error } {
+    if attributes.len() > 16 || streams.len() > MAX_STREAMS { fail bad("too many vertex attributes or buffers") }
+    for s in streams { if s.stride > 2048 { fail bad("vertices ${s.stride} bytes apart") } }
+    let seen: u32 = 0
+    for a in attributes {
+        if a.location > 15 || (seen >> a.location) & 1 == 1 { fail bad("vertex attribute ${a.location} is too high or there twice") }
+        seen |= 1 << a.location
+        if a.buffer >= streams.len() { fail bad("vertex attribute ${a.location} uses a missing buffer") }
+        if a.offset > 2047 { fail bad("vertex attribute ${a.location} starts ${a.offset} bytes into a vertex") }
+        if a.format.storage().kind != .Color || a.format != a.format.plain() { fail bad("${a.format} can't be a vertex attribute") }
+    }
+}
+
+/// Compressed blocks can only be copied whole.
+priv fn check_blocks(s: Slice, a: Area) fails { Error } {
+    let l = s.texture.level(s.level)
+    check_area(a, l.width, l.height)?
+    let f = s.texture.format.storage()
+    let whole = a.x % f.width == 0 && a.y % f.height == 0
+        && (a.width % f.width == 0 || a.x + a.width == l.width)
+        && (a.height % f.height == 0 || a.y + a.height == l.height)
+    if !whole { fail bad("an area that cuts through compressed blocks") }
+}
+
+/// The part of guest memory with the rows of an area.
+fn Pixels.span(p: Pixels, format: Format, a: Area) -> Span {
+    let f = format.storage()
+    let rows = blocks(a.height, f.height).to_u64()
+    let row_bytes = (blocks(a.width, f.width) * f.bytes).to_u64()
+    Span { at: p.at, bytes: (rows - 1) * p.stride.to_u64() + row_bytes }
+}
+
+priv fn check_transfer(p: Pixels, s: Slice, a: Area, memory: [Span]) needs { Tiling } fails { Error } {
+    check_slice(s, memory)?
+    check_blocks(s, a)?
+    if s.texture.format.is_depth() { fail bad("copying between a depth texture and a buffer isn't supported") }
+    let f = s.texture.format.storage()
+    if a.height > f.height && p.stride < blocks(a.width, f.width) * f.bytes { fail bad("rows only ${p.stride} bytes apart") }
+    check_span(p.span(s.texture.format, a), memory)?
+}
+
+priv fn check_copy(from: Slice, from_area: Area, to: Slice, to_area: Area, memory: [Span]) needs { Tiling } fails { Error } {
+    check_slice(from, memory)?
+    check_slice(to, memory)?
+    check_blocks(from, from_area)?
+    check_blocks(to, to_area)?
+    if from.texture.at == to.texture.at { fail bad("copying a texture to itself isn't supported") }
+    let same = from.texture.format.plain() == to.texture.format.plain()
+    let plain = from.texture.format.storage().kind is .Color && to.texture.format.storage().kind is .Color
+    let same_size = from_area.width == to_area.width && from_area.height == to_area.height
+    if !plain && !(same && same_size) { fail bad("compressed and depth textures can only be copied as they are") }
+    if plain && from.texture.format.storage().number != to.texture.format.storage().number { fail bad("copying between whole numbers and floats") }
+}

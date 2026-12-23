@@ -1,0 +1,436 @@
+/// Runs lists of commands. Work is sent to the GPU in submissions, a few of which can be under way
+/// at once.
+namespace gfx
+
+/// Guest memory that commands may use, and where the host sees it.
+@derive(Copy)
+pub struct Memory { pub span: Span, pub host: u64 }
+
+pub struct Gpu {
+    d: Device
+    heap: Heap
+    memory: Vec<Memory>
+    slots: Vec<Slot>
+    /// The number of the submission being recorded, or of the last one.
+    submission: u64
+    /// Signals the GPU has reached.
+    reached: Set<u64>
+    /// What `read` waits for.
+    kept: Vec<u8>
+    images: Vec<Image>
+    known: Map<Texture, u64>
+    /// Images the GPU changed since guest memory last had their contents.
+    ahead: Vec<u64>
+    buffers: Vec<Buffer>
+    uniforms: Map<UniformKey, Place>
+    samplers: Vec<(Sampler, u64)>
+    programs: Vec<Program>
+    pipelines: Map<PipelineKey, u64>
+    pipeline_cache: u64
+    passes: Map<PassKey, u64>
+    frames: Vec<Frame>
+    state: State
+    window: Window
+}
+
+/// A place in a GPU buffer, and where the CPU sees it.
+@derive(Copy)
+struct Place { buffer: u64, offset: u64, mapped: u64 }
+
+priv const SLOTS: u64 = 3
+priv const STREAM_BYTES: u64 = 0x40_0000
+priv const WAIT_NS: u64 = 30_000_000_000
+
+/// What one submission uses until the GPU is done with it.
+struct Slot {
+    submission: u64
+    running: bool
+    pool: u64
+    /// Runs before `commands`: new contents for textures and buffers.
+    uploads: u64
+    commands: u64
+    fence: u64
+    /// Signalled when the window has an image to draw to.
+    acquired: u64
+    stream: Vec<StreamBuffer>
+    stream_at: u64
+    stream_used: u64
+    /// Whether `uploads` already waits for earlier use of the buffers.
+    uploading: bool
+    sets: Vec<u64>
+    sets_at: u64
+    retired: Vec<Retired>
+    signals: Vec<u64>
+    landings: Vec<Landing>
+}
+
+@derive(Copy)
+struct StreamBuffer { buffer: u64, piece: Piece }
+
+/// Objects to destroy once the GPU no longer uses them.
+@derive(Copy)
+enum Retired {
+    Buffer { handle: u64, piece: Piece }
+    Image { handle: u64, piece: Piece }
+    View(u64)
+    Frame(u64)
+}
+
+/// Bytes from the GPU to put in guest memory when a submission is done.
+@derive(Copy)
+struct Landing { from: u64, span: Span, what: LandingKind }
+
+@derive(Copy)
+enum LandingKind {
+    Rows { row_bytes: u64, rows: u64, stride: u64 }
+    /// A level of an image, by its place in `images`.
+    Level { image: u64, level: u32, layer: u32 }
+    Keep { bytes: u64 }
+}
+
+/// Opens the GPU. `vk.Calls` must be provided inside the other services.
+pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
+    let g = Gpu {
+        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, reached: Set.new(), kept: []
+        images: [], known: Map.new(), ahead: [], buffers: [], uniforms: Map.new(), samplers: [], programs: []
+        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new()
+    }
+    for _ in 0..SLOTS {
+        let slot = g.d.make_slot()?
+        g.slots.push(move slot)
+    }
+    g.open_pipeline_cache(options.pipeline_cache)?
+    g
+}
+
+/// The GPU's name, and what it can do.
+pub fn Gpu.name(g: Gpu) -> str { g.d.name.clone() }
+pub fn Gpu.abilities(g: Gpu) -> Abilities { g.d.can }
+
+/// Whether the validation layer is watching, and what it has said since `open`.
+pub fn Gpu.is_validating(g: Gpu) -> bool { g.d.log != 0 }
+pub fn Gpu.messages(g: Gpu) -> str needs { C, std.Unsafe } { read_log(g.d.log) }
+
+/// Lets commands use a range of guest memory. Ranges may not overlap, and must stay valid until
+/// `close`. Contents are read when a submission first uses them, so the guest may only change what
+/// submitted commands use after `wait`.
+pub fn Gpu.add_memory(mut g: Gpu, m: Memory) fails { Error } {
+    if m.span.bytes == 0 || m.span.bytes > std.u64.MAX - m.span.at { fail bad("an empty or endless range of memory") }
+    for other in g.memory { if other.span.overlaps(m.span) { fail bad("ranges of guest memory overlap") } }
+    g.memory.push(m)
+}
+
+priv fn Device.make_slot(mut d: Device) -> Slot needs { Native } fails { Error } {
+    let out = d.scratch.take(16)
+    let pool_info = d.scratch.put(vk.CommandPoolCreateInfo { queue_family_index: d.family })
+    ok(d.f.create_command_pool(d.at, pool_info, 0, out), "making a command pool")?
+    let pool: u64 = load(out)
+    let info = d.scratch.put(vk.CommandBufferAllocateInfo { command_pool: pool, command_buffer_count: 2 })
+    ok(d.f.allocate_command_buffers(d.at, info, out), "making command buffers")?
+    let (uploads, commands): (u64, u64) = (load(out), load(out + 8))
+    let fence_info = d.scratch.put(vk.FenceCreateInfo {})
+    ok(d.f.create_fence(d.at, fence_info, 0, out), "making a fence")?
+    let fence: u64 = load(out)
+    Slot {
+        submission: 0, running: false, pool, uploads, commands, fence, acquired: d.make_semaphore()?
+        stream: [], stream_at: 0, stream_used: 0, uploading: false, sets: [], sets_at: 0, retired: [], signals: [], landings: []
+    }
+}
+
+fn Device.make_semaphore(mut d: Device) -> u64 needs { Native } fails { Error } {
+    let info = d.scratch.put(vk.SemaphoreCreateInfo {})
+    let out = d.scratch.take(8)
+    ok(d.f.create_semaphore(d.at, info, 0, out), "making a semaphore")?
+    load(out)
+}
+
+/// Checks a list of commands and runs it. If one of them can't be drawn, those before it still are.
+pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
+    let spans = [m.span for m in g.memory]
+    check(commands, spans)?
+    g.begin()?
+    let problem: Option<Error> = .None
+    for k in 0..commands.len() {
+        try { g.run(commands[k])? } catch {
+            Error { problem: p, .. } => { problem = .Some(Error { command: .Some(k), problem: p.clone() }) }
+        }
+        if problem.is_some() { break }
+    }
+    g.end()?
+    if move problem is .Some(e) { fail e }
+}
+
+priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
+    g.d.scratch.clear()
+    if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Present(_) { g.do_clears()? }
+    match c {
+        .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
+        .ClearColor { target, value } => { g.clear_color(target, value)? }
+        .ClearDepth { depth, stencil } => { g.clear_depth(depth, stencil)? }
+        .Draw { shape, first, count, instances, first_instance } => {
+            g.prepare(shape, false, .None)?
+            g.d.f.cmd_draw(g.commands(), count, instances, first, first_instance)
+        }
+        .DrawIndexed { shape, first, count, base, instances, first_instance, restart } => {
+            g.prepare(shape, restart, .Some(first.to_u64() + count.to_u64()))?
+            g.d.f.cmd_draw_indexed(g.commands(), count, instances, first, base, first_instance)
+        }
+        .Update { at, bytes } => { g.write_guest(Span { at, bytes: bytes.len() }, bytes)? }
+        .CopyBuffer { from, to } => {
+            g.settle(from, .None)?
+            let bytes = read_bytes(g.host(from.at), from.bytes)
+            g.write_guest(Span { at: to, bytes: from.bytes }, bytes)?
+        }
+        .CopyToTexture { from, to, area } => { g.copy_to_texture(from, to, area)? }
+        .CopyFromTexture { from, area, to } => { g.copy_from_texture(from, area, to)? }
+        .CopyTexture { from, from_area, to, to_area, filter } => { g.copy_texture(from, from_area, to, to_area, filter)? }
+        .Signal(n) => {
+            let _ = g.reached.remove(n)
+            let s = g.slot()
+            g.slots[s].signals.push(n)
+        }
+        .Present(slice) => { g.present(slice)? }
+        _ => { g.state.set(c) }
+    }
+}
+
+/// Whether the GPU has done everything before a signal in a submitted list.
+pub fn Gpu.is_done(mut g: Gpu, signal: u64) -> bool needs { Native, Tiling } fails { Error } {
+    for k in 0..SLOTS {
+        if !g.slots[k].running { continue }
+        let result = g.d.f.get_fence_status(g.d.at, g.slots[k].fence)
+        if result == vk.SUCCESS { g.finish(g.slots[k].submission)? } else if result != vk.NOT_READY { ok(result, "asking the GPU")? }
+    }
+    g.reached.contains(signal)
+}
+
+/// Waits until `is_done`.
+pub fn Gpu.wait(mut g: Gpu, signal: u64) needs { Native, Tiling } fails { Error } {
+    for s in g.slots {
+        if s.running && s.signals.contains(signal) {
+            g.finish(s.submission)?
+            return
+        }
+    }
+    if !g.reached.contains(signal) { fail bad("nothing submitted signals $signal") }
+}
+
+/// Waits for everything submitted. Guest memory then has the results of all copies to buffers.
+pub fn Gpu.wait_all(mut g: Gpu) needs { Native, Tiling } fails { Error } { g.finish(g.submission)? }
+
+/// Reads a texture back: rows of format blocks without gaps, as the GPU has them.
+pub fn Gpu.read(mut g: Gpu, slice: Slice) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+    let spans = [m.span for m in g.memory]
+    check([.Present(slice)], spans)?
+    g.begin()?
+    let result = try g.keep(slice)
+    g.end()?
+    if result is .Err(e) { fail e.clone() }
+    g.finish(g.submission)?
+    std.mem.take(mut g.kept)
+}
+
+/// Ends everything and gives all memory back.
+pub fn Gpu.close(move g: Gpu) needs { Native } {
+    let _ = g.d.f.device_wait_idle(g.d.at)
+    for k in 0..SLOTS { g.slots[k].landings.clear() }
+    g.close_window()
+    for k in 0..g.images.len() { if g.images[k].live { g.retire_image(k) } }
+    for k in 0..g.buffers.len() { if g.buffers[k].live { g.retire_buffer(k) } }
+    for s in g.samplers { g.d.f.destroy_sampler(g.d.at, s.1, 0) }
+    g.close_pipelines()
+    for k in 0..SLOTS { g.close_slot(k) }
+    g.d.close()
+}
+
+priv fn Gpu.close_slot(mut g: Gpu, k: u64) needs { Native } {
+    g.destroy_retired(k)
+    for s in g.slots[k].stream {
+        g.d.f.destroy_buffer(g.d.at, s.buffer, 0)
+        g.d.release(mut g.heap, s.piece)
+    }
+    for p in g.slots[k].sets { g.d.f.destroy_descriptor_pool(g.d.at, p, 0) }
+    g.d.f.destroy_semaphore(g.d.at, g.slots[k].acquired, 0)
+    g.d.f.destroy_fence(g.d.at, g.slots[k].fence, 0)
+    g.d.f.destroy_command_pool(g.d.at, g.slots[k].pool, 0)
+}
+
+// Submissions.
+
+fn Gpu.slot(g: Gpu) -> u64 { g.submission % SLOTS }
+
+fn Gpu.commands(g: Gpu) -> u64 { g.slots[g.slot()].commands }
+
+fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    g.d.scratch.clear()
+    let next = (g.submission + 1) % SLOTS
+    if g.slots[next].running { g.finish(g.slots[next].submission)? }
+    g.submission += 1
+    g.slots[next].submission = g.submission
+    g.slots[next].stream_at = 0
+    g.slots[next].stream_used = 0
+    g.slots[next].uploading = false
+    g.slots[next].sets_at = 0
+    for p in g.slots[next].sets { let _ = g.d.f.reset_descriptor_pool(g.d.at, p, 0) }
+    ok(g.d.f.reset_command_pool(g.d.at, g.slots[next].pool, 0), "starting over")?
+    let info = g.d.scratch.put(vk.CommandBufferBeginInfo { flags: 1 })
+    ok(g.d.f.begin_command_buffer(g.slots[next].uploads, info), "recording")?
+    ok(g.d.f.begin_command_buffer(g.slots[next].commands, info), "recording")?
+    g.uniforms.clear()
+    g.state.forget_bound()
+}
+
+/// Sends what is recorded. With `shown`, it waits for the window's image and signals that semaphore.
+fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } {
+    g.leave_pass()?
+    let k = g.slot()
+    if g.slots[k].uploading { g.buffer_barrier(g.slots[k].uploads, false) }
+    ok(g.d.f.end_command_buffer(g.slots[k].uploads), "recording")?
+    ok(g.d.f.end_command_buffer(g.slots[k].commands), "recording")?
+    let waits: u32 = if shown == 0 { 0 } else { 1 }
+    let info = g.d.scratch.put(vk.SubmitInfo {
+        wait_semaphore_count: waits, p_wait_semaphores: g.d.scratch.list([g.slots[k].acquired])
+        p_wait_dst_stage_mask: g.d.scratch.list([vk.PIPELINE_STAGE_TRANSFER_BIT])
+        command_buffer_count: 2, p_command_buffers: g.d.scratch.list([g.slots[k].uploads, g.slots[k].commands])
+        signal_semaphore_count: waits, p_signal_semaphores: g.d.scratch.list([shown])
+    })
+    let fences = g.d.scratch.list([g.slots[k].fence])
+    ok(g.d.f.reset_fences(g.d.at, 1, fences), "sending work")?
+    ok(g.d.f.queue_submit(g.d.queue, 1, info, g.slots[k].fence), "sending work")?
+    g.slots[k].running = true
+}
+
+/// Sends what is recorded so far and goes on in a new submission.
+fn Gpu.flush(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    g.end()?
+    g.begin()?
+}
+
+/// Waits for a submission and those before it, and does what was left until then.
+fn Gpu.finish(mut g: Gpu, submission: u64) needs { Native, Tiling } fails { Error } {
+    let first = if submission >= SLOTS { submission + 1 - SLOTS } else { 1 }
+    for n in first..=submission {
+        let k = n % SLOTS
+        if !g.slots[k].running || g.slots[k].submission != n { continue }
+        let fences = g.d.scratch.list([g.slots[k].fence])
+        ok(g.d.f.wait_for_fences(g.d.at, 1, fences, 1, WAIT_NS), "waiting for the GPU")?
+        g.slots[k].running = false
+        let landings = std.mem.take(mut g.slots[k].landings)
+        for l in landings { g.land(l) }
+        for s in std.mem.take(mut g.slots[k].signals) { let _ = g.reached.insert(s) }
+        g.destroy_retired(k)
+    }
+}
+
+fn Gpu.retire(mut g: Gpu, what: Retired) {
+    let k = g.slot()
+    g.slots[k].retired.push(what)
+}
+
+priv fn Gpu.destroy_retired(mut g: Gpu, k: u64) needs { Native } {
+    for r in std.mem.take(mut g.slots[k].retired) {
+        match r {
+            .Buffer { handle, piece } => {
+                g.d.f.destroy_buffer(g.d.at, handle, 0)
+                g.d.release(mut g.heap, piece)
+            }
+            .Image { handle, piece } => {
+                g.d.f.destroy_image(g.d.at, handle, 0)
+                g.d.release(mut g.heap, piece)
+            }
+            .View(v) => { g.d.f.destroy_image_view(g.d.at, v, 0) }
+            .Frame(f) => { g.d.f.destroy_framebuffer(g.d.at, f, 0) }
+        }
+    }
+}
+
+/// Memory both the CPU and GPU see, good until the submission is done.
+fn Gpu.stream(mut g: Gpu, bytes: u64, align: u64) -> Place needs { Native } fails { Error } {
+    let k = g.slot()
+    loop {
+        let n = g.slots[k].stream_at
+        if n == g.slots[k].stream.len() {
+            let size = std.num.max(bytes, STREAM_BYTES)
+            let usage = vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT
+            let want = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+            let (buffer, piece) = g.make_buffer(size, usage, want)?
+            g.slots[k].stream.push(StreamBuffer { buffer, piece })
+        }
+        let s = g.slots[k].stream[n]
+        let at = up_to(g.slots[k].stream_used, align)
+        if at + bytes <= s.piece.bytes {
+            g.slots[k].stream_used = at + bytes
+            return Place { buffer: s.buffer, offset: at, mapped: s.piece.mapped + at }
+        }
+        g.slots[k].stream_at += 1
+        g.slots[k].stream_used = 0
+    }
+}
+
+// Guest memory.
+
+/// Where the host sees a guest address that `check` accepted.
+fn Gpu.host(g: Gpu, at: u64) -> u64 {
+    for m in g.memory { if at >= m.span.at && at < m.span.end() { return m.host + (at - m.span.at) } }
+    0
+}
+
+/// Makes guest memory in a range hold everything the GPU did to it before now, except as the image
+/// `own`, whose contents are about to be used as they are. With `replaced`, images entirely inside
+/// lose their contents instead.
+fn Gpu.settle(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
+    let last: u64 = 0
+    for s in g.slots {
+        for l in s.landings { if l.span.overlaps(span) { last = std.num.max(last, s.submission) } }
+    }
+    if last > 0 {
+        if last == g.submission { g.flush()? }
+        g.finish(last)?
+    }
+    let k: u64 = 0
+    while k < g.ahead.len() {
+        let n = g.ahead[k]
+        let i = g.images[n]
+        let same = own is .Some(t) && t == i.texture
+        if same || !i.span.overlaps(span) {
+            k += 1
+            continue
+        }
+        let _ = try g.ahead.swap_remove(k)
+        if !(replaced && span.holds(i.span)) { g.write_back(n)? }
+    }
+}
+
+/// Everything read from this range so far must be read again.
+priv fn Gpu.touch(mut g: Gpu, span: Span) {
+    for i in mut g.images { if i.live && i.span.overlaps(span) { i.checked = 0 } }
+    for b in mut g.buffers { if b.live && b.span.overlaps(span) { b.checked = 0 } }
+    g.uniforms.clear()
+    g.state.ready = false
+}
+
+priv fn Gpu.write_guest(mut g: Gpu, span: Span, bytes: [u8]) needs { Native, Tiling } fails { Error } {
+    g.settle(span, .None)?
+    let _ = C.copy_in(g.host(span.at), bytes)
+    g.touch(span)
+}
+
+fn Gpu.expect(mut g: Gpu, l: Landing) {
+    let k = g.slot()
+    g.slots[k].landings.push(l)
+}
+
+/// Puts bytes the GPU wrote where they belong.
+priv fn Gpu.land(mut g: Gpu, l: Landing) needs { Native, Tiling } {
+    match l.what {
+        .Keep(bytes) => {
+            g.kept = read_bytes(l.from, bytes)
+            return
+        }
+        .Rows { row_bytes, rows, stride } => {
+            for y in 0..rows { let _ = C.copy(g.host(l.span.at) + y * stride, l.from + y * row_bytes, row_bytes) }
+        }
+        .Level { image, level, layer } => { g.land_level(l.from, image, level, layer) }
+    }
+    g.touch(l.span)
+}

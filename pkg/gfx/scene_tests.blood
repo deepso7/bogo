@@ -1,0 +1,95 @@
+/// What the drawing tests share: guest memory, a GPU and checks of its results.
+namespace gfx
+
+const BASE: u64 = 0x8000_0000
+const MEMORY: u64 = 0x100_0000
+
+/// Guest addresses the tests use.
+const TARGET: u64 = BASE
+const OTHER_TARGET: u64 = BASE + 0x10_0000
+const DEPTH_TARGET: u64 = BASE + 0x20_0000
+const PICTURE: u64 = BASE + 0x30_0000
+const VERTICES: u64 = BASE + 0x40_0000
+const UNIFORMS: u64 = BASE + 0x50_0000
+const RESULT: u64 = BASE + 0x60_0000
+
+struct Bench { g: Gpu, host: u64 }
+
+fn Bench.open(options: Options = Options {}) -> Bench needs { Native } fails { Error } {
+    let host = C.calloc(MEMORY, 1)
+    let g = Gpu.open(Options { validate: true, ..options.clone() })?
+    g.add_memory(Memory { span: Span { at: BASE, bytes: MEMORY }, host })?
+    Bench { g, host }
+}
+
+/// Every test ends here, so none can leave a complaint unseen.
+fn Bench.close(move b: Bench) needs { Native, Tiling } fails { Error } {
+    b.g.wait_all()?
+    let said = b.g.messages()
+    assert said == ""
+    b.g.close()
+    C.free(b.host)
+}
+
+fn Bench.write(b: Bench, at: u64, bytes: [u8]) needs { C } { let _ = C.copy_in(b.host + (at - BASE), bytes) }
+fn Bench.read(b: Bench, at: u64, bytes: u64) -> Vec<u8> needs { C } { read_bytes(b.host + (at - BASE), bytes) }
+
+fn floats(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in v { for k in 0..4u32 { out.push(((f.to_bits() >> (k * 8)) & 255).to_u8()) } }
+    out
+}
+
+const SIDE: u32 = 32
+
+fn target(at: u64 = TARGET, format: Format = .Rgba8) -> Texture {
+    Texture { at, format, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * format.storage().bytes } }
+}
+
+fn whole() -> Area { Area { width: SIDE, height: SIDE } }
+
+fn pixel(image: [u8], x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * SIDE + x) * 4).to_u64()
+    [image[at], image[at + 1], image[at + 2], image[at + 3]]
+}
+
+const BLACK: [u32; 4] = [0; 4]
+fn color(r: f32, g: f32, b: f32, a: f32) -> [u32; 4] { [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()] }
+
+/// A position and a colour or texture place for each vertex.
+fn vertex_layout() -> Command {
+    .SetVertexLayout {
+        attributes: [Attribute { location: 0, format: .Rgba32Float }, Attribute { location: 1, offset: 16, format: .Rgba32Float }]
+        streams: [Stream { stride: 32 }]
+    }
+}
+
+/// Two triangles from one corner to the other at some depth, with the second attribute the same everywhere.
+fn box(left: f32, top: f32, right: f32, bottom: f32, depth: f32, c: [f32; 4]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in [(left, top), (right, top), (left, bottom), (left, bottom), (right, top), (right, bottom)] {
+        out.append_copy(floats([p.0, p.1, depth, 1.0, c[0], c[1], c[2], c[3]]))
+    }
+    out
+}
+
+/// A box over the whole target with texture places from 0 to 1.
+fn picture_box() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+        out.append_copy(floats([p.0 * 2.0 - 1.0, p.1 * 2.0 - 1.0, 0.0, 1.0, p.0, p.1, 0.0, 0.0]))
+    }
+    out
+}
+
+fn setup(color_target: Texture, program: u32, vertex_bytes: u64) -> Vec<Command> {
+    [
+        .SetTargets { colors: [Slice { texture: color_target }], depth: .None }
+        .SetViewport(Viewport { width: SIDE.to_f32(), height: SIDE.to_f32() })
+        .SetProgram(program), vertex_layout(), .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: vertex_bytes } }
+    ]
+}
+
+fn draw(first: u32, count: u32) -> Command { .Draw { shape: .Triangles, first, count, instances: 1, first_instance: 0 } }
+
+fn add(mut to: Vec<Command>, more: [Command]) { for c in more { to.push(c.clone()) } }

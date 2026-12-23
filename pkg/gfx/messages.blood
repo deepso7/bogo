@@ -1,0 +1,38 @@
+/// What Vulkan's validation layer says, kept in C memory because its callback can come at any time.
+namespace gfx
+
+priv const LOG_BYTES: u64 = 0x1_0000
+
+/// The number of bytes used, then the text.
+priv fn open_log() -> u64 needs { C } { C.calloc(LOG_BYTES + 8, 1) }
+
+@c_fn("bogo_gfx_message")
+fn on_message(_severity: u32, _kind: u32, data: u64, log: u64) -> u32 {
+    provide { C, std.Unsafe } {
+        let d: vk.DebugUtilsMessengerCallbackDataEXT = load(data)
+        let line = std.bytes.of_str("${read_text(d.p_message, 4000)}\n")
+        let used: u64 = load(log)
+        if used + line.len() <= LOG_BYTES {
+            let _ = C.copy_in(log + 8 + used, line)
+            store(log, used + line.len())
+        }
+    }
+    0
+}
+
+priv fn read_log(log: u64) -> str needs { std.Unsafe, C } {
+    if log == 0 { return "" }
+    std.text.from_utf8_lossy(read_bytes(log + 8, load(log)))
+}
+
+fn Device.watch_messages(mut d: Device) needs { Native } fails { Error } {
+    d.log = open_log()
+    let info = d.scratch.put(vk.DebugUtilsMessengerCreateInfoEXT {
+        message_severity: vk.DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | vk.DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT
+        message_type: vk.DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | vk.DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT
+        pfn_user_callback: C.on_message().raw(), p_user_data: d.log
+    })
+    let out = d.scratch.take(8)
+    ok(d.f.create_debug_utils_messenger_ext(d.instance, info, 0, out), "watching for messages")?
+    d.messenger = load(out)
+}

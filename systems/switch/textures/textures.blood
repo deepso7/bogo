@@ -1,0 +1,92 @@
+/// The block-linear layout: 64 bytes by 8 rows make a GOB, GOBs are stacked into blocks, and blocks
+/// go from left to right and then down. See the Tegra X1 Technical Reference Manual, "Block linear".
+namespace textures
+
+const GOB_WIDTH: u32 = 64
+const GOB_ROWS: u32 = 8
+const GOB_BYTES: u64 = 512
+/// Blocks have at most 32 GOBs.
+const MAX_GOBS_LOG2: u32 = 5
+
+/// The layout of a texture whose blocks are 2 to the power of `gobs_log2` GOBs high.
+pub fn block_linear(gobs_log2: u32) -> gfx.Layout { .Tiled(gobs_log2) }
+
+/// Provides that layout.
+pub layer BlockLinear: gfx.Tiling {
+    fn places(t: gfx.Texture) -> gfx.Places fails { gfx.Error } { places(t)? }
+    fn untile(t: gfx.Texture, l: gfx.Level, tiled: [u8], mut rows: Vec<u8>) { untile(level_gobs(l.rows, chosen_gobs(t)), l, tiled, mut rows) }
+    fn tile(t: gfx.Texture, l: gfx.Level, rows: [u8], mut tiled: [u8]) { tile(level_gobs(l.rows, chosen_gobs(t)), l, rows, mut tiled) }
+}
+
+priv fn chosen_gobs(t: gfx.Texture) -> u32 { if t.layout is .Tiled(n) { n } else { 0 } }
+
+/// The hardware lowers the blocks of small levels to less than twice what they need.
+fn level_gobs(rows: u32, gobs_log2: u32) -> u32 {
+    let g = gobs_log2
+    while g > 0 && rows <= GOB_ROWS << (g - 1) { g -= 1 }
+    g
+}
+
+priv fn up_to(n: u32, step: u32) -> u64 { ((n + step - 1) / step * step).to_u64() }
+
+fn places(t: gfx.Texture) -> gfx.Places fails { gfx.Error } {
+    let gobs = chosen_gobs(t)
+    if gobs > MAX_GOBS_LOG2 { fail gfx.Error { problem: "a block of 2^$gobs GOBs" } }
+    if t.at % GOB_BYTES != 0 { fail gfx.Error { problem: "a texture at ${t.at}, which isn't a multiple of $GOB_BYTES" } }
+    let levels: Vec<gfx.Level> = []
+    let at: u64 = 0
+    for k in 0..t.levels {
+        let l = t.level(k)
+        l.offset = at
+        l.bytes = up_to(l.row_bytes, GOB_WIDTH) * up_to(l.rows, GOB_ROWS << level_gobs(l.rows, gobs))
+        at += l.bytes
+        levels.push(l)
+    }
+    if t.layers > 1 {
+        let block = GOB_BYTES << level_gobs(levels[0].rows, gobs)
+        at = (at + block - 1) / block * block
+    }
+    gfx.Places { levels, layer_bytes: at }
+}
+
+/// Where byte `x` of row `y` is within its GOB.
+priv fn in_gob(x: u32, y: u32) -> u64 {
+    (x % 64 / 32 * 256 + y % 8 / 2 * 64 + x % 32 / 16 * 32 + y % 2 * 16 + x % 16).to_u64()
+}
+
+/// Calls `run(offset in the tiled level, offset in the rows, bytes)` for every piece of up to 16
+/// bytes that is in one place in both.
+priv fn each_run(gobs_log2: u32, l: gfx.Level, run: (u64, u64, u64) -> () from { run }) {
+    let row_blocks = up_to(l.row_bytes, GOB_WIDTH) / GOB_WIDTH.to_u64()
+    let block_rows = GOB_ROWS << gobs_log2
+    let block_bytes = GOB_BYTES << gobs_log2
+    for y in 0..l.rows {
+        let row_start = (y / block_rows).to_u64() * row_blocks * block_bytes + (y % block_rows / GOB_ROWS).to_u64() * GOB_BYTES
+        let flat = y.to_u64() * l.row_bytes.to_u64()
+        let x: u32 = 0
+        while x < l.row_bytes {
+            let tiled = row_start + (x / GOB_WIDTH).to_u64() * block_bytes + in_gob(x, y)
+            run(tiled, flat + x.to_u64(), std.num.min(l.row_bytes - x, 16).to_u64())
+            x += 16
+        }
+    }
+}
+
+fn untile(gobs_log2: u32, l: gfx.Level, tiled: [u8], mut rows: Vec<u8>)
+    requires tiled.len() >= l.bytes
+{
+    let start = rows.len()
+    rows.resize_u8(start + l.rows.to_u64() * l.row_bytes.to_u64(), 0)
+    let out = rows.items.slice_mut(start, rows.len())
+    each_run(gobs_log2, l) { from, to, n => copy(mut out, to, tiled, from, n) }
+}
+
+fn tile(gobs_log2: u32, l: gfx.Level, rows: [u8], mut tiled: [u8])
+    requires tiled.len() >= l.bytes && rows.len() >= l.rows.to_u64() * l.row_bytes.to_u64()
+{
+    each_run(gobs_log2, l) { to, from, n => copy(mut tiled, to, rows, from, n) }
+}
+
+priv fn copy(mut to: [u8], at: u64, from: [u8], start: u64, n: u64) {
+    let _ = std.slice.copy_bytes(mut to[at..at + n], from[start..start + n])
+}

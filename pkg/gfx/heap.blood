@@ -1,0 +1,112 @@
+/// GPU memory, handed out in pieces of larger allocations: drivers allow only a few thousand of
+/// those.
+namespace gfx
+
+/// The free ranges of a block, in order and never touching each other.
+struct FreeList { gaps: Vec<Chunk> }
+
+fn FreeList.take(mut f: FreeList, bytes: u64, align: u64) -> Option<u64> {
+    for k in 0..f.gaps.len() {
+        let g = f.gaps[k]
+        let at = up_to(g.at, align)
+        if at + bytes > g.at + g.bytes { continue }
+        let after = Chunk { at: at + bytes, bytes: g.at + g.bytes - at - bytes }
+        f.drop_gap(k)
+        if after.bytes > 0 { f.put_gap(k, after) }
+        if at > g.at { f.put_gap(k, Chunk { at: g.at, bytes: at - g.at }) }
+        return .Some(at)
+    }
+    .None
+}
+
+fn FreeList.give(mut f: FreeList, at: u64, bytes: u64) {
+    let k: u64 = 0
+    while k < f.gaps.len() && f.gaps[k].at < at { k += 1 }
+    f.put_gap(k, Chunk { at, bytes })
+    if k + 1 < f.gaps.len() && at + bytes == f.gaps[k + 1].at {
+        f.gaps[k].bytes += f.gaps[k + 1].bytes
+        f.drop_gap(k + 1)
+    }
+    if k > 0 && f.gaps[k - 1].at + f.gaps[k - 1].bytes == at {
+        f.gaps[k - 1].bytes += f.gaps[k].bytes
+        f.drop_gap(k)
+    }
+}
+
+// These only fail for places outside the list, which callers never give.
+priv fn FreeList.put_gap(mut f: FreeList, k: u64, g: Chunk) { let _ = try f.gaps.insert(k, g) }
+priv fn FreeList.drop_gap(mut f: FreeList, k: u64) { let _ = try f.gaps.remove(k) }
+
+struct Arena {
+    live: bool
+    memory: u64
+    kind: u32
+    /// Images and buffers are kept apart, because some GPUs need distance between them.
+    images: bool
+    bytes: u64
+    mapped: u64
+    free: FreeList
+}
+
+/// A piece of GPU memory.
+@derive(Copy)
+struct Piece {
+    block: u64
+    memory: u64
+    offset: u64
+    bytes: u64
+    /// Where the CPU sees it, or 0.
+    mapped: u64
+}
+
+struct Heap { blocks: Vec<Arena> }
+
+priv const HEAP_BLOCK: u64 = 0x200_0000
+
+/// Finds memory for something with these requirements. `want` are properties the memory must have.
+fn Device.allocate(mut d: Device, mut h: Heap, needed: vk.MemoryRequirements, want: u32, images: bool) -> Piece needs { Native } fails { Error } {
+    let kind = d.memory_kind(needed.memory_type_bits, want)?
+    let seen = want & vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0
+    for k in 0..h.blocks.len() {
+        if !h.blocks[k].live || h.blocks[k].kind != kind || h.blocks[k].images != images { continue }
+        if seen && h.blocks[k].mapped == 0 { continue }
+        if h.take(k, needed) is .Some(piece) { return piece }
+    }
+    let bytes = std.num.max(HEAP_BLOCK, needed.size)
+    let info = d.scratch.put(vk.MemoryAllocateInfo { allocation_size: bytes, memory_type_index: kind })
+    let out = d.scratch.take(8)
+    ok(d.f.allocate_memory(d.at, info, 0, out), "allocating GPU memory")?
+    let memory: u64 = load(out)
+    let mapped: u64 = 0
+    if seen {
+        ok(d.f.map_memory(d.at, memory, 0, bytes, 0, out), "mapping GPU memory")?
+        mapped = load(out)
+    }
+    let block = Arena { live: true, memory, kind, images, bytes, mapped, free: FreeList { gaps: [Chunk { at: 0, bytes }] } }
+    let k: u64 = 0
+    while k < h.blocks.len() && h.blocks[k].live { k += 1 }
+    if k == h.blocks.len() { h.blocks.push(move block) } else { h.blocks[k] = move block }
+    let .Some(piece) = h.take(k, needed) else { fail bad("allocating GPU memory: out of memory") }
+    piece
+}
+
+priv fn Heap.take(mut h: Heap, k: u64, needed: vk.MemoryRequirements) -> Option<Piece> {
+    let .Some(offset) = h.blocks[k].free.take(needed.size, needed.alignment) else { return .None }
+    let (memory, mapped) = (h.blocks[k].memory, h.blocks[k].mapped)
+    .Some(Piece { block: k, memory, offset, bytes: needed.size, mapped: if mapped == 0 { 0 } else { mapped + offset } })
+}
+
+priv fn Device.memory_kind(d: Device, allowed: u32, want: u32) -> u32 fails { Error } {
+    for k in 0..d.memory.memory_type_count {
+        if (allowed >> k) & 1 == 1 && d.memory.memory_types[k].property_flags & want == want { return k }
+    }
+    fail bad("the GPU has no memory of the kind needed")
+}
+
+fn Device.release(d: Device, mut h: Heap, p: Piece) needs { Native } {
+    h.blocks[p.block].free.give(p.offset, p.bytes)
+    if h.blocks[p.block].free.gaps[0].bytes == h.blocks[p.block].bytes {
+        d.f.free_memory(d.at, p.memory, 0)
+        h.blocks[p.block].live = false
+    }
+}

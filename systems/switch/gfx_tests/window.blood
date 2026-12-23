@@ -1,0 +1,113 @@
+/// Shows frames in an `ANativeWindow` that belongs to an image reader, so the test can see what
+/// arrives without an app.
+namespace gfx_tests
+
+shareable extern service MediaCalls {
+    @indirect fn open(f: u64, width: i32, height: i32, format: i32, most: i32, out: u64) -> i32
+    @indirect fn get(f: u64, from: u64, out: u64) -> i32
+    @indirect fn plane(f: u64, image: u64, plane: i32, out: u64) -> i32
+    @indirect fn plane_data(f: u64, image: u64, plane: i32, out: u64, bytes: u64) -> i32
+    @indirect fn close(f: u64, what: u64)
+}
+
+/// What `window_outcome` says where there are no Android windows.
+const NO_LIBRARY: str = "not here"
+
+priv const RGBA_8888: i32 = 1
+
+@derive(Copy)
+struct Reader { library: u64, at: u64, window: u64, out: u64 }
+
+priv fn load(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+/// `None` where there is no such library, as on Linux.
+fn Reader.open(width: u32, height: u32) -> Option<Reader> needs { gfx.C, std.Unsafe, MediaCalls } fails { Failed } {
+    let library = gfx.C.dlopen(c"libmediandk.so", 2)
+    if library == 0 { return .None }
+    let out = gfx.C.calloc(16, 1)
+    let made = MediaCalls.open(gfx.C.dlsym(library, c"AImageReader_new"), width.to_i32(), height.to_i32(), RGBA_8888, 4, out)
+    if made != 0 { fail Failed { why: "AImageReader_new gave $made" } }
+    let at = load(out)
+    let got = MediaCalls.get(gfx.C.dlsym(library, c"AImageReader_getWindow"), at, out)
+    if got != 0 { fail Failed { why: "AImageReader_getWindow gave $got" } }
+    .Some(Reader { library, at, window: load(out), out })
+}
+
+/// The newest frame, as rows of `width` pixels, or nothing if none arrived yet.
+fn Reader.frame(r: Reader, width: u32, height: u32) -> Option<Vec<u8>> needs { gfx.C, std.Unsafe, MediaCalls } {
+    if MediaCalls.get(gfx.C.dlsym(r.library, c"AImageReader_acquireLatestImage"), r.at, r.out) != 0 { return .None }
+    let image = load(r.out)
+    let _ = MediaCalls.plane(gfx.C.dlsym(r.library, c"AImage_getPlaneRowStride"), image, 0, r.out)
+    let stride = load(r.out) & 0xFFFF_FFFF
+    let _ = MediaCalls.plane_data(gfx.C.dlsym(r.library, c"AImage_getPlaneData"), image, 0, r.out, r.out + 8)
+    let data = load(r.out)
+    let bytes: Vec<u8> = []
+    let row_bytes = width.to_u64() * 4
+    let row = Vec.zeroed_u8(row_bytes)
+    for y in 0..height.to_u64() {
+        let _ = gfx.C.copy_out(mut row, data + y * stride, row_bytes)
+        bytes.append_copy(row)
+    }
+    MediaCalls.close(gfx.C.dlsym(r.library, c"AImage_delete"), image)
+    .Some(bytes)
+}
+
+fn Reader.close(r: Reader) needs { gfx.C, MediaCalls } {
+    MediaCalls.close(gfx.C.dlsym(r.library, c"AImageReader_delete"), r.at)
+    gfx.C.free(r.out)
+}
+
+/// Shows a frame in windows of three shapes, and in one that goes away.
+priv fn show() -> str needs { gfx.Native, gfx.Tiling, MediaCalls } fails { Failed, gfx.Error } {
+    let host = gfx.C.calloc(END - BASE, 1)
+    let g = gfx.Gpu.open(gfx.Options { validate: true })?
+    g.add_memory(gfx.Memory { span: gfx.Span { at: BASE, bytes: END - BASE }, host })?
+    add_programs(mut g)?
+    let s = blending()
+    for m in s.memory { let _ = gfx.C.copy_in(host + (m.0 - BASE), m.1) }
+    g.submit(s.commands)?
+    let picture = gfx.Slice { texture: s.shows }
+    for size in [(SIDE, SIDE), (SIDE * 2, SIDE), (SIDE, SIDE * 3)] {
+        let .Some(r) = Reader.open(size.0, size.1)? else { return NO_LIBRARY }
+        g.set_window(.Some(.Android(r.window)))?
+        for _ in 0..5u32 { g.submit([.Present(picture)])? }
+        g.wait_all()?
+        let frame: Option<Vec<u8>> = .None
+        for _ in 0..100_000u32 {
+            frame = r.frame(size.0, size.1)
+            if frame.is_some() { break }
+        }
+        let .Some(image) = frame else { fail Failed { why: "no frame arrived" } }
+        let wrong: u64 = 0
+        let (left, top) = ((size.0 - SIDE) / 2, (size.1 - SIDE) / 2)
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                let inside = x >= left && x < left + SIDE && y >= top && y < top + SIDE
+                let want: Option<[f32; 4]> = if inside { s.want[((y - top) * SIDE + x - left).to_u64()] } else { .Some([0.0, 0.0, 0.0, 1.0]) }
+                let at = ((y * size.0 + x) * 4).to_u64()
+                if compare(image[at..at + 4], [want]).0 > 0 { wrong += 1 }
+            }
+        }
+        if wrong > 0 { fail Failed { why: "$wrong pixels are wrong in a window of ${size.0} by ${size.1}" } }
+        if size.1 == SIDE * 3 {
+            r.close()
+            for _ in 0..8u32 { g.submit([.Present(picture)])? }
+            if g.has_window() { fail Failed { why: "a window that is gone wasn't noticed" } }
+        } else {
+            g.set_window(.None)?
+            r.close()
+        }
+    }
+    g.wait_all()?
+    let said = g.messages()
+    g.close()
+    gfx.C.free(host)
+    if said == "" { "good" } else { "Vulkan validation: $said" }
+}
+
+fn window_outcome() -> str needs { gfx.Native, gfx.Tiling, MediaCalls } {
+    try { show()? } catch {
+        Failed { why } => why.clone()
+        gfx.Error { problem, .. } => problem.clone()
+    }
+}

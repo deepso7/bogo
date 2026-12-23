@@ -1,0 +1,95 @@
+/// Where a texture's bytes are in guest memory. Rows one after another are handled here. Every other
+/// arrangement belongs to the system that uses it, which provides a `Tiling` layer.
+namespace gfx
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Layout {
+    /// Rows `stride` bytes apart. Only for one level and one layer.
+    Linear { stride: u32 }
+    /// An arrangement the system's `Tiling` layer knows by this number.
+    Tiled(u32)
+}
+
+/// One mip level of one layer.
+@derive(Copy, Eq, Show)
+pub struct Level {
+    /// In guest memory, from the start of the layer.
+    pub offset: u64
+    pub bytes: u64
+    /// In pixels.
+    pub width: u32
+    pub height: u32
+    /// In bytes and in rows of format blocks, without padding.
+    pub row_bytes: u32
+    pub rows: u32
+}
+
+@derive(Eq, Show)
+pub struct Places {
+    pub levels: Vec<Level>
+    /// From one layer to the next.
+    pub layer_bytes: u64
+}
+
+/// Arranges the bytes of textures with a `Tiled` layout. "Rows" are rows of format blocks without
+/// gaps between them.
+pub service Tiling {
+    /// Fails if a texture can't have this layout.
+    fn places(t: Texture) -> Places fails { Error }
+    /// Reads all of a level and appends its rows to `rows`.
+    fn untile(t: Texture, l: Level, tiled: [u8], mut rows: Vec<u8>)
+    /// Writes the rows to a level. Bytes that aren't part of a row keep their value.
+    fn tile(t: Texture, l: Level, rows: [u8], mut tiled: [u8])
+}
+
+/// For systems that only have linear textures.
+pub layer Tiling.None: Tiling {
+    fn places(_: Texture) -> Places fails { Error } { fail bad("no tiled layouts here") }
+    fn untile(_: Texture, _: Level, _: [u8], mut _: Vec<u8>) {}
+    fn tile(_: Texture, _: Level, _: [u8], mut _: [u8]) {}
+}
+
+priv fn blocks(pixels: u32, block: u32) -> u32 { (pixels + block - 1) / block }
+
+priv fn up_to(n: u64, step: u64) -> u64 { (n + step - 1) / step * step }
+
+/// A level's size without where it is.
+pub fn Texture.level(t: Texture, level: u32) -> Level {
+    let s = t.format.storage()
+    let width = std.num.max(t.width >> level, 1)
+    let height = std.num.max(t.height >> level, 1)
+    Level { offset: 0, bytes: 0, width, height, row_bytes: blocks(width, s.width) * s.bytes, rows: blocks(height, s.height) }
+}
+
+pub fn Texture.places(t: Texture) -> Places needs { Tiling } fails { Error } {
+    let .Linear(stride) = t.layout else { return Tiling.places(t)? }
+    if t.levels > 1 || t.layers > 1 { fail bad("a linear texture has one level and one layer") }
+    let l = t.level(0)
+    if stride > 1 << 20 || stride < l.row_bytes { fail bad("a texture's rows are $stride bytes apart") }
+    l.bytes = (l.rows - 1).to_u64() * stride.to_u64() + l.row_bytes.to_u64()
+    Places { levels: [l], layer_bytes: l.bytes }
+}
+
+priv fn untile(t: Texture, l: Level, from: [u8], mut rows: Vec<u8>) needs { Tiling } {
+    match t.layout {
+        .Tiled(_) => { Tiling.untile(t, l, from, mut rows) }
+        .Linear(stride) => {
+            let n = l.row_bytes.to_u64()
+            for y in 0..l.rows.to_u64() { for b in from[y * stride.to_u64()..y * stride.to_u64() + n] { rows.push(b) } }
+        }
+    }
+}
+
+priv fn tile(t: Texture, l: Level, rows: [u8], mut to: [u8]) needs { Tiling } {
+    match t.layout {
+        .Tiled(_) => { Tiling.tile(t, l, rows, mut to) }
+        .Linear(stride) => {
+            let n = l.row_bytes.to_u64()
+            for y in 0..l.rows.to_u64() { copy(mut to, y * stride.to_u64(), rows, y * n, n) }
+        }
+    }
+}
+
+priv fn copy(mut to: [u8], at: u64, from: [u8], start: u64, n: u64) {
+    let _ = std.slice.copy_bytes(mut to[at..at + n], from[start..start + n])
+}

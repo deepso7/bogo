@@ -1,0 +1,225 @@
+/// Opens the Vulkan driver and finds out what it can do.
+namespace gfx
+
+pub struct Options {
+    /// Reports mistakes in how this package uses Vulkan, if the validation layer is installed.
+    pub validate: bool = false
+    /// Pretend the GPU can't sample these, to test what happens then.
+    pub without_bc: bool = false
+    pub without_astc: bool = false
+    /// What `Gpu.pipeline_cache` gave at the end of an earlier run.
+    pub pipeline_cache: Vec<u8> = []
+}
+
+/// What this driver can do.
+@derive(Copy, Eq, Show)
+pub struct Abilities {
+    pub bc: bool = false
+    pub astc: bool = false
+    pub anisotropy: f32 = 1.0
+    /// Whether each colour target can blend in its own way.
+    pub separate_blends: bool = false
+    pub bias_limit: bool = false
+    /// The highest version of SPIR-V, as in a module's second word.
+    pub spirv: u32 = 0x1_0300
+    pub window: bool = false
+}
+
+struct Device {
+    f: vk.Functions
+    instance: u64
+    physical: u64
+    at: u64
+    queue: u64
+    family: u32
+    limits: vk.PhysicalDeviceLimits
+    memory: vk.PhysicalDeviceMemoryProperties
+    can: Abilities
+    /// Which surfaces the instance can make.
+    android: bool
+    headless: bool
+    name: str
+    scratch: Scratch
+    log: u64
+    messenger: u64
+}
+
+priv const VULKAN_1_1: u32 = 0x40_1000
+priv const VULKAN_1_2: u32 = 0x40_2000
+priv const VULKAN_1_3: u32 = 0x40_3000
+priv const RTLD_NOW: i32 = 2
+
+/// Fails unless a Vulkan call went well.
+priv fn ok(result: i32, doing: str) fails { Error } {
+    if result == vk.SUCCESS { return }
+    let why = match result {
+        vk.ERROR_OUT_OF_HOST_MEMORY | vk.ERROR_OUT_OF_DEVICE_MEMORY => "out of memory"
+        vk.ERROR_DEVICE_LOST => "the GPU stopped working"
+        vk.ERROR_SURFACE_LOST_KHR => "the window is gone"
+        vk.TIMEOUT => "it took too long"
+        _ => "Vulkan error $result"
+    }
+    fail bad("$doing: $why")
+}
+
+/// Asks for a list the way Vulkan gives them: first its length, then its contents.
+priv fn listed<T: std.Copy>(ask: (u64, u64) -> i32 from { ask }) -> Vec<T> needs { C, std.Unsafe } {
+    let s = Scratch.new()
+    let count = s.take(4)
+    let out: Vec<T> = []
+    if ask(count, 0) == vk.SUCCESS {
+        let at = s.take((load<u32>(count).to_u64() + 1) * std.mem.size_of<T>())
+        let result = ask(count, at)
+        if result == vk.SUCCESS || result == vk.INCOMPLETE {
+            for k in 0..load<u32>(count).to_u64() { out.push(load(at + k * std.mem.size_of<T>())) }
+        }
+    }
+    s.free()
+    out
+}
+
+priv fn name_of(bytes: [u8]) -> str {
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(bytes[..n])
+}
+
+fn Device.open(options: Options) -> Device needs { Native } fails { Error } {
+    let library = C.dlopen(c"libvulkan.so.1", RTLD_NOW)
+    if library == 0 { library = C.dlopen(c"libvulkan.so", RTLD_NOW) }
+    if library == 0 { fail bad("this system has no Vulkan") }
+    let get = C.dlsym(library, c"vkGetInstanceProcAddr")
+    let d = Device {
+        f: vk.Functions {}, instance: 0, physical: 0, at: 0, queue: 0, family: 0
+        limits: vk.PhysicalDeviceLimits {}, memory: vk.PhysicalDeviceMemoryProperties {}, can: Abilities {}
+        android: false, headless: false, name: "", scratch: Scratch.new(), log: 0, messenger: 0
+    }
+    d.f.load_global(get, 0)
+    let validating = d.make_instance(options.validate)?
+    d.f.load_instance(get, d.instance)
+    if validating { d.watch_messages()? }
+    d.choose()?
+    d.make_device(options)?
+    d.f.load_device(d.f.get_device_proc_addr_at, d.at)
+    let out = d.scratch.take(8)
+    d.f.get_device_queue(d.at, d.family, 0, out)
+    d.queue = load(out)
+    d
+}
+
+priv const VALIDATION: str = "VK_LAYER_KHRONOS_validation"
+
+/// Returns whether the validation layer is on.
+fn Device.make_instance(mut d: Device, validate: bool) -> bool needs { Native } fails { Error } {
+    let layers = listed<vk.LayerProperties>() { count, at => d.f.enumerate_instance_layer_properties(count, at) }
+    let validating = validate && layers.any { l => name_of(l.layer_name) == VALIDATION }
+    let have: Set<str> = Set.new()
+    let offered = listed<vk.ExtensionProperties>() { count, at => d.f.enumerate_instance_extension_properties(0, count, at) }
+    for e in offered { let _ = have.insert(name_of(e.extension_name)) }
+    let extensions: Vec<u64> = []
+    if have.contains("VK_KHR_surface") {
+        extensions.push(d.scratch.text("VK_KHR_surface"))
+        d.android = have.contains("VK_KHR_android_surface")
+        d.headless = have.contains("VK_EXT_headless_surface")
+        if d.android { extensions.push(d.scratch.text("VK_KHR_android_surface")) }
+        if d.headless { extensions.push(d.scratch.text("VK_EXT_headless_surface")) }
+    }
+    if validating { extensions.push(d.scratch.text("VK_EXT_debug_utils")) }
+    let names: Vec<u64> = if validating { [d.scratch.text(VALIDATION)] } else { [] }
+    let app = d.scratch.put(vk.ApplicationInfo { api_version: VULKAN_1_3 })
+    let info = d.scratch.put(vk.InstanceCreateInfo {
+        p_application_info: app
+        enabled_layer_count: names.len().to_u32(), pp_enabled_layer_names: d.scratch.list(names)
+        enabled_extension_count: extensions.len().to_u32(), pp_enabled_extension_names: d.scratch.list(extensions)
+    })
+    let out = d.scratch.take(8)
+    ok(d.f.create_instance(info, 0, out), "starting Vulkan")?
+    d.instance = load(out)
+    validating
+}
+
+/// Takes the first GPU that can draw.
+fn Device.choose(mut d: Device) needs { Native } fails { Error } {
+    let all = listed<u64>() { count, at => d.f.enumerate_physical_devices(d.instance, count, at) }
+    for physical in all {
+        let at = d.scratch.put(vk.PhysicalDeviceProperties {})
+        d.f.get_physical_device_properties(physical, at)
+        let p: vk.PhysicalDeviceProperties = load(at)
+        if p.api_version < VULKAN_1_1 { continue }
+        let families = listed<vk.QueueFamilyProperties>() { count, list =>
+            d.f.get_physical_device_queue_family_properties(physical, count, list)
+            vk.SUCCESS
+        }
+        for k in 0..families.len() {
+            if families[k].queue_flags & vk.QUEUE_GRAPHICS_BIT == 0 { continue }
+            d.physical = physical
+            d.family = k.to_u32()
+            d.limits = p.limits
+            d.name = name_of(p.device_name)
+            d.can.spirv = if p.api_version >= VULKAN_1_3 { 0x1_0600 } else if p.api_version >= VULKAN_1_2 { 0x1_0500 } else { 0x1_0300 }
+            let memory = d.scratch.put(vk.PhysicalDeviceMemoryProperties {})
+            d.f.get_physical_device_memory_properties(physical, memory)
+            d.memory = load(memory)
+            return
+        }
+    }
+    fail bad("no GPU with Vulkan 1.1")
+}
+
+priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+fn Device.make_device(mut d: Device, options: Options) needs { Native } fails { Error } {
+    let have: Set<str> = Set.new()
+    let offered = listed<vk.ExtensionProperties>() { count, at => d.f.enumerate_device_extension_properties(d.physical, 0, count, at) }
+    for e in offered { let _ = have.insert(name_of(e.extension_name)) }
+    d.can.window = (d.android || d.headless) && have.contains("VK_KHR_swapchain")
+
+    // The feature structs are asked for, trimmed to what is used, and then given back to turn on.
+    let demote: u64 = 0
+    if d.can.spirv >= 0x1_0600 { demote = d.scratch.put(vk.PhysicalDeviceShaderDemoteToHelperInvocationFeatures {}) }
+    let parameters = d.scratch.put(vk.PhysicalDeviceShaderDrawParametersFeatures { p_next: demote })
+    let at = d.scratch.put(vk.PhysicalDeviceFeatures2 { p_next: parameters })
+    d.f.get_physical_device_features2(d.physical, at)
+    let all: vk.PhysicalDeviceFeatures2 = load(at)
+    let got = all.features
+    d.can.bc = got.texture_compression_bc == 1 && !options.without_bc
+    d.can.astc = got.texture_compression_astc_ldr == 1 && !options.without_astc
+    d.can.separate_blends = got.independent_blend == 1
+    d.can.bias_limit = got.depth_bias_clamp == 1
+    if got.sampler_anisotropy == 1 { d.can.anisotropy = d.limits.max_sampler_anisotropy }
+    all.features = vk.PhysicalDeviceFeatures {
+        robust_buffer_access: 1
+        texture_compression_bc: flag(d.can.bc), texture_compression_astc_ldr: flag(d.can.astc)
+        independent_blend: got.independent_blend, depth_bias_clamp: got.depth_bias_clamp
+        sampler_anisotropy: got.sampler_anisotropy
+        // For shaders that need them.
+        image_cube_array: got.image_cube_array, shader_image_gather_extended: got.shader_image_gather_extended
+        sample_rate_shading: got.sample_rate_shading
+    }
+    store(at, all)
+
+    let queue = d.scratch.put(vk.DeviceQueueCreateInfo { queue_family_index: d.family, queue_count: 1, p_queue_priorities: d.scratch.list([1.0f32]) })
+    let extensions: Vec<u64> = if d.can.window { [d.scratch.text("VK_KHR_swapchain")] } else { [] }
+    let info = d.scratch.put(vk.DeviceCreateInfo {
+        p_next: at, queue_create_info_count: 1, p_queue_create_infos: queue
+        enabled_extension_count: extensions.len().to_u32(), pp_enabled_extension_names: d.scratch.list(extensions)
+    })
+    let out = d.scratch.take(8)
+    ok(d.f.create_device(d.physical, info, 0, out), "opening the GPU")?
+    d.at = load(out)
+}
+
+/// Whether optimally tiled images of a format can do all of `features`.
+fn Device.supports(mut d: Device, format: u32, features: u32) -> bool needs { Native } {
+    let at = d.scratch.put(vk.FormatProperties {})
+    d.f.get_physical_device_format_properties(d.physical, format, at)
+    load<vk.FormatProperties>(at).optimal_tiling_features & features == features
+}
+
+fn Device.close(mut d: Device) needs { Native } {
+    d.f.destroy_device(d.at, 0)
+    if d.messenger != 0 { d.f.destroy_debug_utils_messenger_ext(d.instance, d.messenger, 0) }
+    d.f.destroy_instance(d.instance, 0)
+    if d.log != 0 { C.free(d.log) }
+    d.scratch.free()
+}

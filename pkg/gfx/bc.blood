@@ -1,0 +1,325 @@
+/// Decodes BC1 to BC7 on the CPU, for GPUs that can't sample them.
+namespace gfx
+
+/// The format `decode_bc` gives.
+pub fn Format.without_bc(f: Format) -> Format {
+    match f {
+        .Bc1 | .Bc2 | .Bc3 | .Bc7 => .Rgba8
+        .Bc1Srgb | .Bc2Srgb | .Bc3Srgb | .Bc7Srgb => .Rgba8Srgb
+        .Bc4 => .R8
+        .Bc4Snorm => .R8Snorm
+        .Bc5 => .Rg8
+        .Bc5Snorm => .Rg8Snorm
+        .Bc6hUfloat | .Bc6hSfloat => .Rgba16Float
+        _ => f
+    }
+}
+
+/// One block: the bits from the lowest, and what each of the 16 pixels becomes.
+@derive(Copy)
+priv struct Block { low: u64, high: u64 }
+
+priv fn read_block(data: [u8], at: u64, bytes: u64) -> Block {
+    let b = Block { low: 0, high: 0 }
+    for k in 0..8u64 { b.low |= data[at + k].to_u64() << (k * 8) }
+    if bytes == 16 { for k in 0..8u64 { b.high |= data[at + 8 + k].to_u64() << (k * 8) } }
+    b
+}
+
+/// `n` bits from bit `at`; at most 32.
+priv fn Block.bits(b: Block, at: u32, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let v = if at >= 64 { b.high >> (at - 64) } else if at == 0 { b.low } else { (b.low >> at) | (b.high << (64 - at)) }
+    (v & ((1u64 << n) - 1)).to_u32()
+}
+
+/// Decodes a level of `width` by `height` pixels into rows without gaps.
+pub fn decode_bc(format: Format, width: u32, height: u32, data: [u8]) -> Vec<u8> {
+    let bytes = format.storage().bytes.to_u64()
+    let size = format.without_bc().storage().bytes.to_u64()
+    let pitch = width.to_u64() * size
+    let out = Vec.zeroed_u8(pitch * height.to_u64())
+    let at: u64 = 0
+    let pixels: [u8; 128] = [0; 128]
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            decode_block(format, read_block(data, at, bytes), mut pixels)
+            at += bytes
+            let across = std.num.min(width.to_u64() - x, 4) * size
+            for row in 0..std.num.min(height.to_u64() - y, 4) {
+                copy(mut out, (y + row) * pitch + x * size, pixels, row * 4 * size, across)
+            }
+            x += 4
+        }
+        y += 4
+    }
+    out
+}
+
+priv fn decode_block(format: Format, b: Block, mut out: [u8]) {
+    match format {
+        .Bc1 | .Bc1Srgb => { colors(b.low, true, mut out) }
+        .Bc2 | .Bc2Srgb => {
+            colors(b.high, false, mut out)
+            for k in 0..16u32 { out[(k * 4 + 3).to_u64()] = (b.bits(k * 4, 4) * 17).to_u8() }
+        }
+        .Bc3 | .Bc3Srgb => {
+            colors(b.high, false, mut out)
+            ramp(b.low, false, mut out, 3, 4)
+        }
+        .Bc4 => { ramp(b.low, false, mut out, 0, 1) }
+        .Bc4Snorm => { ramp(b.low, true, mut out, 0, 1) }
+        .Bc5 | .Bc5Snorm => {
+            ramp(b.low, format is .Bc5Snorm, mut out, 0, 2)
+            ramp(b.high, format is .Bc5Snorm, mut out, 1, 2)
+        }
+        .Bc6hUfloat => { float_colors(b, false, mut out) }
+        .Bc6hSfloat => { float_colors(b, true, mut out) }
+        _ => { fine_colors(b, mut out) }
+    }
+}
+
+/// The colours of BC1 to BC3: two endpoints with 5, 6 and 5 bits, and two bits for each pixel.
+priv fn colors(b: u64, clear: bool, mut out: [u8]) {
+    let first = (b & 0xFFFF).to_u32()
+    let second = ((b >> 16) & 0xFFFF).to_u32()
+    let a = wide_color(first)
+    let z = wide_color(second)
+    let four = !clear || first > second
+    for k in 0..16u64 {
+        let index = (b >> (32 + k * 2)) & 3
+        for c in 0..3u64 {
+            out[k * 4 + c] = match index {
+                0 => a[c]
+                1 => z[c]
+                2 => if four { (a[c] * 2 + z[c] + 1) / 3 } else { (a[c] + z[c]) / 2 }
+                _ => if four { (a[c] + z[c] * 2 + 1) / 3 } else { 0 }
+            }.to_u8()
+        }
+        out[k * 4 + 3] = if index == 3 && !four { 0 } else { 255 }
+    }
+}
+
+priv fn wide_color(v: u32) -> [u32; 3] {
+    let r = v >> 11
+    let g = (v >> 5) & 63
+    let b = v & 31
+    [r << 3 | (r >> 2), g << 2 | (g >> 4), b << 3 | (b >> 2)]
+}
+
+/// One part with 8 bits: two ends, and three bits for each pixel.
+priv fn ramp(b: u64, signed: bool, mut out: [u8], first: u64, step: u64) {
+    let a = end_of_ramp((b & 255).to_u8(), signed)
+    let z = end_of_ramp(((b >> 8) & 255).to_u8(), signed)
+    let bottom: i32 = if signed { -127 } else { 0 }
+    let top: i32 = if signed { 127 } else { 255 }
+    for k in 0..16u64 {
+        let index = ((b >> (16 + k * 3)) & 7).to_i32()
+        let v = if index == 0 { a } else if index == 1 { z } else if a > z {
+            nearest(a * (8 - index) + z * (index - 1), 7)
+        } else if index == 6 { bottom } else if index == 7 { top } else { nearest(a * (6 - index) + z * (index - 1), 5) }
+        out[first + k * step] = v.to_u8()
+    }
+}
+
+priv fn nearest(v: i32, by: i32) -> i32 { (v + (if v < 0 { 0 - by / 2 } else { by / 2 })) / by }
+
+priv fn end_of_ramp(v: u8, signed: bool) -> i32 { if signed { std.num.max(v.to_i8().to_i32(), -127) } else { v.to_i32() } }
+
+// BC6H and BC7.
+
+/// How a BC7 mode divides up its bits.
+@derive(Copy)
+priv struct FineMode {
+    subsets: u32
+    partition_bits: u32
+    rotates: bool = false
+    /// Whether a bit says which index is for colour.
+    selects: bool = false
+    color_bits: u32
+    alpha_bits: u32 = 0
+    /// Extra lowest bits: one for each endpoint, or one for each pair.
+    own_low: bool = false
+    shared_low: bool = false
+    index_bits: u32
+    second_bits: u32 = 0
+}
+
+priv const FINE_MODES: [FineMode; 8] = [
+    FineMode { subsets: 3, partition_bits: 4, color_bits: 4, own_low: true, index_bits: 3 }
+    FineMode { subsets: 2, partition_bits: 6, color_bits: 6, shared_low: true, index_bits: 3 }
+    FineMode { subsets: 3, partition_bits: 6, color_bits: 5, index_bits: 2 }
+    FineMode { subsets: 2, partition_bits: 6, color_bits: 7, own_low: true, index_bits: 2 }
+    FineMode { subsets: 1, partition_bits: 0, rotates: true, selects: true, color_bits: 5, alpha_bits: 6, index_bits: 2, second_bits: 3 }
+    FineMode { subsets: 1, partition_bits: 0, rotates: true, color_bits: 7, alpha_bits: 8, index_bits: 2, second_bits: 2 }
+    FineMode { subsets: 1, partition_bits: 0, color_bits: 7, alpha_bits: 7, own_low: true, index_bits: 4 }
+    FineMode { subsets: 2, partition_bits: 6, color_bits: 5, alpha_bits: 5, own_low: true, index_bits: 2 }
+]
+
+/// Reads a block from the front.
+@derive(Copy)
+priv struct Bits { b: Block, at: u32 }
+
+priv fn Bits.take(mut r: Bits, n: u32) -> u32 {
+    let v = r.b.bits(r.at, n)
+    r.at += n
+    v
+}
+
+/// How far between two endpoints, in 64ths.
+priv fn weight(index: u32, bits: u32) -> u32 {
+    let two: [u32; 4] = [0, 21, 43, 64]
+    let three: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64]
+    let four: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+    match bits {
+        2 => two[index]
+        3 => three[index]
+        _ => four[index]
+    }
+}
+
+/// Which subset a pixel is in, and whether its index has one bit less.
+priv fn subset(subsets: u32, partition: u32, pixel: u32) -> (u32, bool) {
+    let anchor = pixel == 0
+    match subsets {
+        1 => (0, anchor)
+        2 => ((TWO_SUBSETS[partition] >> (pixel * 2)) & 3, anchor || SECOND_OF_TWO[partition].to_u32() == pixel)
+        _ => (
+            (THREE_SUBSETS[partition] >> (pixel * 2)) & 3,
+            anchor || SECOND_OF_THREE[partition].to_u32() == pixel || THIRD_OF_THREE[partition].to_u32() == pixel
+        )
+    }
+}
+
+priv fn widen(v: u32, bits: u32) -> u32 { (v << (8 - bits)) | (v >> (2 * bits - 8)) }
+
+/// Up to six endpoints of a BC7 block with four parts each.
+priv fn fine_ends(m: FineMode, mut r: Bits) -> [[u32; 4]; 6] {
+    let e: [[u32; 4]; 6] = [[255; 4]; 6]
+    let count = m.subsets * 2
+    let parts: u64 = if m.alpha_bits > 0 { 4 } else { 3 }
+    for c in 0..parts { for k in 0..count { e[k][c] = r.take(if c == 3 { m.alpha_bits } else { m.color_bits }) } }
+    let extra: u32 = if m.own_low || m.shared_low { 1 } else { 0 }
+    let low: u32 = 0
+    for k in 0..count {
+        if m.own_low || (m.shared_low && k % 2 == 0) { low = r.take(1) }
+        for c in 0..parts {
+            let bits = (if c == 3 { m.alpha_bits } else { m.color_bits }) + extra
+            e[k][c] = widen(e[k][c] << extra | (low & extra), bits)
+        }
+    }
+    e
+}
+
+priv fn fine_colors(b: Block, mut out: [u8]) {
+    let number: u32 = 0
+    while number < 8 && b.bits(number, 1) == 0 { number += 1 }
+    if number == 8 {
+        for k in 0..64u64 { out[k] = 0 }
+        return
+    }
+    let m = FINE_MODES[number]
+    let r = Bits { b, at: number + 1 }
+    let partition = r.take(m.partition_bits)
+    let rotation = if m.rotates { r.take(2) } else { 0 }
+    let swapped = m.selects && r.take(1) == 1
+    let e = fine_ends(m, mut r)
+    let second = Bits { b, at: r.at + 16 * m.index_bits - m.subsets }
+    for k in 0..16u32 {
+        let (s, anchor) = subset(m.subsets, partition, k)
+        let less: u32 = if anchor { 1 } else { 0 }
+        let color = weight(r.take(m.index_bits - less), m.index_bits)
+        let alpha = color
+        if m.second_bits > 0 { alpha = weight(second.take(m.second_bits - less), m.second_bits) }
+        if swapped { std.mem.swap(mut color, mut alpha) }
+        let v: [u32; 4] = [0; 4]
+        for c in 0..4u64 {
+            let w = if c == 3 { alpha } else { color }
+            v[c] = ((64 - w) * e[s * 2][c] + w * e[s * 2 + 1][c] + 32) >> 6
+        }
+        if rotation > 0 {
+            let part = v[rotation - 1]
+            v[rotation - 1] = v[3]
+            v[3] = part
+        }
+        for c in 0..4u64 { out[k.to_u64() * 4 + c] = v[c].to_u8() }
+    }
+}
+
+priv fn sign_extend(v: i32, bits: u32) -> i32 { (v << (32 - bits.to_i32())) >> (32 - bits.to_i32()) }
+
+/// The endpoints of a BC6H block, scaled to 16 bits.
+priv fn float_ends(m: FloatMode, signed: bool, mut r: Bits) -> [[i32; 3]; 4] {
+    let e: [[i32; 3]; 4] = [[0; 3]; 4]
+    for f in m.fields {
+        if f == 0 { break }
+        let bits = f & 15
+        let v = r.take(bits)
+        if f >> 16 == 1 { v = v.reverse_bits() >> (32 - bits) }
+        e[(f >> 12) & 15][(f >> 8) & 15] |= (v << ((f >> 4) & 15)).to_i32()
+    }
+    for k in 0..4u64 {
+        for c in 0..3u64 {
+            if m.relative && k > 0 {
+                e[k][c] = (e[0][c] + sign_extend(e[k][c], m.difference_bits[c])) & ((1i32 << m.endpoint_bits.to_i32()) - 1)
+            }
+        }
+    }
+    for k in 0..4u64 { for c in 0..3u64 { e[k][c] = scale_end(e[k][c], m.endpoint_bits, signed) } }
+    e
+}
+
+priv fn scale_end(v: i32, bits: u32, signed: bool) -> i32 {
+    let shift = bits.to_i32() - 1
+    if !signed {
+        if bits >= 15 || v == 0 { return v }
+        if v == (1i32 << (shift + 1)) - 1 { return 0xFFFF }
+        return ((v << 15) + 0x4000) >> shift
+    }
+    let s = sign_extend(v, bits)
+    if bits >= 16 || s == 0 { return s }
+    let size = s.abs()
+    let scaled = if size >= (1i32 << shift) - 1 { 0x7FFF } else { ((size << 15) + 0x4000) >> shift }
+    if s < 0 { -scaled } else { scaled }
+}
+
+/// Turns a value between endpoints into the bits of a 16-bit float.
+priv fn half(v: i32, signed: bool) -> u32 {
+    if !signed { return (v * 31 / 64).to_u32() }
+    if v < 0 { (-v * 31 / 32).to_u32() | 0x8000 } else { (v * 31 / 32).to_u32() }
+}
+
+priv fn float_mode(code: u32) -> Option<FloatMode> {
+    for m in FLOAT_MODES { if m.code == code { return .Some(m) } }
+    .None
+}
+
+priv fn put_half(mut out: [u8], at: u64, v: u32) {
+    out[at] = v.to_u8()
+    out[at + 1] = (v >> 8).to_u8()
+}
+
+priv fn float_colors(b: Block, signed: bool, mut out: [u8]) {
+    let mode_bits: u32 = if b.bits(1, 1) == 0 { 2 } else { 5 }
+    let known = float_mode(b.bits(0, mode_bits))
+    let r = Bits { b, at: mode_bits }
+    for k in 0..16u64 {
+        for c in 0..3u64 { put_half(mut out, k * 8 + c * 2, 0) }
+        put_half(mut out, k * 8 + 6, 0x3C00)
+    }
+    let .Some(m) = known else { return }
+    let e = float_ends(m, signed, mut r)
+    let subsets: u32 = if m.two_subsets { 2 } else { 1 }
+    let partition = if m.two_subsets { r.take(5) } else { 0 }
+    let bits: u32 = if m.two_subsets { 3 } else { 4 }
+    for k in 0..16u32 {
+        let (s, anchor) = subset(subsets, partition, k)
+        let w = weight(r.take(if anchor { bits - 1 } else { bits }), bits).to_i32()
+        for c in 0..3u64 {
+            let v = ((64 - w) * e[s * 2][c] + w * e[s * 2 + 1][c] + 32) >> 6
+            put_half(mut out, k.to_u64() * 8 + c * 2, half(v, signed))
+        }
+    }
+}

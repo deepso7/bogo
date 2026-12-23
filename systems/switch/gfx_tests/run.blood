@@ -1,0 +1,90 @@
+/// Runs the scenes and compares their pixels.
+namespace gfx_tests
+
+/// Where Mesa's shaders look for the handle of their first texture.
+const PICTURE_SLOT: u32 = 8
+
+struct Failed { why: str }
+
+priv fn bytes_of(words: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for w in words { for k in 0..4u32 { out.push(((w >> (k * 8)) & 255).to_u8()) } }
+    out
+}
+
+/// Translates a program and tells the GPU how to use it.
+fn shader(program: [u32], set: u32) -> gfx.Shader fails { Failed } {
+    let s = try { maxwell.translate(bytes_of(program), maxwell.Options { set })? } catch {
+        maxwell.Refused { problems } => { fail Failed { why: "a shader was refused: ${problems[0].why}" } }
+    }
+    let used: Vec<gfx.TextureSlot> = []
+    for t in s.textures {
+        let .Bound(slot) = t.handle else { fail Failed { why: "a shader with a texture handle of its own" } }
+        used.push(gfx.TextureSlot { slot, binding: t.binding })
+    }
+    gfx.Shader {
+        words: s.words.clone(), textures: used
+        uniforms: [gfx.UniformSlot { slot: b.index, binding: b.binding, bytes: b.bytes } for b in s.banks]
+        inputs: [gfx.Port { location: n } for n in s.inputs], outputs: [gfx.Port { location: n } for n in s.outputs]
+    }
+}
+
+fn add_programs(mut g: gfx.Gpu) needs { gfx.Native } fails { Failed, gfx.Error } {
+    for p in [
+        (COLOR_VERTEX.to_vec(), COLOR_FRAGMENT.to_vec()), (CUBE_VERTEX.to_vec(), CUBE_FRAGMENT.to_vec())
+        (INSTANCE_VERTEX.to_vec(), INSTANCE_FRAGMENT.to_vec()), (MOVED_VERTEX.to_vec(), MOVED_FRAGMENT.to_vec())
+    ] { let _ = g.add_program(shader(p.0, 0)?, .Some(shader(p.1, 1)?))? }
+}
+
+/// How many pixels are wrong, and how many could be judged.
+fn compare(image: [u8], want: [Option<[f32; 4]>]) -> (u64, u64) {
+    let (wrong, judged): (u64, u64) = (0, 0)
+    for k in 0..want.len() {
+        let .Some(w) = want[k] else { continue }
+        judged += 1
+        for c in 0..4u64 {
+            if (image[k * 4 + c].to_f32() - w[c] * 255.0).abs() > 1.01 {
+                wrong += 1
+                break
+            }
+        }
+    }
+    (wrong, judged)
+}
+
+/// Draws a scene in fresh guest memory, checks the GPU's pixels, and that the guest sees the same.
+fn run(s: Scene) needs { gfx.Native, gfx.Tiling } fails { Failed, gfx.Error } {
+    let host = gfx.C.calloc(END - BASE, 1)
+    for m in s.memory { let _ = gfx.C.copy_in(host + (m.0 - BASE), m.1) }
+    let g = gfx.Gpu.open(gfx.Options { validate: true })?
+    g.add_memory(gfx.Memory { span: gfx.Span { at: BASE, bytes: END - BASE }, host })?
+    add_programs(mut g)?
+    g.submit(s.commands)?
+    let image = g.read(gfx.Slice { texture: s.shows })?
+    let (wrong, judged) = compare(image, s.want)
+    if wrong > 0 || judged < s.want.len() / 2 { fail Failed { why: "$wrong of $judged pixels are wrong" } }
+
+    // Reading the target as a buffer makes the GPU give it back in the Switch's layout.
+    let bytes = tiled(s.shows, image)
+    g.submit([.CopyBuffer { from: gfx.Span { at: s.shows.at, bytes: bytes.len() }, to: END - bytes.len() }])?
+    let seen = Vec.zeroed_u8(bytes.len())
+    let _ = gfx.C.copy_out(mut seen, host + (s.shows.at - BASE), bytes.len())
+    if seen != bytes { fail Failed { why: "guest memory has other pixels than the GPU" } }
+
+    g.wait_all()?
+    let said = g.messages()
+    g.close()
+    gfx.C.free(host)
+    if said != "" { fail Failed { why: "Vulkan validation: $said" } }
+}
+
+/// "good", or what went wrong.
+fn outcome(s: Scene) -> str needs { gfx.Native, gfx.Tiling } {
+    try {
+        run(s)?
+        "good"
+    } catch {
+        Failed { why } => why.clone()
+        gfx.Error { problem, .. } => problem.clone()
+    }
+}

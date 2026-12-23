@@ -1,0 +1,315 @@
+/// Draws on whatever Vulkan driver there is and compares every pixel.
+namespace gfx
+
+test "a clear fills a target, and the scissor limits it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let t = Slice { texture: target() }
+        b.g.submit([
+            .SetTargets { colors: [t], depth: .None }, .ClearColor { target: 0, value: color(1.0, 0.0, 0.2, 1.0) }
+            .SetScissor(Area { x: 4, y: 8, width: 10, height: 2 }), .ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 0.0) }
+        ])?
+        let image = b.g.read(t)?
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let inside = x >= 4 && x < 14 && y >= 8 && y < 10
+                assert pixel(image, x, y) == (if inside { [0u8, 255, 0, 0] } else { [255u8, 0, 51, 255] })
+            }
+        }
+        b.close()?
+    } }
+}
+
+test "a triangle has the colours of its corners" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        b.write(VERTICES, floats([
+            -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0
+            3.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0
+            -1.0, 3.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0
+        ]))
+        let commands = setup(target(), p, 96)
+        commands.push(draw(0, 3))
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let (u, v) = ((x.to_f32() + 0.5) / 64.0, (y.to_f32() + 0.5) / 64.0)
+                let got = pixel(image, x, y)
+                for c in [(got[0], 1.0 - u - v), (got[1], u), (got[2], v), (got[3], 1.0f32)] {
+                    assert (c.0.to_f32() - c.1 * 255.0).abs() <= 1.0
+                }
+            }
+        }
+        b.close()?
+    } }
+}
+
+test "uniforms and buffers change between the draws of one list" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, -0.5, 1.0, 0.0, [0.0; 4]))
+        b.write(UNIFORMS + 256, floats([9.0, 9.0, 9.0, 9.0, 1.0, 0.0, 0.0, 1.0]))
+        let fragment = Span { at: UNIFORMS + 256, bytes: 32 }
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .ClearColor { target: 0, value: BLACK }
+            .SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }
+            .SetUniform { stage: .Fragment, slot: 3, span: fragment }
+            draw(0, 6)
+            // The same buffers with other contents, for the second quarter.
+            .Update { at: UNIFORMS, bytes: floats([0.5, 0.0, 0.0, 0.0]) }
+            .Update { at: UNIFORMS + 272, bytes: floats([0.0, 1.0, 0.0, 1.0]) }
+            draw(0, 6)
+            // Then other vertices for the third.
+            .Update { at: VERTICES, bytes: box(-0.5, -1.0, 0.0, 1.0, 0.0, [0.0; 4]) }
+            .CopyBuffer { from: Span { at: UNIFORMS + 256, bytes: 16 }, to: UNIFORMS + 272 }
+            draw(0, 6)
+            // A bound range that is too short reads as zeros.
+            .Update { at: UNIFORMS, bytes: floats([1.0, 0.0, 0.0, 0.0]) }
+            .SetUniform { stage: .Fragment, slot: 3, span: Span { at: UNIFORMS + 256, bytes: 24 } }
+            .ClearColor { target: 0, value: color(0.2, 0.2, 0.2, 0.2) }
+        ])
+        // The clear in the middle of the list hides the first three, so check them before it.
+        let last = commands.len() - 1
+        b.g.submit(commands[..last])?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let want: [u8; 4] = if x < 8 { [255, 0, 0, 255] } else if x < 16 { [0, 255, 0, 255] } else if x < 24 { [255, 255, 255, 255] } else { [0; 4] }
+                assert pixel(image, x, y) == want
+            }
+        }
+        b.g.submit([commands[last].clone(), draw(0, 6)])?
+        let after = b.g.read(Slice { texture: target() })?
+        assert pixel(after, 10, 3) == [51, 51, 51, 51]
+        assert pixel(after, 25, 3) == [255, 255, 0, 0]
+        b.close()?
+    } }
+}
+
+test "a texture is read again when the guest or a copy changes it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        b.write(VERTICES, picture_box())
+        let picture = target(PICTURE)
+        let bytes: Vec<u8> = [((k * 31 + k / 97) % 256).to_u8() for k in 0..4096u64]
+        b.write(PICTURE, bytes)
+        let commands = setup(target(), p, 192)
+        add(mut commands, [.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: picture }, sampler: Sampler {} }, draw(0, 6)])
+        b.g.submit(commands)?
+        assert b.g.read(Slice { texture: target() })? == bytes
+
+        // Without the state commands: that stays.
+        bytes[5] = 200
+        bytes[4001] = 7
+        b.write(PICTURE, bytes)
+        b.g.submit([draw(0, 6)])?
+        assert b.g.read(Slice { texture: target() })? == bytes
+
+        // In the middle of a list, after a draw that needs the old contents.
+        let new: Vec<u8> = [9 for _ in 0..64u64]
+        b.write(RESULT, new)
+        b.g.submit([
+            draw(0, 6), .CopyFromTexture { from: Slice { texture: target() }, area: whole(), to: Pixels { at: RESULT + 0x1000, stride: 256 } }
+            .CopyToTexture { from: Pixels { at: RESULT, stride: 16 }, to: Slice { texture: picture }, area: Area { x: 2, y: 3, width: 4, height: 4 } }
+            draw(0, 6), .Signal(77)
+        ])?
+        let image = b.g.read(Slice { texture: target() })?
+        b.g.wait(77)?
+        assert b.g.is_done(77)?
+        for y in 0..SIDE.to_u64() {
+            assert b.read(RESULT + 0x1000 + y * 256, 128) == bytes[y * 128..y * 128 + 128].to_vec()
+            for x in 0..128u64 {
+                let inside = y >= 3 && y < 7 && x >= 8 && x < 24
+                assert image[y * 128 + x] == (if inside { 9 } else { bytes[y * 128 + x] })
+            }
+        }
+        b.close()?
+    } }
+}
+
+test "drawing to a texture and sampling it, also through another description of the same memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let flat = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let textured = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        let vertices = picture_box()
+        vertices.append_copy(box(-1.0, -1.0, 0.0, 0.0, 0.0, [0.2, 0.4, 0.6, 1.0]))
+        b.write(VERTICES, vertices)
+        let middle = target(OTHER_TARGET)
+        // The lower half of it, as a texture of its own.
+        let part = Texture { at: OTHER_TARGET + 1024, height: 8, ..middle }
+        let commands = setup(middle, flat, 384)
+        add(mut commands, [
+            .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }, draw(6, 6)
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .SetProgram(textured)
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: middle, parts: [.B, .G, .R, .One] }, sampler: Sampler {} }, draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == (if x < 16 && y < 16 { [153u8, 102, 51, 255] } else { [0u8, 0, 255, 255] }) } }
+        b.g.submit([
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: part }, sampler: Sampler {} }, draw(0, 6)
+        ])?
+        let half = b.g.read(Slice { texture: target() })?
+        assert pixel(half, 3, 3) == [51, 102, 153, 255] && pixel(half, 3, 31) == [51, 102, 153, 255] && pixel(half, 16, 0) == [255, 0, 0, 255]
+        b.close()?
+    } }
+}
+
+test "depth, stencil and blending" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for format in [Format.D32Float, .D24S8, .D32FloatS8] {
+            let b = Bench.open()?
+            let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+            let vertices = box(-1.0, -1.0, 0.0, 1.0, 0.25, [1.0, 0.0, 0.0, 0.5])
+            vertices.append_copy(box(-1.0, -1.0, 1.0, 1.0, 0.5, [0.0, 1.0, 0.0, 0.5]))
+            b.write(VERTICES, vertices)
+            let depth = Slice { texture: target(DEPTH_TARGET, format) }
+            let commands = setup(target(), p, 384)
+            let test_ = Depth { on: true, write: true, compare: .Less }
+            add(mut commands, [
+                .SetTargets { colors: [Slice { texture: target() }], depth: .Some(depth) }
+                .ClearColor { target: 0, value: color(0.0, 0.0, 1.0, 1.0) }, .ClearDepth { depth: .Some(1.0), stencil: .Some(3) }
+                .SetDepth(test_), draw(0, 6), draw(6, 6)
+                .SetBlend { targets: [Blend { on: true, source: .SourceAlpha, target: .OneMinusSourceAlpha }], constant: [0.0; 4] }
+                .SetDepth(Depth { on: true, compare: .Equal }), draw(0, 6)
+            ])
+            let want: [u8; 4] = [0, 255, 0, 128]
+            if format.storage().kind is .DepthStencil {
+                // Only where the stencil became 4, on the left, and only blue.
+                add(mut commands, [
+                    .SetScissor(Area { width: 32, height: 16 })
+                    .SetBlend { targets: [Blend { write_mask: 1 }], constant: [0.0; 4] }
+                    .SetDepth(Depth {
+                        stencil_on: true, front: Stencil { compare: .Equal, reference: 3, pass: .IncreaseClamp }
+                        back: Stencil { compare: .Equal, reference: 3, pass: .IncreaseClamp }
+                    })
+                    draw(0, 6)
+                    .SetScissor(whole()), .SetBlend { targets: [Blend { write_mask: 4 }], constant: [0.0; 4] }
+                    .SetProgram(p)
+                    .SetDepth(Depth { stencil_on: true, front: Stencil { compare: .Equal, reference: 4 }, back: Stencil { compare: .Equal, reference: 4 } })
+                    .Update { at: VERTICES + 192, bytes: box(-1.0, -1.0, 1.0, 1.0, 0.5, [1.0, 1.0, 1.0, 1.0]) }
+                    draw(6, 6)
+                ])
+            }
+            b.g.submit(commands)?
+            let image = b.g.read(Slice { texture: target() })?
+            assert pixel(image, 20, 5) == want && pixel(image, 20, 25) == want
+            let marked = format.storage().kind is .DepthStencil
+            assert pixel(image, 5, 25)[0] == 255 && pixel(image, 5, 25)[2] == 0
+            assert pixel(image, 5, 5) == (if marked { [255u8, 0, 255, 128] } else { [255u8, 0, 0, 128] })
+            b.close()?
+        }
+    } }
+}
+
+test "instances, 16 and 32 bit indices, and strips that start again" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(color_fragment()))?
+        // Four corners of a column four pixels wide, then its colour for each instance.
+        let vertices: Vec<u8> = []
+        for v in [(-1.0f32, -1.0f32), (-0.75, -1.0), (-1.0, 1.0), (-0.75, 1.0)] { vertices.append_copy(floats([v.0, v.1, 0.0, 1.0])) }
+        b.write(VERTICES, vertices)
+        b.write(VERTICES + 0x1000, floats([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]))
+        // Two strips of one triangle each, which together are the column.
+        let short: Vec<u8> = []
+        let long: Vec<u8> = []
+        for i in [9u32, 0, 1, 2, 0xFFFF_FFFF, 2, 1, 3] {
+            for k in 0..2u32 { short.push(((i >> (k * 8)) & 255).to_u8()) }
+            for k in 0..4u32 { long.push(((i >> (k * 8)) & 255).to_u8()) }
+        }
+        b.write(RESULT, short)
+        b.write(RESULT + 64, long)
+        let commands: Vec<Command> = [
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: BLACK }
+            .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetProgram(p)
+            .SetVertexLayout {
+                attributes: [Attribute { location: 0, format: .Rgba32Float }, Attribute { location: 1, buffer: 1, format: .Rgba32Float }]
+                streams: [Stream { stride: 16 }, Stream { stride: 16, per_instance: true }]
+            }
+            .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 64 } }
+            .SetVertexBuffer { index: 1, span: Span { at: VERTICES + 0x1000, bytes: 48 } }
+            .SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }
+        ]
+        for k in 0..3u32 {
+            let wide = k == 1
+            add(mut commands, [
+                .Update { at: UNIFORMS, bytes: floats([k.to_f32() * 0.25, 0.0, 0.0, 0.0]) }
+                .SetIndexBuffer { span: Span { at: if wide { RESULT + 64 } else { RESULT }, bytes: if wide { 32 } else { 16 } }, wide }
+                .DrawIndexed { shape: .TriangleStrip, first: 1, count: 7, base: 0, instances: 1, first_instance: k, restart: true }
+            ])
+        }
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let want: [u8; 4] = match x / 4 {
+                    0 => [255, 0, 0, 255]
+                    1 => [0, 255, 0, 255]
+                    2 => [0, 0, 255, 255]
+                    _ => [0, 0, 0, 0]
+                }
+                assert pixel(image, x, y) == want
+            }
+        }
+        let result = try b.g.submit([
+            .DrawIndexed { shape: .Triangles, first: 6, count: 3, base: 0, instances: 1, first_instance: 0, restart: false }
+        ])
+        let .Err(e) = result else { fail bad("a draw past the end of the index buffer") }
+        assert e.command == .Some(0) && e.problem.contains("9 indices")
+        b.close()?
+    } }
+}
+
+test "several targets, levels, layers and scaled copies" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let (one, two) = (target(), target(OTHER_TARGET, .Rgba16Float))
+        b.g.submit([
+            .SetTargets { colors: [Slice { texture: one }, Slice { texture: two }], depth: .None }
+            .ClearColor { target: 0, value: color(0.0, 0.0, 0.0, 1.0) }, .ClearColor { target: 1, value: color(8.0, -1.0, 0.5, 1.0) }
+            .SetScissor(Area { width: 16, height: 32 }), .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }
+            .CopyTexture {
+                from: Slice { texture: one }, from_area: whole()
+                to: Slice { texture: target(PICTURE) }, to_area: Area { x: 8, y: 8, width: 2, height: 1 }, filter: .Nearest
+            }
+            .CopyTexture { from: Slice { texture: one }, from_area: Area { x: 14, width: 4, height: 1 }, to: Slice { texture: target(PICTURE) }, to_area: Area { width: 4, height: 1 }, filter: .Nearest }
+        ])?
+        // 8, -1, 0.5 and 1 as half floats.
+        assert b.g.read(Slice { texture: two })?[..8].to_vec() == [0, 0x48, 0, 0xBC, 0, 0x38, 0, 0x3C]
+        let image = b.g.read(Slice { texture: target(PICTURE) })?
+        assert pixel(image, 8, 8) == [255; 4] && pixel(image, 9, 8) == [0, 0, 0, 255] && pixel(image, 10, 8) == [0; 4]
+        assert pixel(image, 1, 0) == [255; 4] && pixel(image, 2, 0) == [0, 0, 0, 255]
+        b.close()?
+    } }
+}
+
+test "ten thousand draws in one list" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, -0.9375, -0.9375, 0.0, [0.0; 4]))
+        let commands = setup(target(), p, 192)
+        for k in 0..10240u32 {
+            let (x, y) = (k % 32, k / 32 % 32)
+            let round = k / 1024
+            let at = UNIFORMS + (k % 2048).to_u64() * 64
+            let row = [x.to_f32() / 16.0, y.to_f32() / 16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, (x * 8).to_f32() / 255.0, (y * 8).to_f32() / 255.0, round.to_f32() / 255.0, 1.0]
+            add(mut commands, [
+                .Update { at, bytes: floats(row) }
+                .SetUniform { stage: .Vertex, slot: 2, span: Span { at, bytes: 16 } }
+                .SetUniform { stage: .Fragment, slot: 3, span: Span { at: at + 16, bytes: 32 } }, draw(0, 6)
+            ])
+        }
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == [(x * 8).to_u8(), (y * 8).to_u8(), 9, 255] } }
+        b.close()?
+    } }
+}

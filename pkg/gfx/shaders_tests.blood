@@ -1,0 +1,149 @@
+/// Small shaders for the tests.
+namespace gfx
+
+struct Writer { m: spirv.Module, s: Shader, set_: u32 }
+
+fn Writer.new(set_: u32) -> Writer { Writer { m: spirv.Module.new(), s: Shader { words: [] }, set_ } }
+
+fn Writer.finish(move w: Writer, stage: spirv.Stage) -> Shader {
+    if stage is .Fragment { w.m.mode(.OriginUpperLeft, []) }
+    w.m.ret()
+    let s = w.s.clone()
+    s.words = w.m.finish(stage)
+    s
+}
+
+fn Writer.vec4(mut w: Writer) -> spirv.Id {
+    let f = w.m.f32_type()
+    w.m.vector_type(f, 4)
+}
+
+/// A variable for an input or output, and its type.
+fn Writer.port(mut w: Writer, storage: spirv.Storage, location: u32, number: Number = .Float) -> (spirv.Id, spirv.Id) {
+    let part = match number {
+        .Float => w.m.f32_type()
+        .Int => w.m.i32_type()
+        .Uint => w.m.u32_type()
+    }
+    let of = w.m.vector_type(part, 4)
+    let id = w.m.global(storage, of)
+    w.m.decorate(id, .Location, .Some(location))
+    if storage is .Input { w.s.inputs.push(Port { location, number }) } else { w.s.outputs.push(Port { location, number }) }
+    (id, of)
+}
+
+fn Writer.read(mut w: Writer, location: u32) -> spirv.Id {
+    let (id, of) = w.port(.Input, location)
+    w.m.op(.Load, of, [id])
+}
+
+fn Writer.write(mut w: Writer, location: u32, value: spirv.Id) {
+    let (id, _) = w.port(.Output, location)
+    w.m.act(.Store, [id, value])
+}
+
+fn Writer.position(mut w: Writer, value: spirv.Id) {
+    let of = w.vec4()
+    let id = w.m.global(.Output, of)
+    w.m.decorate(id, .BuiltIn, .Some(spirv.BuiltIn.Position.code()))
+    w.m.act(.Store, [id, value])
+}
+
+fn Writer.place(mut w: Writer, id: spirv.Id, binding: u32) {
+    w.m.decorate(id, .DescriptorSet, .Some(w.set_))
+    w.m.decorate(id, .Binding, .Some(binding))
+}
+
+/// The `row`th vector of a uniform buffer with `rows` of them.
+fn Writer.uniform(mut w: Writer, slot: u32, binding: u32, rows: u32, row: u32) -> spirv.Id {
+    let block = w.m.words_block_type(rows)
+    let id = w.m.global(.Uniform, block)
+    w.place(id, binding)
+    w.s.uniforms.push(UniformSlot { slot, binding, bytes: rows * 16 })
+    let u = w.m.u32_type()
+    let words = w.m.vector_type(u, 4)
+    let pointer = w.m.pointer_type(.Uniform, words)
+    let (zero, index) = (w.m.u32(0), w.m.u32(row))
+    let at = w.m.op(.AccessChain, pointer, [id, zero, index])
+    let v = w.m.op(.Load, words, [at])
+    let of = w.vec4()
+    w.m.op(.Bitcast, of, [v])
+}
+
+/// Samples level 0 of a texture, compared with `reference` if there is one.
+fn Writer.sample(mut w: Writer, slot: TextureSlot, place: spirv.Id, reference: Option<spirv.Id> = .None) -> spirv.Id {
+    let part = if slot.number is .Uint { w.m.u32_type() } else { w.m.f32_type() }
+    let shape: spirv.Shape = if slot.shape is .Cube { .Cube } else { .Plane }
+    let image = w.m.texture_type(part, spirv.View { shape, layered: slot.shape is .Layers }, slot.compares)
+    let of = w.m.sampled_type(image)
+    let id = w.m.global(.UniformConstant, of)
+    w.place(id, slot.binding)
+    w.s.textures.push(slot)
+    let both = w.m.op(.Load, of, [id])
+    let zero = w.m.f32(0.0)
+    if reference is .Some(r) { return w.m.image_op(.ImageSampleDrefExplicitLod, part, [both, place, r], spirv.Extra { level: .Some(zero) }) }
+    let color = w.m.vector_type(part, 4)
+    w.m.image_op(.ImageSampleExplicitLod, color, [both, place], spirv.Extra { level: .Some(zero) })
+}
+
+/// Attribute 0 is the position. Attribute 1 goes to the fragment shader.
+fn plain_vertex() -> Shader {
+    let w = Writer.new(0)
+    let place = w.read(0)
+    let more = w.read(1)
+    w.position(place)
+    w.write(0, more)
+    w.finish(.Vertex)
+}
+
+/// Adds uniform 2 to the position.
+fn moving_vertex() -> Shader {
+    let w = Writer.new(0)
+    let (place, more) = (w.read(0), w.read(1))
+    let by = w.uniform(2, 5, 1, 0)
+    let of = w.vec4()
+    let sum = w.m.op(.FAdd, of, [place, by])
+    w.position(sum)
+    w.write(0, more)
+    w.finish(.Vertex)
+}
+
+fn color_fragment() -> Shader {
+    let w = Writer.new(1)
+    let color = w.read(0)
+    w.write(0, color)
+    w.finish(.Fragment)
+}
+
+/// The second row of uniform 3.
+fn uniform_fragment() -> Shader {
+    let w = Writer.new(1)
+    let color = w.uniform(3, 0, 2, 1)
+    w.write(0, color)
+    w.finish(.Fragment)
+}
+
+/// Texture 7 at the place in the varying.
+fn texture_fragment(slot: TextureSlot = TextureSlot { slot: 7, binding: 4 }) -> Shader {
+    let w = Writer.new(1)
+    let place = w.read(0)
+    let color = w.sample(slot, place)
+    if slot.number is .Uint {
+        let (id, _) = w.port(.Output, 0, .Uint)
+        w.m.act(.Store, [id, color])
+    } else { w.write(0, color) }
+    w.finish(.Fragment)
+}
+
+/// White where the fourth part of the varying compares well with depth texture 7.
+fn shadow_fragment() -> Shader {
+    let w = Writer.new(1)
+    let place = w.read(0)
+    let f = w.m.f32_type()
+    let reference = w.m.extract(f, place, 3)
+    let lit = w.sample(TextureSlot { slot: 7, binding: 0, compares: true }, place, .Some(reference))
+    let of = w.vec4()
+    let color = w.m.op(.CompositeConstruct, of, [lit, lit, lit, lit])
+    w.write(0, color)
+    w.finish(.Fragment)
+}

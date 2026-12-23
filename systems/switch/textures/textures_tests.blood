@@ -1,0 +1,83 @@
+namespace textures
+
+priv fn texture(format: gfx.Format, width: u32, height: u32, gobs_log2: u32, levels: u32 = 1, layers: u32 = 1) -> gfx.Texture {
+    gfx.Texture { at: 0, format, width, height, levels, layers, layout: block_linear(gobs_log2) }
+}
+
+/// The address of one byte, worked out from the bits of its position instead of piece by piece.
+priv fn slow_address(l: gfx.Level, gobs_log2: u32, x: u64, y: u64) -> u64 {
+    let gobs = 1u64 << gobs_log2
+    let pitch = (l.row_bytes.to_u64() + 63) / 64
+    let block = y / (8 * gobs) * pitch + x / 64
+    let gob = block * gobs + y / 8 % gobs
+    let low = (x & 15) | ((y & 1) << 4) | (((x >> 4) & 1) << 5) | (((y >> 1) & 3) << 6) | (((x >> 5) & 1) << 8)
+    gob * 512 + low
+}
+
+test "every block height, with widths and heights that don't fill a block" {
+    for gobs_log2 in 0..6u32 {
+        for size in [(1u32, 1u32), (16, 16), (17, 9), (100, 60), (130, 257), (64, 300)] {
+            for format in [gfx.Format.R8, .Rgba8, .Rgba16Float, .Rgba32Float, .Bc1, .Bc7, .Astc(.B6x5)] {
+                let t = texture(format, size.0, size.1, gobs_log2)
+                let l = places(t)?.levels[0]
+                let g = level_gobs(l.rows, gobs_log2)
+                let row_bytes = l.row_bytes.to_u64()
+                let tiled: Vec<u8> = [((k * 7 + k / 251) % 256).to_u8() for k in 0..l.bytes]
+                provide { BlockLinear } {
+                    let rows: Vec<u8> = []
+                    gfx.Tiling.untile(t, l, tiled, mut rows)
+                    assert rows.len() == l.rows.to_u64() * row_bytes
+                    let again = tiled.clone()
+                    let same = true
+                    for y in 0..l.rows.to_u64() {
+                        for x in 0..row_bytes {
+                            let at = slow_address(l, g, x, y)
+                            same = same && rows[y * row_bytes + x] == tiled[at]
+                            again[at] = 0
+                        }
+                    }
+                    assert same
+                    gfx.Tiling.tile(t, l, rows, mut again)
+                    assert again == tiled
+                }
+            }
+        }
+    }
+}
+
+test "addresses worked out by hand" {
+    // 32 pixels of 4 bytes are two GOBs side by side.
+    let l = places(texture(.Rgba8, 32, 32, 0))?.levels[0]
+    assert slow_address(l, 0, 64, 0) == 512
+    assert slow_address(l, 0, 0, 8) == 1024
+    // With four GOBs in a block, the next GOB is below the first, and the second block follows.
+    assert slow_address(l, 2, 0, 8) == 512
+    assert slow_address(l, 2, 64, 0) == 2048
+    assert slow_address(l, 2, 32, 2) == 256 + 64
+    assert slow_address(l, 2, 16, 1) == 32 + 16
+}
+
+test "levels follow each other, with lower blocks for small ones" {
+    let p = places(texture(.Rgba8, 256, 256, 4, 9))?
+    assert [level_gobs(l.rows, 4) for l in p.levels] == [4, 4, 3, 2, 1, 0, 0, 0, 0]
+    assert [l.offset for l in p.levels] == [0, 262144, 327680, 344064, 348160, 349184, 349696, 350208, 350720]
+    assert p.layer_bytes == 351232
+    assert p.levels[8] == gfx.Level { offset: 350720, bytes: 512, width: 1, height: 1, row_bytes: 4, rows: 1 }
+}
+
+test "layers start at a whole block of the first level" {
+    assert places(texture(.Rgba8, 256, 256, 4, 9))?.layer_bytes == 351232
+    assert places(texture(.Rgba8, 256, 256, 4, 9, 6))?.layer_bytes == 352256
+}
+
+test "compressed levels count blocks" {
+    let p = places(texture(.Bc1, 100, 50, 1, 7))?
+    assert [l.row_bytes for l in p.levels] == [200, 104, 56, 24, 16, 8, 8]
+    assert [l.rows for l in p.levels] == [13, 7, 3, 2, 1, 1, 1]
+}
+
+test "layouts the hardware doesn't have are refused" {
+    for t in [texture(.Rgba8, 8, 8, 6), gfx.Texture { at: 256, ..texture(.Rgba8, 8, 8, 0) }] {
+        assert (try places(t)).is_err()
+    }
+}

@@ -1,0 +1,429 @@
+/// Textures as Vulkan images: copies of guest memory that are brought up to date before use.
+namespace gfx
+
+struct Image {
+    live: bool
+    /// With its plain format.
+    texture: Texture
+    places: Places
+    span: Span
+    handle: u64
+    piece: Piece
+    /// How the GPU has it, if it can't use the guest's format.
+    format: Format
+    /// By layer, then level.
+    uses: Vec<Use>
+    views: Vec<(ViewKey, u64)>
+    /// Guest memory as it was when the image was last brought up to date.
+    shadow: u64
+    fresh: bool
+    /// The last submission that compared guest memory, and the last that used the image.
+    checked: u64
+    used: u64
+}
+
+/// The last use of part of an image, which the next one may have to wait for.
+@derive(Copy, Eq)
+struct Use { layout: u32, stages: u32, access: u32, writes: bool = false }
+
+priv const UNUSED: Use = Use { layout: vk.IMAGE_LAYOUT_UNDEFINED, stages: vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, access: 0 }
+const SAMPLED: Use = Use {
+    layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    stages: vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    access: vk.ACCESS_SHADER_READ_BIT
+}
+const COPIED_FROM: Use = Use {
+    layout: vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stages: vk.PIPELINE_STAGE_TRANSFER_BIT, access: vk.ACCESS_TRANSFER_READ_BIT
+}
+const COPIED_TO: Use = Use {
+    layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stages: vk.PIPELINE_STAGE_TRANSFER_BIT
+    access: vk.ACCESS_TRANSFER_WRITE_BIT, writes: true
+}
+const DRAWN_TO: Use = Use {
+    layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, stages: vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+    access: vk.ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, writes: true
+}
+const DEPTH_USE: Use = Use {
+    layout: vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    stages: vk.PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+    access: vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, writes: true
+}
+
+@derive(Copy, Eq)
+struct ViewKey { format: u32, shape: TextureShape, layer: u32, layers: u32, first_level: u32, levels: u32, parts: [Part; 4], aspect: u32 }
+
+/// The parts of an image that exist.
+priv fn aspects(f: Format) -> u32 {
+    match f.storage().kind {
+        .Depth => vk.IMAGE_ASPECT_DEPTH_BIT
+        .DepthStencil => vk.IMAGE_ASPECT_DEPTH_BIT | vk.IMAGE_ASPECT_STENCIL_BIT
+        _ => vk.IMAGE_ASPECT_COLOR_BIT
+    }
+}
+
+/// The format to use instead of one this GPU can't.
+fn Device.stored(mut d: Device, f: Format) -> Format needs { Native } fails { Error } {
+    let s = f.storage()
+    if s.kind is .Bc && !d.can.bc { return f.without_bc() }
+    if s.kind is .Astc && !d.can.astc { fail bad("this GPU can't read ASTC textures, and there is no decoder for them") }
+    if f is .D24S8 && !d.supports(s.vk, vk.FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) { return .D32FloatS8 }
+    let needed = if f.is_depth() { vk.FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT } else { vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT }
+    if !d.supports(s.vk, needed) { fail bad("this GPU can't use $f textures") }
+    f
+}
+
+/// The image for a texture, with the contents it should have now. With `replaced`, the contents are
+/// about to be overwritten and don't matter.
+fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false) -> u64 needs { Native, Tiling } fails { Error } {
+    let texture = Texture { format: t.format.plain(), ..t }
+    let known = g.known.lookup(texture)
+    let k = if known is .Some(n) { n } else { g.add_image(texture)? }
+    g.settle(g.images[k].span, .Some(texture), replaced)?
+    g.refresh_image(k, replaced)?
+    k
+}
+
+fn Texture.can_be_cube(t: Texture) -> bool { t.width == t.height && t.layers >= 6 }
+
+priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fails { Error } {
+    let places = t.places()?
+    let span = Span { at: t.at, bytes: places.layer_bytes * t.layers.to_u64() }
+    g.drop_old_images(span)
+    let format = g.d.stored(t.format)?
+    if std.num.max(t.width, t.height) > g.d.limits.max_image_dimension2_d || t.layers > g.d.limits.max_image_array_layers {
+        fail bad("this GPU has no textures of ${t.width} by ${t.height} with ${t.layers} layers")
+    }
+    let v = format.storage().vk
+    let usage = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    if format.is_depth() { usage |= vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else if g.d.supports(v, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+        usage |= vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+    }
+    let flags: u32 = if format.is_depth() { 0 } else { vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT }
+    if t.can_be_cube() { flags |= vk.IMAGE_CREATE_CUBE_COMPATIBLE_BIT }
+    let info = g.d.scratch.put(vk.ImageCreateInfo {
+        flags
+        image_type: vk.IMAGE_TYPE_2D, format: v, extent: vk.Extent3D { width: t.width, height: t.height, depth: 1 }
+        mip_levels: t.levels, array_layers: t.layers, samples: vk.SAMPLE_COUNT_1_BIT, usage
+    })
+    let out = g.d.scratch.take(32)
+    ok(g.d.f.create_image(g.d.at, info, 0, out), "making an image")?
+    let handle: u64 = load(out)
+    g.d.f.get_image_memory_requirements(g.d.at, handle, out)
+    let piece = g.d.allocate(mut g.heap, load(out), vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true)?
+    ok(g.d.f.bind_image_memory(g.d.at, handle, piece.memory, piece.offset), "making an image")?
+    let count = t.layers.to_u64() * t.levels.to_u64()
+    let image = Image {
+        live: true, texture: t, places, span, handle, piece, format, uses: [UNUSED for _ in 0..count], views: []
+        shadow: C.calloc(span.bytes, 1), fresh: true, checked: 0, used: 0
+    }
+    let k: u64 = 0
+    while k < g.images.len() && g.images[k].live { k += 1 }
+    if k == g.images.len() { g.images.push(move image) } else { g.images[k] = move image }
+    g.known.insert(t, k)
+    k
+}
+
+priv const OLD: u64 = 60
+
+/// Images in memory that is now used for something else.
+priv fn Gpu.drop_old_images(mut g: Gpu, span: Span) needs { Native } {
+    for k in 0..g.images.len() {
+        if !g.images[k].live || !g.images[k].span.overlaps(span) || g.ahead.contains(k) { continue }
+        if g.images[k].used + OLD < g.submission { g.retire_image(k) }
+    }
+}
+
+fn Gpu.retire_image(mut g: Gpu, k: u64) needs { Native } {
+    for v in std.mem.take(mut g.images[k].views) {
+        g.drop_frames(v.1)
+        g.retire(.View(v.1))
+    }
+    g.retire(.Image { handle: g.images[k].handle, piece: g.images[k].piece })
+    let _ = g.known.remove(g.images[k].texture)
+    C.free(g.images[k].shadow)
+    g.images[k].live = false
+}
+
+/// Whether guest memory for one level still is what the image was made from.
+priv fn Gpu.is_same(g: Gpu, k: u64, at: u64, bytes: u64) -> bool needs { C } {
+    C.compare(g.host(g.images[k].span.at) + at, g.images[k].shadow + at, bytes) == 0
+}
+
+/// Copies levels the guest changed since the last time.
+priv fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling } fails { Error } {
+    if g.images[k].checked == g.submission { return }
+    g.images[k].checked = g.submission
+    let t = g.images[k].texture
+    if t.format.is_depth() {
+        if g.images[k].fresh { g.clear_new_depth(k) }
+        g.images[k].fresh = false
+        return
+    }
+    let fresh = g.images[k].fresh
+    g.images[k].fresh = false
+    // The rest of an array or the other levels aren't replaced by drawing to one of them.
+    let skip = replaced && t.levels == 1 && t.layers == 1
+    let host = g.host(t.at)
+    for layer in 0..t.layers {
+        for level in 0..t.levels {
+            let l = g.images[k].places.levels[level]
+            let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
+            if !fresh && g.is_same(k, at, l.bytes) { continue }
+            let _ = C.copy(g.images[k].shadow + at, host + at, l.bytes)
+            if !skip { g.upload(k, level, layer, g.images[k].shadow + at)? }
+        }
+    }
+}
+
+/// Where to record a copy that something recorded earlier in this submission mustn't see.
+fn Gpu.upload_commands(mut g: Gpu, used: u64) -> u64 needs { Native, Tiling } fails { Error } {
+    if used != g.submission { return g.slots[g.slot()].uploads }
+    g.leave_pass()?
+    g.commands()
+}
+
+priv fn Gpu.upload(mut g: Gpu, k: u64, level: u32, layer: u32, from: u64) needs { Native, Tiling } fails { Error } {
+    let commands = g.upload_commands(g.images[k].used)?
+    let t = g.images[k].texture
+    let l = g.images[k].places.levels[level]
+    let rows: Vec<u8> = []
+    untile(t, l, read_bytes(from, l.bytes), mut rows)
+    let whole = Area { width: l.width, height: l.height }
+    g.fill_image(commands, k, level, layer, whole, rows)?
+}
+
+/// Copies rows of blocks in the guest's format to part of an image.
+fn Gpu.fill_image(mut g: Gpu, commands: u64, k: u64, level: u32, layer: u32, area: Area, rows: [u8]) needs { Native } fails { Error } {
+    let format = g.images[k].texture.format
+    let decoded: Vec<u8> = if g.images[k].format != format { decode_bc(format, area.width, area.height, rows) } else { [] }
+    let bytes = std.num.max(rows.len(), decoded.len())
+    let place = g.stream(bytes, 16)?
+    let _ = C.copy_in(place.mapped, if decoded.len() > 0 { decoded.view_of() } else { rows })
+    g.use_image(commands, k, level, 1, layer, COPIED_TO)
+    let part = g.d.scratch.put(buffer_copy(place.offset, g.images[k].format, level, layer, area))
+    g.d.f.cmd_copy_buffer_to_image(commands, place.buffer, g.images[k].handle, COPIED_TO.layout, 1, part)
+}
+
+priv fn buffer_copy(offset: u64, format: Format, level: u32, layer: u32, a: Area) -> vk.BufferImageCopy {
+    vk.BufferImageCopy {
+        buffer_offset: offset, image_subresource: one_layer(aspects(format), level, layer)
+        image_offset: vk.Offset3D { x: a.x.to_i32(), y: a.y.to_i32() }
+        image_extent: vk.Extent3D { width: a.width, height: a.height, depth: 1 }
+    }
+}
+
+priv fn one_layer(aspect_mask: u32, level: u32, layer: u32) -> vk.ImageSubresourceLayers {
+    vk.ImageSubresourceLayers { aspect_mask, mip_level: level, base_array_layer: layer, layer_count: 1 }
+}
+
+/// Depth never comes from guest memory, whose layout for it is the GPU's own business. It starts as 0.
+priv fn Gpu.clear_new_depth(mut g: Gpu, k: u64) needs { Native } {
+    let commands = g.slots[g.slot()].uploads
+    let t = g.images[k].texture
+    for layer in 0..t.layers { g.use_image(commands, k, 0, t.levels, layer, COPIED_TO) }
+    let value = g.d.scratch.put([0u32, 0])
+    let range = g.d.scratch.put(vk.ImageSubresourceRange {
+        aspect_mask: aspects(g.images[k].format), level_count: t.levels, layer_count: t.layers
+    })
+    g.d.f.cmd_clear_depth_stencil_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range)
+}
+
+/// Makes some levels of a layer ready for a use, after everything before it that matters.
+fn Gpu.use_image(mut g: Gpu, commands: u64, k: u64, first_level: u32, levels: u32, layer: u32, next: Use) needs { Native } {
+    if commands == g.commands() { g.images[k].used = g.submission }
+    for level in first_level..first_level + levels {
+        let n = (layer * g.images[k].texture.levels + level).to_u64()
+        let last = g.images[k].uses[n]
+        if last == next && !next.writes { continue }
+        g.images[k].uses[n] = next
+        let barrier = g.d.scratch.put(vk.ImageMemoryBarrier {
+            src_access_mask: if last.writes { last.access } else { 0 }, dst_access_mask: next.access
+            old_layout: last.layout, new_layout: next.layout
+            src_queue_family_index: 0xFFFF_FFFF, dst_queue_family_index: 0xFFFF_FFFF, image: g.images[k].handle
+            subresource_range: vk.ImageSubresourceRange {
+                aspect_mask: aspects(g.images[k].format), base_mip_level: level, level_count: 1, base_array_layer: layer, layer_count: 1
+            }
+        })
+        g.d.f.cmd_pipeline_barrier(commands, last.stages, next.stages, 0, 0, 0, 0, 0, 1, barrier)
+    }
+}
+
+/// Some levels of some layers.
+@derive(Copy)
+struct Range { layer: u32, layers: u32 = 1, level: u32, levels: u32 = 1 }
+
+/// Whether they are ready for a use without a barrier.
+fn Image.is_ready(i: Image, r: Range, next: Use) -> bool {
+    for layer in r.layer..r.layer + r.layers {
+        for level in r.level..r.level + r.levels { if i.uses[layer * i.texture.levels + level] != next { return false } }
+    }
+    true
+}
+
+fn Gpu.mark_ahead(mut g: Gpu, k: u64) { if !g.ahead.contains(k) { g.ahead.push(k) } }
+
+/// A Vulkan view, made on first use. `format` is the guest's.
+fn Gpu.view_of(mut g: Gpu, k: u64, format: Format, shape: TextureShape, r: Range, parts: [Part; 4], target: bool) -> u64 needs { Native } fails { Error } {
+    let stored = if g.images[k].format == g.images[k].texture.format { format } else if format is .D24S8 { Format.D32FloatS8 } else { format.without_bc() }
+    let aspect = if target || !stored.is_depth() { aspects(stored) } else { vk.IMAGE_ASPECT_DEPTH_BIT }
+    let key = ViewKey { format: stored.storage().vk, shape, layer: r.layer, layers: r.layers, first_level: r.level, levels: r.levels, parts, aspect }
+    for v in g.images[k].views { if v.0 == key { return v.1 } }
+    let info = g.d.scratch.put(vk.ImageViewCreateInfo {
+        image: g.images[k].handle, view_type: view_type(shape), format: key.format
+        components: vk.ComponentMapping { r: swizzle(parts[0]), g: swizzle(parts[1]), b: swizzle(parts[2]), a: swizzle(parts[3]) }
+        subresource_range: vk.ImageSubresourceRange {
+            aspect_mask: aspect, base_mip_level: r.level, level_count: r.levels, base_array_layer: r.layer, layer_count: r.layers
+        }
+    })
+    let out = g.d.scratch.take(8)
+    ok(g.d.f.create_image_view(g.d.at, info, 0, out), "making a view")?
+    let handle: u64 = load(out)
+    g.images[k].views.push((key, handle))
+    handle
+}
+
+priv fn view_type(s: TextureShape) -> u32 {
+    match s {
+        .Plane => vk.IMAGE_VIEW_TYPE_2D
+        .Layers => vk.IMAGE_VIEW_TYPE_2D_ARRAY
+        .Cube => vk.IMAGE_VIEW_TYPE_CUBE
+    }
+}
+
+const PLAIN_PARTS: [Part; 4] = [.R, .G, .B, .A]
+
+priv fn swizzle(p: Part) -> u32 {
+    match p {
+        .Zero => vk.COMPONENT_SWIZZLE_ZERO
+        .One => vk.COMPONENT_SWIZZLE_ONE
+        .R => vk.COMPONENT_SWIZZLE_R
+        .G => vk.COMPONENT_SWIZZLE_G
+        .B => vk.COMPONENT_SWIZZLE_B
+        .A => vk.COMPONENT_SWIZZLE_A
+    }
+}
+
+/// Copies an area to memory the CPU sees, where it is once the submission is done.
+priv fn Gpu.fetch(mut g: Gpu, k: u64, level: u32, layer: u32, a: Area) -> (Place, u64) needs { Native, Tiling } fails { Error } {
+    g.leave_pass()?
+    let f = g.images[k].format.storage()
+    let bytes = blocks(a.width, f.width).to_u64() * blocks(a.height, f.height).to_u64() * f.bytes.to_u64()
+    let place = g.stream(bytes, 16)?
+    let commands = g.commands()
+    g.use_image(commands, k, level, 1, layer, COPIED_FROM)
+    let part = g.d.scratch.put(buffer_copy(place.offset, g.images[k].format, level, layer, a))
+    g.d.f.cmd_copy_image_to_buffer(commands, g.images[k].handle, COPIED_FROM.layout, place.buffer, 1, part)
+    let barrier = g.d.scratch.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_HOST_READ_BIT })
+    g.d.f.cmd_pipeline_barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_HOST_BIT, 0, 1, barrier, 0, 0, 0, 0)
+    (place, bytes)
+}
+
+fn Gpu.keep(mut g: Gpu, s: Slice) needs { Native, Tiling } fails { Error } {
+    let k = g.image(s.texture)?
+    let l = g.images[k].places.levels[s.level]
+    let (place, bytes) = g.fetch(k, s.level, s.layer, Area { width: l.width, height: l.height })?
+    g.expect(Landing { from: place.mapped, span: Span { at: 0, bytes: 0 }, what: .Keep(bytes) })
+}
+
+/// Gives guest memory the contents of an image, and waits for that. Depth is lost: nothing but
+/// drawing can use it.
+fn Gpu.write_back(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
+    let t = g.images[k].texture
+    if t.format.is_depth() || t.format != g.images[k].format { return }
+    for layer in 0..t.layers {
+        for level in 0..t.levels {
+            let l = g.images[k].places.levels[level]
+            let (place, _) = g.fetch(k, level, layer, Area { width: l.width, height: l.height })?
+            g.expect(Landing { from: place.mapped, span: g.images[k].span, what: .Level { image: k, level, layer } })
+        }
+    }
+    let now = g.submission
+    g.flush()?
+    g.finish(now)?
+}
+
+/// Writes a level to guest memory, unless the guest has written there itself since.
+fn Gpu.land_level(mut g: Gpu, from: u64, k: u64, level: u32, layer: u32) needs { Native, Tiling } {
+    let l = g.images[k].places.levels[level]
+    let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
+    if !g.is_same(k, at, l.bytes) { return }
+    let bytes = read_bytes(g.images[k].shadow + at, l.bytes)
+    tile(g.images[k].texture, l, read_bytes(from, l.rows.to_u64() * l.row_bytes.to_u64()), mut bytes)
+    let _ = C.copy_in(g.images[k].shadow + at, bytes)
+    let _ = C.copy_in(g.host(g.images[k].span.at) + at, bytes)
+}
+
+// Copies the guest asks for.
+
+fn Gpu.copy_to_texture(mut g: Gpu, from: Pixels, to: Slice, area: Area) needs { Native, Tiling } fails { Error } {
+    let f = to.texture.format.storage()
+    g.settle(from.span(to.texture.format, area), .None)?
+    let k = g.image(to.texture)?
+    g.leave_pass()?
+    let row_bytes = (blocks(area.width, f.width) * f.bytes).to_u64()
+    let rows = std.bytes.Bytes.new()
+    for y in 0..blocks(area.height, f.height).to_u64() {
+        rows.push_bytes(read_bytes(g.host(from.at) + y * from.stride.to_u64(), row_bytes))
+    }
+    g.fill_image(g.commands(), k, to.level, to.layer, area, rows)?
+    g.mark_ahead(k)
+    g.state.ready = false
+}
+
+fn Gpu.copy_from_texture(mut g: Gpu, from: Slice, area: Area, to: Pixels) needs { Native, Tiling } fails { Error } {
+    let format = from.texture.format
+    let f = format.storage()
+    let span = to.span(format, area)
+    g.settle(span, .None)?
+    let k = g.image(from.texture)?
+    if g.images[k].format != g.images[k].texture.format { fail bad("this GPU doesn't have $format, so it can't be copied back") }
+    let (place, _) = g.fetch(k, from.level, from.layer, area)?
+    let rows = blocks(area.height, f.height).to_u64()
+    let row_bytes = (blocks(area.width, f.width) * f.bytes).to_u64()
+    g.expect(Landing { from: place.mapped, span, what: .Rows { row_bytes, rows, stride: to.stride.to_u64() } })
+    g.state.ready = false
+}
+
+fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter: Filter) needs { Native, Tiling } fails { Error } {
+    let source = g.image(from.texture)?
+    let target = g.image(to.texture)?
+    g.leave_pass()?
+    let commands = g.commands()
+    let aspect = aspects(g.images[source].format)
+    g.use_image(commands, source, from.level, 1, from.layer, COPIED_FROM)
+    g.use_image(commands, target, to.level, 1, to.layer, COPIED_TO)
+    let (x, y) = (g.images[source].handle, g.images[target].handle)
+    if g.images[source].format == g.images[target].format && a.width == b.width && a.height == b.height {
+        let part = g.d.scratch.put(vk.ImageCopy {
+            src_subresource: one_layer(aspect, from.level, from.layer), src_offset: vk.Offset3D { x: a.x.to_i32(), y: a.y.to_i32() }
+            dst_subresource: one_layer(aspect, to.level, to.layer), dst_offset: vk.Offset3D { x: b.x.to_i32(), y: b.y.to_i32() }
+            extent: vk.Extent3D { width: a.width, height: a.height, depth: 1 }
+        })
+        g.d.f.cmd_copy_image(commands, x, COPIED_FROM.layout, y, COPIED_TO.layout, 1, part)
+    } else {
+        let can = g.d.supports(g.images[source].format.storage().vk, vk.FORMAT_FEATURE_BLIT_SRC_BIT)
+            && g.d.supports(g.images[target].format.storage().vk, vk.FORMAT_FEATURE_BLIT_DST_BIT)
+        if !can { fail bad("this GPU can't copy ${from.texture.format} to ${to.texture.format}") }
+        let part = g.d.scratch.put(vk.ImageBlit {
+            src_subresource: one_layer(aspect, from.level, from.layer), src_offsets: corners(a)
+            dst_subresource: one_layer(aspect, to.level, to.layer), dst_offsets: corners(b)
+        })
+        let f = g.usable_filter(filter, g.images[source].format)
+        g.d.f.cmd_blit_image(commands, x, COPIED_FROM.layout, y, COPIED_TO.layout, 1, part, f)
+    }
+    g.mark_ahead(target)
+    g.state.ready = false
+}
+
+priv fn corners(a: Area) -> [vk.Offset3D; 2] {
+    [
+        vk.Offset3D { x: a.x.to_i32(), y: a.y.to_i32() }
+        vk.Offset3D { x: (a.x + a.width).to_i32(), y: (a.y + a.height).to_i32(), z: 1 }
+    ]
+}
+
+/// Not every format can be blended between texels; those take the nearest one.
+fn Gpu.usable_filter(mut g: Gpu, f: Filter, format: Format) -> u32 needs { Native } {
+    let linear = f is .Linear && g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+    if linear { vk.FILTER_LINEAR } else { vk.FILTER_NEAREST }
+}

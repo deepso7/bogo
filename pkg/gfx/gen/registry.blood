@@ -1,0 +1,171 @@
+/// Reads the parts of the Vulkan registry the binding needs.
+namespace gfx.gen
+
+/// A struct member or command parameter.
+struct Slot {
+    name: str
+    r#type: str
+    pointer: bool
+    /// Array lengths, as numbers or constant names.
+    sizes: Vec<str>
+    /// The `sType` value, or nothing.
+    value: str
+}
+
+struct Command { returns: str, slots: Vec<Slot> }
+
+struct Registry {
+    structs: Map<str, Vec<Slot>>
+    unions: Set<str>
+    handles: Set<str>
+    /// Flag types with 64 bits.
+    wide: Set<str>
+    /// Constant names with their value written as Blood.
+    constants: Map<str, str>
+    commands: Map<str, Command>
+}
+
+fn Registry.read(text: str) -> Registry fails { BadXml } {
+    let r = Registry {
+        structs: Map.new(), unions: Set.new(), handles: Set.new(), wide: Set.new(), constants: Map.new(), commands: Map.new()
+    }
+    let s = Scanner { text: text.clone() }
+    let extension: i64 = 0
+    loop {
+        match s.next()? {
+            .End => { break }
+            .Open { name, attributes, empty } => {
+                if !for_vulkan(attributes) {
+                    if !empty { skip(mut s, name)? }
+                    continue
+                }
+                match name {
+                    "extension" => { extension = std.num.parse_i64(attribute(attributes, "number")) ?? 0 }
+                    "type" => { if !empty { r.read_type(mut s, attributes)? } }
+                    "enum" => { r.read_constant(attributes, extension) }
+                    "command" => { if !empty { r.read_command(mut s)? } }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    r
+}
+
+/// Some entries exist twice, once for Vulkan and once for its safety-critical variant.
+priv fn for_vulkan(attributes: [(str, str)]) -> bool {
+    let api = attribute(attributes, "api")
+    api.is_empty() || api.split(",").contains("vulkan")
+}
+
+priv fn skip(mut s: Scanner, name: str) fails { BadXml } {
+    loop {
+        match s.next()? {
+            .Close(n) => { if n == name { return } }
+            .End => { fail BadXml { at: s.at } }
+            _ => {}
+        }
+    }
+}
+
+priv fn Registry.read_type(mut r: Registry, mut s: Scanner, attributes: [(str, str)]) fails { BadXml } {
+    let category = attribute(attributes, "category")
+    let name = attribute(attributes, "name")
+    if category == "struct" || category == "union" {
+        let members = slots(mut s, "member", "type")?
+        if category == "union" { let _ = r.unions.insert(name.clone()) }
+        r.structs.insert(name, members)
+        return
+    }
+    let slot = slot_until(mut s, "type")?
+    if category == "handle" { let _ = r.handles.insert(slot.name.clone()) }
+    if category == "bitmask" && slot.r#type == "VkFlags64" { let _ = r.wide.insert(slot.name.clone()) }
+}
+
+priv fn Registry.read_command(mut r: Registry, mut s: Scanner) fails { BadXml } {
+    loop {
+        match s.next()? {
+            .Open { name, .. } => {
+                if name == "proto" {
+                    let proto = slot_until(mut s, "proto")?
+                    let params = slots(mut s, "param", "command")?
+                    r.commands.insert(proto.name.clone(), Command { returns: proto.r#type.clone(), slots: params })
+                    return
+                }
+            }
+            .Close(_) | .End => { return }
+            .Text(_) => {}
+        }
+    }
+}
+
+/// All `each` elements up to the end of `whole`.
+priv fn slots(mut s: Scanner, each: str, whole: str) -> Vec<Slot> fails { BadXml } {
+    let out: Vec<Slot> = []
+    loop {
+        match s.next()? {
+            .Open { name, attributes, empty } => {
+                if empty { continue }
+                if name != each || !for_vulkan(attributes) {
+                    skip(mut s, name)?
+                    continue
+                }
+                let slot = slot_until(mut s, each)?
+                slot.value = attribute(attributes, "values")
+                out.push(slot)
+            }
+            .Close(n) => { if n == whole { return out } }
+            .End => { fail BadXml { at: s.at } }
+            .Text(_) => {}
+        }
+    }
+}
+
+/// Reads a C declaration such as `const <type>float</type> <name>x</name>[4]`.
+priv fn slot_until(mut s: Scanner, end: str) -> Slot fails { BadXml } {
+    let slot = Slot { name: "", r#type: "", pointer: false, sizes: [], value: "" }
+    let inside = ""
+    loop {
+        match s.next()? {
+            .Open { name, empty, .. } => {
+                if name == "comment" { skip(mut s, "comment")? } else if !empty { inside = name.clone() }
+            }
+            .Close(n) => {
+                if n == end && n != inside { return slot }
+                inside = ""
+            }
+            .Text(t) => {
+                match inside {
+                    "type" => { slot.r#type = t.trim() }
+                    "name" => { slot.name = t.trim() }
+                    "enum" => { slot.sizes.push(t.trim()) }
+                    _ => {
+                        if t.contains("*") { slot.pointer = true }
+                        for part in t.split("[") {
+                            let close = part.find("]") ?? 0
+                            if close > 0 { slot.sizes.push(part[..close].clone()) }
+                        }
+                    }
+                }
+            }
+            .End => { fail BadXml { at: s.at } }
+        }
+    }
+}
+
+/// Extension constants are numbered from the extension's own number.
+priv fn Registry.read_constant(mut r: Registry, a: [(str, str)], extension: i64) {
+    let name = attribute(a, "name")
+    let value = attribute(a, "value")
+    let bit = attribute(a, "bitpos")
+    let offset = attribute(a, "offset")
+    if !bit.is_empty() { value = "${1u64 << (std.num.parse_u64(bit) ?? 0)}" }
+    if !offset.is_empty() {
+        let own = attribute(a, "extnumber")
+        let number = if own.is_empty() { extension } else { std.num.parse_i64(own) ?? 0 }
+        let n = 1_000_000_000 + (number - 1) * 1000 + (std.num.parse_i64(offset) ?? 0)
+        value = if attribute(a, "dir") == "-" { "-$n" } else { "$n" }
+    }
+    if !value.is_empty() { r.constants.insert(name, value) }
+}

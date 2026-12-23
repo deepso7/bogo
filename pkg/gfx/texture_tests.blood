@@ -1,0 +1,207 @@
+/// Formats and kinds of textures.
+namespace gfx
+
+/// Draws a texture over a target of the same size with nothing between them, and reads that back.
+priv fn seen(options: Options, picture: Texture, bytes: [u8], to: Format, number: Number = .Float) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+    let b = Bench.open(options)?
+    b.write(picture.at, bytes)
+    b.write(VERTICES, picture_box())
+    let p = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 4, number })))?
+    let t = Texture { at: TARGET, format: to, width: picture.width, height: picture.height, layout: .Linear { stride: picture.width * to.storage().bytes } }
+    let commands = setup(t, p, 192)
+    add(mut commands, [
+        .SetViewport(Viewport { width: t.width.to_f32(), height: t.height.to_f32() })
+        .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: picture }, sampler: Sampler { wrap_x: .Edge, wrap_y: .Edge } }, draw(0, 6)
+    ])
+    b.g.submit(commands)?
+    let image = b.g.read(Slice { texture: t })?
+    b.close()?
+    image
+}
+
+priv fn float_at(bytes: [u8], k: u64) -> f32 {
+    let bits: u32 = 0
+    for i in 0..4u32 { bits |= bytes[k * 4 + i.to_u64()].to_u32() << (i * 8) }
+    std.f32.from_bits(bits)
+}
+
+priv fn random_bytes(n: u64, seed: u64) -> Vec<u8> {
+    let r = seed * 2 + 1
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push((r >> 56).to_u8())
+    }
+    out
+}
+
+test "the BC decoder agrees with the driver's on random blocks" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        // Rounding may differ in the formats that leave it open; lavapipe's shortcuts are up to 2 off.
+        for f in [
+            (Format.Bc1, 1.01f32 / 255.0), (.Bc2, 1.01 / 255.0), (.Bc3, 2.01 / 255.0), (.Bc4, 2.01 / 255.0), (.Bc4Snorm, 2.01 / 127.0)
+            (.Bc5, 2.01 / 255.0), (.Bc5Snorm, 2.01 / 127.0), (.Bc6hUfloat, 0.0), (.Bc6hSfloat, 0.0), (.Bc7, 0.0), (.Bc7Srgb, 0.002)
+        ] {
+            let size = f.0.storage().bytes
+            // The last blocks are cut off.
+            let picture = Texture { at: PICTURE, format: f.0, width: 254, height: 253, layout: .Linear { stride: 64 * size } }
+            let bytes = random_bytes((4096 * size).to_u64(), 5)
+            if f.0 is .Bc7 | .Bc7Srgb {
+                // Every mode as often as the others, instead of half the blocks in mode 0.
+                for k in 0..4096u64 {
+                    let mode = k % 8
+                    let low = bytes[k * 16].to_u64() << (mode + 1)
+                    bytes[k * 16] = ((low | (1u64 << mode)) & 255).to_u8()
+                }
+            }
+            let theirs = seen(Options {}, picture, bytes, .Rgba32Float)?
+            let ours = seen(Options { without_bc: true }, picture, bytes, .Rgba32Float)?
+            let wrong: u64 = 0
+            for k in 0..theirs.len() / 4 {
+                let (a, b) = (float_at(theirs, k), float_at(ours, k))
+                if !((a - b).abs() <= f.1 || a == b) { wrong += 1 }
+            }
+            assert "${f.0}: $wrong wrong" == "${f.0}: 0 wrong"
+        }
+    } }
+}
+
+test "a blue BC1 block, by hand" {
+    // Both ends are 0x001F, and every pixel takes the first.
+    assert decode_bc(.Bc1, 1, 2, [0x1F, 0, 0x1F, 0, 0, 0, 0, 0]) == [0, 0, 255, 255, 0, 0, 255, 255]
+}
+
+test "a BC4 ramp, by hand" {
+    // The first row takes indices 0 to 3 of a ramp from 200 to 20: 6/7 and 5/7 of the way back up.
+    assert decode_bc(.Bc4, 4, 1, [200, 20, 0b10_001_000, 0b0110, 0, 0, 0, 0]) == [200, 20, 174, 149]
+    // From -20 to 100 there are only six steps.
+    assert decode_bc(.Bc4Snorm, 4, 1, [0xEC, 100, 0b10_001_000, 0b1100, 0, 0, 0, 0]) == [0xEC, 100, 4, 0x81]
+}
+
+test "ASTC is refused without support, and the error says why" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let picture = Texture { at: PICTURE, format: .Astc(.B8x8), width: 32, height: 32, layout: .Linear { stride: 64 } }
+        let result = try seen(Options { without_astc: true }, picture, random_bytes(256, 1), .Rgba8)
+        let .Err(e) = result else { fail bad("nothing failed") }
+        assert e.problem.contains("ASTC") && e.command == .Some(7)
+    } }
+}
+
+test "one ASTC block of a single colour goes through where the driver has it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let g = Gpu.open(Options {})?
+        let has = g.abilities().astc
+        g.close()
+        if !has { return }
+        let block: Vec<u8> = [0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0x80, 0xFF, 0xFF]
+        let picture = Texture { at: PICTURE, format: .Astc(.B6x5), width: 6, height: 5, layout: .Linear { stride: 16 } }
+        let image = seen(Options {}, picture, block, .Rgba8)?
+        for k in 0..30u64 { assert image[k * 4..k * 4 + 4].to_vec() == [255, 0, 128, 255] }
+    } }
+}
+
+test "packed, sRGB and whole number formats keep their parts in order" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for c in [
+            (Format.B5g6r5, [0x1Fu8, 0, 0, 0], [0u8, 0, 255, 255]), (.R5g6b5, [0x1F, 0, 0, 0], [255, 0, 0, 255])
+            (.Rgb10a2, [0xFF, 0x03, 0, 0xC0], [255, 0, 0, 255]), (.Bgra8, [255, 0, 0, 51], [0, 0, 255, 51])
+            (.Rgba8Srgb, [188, 0, 0, 51], [128, 0, 0, 51]), (.R11g11b10Float, [0xC0, 0x03, 0, 0], [255, 0, 0, 255])
+            (.Rg8, [51, 102, 0, 0], [51, 102, 0, 255]), (.Rgba8Snorm, [127, 0x81, 0, 127], [255, 0, 0, 255])
+        ] {
+            let picture = Texture { at: PICTURE, format: c.0, width: 1, height: 1, layout: .Linear { stride: 4 } }
+            assert (c.0, seen(Options {}, picture, c.1, .Rgba8)?) == (c.0, c.2.to_vec())
+        }
+        let whole_ = Texture { at: PICTURE, format: .Rgba8Uint, width: 1, height: 1, layout: .Linear { stride: 4 } }
+        assert seen(Options {}, whole_, [1, 2, 3, 200], .Rgba8Uint, .Uint)? == [1, 2, 3, 200]
+        assert (try seen(Options {}, whole_, [1, 2, 3, 200], .Rgba8)).is_err()
+    } }
+}
+
+/// Rows of whole layers and levels one after another, for tests of textures that have them.
+layer Stacked: Tiling {
+    fn places(t: Texture) -> Places fails { Error } {
+        let levels: Vec<Level> = []
+        let at: u64 = 0
+        for k in 0..t.levels {
+            let l = t.level(k)
+            l.offset = at
+            l.bytes = l.rows.to_u64() * l.row_bytes.to_u64()
+            at += l.bytes
+            levels.push(l)
+        }
+        Places { levels, layer_bytes: at }
+    }
+    fn untile(_: Texture, _: Level, tiled: [u8], mut rows: Vec<u8>) { for b in tiled { rows.push(b) } }
+    fn tile(_: Texture, _: Level, rows: [u8], mut tiled: [u8]) { copy(mut tiled, 0, rows, 0, rows.len()) }
+}
+
+test "levels, layers and cubes" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let plane = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        let layers = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 1, shape: .Layers })))?
+        let cube = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 0, shape: .Cube })))?
+        // Seven layers with levels of 4, 2 and 1 pixels, each with its own colour.
+        let picture = Texture { at: PICTURE, format: .Rgba8, width: 4, height: 4, layers: 7, levels: 3, layout: .Tiled(0) }
+        let bytes: Vec<u8> = []
+        for layer in 0..7u32 {
+            for level in 0..3u32 {
+                for _ in 0..16u32 >> (level * 2) { for v in [layer * 10, level * 10, 7, 255] { bytes.push(v.to_u8()) } }
+            }
+        }
+        b.write(PICTURE, bytes)
+        let places: Vec<u8> = []
+        // The middle of the picture, layer 5, and the direction of a cube's fourth side: -Y.
+        for c in [[0.5f32, 0.5, 0.0, 0.0], [0.5, 0.5, 5.0, 0.0], [0.0, -1.0, 0.0, 0.0]] { places.append_copy(box(-1.0, -1.0, 1.0, 1.0, 0.0, c)) }
+        b.write(VERTICES, places)
+        for c in [
+            (plane, 0u32, View { texture: picture, layer: 2, first_level: 1 }, [20u8, 10, 7, 255])
+            (plane, 0, View { texture: picture, layer: 6, first_level: 2, levels: 1 }, [60, 20, 7, 255])
+            (layers, 6, View { texture: picture, layer: 1 }, [60, 0, 7, 255])
+            (cube, 12, View { texture: picture, layer: 1 }, [40, 0, 7, 255])
+        ] {
+            let commands = setup(target(), c.0, 576)
+            add(mut commands, [.SetTexture { stage: .Fragment, slot: 7, view_: c.2, sampler: Sampler {} }, draw(c.1, 6)])
+            b.g.submit(commands)?
+            let got = pixel(b.g.read(Slice { texture: target() })?, 9, 9)
+            for k in 0..4 { assert "${c.2.layer}.$k ${got[k]}" == "${c.2.layer}.$k ${c.3[k]}" }
+        }
+        // Drawing to one level of one layer leaves the others, and all reach guest memory.
+        let part = Slice { texture: picture, level: 1, layer: 3 }
+        b.g.submit([
+            .SetTargets { colors: [part], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }
+            // Used as something else, which needs the guest's memory.
+            .CopyBuffer { from: Span { at: PICTURE, bytes: bytes.len() }, to: RESULT }
+        ])?
+        for k in 0..16u64 { bytes[3 * 84 + 64 + k] = 255 }
+        assert b.read(RESULT, bytes.len()) == bytes
+        assert b.read(PICTURE, bytes.len()) == bytes
+        b.close()?
+    } }
+}
+
+test "comparing with a depth texture, as shadows do" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let flat = b.g.add_program(plain_vertex(), .None)?
+        let shadow = b.g.add_program(plain_vertex(), .Some(shadow_fragment()))?
+        let vertices = box(-1.0, -1.0, 0.0, 1.0, 0.25, [0.0; 4])
+        for p in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            vertices.append_copy(floats([p.0, p.1, 0.0, 1.0, p.0 * 0.5 + 0.5, p.1 * 0.5 + 0.5, 0.0, 0.5]))
+        }
+        b.write(VERTICES, vertices)
+        let map = target(DEPTH_TARGET, .D32Float)
+        let commands = setup(target(), shadow, 384)
+        add(mut commands, [
+            .SetTargets { colors: [], depth: .Some(Slice { texture: map }) }, .ClearDepth { depth: .Some(1.0), stencil: .None }
+            .SetProgram(flat), .SetDepth(Depth { on: true, write: true }), draw(0, 6)
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .SetProgram(shadow), .SetDepth(Depth {})
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: map }, sampler: Sampler { compare: .Some(.LessEqual) } }, draw(6, 6)
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        // The reference, 0.5, is behind 0.25 on the left and before 1 on the right.
+        for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == (if x < 16 { [0u8; 4] } else { [255u8; 4] }) } }
+        b.close()?
+    } }
+}

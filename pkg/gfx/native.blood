@@ -1,0 +1,97 @@
+/// Memory outside Blood's own, which is where Vulkan reads its structs.
+namespace gfx
+
+pub shareable extern service C {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+    fn copy(to: u64, from: u64, bytes: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, from: [u8]) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+    fn compare(a: u64, b: u64, bytes: u64) -> i32 = "memcmp"
+    fn fill(at: u64, value: i32, bytes: u64) -> u64 = "memset"
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @c_symbol("bogo_gfx_message") fn on_message() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> u32>
+}
+
+/// What everything that draws needs. `vk.Calls` must be provided inside the other two.
+pub bundle Native = { C, vk.Calls, std.Unsafe }
+
+priv fn load<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+priv fn store<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move v) }
+
+priv fn read_bytes(at: u64, bytes: u64) -> Vec<u8> needs { C } {
+    let out = Vec.zeroed_u8(bytes)
+    if bytes > 0 { let _ = C.copy_out(mut out, at, bytes) }
+    out
+}
+
+/// The text at `at`, up to `most` bytes.
+priv fn read_text(at: u64, most: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    while at != 0 && out.len() < most {
+        let b: u8 = load(at + out.len())
+        if b == 0 { break }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Structs for one Vulkan call after another. All of them go away together at `clear`.
+struct Scratch { chunks: Vec<Chunk>, chunk: u64, used: u64 }
+
+@derive(Copy)
+priv struct Chunk { at: u64, bytes: u64 }
+
+priv const CHUNK_BYTES: u64 = 0x1_0000
+
+fn Scratch.new() -> Scratch { Scratch { chunks: [], chunk: 0, used: 0 } }
+
+fn Scratch.clear(mut s: Scratch) {
+    s.chunk = 0
+    s.used = 0
+}
+
+fn Scratch.free(mut s: Scratch) needs { C } {
+    for c in s.chunks { C.free(c.at) }
+    s.chunks.clear()
+    s.clear()
+}
+
+/// Zeroed memory, aligned to 16 bytes.
+fn Scratch.take(mut s: Scratch, bytes: u64) -> u64 needs { C } {
+    loop {
+        if s.chunk == s.chunks.len() {
+            let size = std.num.max(bytes, CHUNK_BYTES)
+            s.chunks.push(Chunk { at: C.calloc(size, 1), bytes: size })
+        }
+        let c = s.chunks[s.chunk]
+        if c.bytes - s.used >= bytes {
+            let at = c.at + s.used
+            s.used = std.num.min(up_to(s.used + bytes, 16), c.bytes)
+            let _ = C.fill(at, 0, bytes)
+            return at
+        }
+        s.chunk += 1
+        s.used = 0
+    }
+}
+
+fn Scratch.put<T: std.Copy>(mut s: Scratch, move v: T) -> u64 needs { C, std.Unsafe } {
+    let at = s.take(std.mem.size_of<T>())
+    store(at, move v)
+    at
+}
+
+/// An array. An empty one is still a valid address.
+fn Scratch.list<T: std.Copy>(mut s: Scratch, v: [T]) -> u64 needs { C, std.Unsafe } {
+    let at = s.take(v.len() * std.mem.size_of<T>() + 8)
+    for k in 0..v.len() { store(at + k * std.mem.size_of<T>(), v[k].clone()) }
+    at
+}
+
+fn Scratch.text(mut s: Scratch, v: str) -> u64 needs { C } {
+    let at = s.take(v.len() + 1)
+    let _ = C.copy_in(at, std.bytes.of_str(v))
+    at
+}

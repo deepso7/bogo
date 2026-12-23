@@ -1,0 +1,148 @@
+/// Guest memory as GPU buffers. Vertices and indices are read from copies in the GPU's own memory,
+/// uniforms from a fresh copy for each submission.
+///
+/// Everything else only uses `buffer` and `uniform`. If the GPU can one day use the guest's memory
+/// in place, only this file changes.
+namespace gfx
+
+/// A copy of a range of guest memory.
+struct Buffer {
+    live: bool
+    span: Span
+    handle: u64
+    piece: Piece
+    /// The same as in `Image`.
+    shadow: u64
+    fresh: bool
+    checked: u64
+    used: u64
+}
+
+@derive(Copy, Eq, Hash)
+struct UniformKey { span: Span, bytes: u64 }
+
+/// Buffers cover whole pieces of this size, so that neighbours end up in the same one.
+priv const BUFFER_STEP: u64 = 0x1_0000
+/// How finely changes are looked for.
+priv const CHANGE_STEP: u64 = 4096
+
+fn Gpu.make_buffer(mut g: Gpu, bytes: u64, usage: u32, want: u32) -> (u64, Piece) needs { Native } fails { Error } {
+    let info = g.d.scratch.put(vk.BufferCreateInfo { size: bytes, usage })
+    let out = g.d.scratch.take(32)
+    ok(g.d.f.create_buffer(g.d.at, info, 0, out), "making a buffer")?
+    let handle: u64 = load(out)
+    g.d.f.get_buffer_memory_requirements(g.d.at, handle, out)
+    let piece = g.d.allocate(mut g.heap, load(out), want, false)?
+    ok(g.d.f.bind_buffer_memory(g.d.at, handle, piece.memory, piece.offset), "making a buffer")?
+    (handle, Piece { bytes, ..piece })
+}
+
+/// The GPU's copy of a range, brought up to date, and where in it the range starts.
+fn Gpu.buffer(mut g: Gpu, span: Span) -> (u64, u64) needs { Native, Tiling } fails { Error } {
+    let k = g.find_buffer(span)?
+    g.refresh_buffer(k)?
+    g.buffers[k].used = g.submission
+    (g.buffers[k].handle, span.at - g.buffers[k].span.at)
+}
+
+priv fn Gpu.find_buffer(mut g: Gpu, span: Span) -> u64 needs { Native } fails { Error } {
+    for k in 0..g.buffers.len() { if g.buffers[k].live && g.buffers[k].span.holds(span) { return k } }
+    let whole = g.around(span)
+    // One buffer replaces all it touches, so a range is never in two of them.
+    let k: u64 = 0
+    while k < g.buffers.len() {
+        let s = g.buffers[k].span
+        if g.buffers[k].live && s.overlaps(whole) {
+            let at = std.num.min(s.at, whole.at)
+            whole = Span { at, bytes: std.num.max(s.end(), whole.end()) - at }
+            g.retire_buffer(k)
+            k = 0
+        } else { k += 1 }
+    }
+    let usage = vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_VERTEX_BUFFER_BIT | vk.BUFFER_USAGE_INDEX_BUFFER_BIT
+    let (handle, piece) = g.make_buffer(whole.bytes, usage, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+    let b = Buffer { live: true, span: whole, handle, piece, shadow: C.calloc(whole.bytes, 1), fresh: true, checked: 0, used: 0 }
+    let free: u64 = 0
+    while free < g.buffers.len() && g.buffers[free].live { free += 1 }
+    if free == g.buffers.len() { g.buffers.push(move b) } else { g.buffers[free] = move b }
+    free
+}
+
+/// The range widened to whole steps, but not past the guest's memory.
+priv fn Gpu.around(g: Gpu, span: Span) -> Span {
+    for m in g.memory {
+        if !m.span.holds(span) { continue }
+        let at = std.num.max(span.at / BUFFER_STEP * BUFFER_STEP, m.span.at)
+        let end = std.num.min(up_to(span.end() - m.span.at, BUFFER_STEP) + m.span.at, m.span.end())
+        return Span { at, bytes: end - at }
+    }
+    span
+}
+
+fn Gpu.retire_buffer(mut g: Gpu, k: u64) needs { Native } {
+    g.retire(.Buffer { handle: g.buffers[k].handle, piece: g.buffers[k].piece })
+    C.free(g.buffers[k].shadow)
+    g.buffers[k].live = false
+}
+
+priv fn Gpu.refresh_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
+    if g.buffers[k].checked == g.submission { return }
+    g.buffers[k].checked = g.submission
+    let changes = g.take_changes(k)
+    if changes.len() == 0 { return }
+    let commands = g.upload_commands(g.buffers[k].used)?
+    let slot = g.slot()
+    let apart = commands == g.slots[slot].uploads
+    if !apart || !g.slots[slot].uploading { g.buffer_barrier(commands, true) }
+    for c in changes {
+        let place = g.stream(c.bytes, 4)?
+        let _ = C.copy(place.mapped, g.buffers[k].shadow + c.at, c.bytes)
+        let part = g.d.scratch.put(vk.BufferCopy { src_offset: place.offset, dst_offset: c.at, size: c.bytes })
+        g.d.f.cmd_copy_buffer(commands, place.buffer, g.buffers[k].handle, 1, part)
+    }
+    if apart { g.slots[slot].uploading = true } else { g.buffer_barrier(commands, false) }
+}
+
+/// Updates the shadow, and returns the ranges within the buffer that changed.
+priv fn Gpu.take_changes(mut g: Gpu, k: u64) -> Vec<Chunk> needs { C } {
+    let host = g.host(g.buffers[k].span.at)
+    let (bytes, shadow, fresh) = (g.buffers[k].span.bytes, g.buffers[k].shadow, g.buffers[k].fresh)
+    g.buffers[k].fresh = false
+    let out: Vec<Chunk> = []
+    let at: u64 = 0
+    while at < bytes {
+        let n = std.num.min(CHANGE_STEP, bytes - at)
+        if fresh || C.compare(host + at, shadow + at, n) != 0 {
+            let _ = C.copy(shadow + at, host + at, n)
+            let last = out.len()
+            if last > 0 && out[last - 1].at + out[last - 1].bytes == at { out[last - 1].bytes += n } else { out.push(Chunk { at, bytes: n }) }
+        }
+        at += n
+    }
+    out
+}
+
+/// Between draws that read buffers and copies that change them, in one order or the other.
+fn Gpu.buffer_barrier(mut g: Gpu, commands: u64, copies_next: bool) needs { Native } {
+    let read = vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk.ACCESS_INDEX_READ_BIT
+    let info = g.d.scratch.put(vk.MemoryBarrier {
+        src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT
+        dst_access_mask: if copies_next { vk.ACCESS_TRANSFER_WRITE_BIT } else { read }
+    })
+    let (draw, copy_) = (vk.PIPELINE_STAGE_VERTEX_INPUT_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
+    let from = if copies_next { draw | copy_ } else { copy_ }
+    let to = if copies_next { copy_ } else { draw }
+    g.d.f.cmd_pipeline_barrier(commands, from, to, 0, 1, info, 0, 0, 0, 0)
+}
+
+/// A copy of a uniform buffer, followed by zeros if the shader can read more than the guest bound.
+fn Gpu.uniform(mut g: Gpu, span: Span, bytes: u64) -> Place needs { Native } fails { Error } {
+    let key = UniformKey { span, bytes }
+    if g.uniforms.lookup(key) is .Some(p) { return p }
+    let place = g.stream(bytes, std.num.max(g.d.limits.min_uniform_buffer_offset_alignment, 16))?
+    let n = std.num.min(span.bytes, bytes)
+    let _ = C.copy(place.mapped, g.host(span.at), n)
+    if n < bytes { let _ = C.fill(place.mapped + n, 0, bytes - n) }
+    g.uniforms.insert(key, place)
+    place
+}

@@ -1,0 +1,366 @@
+/// Scenes with the pixels they must give. Nothing here draws; see `run.blood`.
+namespace gfx_tests
+
+struct Scene {
+    name: str
+    /// What guest memory holds, by address.
+    memory: Vec<(u64, Vec<u8>)>
+    commands: Vec<gfx.Command>
+    shows: gfx.Texture
+    /// By rows. `None` where rounding may decide.
+    want: Vec<Option<[f32; 4]>>
+}
+
+const BASE: u64 = 0x8000_0000
+const SIDE: u32 = 128
+
+const TARGET: u64 = BASE
+const SECOND: u64 = BASE + 0x10_0000
+const DEPTH: u64 = BASE + 0x20_0000
+const PICTURE: u64 = BASE + 0x30_0000
+const VERTICES: u64 = BASE + 0x40_0000
+const INDICES: u64 = BASE + 0x50_0000
+const UNIFORMS: u64 = BASE + 0x60_0000
+const END: u64 = BASE + 0x100_0000
+
+/// The numbers of the programs `run.blood` adds, in its order.
+const COLOR: u32 = 0
+const TEXTURED: u32 = 1
+const INSTANCED: u32 = 2
+const MOVED: u32 = 3
+
+fn all_scenes() -> Vec<Scene> { [clear(), triangle(), cube(), blending(), render_to_texture(), instances(), many_draws()] }
+
+fn target(at: u64, format: gfx.Format = .Rgba8, side: u32 = SIDE) -> gfx.Texture {
+    gfx.Texture { at, format, width: side, height: side, layout: textures.block_linear(4) }
+}
+
+fn floats(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in v { for k in 0..4u32 { out.push(((f.to_bits() >> (k * 8)) & 255).to_u8()) } }
+    out
+}
+
+priv fn begin(t: gfx.Texture, color: [f32; 4]) -> Vec<gfx.Command> {
+    [
+        .SetTargets { colors: [gfx.Slice { texture: t }], depth: .None }
+        .SetViewport(gfx.Viewport { width: t.width.to_f32(), height: t.height.to_f32() })
+        .ClearColor { target: 0, value: [color[0].to_bits(), color[1].to_bits(), color[2].to_bits(), color[3].to_bits()] }
+    ]
+}
+
+/// Attributes of `parts` floats each, one after another in buffer 0.
+priv fn layout(parts: [gfx.Format]) -> gfx.Command {
+    let attributes: Vec<gfx.Attribute> = []
+    let offset: u32 = 0
+    for k in 0..parts.len() {
+        attributes.push(gfx.Attribute { location: k.to_u32(), offset, format: parts[k] })
+        offset += parts[k].storage().bytes
+    }
+    .SetVertexLayout { attributes, streams: [gfx.Stream { stride: offset }] }
+}
+
+priv fn vertices(index: u32, at: u64, bytes: u64) -> gfx.Command { .SetVertexBuffer { index, span: gfx.Span { at, bytes } } }
+
+priv fn draw(count: u32) -> gfx.Command { .Draw { shape: .Triangles, first: 0, count, instances: 1, first_instance: 0 } }
+
+priv fn paint(of: (u32, u32) -> Option<[f32; 4]>) -> Vec<Option<[f32; 4]>> {
+    let out: Vec<Option<[f32; 4]>> = []
+    for y in 0..SIDE { for x in 0..SIDE { out.push(of(x, y)) } }
+    out
+}
+
+fn clear() -> Scene {
+    let t = target(TARGET)
+    Scene { name: "clear", memory: [], commands: begin(t, [0.2, 0.4, 0.6, 1.0]), shows: t, want: paint { _, _ => .Some([0.2, 0.4, 0.6, 1.0]) } }
+}
+
+/// A corner in clip space with what the vertex shader passes on.
+@derive(Copy)
+struct Corner { place: [f32; 4], more: [f32; 4] }
+
+@derive(Copy)
+struct Hit { depth: f32, more: [f32; 4] }
+
+/// Where a pixel's middle is in a triangle: `None` outside, and no value too close to an edge.
+fn hit(t: [Corner; 3], x: u32, y: u32) -> Option<Option<Hit>> {
+    let half = SIDE.to_f32() / 2.0
+    let (px, py) = ((x.to_f32() + 0.5) / half - 1.0, (y.to_f32() + 0.5) / half - 1.0)
+    let (sx, sy): ([f32; 3], [f32; 3]) = ([0.0; 3], [0.0; 3])
+    for k in 0..3u64 {
+        sx[k] = t[k].place[0] / t[k].place[3]
+        sy[k] = t[k].place[1] / t[k].place[3]
+    }
+    let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0])
+    let b: [f32; 3] = [0.0; 3]
+    let near = false
+    for k in 0..3u64 {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3)
+        b[k] = ((sx[i] - px) * (sy[j] - py) - (sx[j] - px) * (sy[i] - py)) / area
+        if b[k] < -0.02 { return .None }
+        if b[k] < 0.02 { near = true }
+    }
+    if near { return .Some(.None) }
+    let depth: f32 = 0.0
+    let over_w: f32 = 0.0
+    let more: [f32; 4] = [0.0; 4]
+    for k in 0..3u64 {
+        let w = t[k].place[3]
+        depth += b[k] * t[k].place[2] / w
+        over_w += b[k] / w
+        for c in 0..4u64 { more[c] += b[k] * t[k].more[c] / w }
+    }
+    for c in 0..4u64 { more[c] = more[c] / over_w }
+    .Some(.Some(Hit { depth, more }))
+}
+
+fn triangle() -> Scene {
+    let t = target(TARGET)
+    let corners: [Corner; 3] = [
+        Corner { place: [0.0, -0.8, 0.0, 1.0], more: [1.0, 0.0, 0.0, 1.0] }
+        // Twice as far away, so the colours must be corrected for perspective.
+        Corner { place: [1.6, 1.4, 0.0, 2.0], more: [0.0, 1.0, 0.0, 1.0] }
+        Corner { place: [-0.8, 0.7, 0.0, 1.0], more: [0.0, 0.0, 1.0, 1.0] }
+    ]
+    let bytes: Vec<u8> = []
+    for c in corners {
+        bytes.append_copy(floats(c.place))
+        bytes.append_copy(floats(c.more))
+    }
+    let commands = begin(t, [0.0, 0.0, 0.0, 1.0])
+    for c in [
+        gfx.Command.SetProgram(COLOR), layout([.Rgba32Float, .Rgba32Float]), vertices(0, VERTICES, 96), draw(3)
+    ] { commands.push(c.clone()) }
+    let want = paint { x, y =>
+        match hit(corners, x, y) {
+            .None => .Some([0.0, 0.0, 0.0, 1.0])
+            .Some(.None) => .None
+            .Some(.Some(h)) => .Some(h.more)
+        }
+    }
+    Scene { name: "triangle", memory: [(VERTICES, bytes)], commands, shows: t, want }
+}
+
+const PICTURE_SIDE: u32 = 16
+
+/// A different colour for each texel, so that a wrong place shows.
+priv fn texel(x: u32, y: u32) -> [u8; 4] { [(x * 16).to_u8(), (y * 16).to_u8(), if (x + y) % 2 == 0 { 255 } else { 40 }, 255] }
+
+/// The picture as the Switch stores it.
+priv fn picture_bytes() -> Vec<u8> {
+    let rows: Vec<u8> = []
+    for y in 0..PICTURE_SIDE { for x in 0..PICTURE_SIDE { for v in texel(x, y) { rows.push(v) } } }
+    tiled(target(PICTURE, .Rgba8, PICTURE_SIDE), rows)
+}
+
+fn tiled(t: gfx.Texture, rows: [u8]) -> Vec<u8> {
+    provide { textures.BlockLinear } {
+        let places = gfx.Tiling.places(t) ?? { return [] }
+        let out = Vec.zeroed_u8(places.layer_bytes)
+        gfx.Tiling.tile(t, places.levels[0], rows, mut out)
+        out
+    }
+}
+
+/// A turned cube two units wide and four away, seen in perspective: the matrix, by columns.
+priv fn camera() -> [f32; 16] {
+    let (a, b): (f32, f32) = (0.7, 0.5)
+    let (ca, sa, cb, sb) = (a.cos(), a.sin(), b.cos(), b.sin())
+    // First around Y, then around X.
+    let turn: [[f32; 3]; 3] = [[ca, sb * sa, 0.0 - cb * sa], [0.0, cb, sb], [sa, 0.0 - sb * ca, cb * ca]]
+    let (near, far): (f32, f32) = (1.0, 10.0)
+    let out: [f32; 16] = [0.0; 16]
+    for k in 0..3u64 {
+        out[k * 4] = turn[k][0] * 1.5
+        out[k * 4 + 1] = turn[k][1] * 1.5
+        out[k * 4 + 2] = turn[k][2] * far / (far - near)
+        out[k * 4 + 3] = turn[k][2]
+    }
+    out[14] = (4.0 - near) * far / (far - near)
+    out[15] = 4.0
+    out
+}
+
+priv fn seen_by(m: [f32; 16], p: [f32; 3]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    for r in 0..4u64 { out[r] = p[0] * m[r] + p[1] * m[4 + r] + p[2] * m[8 + r] + m[12 + r] }
+    out
+}
+
+fn cube() -> Scene {
+    let t = target(TARGET)
+    // A side's middle, and the directions of its texture.
+    let sides: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]), ([-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0])
+        ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0])
+        ([0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    ]
+    let m = camera()
+    let bytes: Vec<u8> = []
+    let indices: Vec<u8> = []
+    let triangles: Vec<[Corner; 3]> = []
+    for k in 0..6u64 {
+        let (middle, across, down) = (sides[k].0, sides[k].1, sides[k].2)
+        let corners: Vec<Corner> = []
+        for uv in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let p = middle
+            for c in 0..3u64 { p[c] += across[c] * (uv.0 * 2.0 - 1.0) + down[c] * (uv.1 * 2.0 - 1.0) }
+            bytes.append_copy(floats([p[0], p[1], p[2], uv.0, uv.1]))
+            corners.push(Corner { place: seen_by(m, p), more: [uv.0, uv.1, 0.0, 0.0] })
+        }
+        for i in [0u64, 1, 2, 2, 1, 3] {
+            indices.push((k * 4 + i).to_u8())
+            indices.push(0)
+        }
+        triangles.push([corners[0], corners[1], corners[2]])
+        triangles.push([corners[2], corners[1], corners[3]])
+    }
+    let back: [f32; 4] = [0.1, 0.1, 0.1, 1.0]
+    let commands = begin(t, back)
+    commands[0] = .SetTargets { colors: [gfx.Slice { texture: t }], depth: .Some(gfx.Slice { texture: target(DEPTH, .D24S8) }) }
+    for c in [
+        gfx.Command.ClearDepth { depth: .Some(1.0), stencil: .Some(0) }, .SetDepth(gfx.Depth { on: true, write: true, compare: .Less })
+        .SetProgram(TEXTURED), layout([.Rgb32Float, .Rg32Float]), vertices(0, VERTICES, bytes.len())
+        .SetIndexBuffer { span: gfx.Span { at: INDICES, bytes: 72 }, wide: false }
+        .SetUniform { stage: .Vertex, slot: 1, span: gfx.Span { at: UNIFORMS, bytes: 64 } }
+        .SetUniform { stage: .Fragment, slot: 1, span: gfx.Span { at: UNIFORMS + 256, bytes: 16 } }
+        .SetTexture { stage: .Fragment, slot: PICTURE_SLOT, view_: gfx.View { texture: target(PICTURE, .Rgba8, PICTURE_SIDE) }, sampler: gfx.Sampler { wrap_x: .Edge, wrap_y: .Edge } }
+        .DrawIndexed { shape: .Triangles, first: 0, count: 36, base: 0, instances: 1, first_instance: 0, restart: false }
+    ] { commands.push(c.clone()) }
+    let want = paint { x, y => cube_pixel(triangles, back, x, y) }
+    Scene {
+        name: "textured cube", commands, shows: t, want
+        memory: [(VERTICES, bytes), (INDICES, indices), (UNIFORMS, floats(m)), (UNIFORMS + 256, floats([1.0, 0.5, 1.0, 1.0])), (PICTURE, picture_bytes())]
+    }
+}
+
+priv fn cube_pixel(triangles: [[Corner; 3]], back: [f32; 4], x: u32, y: u32) -> Option<[f32; 4]> {
+    let front: Option<Hit> = .None
+    for t in triangles {
+        match hit(t, x, y) {
+            .None => {}
+            .Some(.None) => { return .None }
+            .Some(.Some(h)) => { if front is .None || front is .Some(f) && h.depth < f.depth { front = .Some(h) } }
+        }
+    }
+    let .Some(h) = front else { return .Some(back) }
+    let side = PICTURE_SIDE.to_f32()
+    let (u, v) = (h.more[0] * side, h.more[1] * side)
+    for c in [u, v] { if (c - std.f32.round(c)).abs() < 0.02 { return .None } }
+    let c = texel(u.to_u32(), v.to_u32())
+    .Some([c[0].to_f32() / 255.0, c[1].to_f32() / 510.0, c[2].to_f32() / 255.0, 1.0])
+}
+
+/// The bytes of a uniform for `MOVED`: a box from a corner with a size, and its colour.
+priv fn box(x: f32, y: f32, width: f32, height: f32, color: [f32; 4]) -> Vec<u8> {
+    floats([x, y, width, height, color[0], color[1], color[2], color[3]])
+}
+
+/// Two triangles from 0 to 1.
+priv fn unit_box() -> Vec<u8> { floats([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]) }
+
+priv fn uniform(k: u64) -> gfx.Command { .SetUniform { stage: .Vertex, slot: 1, span: gfx.Span { at: UNIFORMS + k * 256, bytes: 32 } } }
+
+fn blending() -> Scene {
+    let t = target(TARGET)
+    let add = gfx.Blend { on: true, source: .One, target: .One, source_alpha: .Zero, target_alpha: .One }
+    let mix = gfx.Blend { on: true, source: .SourceAlpha, target: .OneMinusSourceAlpha, source_alpha: .Zero, target_alpha: .One }
+    let commands = begin(t, [0.2, 0.2, 0.2, 1.0])
+    for c in [
+        gfx.Command.SetProgram(MOVED), layout([.Rg32Float]), vertices(0, VERTICES, 48)
+        .SetBlend { targets: [mix], constant: [0.0; 4] }, uniform(0), draw(6), .SetBlend { targets: [add], constant: [0.0; 4] }, uniform(1), draw(6)
+    ] { commands.push(c.clone()) }
+    let want = paint { x, y =>
+        let c: [f32; 4] = [0.2, 0.2, 0.2, 1.0]
+        // A quarter of white over the left half, then red added to the top half.
+        if x < SIDE / 2 { for k in 0..3u64 { c[k] = c[k] * 0.75 + 0.25 } }
+        if y < SIDE / 2 { c[0] += 0.4 }
+        .Some(c)
+    }
+    Scene {
+        name: "blending", commands, shows: t, want
+        memory: [
+            (VERTICES, unit_box()), (UNIFORMS, box(-1.0, -1.0, 1.0, 2.0, [1.0, 1.0, 1.0, 0.25]))
+            (UNIFORMS + 256, box(-1.0, -1.0, 2.0, 1.0, [0.4, 0.0, 0.0, 0.9]))
+        ]
+    }
+}
+
+priv fn half(x: f32) -> gfx.Command { .SetViewport(gfx.Viewport { x, width: 64.0, height: 128.0 }) }
+
+/// Draws a small picture, then uses it as the texture of a box, and changes it and does it again.
+fn render_to_texture() -> Scene {
+    let (t, small) = (target(TARGET), target(SECOND, .Rgba8, 32))
+    let commands = begin(small, [0.0, 0.0, 1.0, 1.0])
+    let picture: gfx.Command = .SetTexture { stage: .Fragment, slot: PICTURE_SLOT, view_: gfx.View { texture: small }, sampler: gfx.Sampler {} }
+    let textured = layout([.Rgb32Float, .Rg32Float])
+    for c in [
+        gfx.Command.SetProgram(MOVED), layout([.Rg32Float]), vertices(0, VERTICES, 48), uniform(0), draw(6)
+        .SetTargets { colors: [gfx.Slice { texture: t }], depth: .None }, half(0.0), .SetProgram(TEXTURED), textured.clone()
+        vertices(0, VERTICES + 4096, 120), .SetUniform { stage: .Vertex, slot: 1, span: gfx.Span { at: UNIFORMS + 512, bytes: 64 } }
+        .SetUniform { stage: .Fragment, slot: 1, span: gfx.Span { at: UNIFORMS + 768, bytes: 16 } }, picture, draw(6)
+        .SetTargets { colors: [gfx.Slice { texture: small }], depth: .None }, .SetViewport(gfx.Viewport { width: 32.0, height: 32.0 })
+        .SetProgram(MOVED), layout([.Rg32Float]), vertices(0, VERTICES, 48), uniform(1), draw(6)
+        .SetTargets { colors: [gfx.Slice { texture: t }], depth: .None }, half(64.0), .SetProgram(TEXTURED), textured
+        vertices(0, VERTICES + 4096, 120), .SetUniform { stage: .Vertex, slot: 1, span: gfx.Span { at: UNIFORMS + 512, bytes: 64 } }, draw(6)
+    ] { commands.push(c.clone()) }
+    let corners: Vec<u8> = []
+    for p in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+        corners.append_copy(floats([p.0 * 2.0 - 1.0, p.1 * 2.0 - 1.0, 0.0, p.0, p.1]))
+    }
+    let same: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let want = paint { x, y =>
+        // The first box is the picture's upper left quarter, the second its lower right one.
+        let (u, v) = (x % 64 * 2, y)
+        .Some(if u < 64 && v < 64 { [1.0, 1.0, 0.0, 1.0] } else if x >= 64 && u >= 64 && v >= 64 { [0.0, 1.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] })
+    }
+    Scene {
+        name: "render to texture", commands, shows: t, want
+        memory: [
+            (VERTICES, unit_box()), (VERTICES + 4096, corners), (UNIFORMS, box(-1.0, -1.0, 1.0, 1.0, [1.0, 1.0, 0.0, 1.0]))
+            (UNIFORMS + 256, box(0.0, 0.0, 1.0, 1.0, [0.0, 1.0, 0.0, 1.0])), (UNIFORMS + 512, floats(same)), (UNIFORMS + 768, floats([1.0, 1.0, 1.0, 1.0]))
+        ]
+    }
+}
+
+/// A grid of 16 by 16 boxes in one draw. Each box knows its number, which starts at 0 in the shader.
+fn instances() -> Scene {
+    let t = target(TARGET)
+    let boxes: Vec<u8> = floats([9.0, 9.0, 0.0, 0.0])
+    for k in 0..256u32 {
+        boxes.append_copy(floats([(k % 16).to_f32() / 8.0 - 1.0, (k / 16).to_f32() / 8.0 - 1.0, 0.0625, 0.0625]))
+    }
+    let commands = begin(t, [0.0; 4])
+    for c in [
+        gfx.Command.SetProgram(INSTANCED), vertices(0, VERTICES, 48), vertices(1, VERTICES + 4096, boxes.len())
+        .SetVertexLayout {
+            attributes: [gfx.Attribute { location: 0, format: .Rg32Float }, gfx.Attribute { location: 1, buffer: 1, format: .Rgba32Float }]
+            streams: [gfx.Stream { stride: 8 }, gfx.Stream { stride: 16, per_instance: true }]
+        }
+        .Draw { shape: .Triangles, first: 0, count: 6, instances: 256, first_instance: 1 }
+    ] { commands.push(c.clone()) }
+    let want = paint { x, y =>
+        let k = y / 8 * 16 + x / 8
+        .Some(if x % 8 < 4 && y % 8 < 4 { [k.to_f32() / 255.0, std.num.max((x / 8).to_f32() / 8.0 - 1.0, 0.0), 0.0, 1.0] } else { [0.0; 4] })
+    }
+    Scene { name: "instances", memory: [(VERTICES, unit_box()), (VERTICES + 4096, boxes)], commands, shows: t, want }
+}
+
+/// One draw for every 2 by 2 pixels, each with its own uniforms.
+fn many_draws() -> Scene {
+    let t = target(TARGET)
+    let count = SIDE * SIDE / 4
+    let commands = begin(t, [0.0; 4])
+    for c in [gfx.Command.SetProgram(MOVED), layout([.Rg32Float]), vertices(0, VERTICES, 48)] { commands.push(c.clone()) }
+    let uniforms: Vec<u8> = []
+    for k in 0..count {
+        let (x, y) = (k % 64, k / 64)
+        let size: f32 = 1.0 / 32.0
+        uniforms.append_copy(box(x.to_f32() * size - 1.0, y.to_f32() * size - 1.0, size, size, [x.to_f32() / 63.0, y.to_f32() / 63.0, 0.5, 1.0]))
+        for _ in 0..224u32 { uniforms.push(0) }
+        commands.push(uniform(k.to_u64()))
+        commands.push(draw(6))
+    }
+    let want = paint { x, y => .Some([(x / 2).to_f32() / 63.0, (y / 2).to_f32() / 63.0, 0.5, 1.0]) }
+    Scene { name: "many draws", memory: [(VERTICES, unit_box()), (UNIFORMS, uniforms)], commands, shows: t, want }
+}

@@ -8,12 +8,12 @@ priv const MAX_SHADER_BYTES: u64 = 0x10_0000
 /// The shaders are in memory of ours. `ready` is the packed translation, or empty if the program was
 /// refused; it is there once `Shared.prepared` has passed this program.
 @repr(C) @derive(Copy)
-struct Program { vertex: Range, fragment: Range, ready: Range }
+struct Program { vertex: Range, fragment: Range, ready: Range, signed_depth: u64 }
 
 fn program_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Program> needs { std.Unsafe } { host.at<Program>(g.programs + n * std.mem.size_of<Program>()) }
 
 /// Copies a program's shaders and answers its number. `.None` if there is no room.
-fn add_program(g: Graphics, vertex: Range, fragment: Range) -> Option<u32> needs { host.C, std.Unsafe } {
+fn add_program(g: Graphics, vertex: Range, fragment: Range, signed_depth: bool = false) -> Option<u32> needs { host.C, std.Unsafe } {
     let copy = store_bytes(vertex, fragment) ?? { return .None }
     let _ = host.C.mutex_lock(g.lock)
     let n = host.at<Shared>(g.shared).read().program_count
@@ -21,6 +21,7 @@ fn add_program(g: Graphics, vertex: Range, fragment: Range) -> Option<u32> needs
     if fits {
         program_place(g, n.to_u64()).write(Program {
             vertex: Range { at: copy, bytes: vertex.bytes }, fragment: Range { at: copy + vertex.bytes, bytes: fragment.bytes }, ready: Range { at: 0, bytes: 0 }
+            signed_depth: if signed_depth { 1 } else { 0 }
         })
         host.at<Shared>(g.shared).write(Shared { program_count: n + 1, ..host.at<Shared>(g.shared).read() })
     }
@@ -38,7 +39,7 @@ priv fn store_bytes(a: Range, b: Range) -> Option<u64> needs { host.C } {
 }
 
 fn source_of(p: Program) -> Source needs { host.C } {
-    Source { vertex: host.read_bytes(p.vertex.at, p.vertex.bytes), fragment: host.read_bytes(p.fragment.at, p.fragment.bytes) }
+    Source { vertex: host.read_bytes(p.vertex.at, p.vertex.bytes), fragment: host.read_bytes(p.fragment.at, p.fragment.bytes), signed_depth: p.signed_depth != 0 }
 }
 
 /// Program `n`, once it has been translated. `.None` if there is no such program.
@@ -81,16 +82,17 @@ fn prepare_programs(g: Graphics) needs { host.Native, std.sys.Fs } {
 priv fn prepare(g: Graphics, n: u32, folder: str) -> bool needs { host.Native, std.sys.Fs } {
     let p = program_place(g, n.to_u64()).read()
     let none: Vec<Fact> = []
-    let (bytes, known) = try { translated(source_of(p), none, shared_of(g).floats, folder)? } catch {
+    let found = try { translated(source_of(p), none, shared_of(g).floats, folder)? } catch {
         Refused { why } => {
             say(g, "warning: shader program $n was refused:\n$why")
             return false
         }
     }
-    let at = host.allocate(bytes.len()) ?? { return false }
-    let _ = host.C.copy_in(at, bytes)
-    program_place(g, n.to_u64()).write(Program { ready: Range { at, bytes: bytes.len() }, ..p })
-    known
+    if !found.doubts.is_empty() { say(g, "warning: shader program $n may be translated wrong:\n${std.text.join(found.doubts, "\n")}") }
+    let at = host.allocate(found.packed.len()) ?? { return false }
+    let _ = host.C.copy_in(at, found.packed)
+    program_place(g, n.to_u64()).write(Program { ready: Range { at, bytes: found.packed.len() }, ..p })
+    found.known
 }
 
 fn say(g: Graphics, text: str) needs { host.Native } { host.say(host.at<host.Host>(g.host).read(), text) }

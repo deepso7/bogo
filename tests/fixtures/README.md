@@ -51,10 +51,13 @@ The host must provide:
 | `scene` | The Android app: pictures, touch, keys, a gamepad, sound and pausing. A small game by itself; with 1 or 2 as the host's argument it follows the steps in `tests/scene.py`, 2 with a gamepad |
 | `graphics` | The GPU interface: bad arguments, one picture's exact pixels, fences, four threads at once on 4 KB stacks, and a refused shader. With 1 it shows one picture and sleeps, and with 2 it crashes while it draws: an app must give up its window all the same |
 | `scene3d` | A lit island at sunset: shadows, a mirror and bloom drawn to textures, a block-linear texture with levels, blending. 0, 1 and 2 as for `scene`; 3 draws fixed moments for `tests/pictures.py` |
+| `nvn` | NVN as a game uses it: functions by name, command memory from a callback in small pieces, a lit and textured picture's exact pixels, a window, both origins. With 1 it goes on showing the picture |
 | `vulkan` | Vulkan as a game made with the SDK uses it: `nnMain`, SPIR-V, a swapchain, files, a save, a controller and sound. 0, 1 and 2 as for `scene`; 3 checks pixels, threads and rows of odd length; 4 measures |
 
 `app.h` declares what the app adds: the picture, input and sound. `gfx.h` declares the GPU interface of `systems/switch/graphics`. `steps.h` and `music.h` are what both scenes share. `calls.h` wraps the system calls, and `sync.h` declares a mutex and condition variable made from them.
 
 The shaders of `scene3d` are our own, in `shaders/`. `build-shaders.sh` says how they became the Maxwell code in `shaders.h`.
+
+`nvn/nvn.h` declares the functions of NVN that its fixture calls. The shaders are our own, compiled like those of `scene3d`.
 
 The shaders of `vulkan` are our own GLSL, in its `shaders/`, compiled by its `build-shaders.sh`. Vulkan's headers come from the NDK.

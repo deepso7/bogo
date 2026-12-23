@@ -65,7 +65,7 @@ struct Shared {
 priv const MAX_LISTS: u64 = 32
 priv const LIST_BYTES: u64 = 0x40_0000
 priv const MAX_JOBS: u64 = 64
-priv const MAX_RANGES: u64 = 64
+priv const MAX_RANGES: u64 = 256
 
 @repr(C) @derive(Copy)
 priv struct List {
@@ -82,12 +82,12 @@ priv const LIST_SENT: u32 = 2
 /// Something for the render thread. `list` is the index of a list to run, or `NO_LIST` to show
 /// `picture`.
 @repr(C) @derive(Copy)
-struct Job { list: u64, fence: u64, picture: TextureRecord }
+struct Job { list: u64, fence: u64, picture: TextureRecord, upside_down: u64 }
 
 priv const NO_LIST: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 @repr(C) @derive(Copy)
-struct Range { at: u64, bytes: u64 }
+pub struct Range { pub at: u64, pub bytes: u64 }
 
 fn graphics_at(g: u64) -> Graphics needs { std.Unsafe } { host.at<Graphics>(g).read() }
 
@@ -151,6 +151,11 @@ priv fn open_list(g: Graphics, handle: u64) -> Option<u64> needs { std.Unsafe } 
 /// Adds the command of kind `kind` whose struct is at `from`. False if it makes no sense or doesn't
 /// fit.
 fn add_command(g: Graphics, handle: u64, kind: u64, from: u64) -> bool needs { host.C, std.Unsafe } {
+    append(g, handle, kind) { to => let _ = host.C.copy(to, from, KINDS[kind].1) }
+}
+
+/// Adds a command whose struct `write` puts at the address it gets.
+priv fn append(g: Graphics, handle: u64, kind: u64, write: u64 -> () from { write }) -> bool needs { host.C, std.Unsafe } {
     let size = KINDS[kind].1
     let _ = host.C.mutex_lock(g.lock)
     let added = false
@@ -160,7 +165,7 @@ fn add_command(g: Graphics, handle: u64, kind: u64, from: u64) -> bool needs { h
         let next = l.used + 8 + image.align_up(size, 8)
         if next <= LIST_BYTES {
             host.at<u64>(to).write(kind)
-            let _ = host.C.copy(to + 8, from, size)
+            write(to + 8)
             // Only the copy counts: another thread may be changing the original.
             added = (try decode(kind, to + 8)).is_ok()
             if added { list_place(g, i).write(List { used: next, ..l }) }
@@ -195,11 +200,11 @@ fn free_list(g: Graphics, i: u64) needs { host.C, std.Unsafe } {
 priv fn job_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Job> needs { std.Unsafe } { host.at<Job>(g.jobs + n % MAX_JOBS * std.mem.size_of<Job>()) }
 
 /// Adds a job once there is room, and answers its fence. The caller holds the lock.
-priv fn add_job(g: Graphics, list: u64, picture: TextureRecord) -> u64 needs { host.C, std.Unsafe } {
+priv fn add_job(g: Graphics, list: u64, picture: TextureRecord, upside_down: bool) -> u64 needs { host.C, std.Unsafe } {
     let _ = wait_until(g, .None, { s => s.jobs_added - s.jobs_taken < MAX_JOBS })
     let s = host.at<Shared>(g.shared).read()
     let fence = s.fence + 1
-    job_place(g, s.jobs_added).write(Job { list, fence, picture })
+    job_place(g, s.jobs_added).write(Job { list, fence, picture, upside_down: if upside_down { 1 } else { 0 } })
     host.at<Shared>(g.shared).write(Shared { jobs_added: s.jobs_added + 1, fence, ..s })
     let _ = host.C.cond_signal(g.work)
     fence
@@ -211,7 +216,7 @@ fn send_list(g: Graphics, handle: u64) -> Option<u64> needs { host.C, std.Unsafe
     let out: Option<u64> = .None
     if open_list(g, handle) is .Some(i) {
         list_place(g, i).write(List { state: LIST_SENT, ..list_place(g, i).read() })
-        out = .Some(add_job(g, i, NO_TEXTURE))
+        out = .Some(add_job(g, i, NO_TEXTURE, false))
     }
     let _ = host.C.mutex_unlock(g.lock)
     out
@@ -221,9 +226,9 @@ priv const NO_TEXTURE: TextureRecord = TextureRecord { at: 0, format: 0, width: 
 
 /// Shows a picture after everything sent so far, and answers its fence. Returns when the frame before
 /// the last one is done, so that a program is never more than two frames ahead of the display.
-fn send_picture(g: Graphics, picture: TextureRecord) -> u64 needs { host.C, std.Unsafe } {
+fn send_picture(g: Graphics, picture: TextureRecord, upside_down: bool = false) -> u64 needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(g.lock)
-    let fence = add_job(g, NO_LIST, picture)
+    let fence = add_job(g, NO_LIST, picture, upside_down)
     let s = host.at<Shared>(g.shared).read()
     host.at<Shared>(g.shared).write(Shared { frames: [s.frames[1], fence], ..s })
     let _ = wait_until(g, .None, { now => now.done >= s.frames[0] })
@@ -286,4 +291,13 @@ fn add_range(g: Graphics, r: Range) -> bool needs { host.C, std.Unsafe } {
     }
     let _ = host.C.mutex_unlock(g.lock)
     good
+}
+
+/// Whether the GPU may already use all of `r`.
+fn holds_range(g: Graphics, r: Range) -> bool needs { host.C, std.Unsafe } {
+    for i in 0..shared_of(g).range_count.to_u64() {
+        let other = host.at<Range>(g.ranges).read_at(i)
+        if r.at >= other.at && r.at - other.at <= other.bytes && r.bytes <= other.bytes - (r.at - other.at) { return true }
+    }
+    false
 }

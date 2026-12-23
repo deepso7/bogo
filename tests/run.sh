@@ -53,7 +53,7 @@ test_place() {
     repeat "$place" threads "$rounds"
     repeat "$place" functions "$rounds"
     # Programs in the adb shell have no picture, input or sound.
-    if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' || true; else test_graphics "$place" && test_vulkan "$place"; fi
+    if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' && test_nvn shell; else test_graphics "$place" && test_vulkan "$place"; fi
     expect "$place" bench 0 0 '*result: returned 0' && echo "$output" | grep ' ns' | sed "s/^/$place ($(processor "$place")): /"
     if [ "$place" = app ]; then
         test_controller

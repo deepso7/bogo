@@ -29,6 +29,14 @@ test "each fact, GPU and shader has its own file" {
     assert cache_name(s, float, 0) != cache_name(s, whole, 0) && cache_name(s, float, 0) != cache_name(other, float, 0)
     assert cache_name(s, float, 1) != cache_name(s, float, 0)
     assert cache_name(s, whole, 0) == cache_name(box_source(), whole, 0)
+    let deep = Source { signed_depth: true, ..box_source() }
+    assert cache_name(deep, float, 0) != cache_name(s, float, 0)
+}
+
+test "depth from -1 to 1 changes the vertex shader only" {
+    let (s, deep) = (box_source(), Source { signed_depth: true, ..box_source() })
+    let (a, b) = (translate(s, [], 0)?, translate(deep, [], 0)?)
+    assert a.vertex != b.vertex && a.fragment == b.fragment
 }
 
 test "a second run finds the first one's work, but not if it's damaged" {
@@ -36,17 +44,33 @@ test "a second run finds the first one's work, but not if it's damaged" {
         let folder = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-graphics-test-${provide { host.C } { host.monotonic() }}"
         std.sys.Fs.create_dir(folder)?
         let s = box_source()
-        let (first, known) = translated(s, [], 0, folder)?
-        assert !known
-        let (second, known_now) = translated(s, [], 0, folder)?
-        assert known_now && second == first
+        let first = translated(s, [], 0, folder)?
+        assert !first.known
+        let second = translated(s, [], 0, folder)?
+        assert second.known && second.packed == first.packed
         let path = "$folder/${cache_name(s, [], 0)}.shader"
         let file = std.sys.Fs.read(path)?
         file[50] = file[50] ^ 1
         std.sys.Fs.write_atomic(path, file)?
-        let (third, known_damaged) = translated(s, [], 0, folder)?
-        assert !known_damaged && third == first
+        let third = translated(s, [], 0, folder)?
+        assert !third.known && third.packed == first.packed
         std.sys.Fs.remove(path)?
+    }
+}
+
+test "a translation with doubts says so in every run" {
+    provide { std.sys.Host } {
+        let folder = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-graphics-doubts-${provide { host.C } { host.monotonic() }}"
+        std.sys.Fs.create_dir(folder)?
+        let s = box_source()
+        // LEA.HI with a negated source, instead of the first instruction.
+        let word: u64 = 0x5bdf7fa07ff7ffff
+        for k in 0..8u64 { s.vertex[0x58 + k] = (word >> (k * 8)).to_u8() }
+        for _ in 0..2 {
+            let r = translated(s, [], 0, folder)?
+            assert r.doubts.len() == 1 && r.doubts[0].starts_with("vertex shader, at 0x58: ")
+        }
+        std.sys.Fs.remove(folder)?
     }
 }
 

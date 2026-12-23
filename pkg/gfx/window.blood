@@ -166,7 +166,7 @@ priv fn Gpu.acquire(mut g: Gpu) -> Option<u32> needs { Native } fails { Error } 
 
 priv const ACQUIRE_NS: u64 = 1_000_000_000
 
-fn Gpu.present(mut g: Gpu, s: Slice) needs { Native, Tiling } fails { Error } {
+fn Gpu.present(mut g: Gpu, s: Slice, upside_down: bool) needs { Native, Tiling } fails { Error } {
     if g.window.surface == 0 { return }
     let k = g.image(s.texture)?
     g.leave_pass()?
@@ -183,7 +183,7 @@ fn Gpu.present(mut g: Gpu, s: Slice) needs { Native, Tiling } fails { Error } {
     let commands = g.commands()
     let target = g.window.images[n]
     g.window_barrier(commands, target, vk.IMAGE_LAYOUT_UNDEFINED, COPIED_TO.layout)
-    g.copy_to_window(commands, k, s, target)
+    g.copy_to_window(commands, k, s, upside_down, target)
     g.window_barrier(commands, target, COPIED_TO.layout, vk.IMAGE_LAYOUT_PRESENT_SRC_KHR)
     let drawn = g.window.drawn[n]
     g.end(drawn)?
@@ -233,7 +233,7 @@ priv fn fit(from: (u32, u32), into: (u32, u32)) -> Area {
     Area { x: (into.0 - width) / 2, y: (into.1 - height) / 2, width, height }
 }
 
-priv fn Gpu.copy_to_window(mut g: Gpu, commands: u64, k: u64, s: Slice, target: u64) needs { Native } {
+priv fn Gpu.copy_to_window(mut g: Gpu, commands: u64, k: u64, s: Slice, upside_down: bool, target: u64) needs { Native } {
     let l = g.images[k].places.levels[s.level]
     let area = fit((l.width, l.height), (g.window.width, g.window.height))
     let black = g.d.scratch.put([0u32, 0, 0, 0x3F80_0000])
@@ -242,10 +242,13 @@ priv fn Gpu.copy_to_window(mut g: Gpu, commands: u64, k: u64, s: Slice, target: 
     let barrier = g.d.scratch.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT })
     g.d.f.cmd_pipeline_barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1, barrier, 0, 0, 0, 0)
     g.use_image(commands, k, Range { layer: s.texture.array_layer(s.layer), level: s.level }, COPIED_FROM)
+    let to = corners(area)
+    // A copy between corners the other way around mirrors.
+    if upside_down { to = [vk.Offset3D { y: to[1].y, ..to[0] }, vk.Offset3D { y: to[0].y, ..to[1] }] }
     let part = g.d.scratch.put(vk.ImageBlit {
         src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, s.level, s.texture.array_layer(s.layer))
         src_offsets: corners(Area { width: l.width, height: l.height }, (s.layer - s.texture.array_layer(s.layer)).to_i32())
-        dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0), dst_offsets: corners(area)
+        dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0), dst_offsets: to
     })
     let filter = g.usable_filter(.Linear, g.images[k].format)
     g.d.f.cmd_blit_image(commands, g.images[k].handle, COPIED_FROM.layout, target, COPIED_TO.layout, 1, part, filter)

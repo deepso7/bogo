@@ -27,7 +27,7 @@ struct Renderer {
     /// Fences the GPU hasn't reached, oldest first.
     waiting: Vec<u64>
     /// The last picture, for a window that opens while the program shows nothing new.
-    shown: Option<gfx.Slice>
+    shown: Option<gfx.Command>
     /// Frames since the driver last got something new to compile, up to `SETTLED`.
     calm: u64
     /// How often the GPU was lost since the last frame that worked.
@@ -89,7 +89,7 @@ fn Renderer.open(mut r: Renderer) needs { Drawing } {
 
 fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
     let commands: Vec<gfx.Command> = []
-    if j.list == NO_LIST { r.show(j.picture, mut commands) } else {
+    if j.list == NO_LIST { r.show(j.picture, j.upside_down != 0, mut commands) } else {
         commands = r.resolve(read_list(r.g, j.list))
         free_list(r.g, j.list)
     }
@@ -213,7 +213,7 @@ priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawin
     }
     let bytes = host.read_bytes(p.ready.at, p.ready.bytes)
     if !v.facts.is_empty() {
-        bytes = try { translated(source_of(p), v.facts, shared_of(r.g).floats, host.read_c_text(r.g.cache))?.0 } catch {
+        bytes = try { translated(source_of(p), v.facts, shared_of(r.g).floats, host.read_c_text(r.g.cache))?.packed } catch {
             Refused { why } => {
                 r.warn("shader program ${v.program} was refused for these formats:\n$why")
                 return .None
@@ -304,17 +304,18 @@ fn Renderer.follow_window(mut r: Renderer, idle: bool) needs { Drawing } {
     if !changed { return }
     let problem = screen.problem()
     if !problem.is_empty() { r.warn(problem) }
-    if idle && r.shown is .Some(slice) { r.submit([.Present(slice)]) }
+    if idle && r.shown is .Some(show) { r.submit([show.clone()]) }
 }
 
-priv fn Renderer.show(mut r: Renderer, picture: TextureRecord, mut commands: Vec<gfx.Command>) needs { Drawing } {
+priv fn Renderer.show(mut r: Renderer, picture: TextureRecord, upside_down: bool, mut commands: Vec<gfx.Command>) needs { Drawing } {
     let slice = picture.slice() ?? { return }
     let _ = change(r.g, { s => Shared { width: std.num.max(picture.width >> picture.level, 1), height: std.num.max(picture.height >> picture.level, 1), ..s } })
     // A program can first show pictures of its own, which the `Screen` draws with its own thread.
     if r.shown.is_none() && screen_of(r.g) is .Some(screen) { screen.hand_over() }
-    r.shown = .Some(slice)
+    let show: gfx.Command = if upside_down { .PresentUpsideDown(slice) } else { .Present(slice) }
+    r.shown = .Some(show.clone())
     r.follow_window(false)
-    commands.push(.Present(slice))
+    commands.push(move show)
     r.count_frame()
     r.losses = 0
     if r.calm < SETTLED {

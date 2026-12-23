@@ -156,6 +156,66 @@ test "each function's data names the graphics and the command" {
     }
 }
 
+test "a record added by its type is the one its kind's name says" {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        let list = begin_list(r.g) ?? 0
+        let t = target(r)
+        let blend = BlendRecord { on: 0, source: 0, target: 0, mix: 0, source_alpha: 0, target_alpha: 0, mix_alpha: 0, write_mask: 15 }
+        let buffer = BufferRecord { at: r.memory, bytes: 64, number: 1, slot: 2 }
+        let sampler = SamplerRecord { shrink: 0, grow: 0, mix: 0, wrap_x: 0, wrap_y: 0, border: 0, compare: 0, bias: 0.0, min_level: 0.0, max_level: 1.0, anisotropy: 1.0 }
+        let all: [Record; 15] = [
+            .Targets(TargetsRecord { color_count: 1, has_depth: 0, colors: [t; 8], depth: t })
+            .Viewport(ViewportRecord { x: 0.0, y: 0.0, width: 1.0, height: 1.0, near: 0.0, far: 1.0 })
+            .Scissor(ScissorRecord { x: 0, y: 0, width: 1, height: 1 })
+            .UseProgram(3)
+            .VertexLayout(LayoutRecord { attribute_count: 0, stream_count: 0, attributes: [AttributeRecord { location: 0, buffer: 0, offset: 0, format: 0 }; 16], streams: [StreamRecord { stride: 0, per_instance: 0 }; 16] })
+            .VertexBuffer(buffer), .IndexBuffer(buffer), .Uniform(buffer)
+            .Texture(TextureUse { stage: 1, slot: 4, texture: t, sampler, unused: 0 })
+            .State(StateRecord { cull: 0, front_clockwise: 0, depth_test: 0, depth_write: 0, depth_compare: 0, bias: 0.0, slope_bias: 0.0, bias_limit: 0.0, blend_count: 1, blend_constant: [0.0; 4], unused: [0; 3], blends: [blend; 8] })
+            .ClearColor(ClearRecord { target: 0, color: [0.0; 4] }), .ClearDepth(1.0)
+            .Draw(DrawRecord { shape: 3, first: 0, count: 3, instances: 1, first_instance: 0 })
+            .DrawIndexed(IndexedRecord { shape: 3, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: 0 })
+            .ReadTexture(ReadRecord { texture: t, to: r.memory, stride: 256, unused: 0 })
+        ]
+        for c in all { assert add(r.system, list, c) }
+        let kinds: Vec<str> = []
+        for c in read_list(r.g, 0) {
+            kinds.push(match c {
+                .SetTargets { .. } => "targets"
+                .SetViewport(_) => "viewport"
+                .SetScissor(_) => "scissor"
+                .SetProgram(3) => "use_program"
+                .SetVertexLayout { .. } => "vertex_layout"
+                .SetVertexBuffer { index: 1, .. } => "vertex_buffer"
+                .SetIndexBuffer { .. } => "index_buffer"
+                .SetUniform { slot: 2, .. } => "uniform"
+                .SetTexture { slot: 4, .. } => "texture"
+                .SetRaster(_) => "state"
+                .SetDepth(_) | .SetBlend { .. } => continue
+                .ClearColor { .. } => "clear_color"
+                .ClearDepth { .. } => "clear_depth"
+                .Draw { .. } => "draw"
+                .DrawIndexed { .. } => "draw_indexed"
+                .CopyFromTexture { .. } => "read_texture"
+                _ => "another"
+            }.clone())
+        }
+        let want: Vec<str> = [k.0.clone() for k in KINDS]
+        assert kinds == want
+    } }
+}
+
+test "memory can be offered again, in whole or in part" {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        for (at, bytes, held) in [(r.memory, MEMORY, true), (r.memory + 0x1000, MEMORY - 0x1000, true), (r.memory + 0x1000, MEMORY, false), (r.memory - 0x1000, 0x2000, false), (r.memory + MEMORY, 0x1000, false)] {
+            assert holds_range(r.g, Range { at, bytes }) == held
+        }
+        assert !add_range(r.g, Range { at: r.memory + 0x1000, bytes: MEMORY })
+    } }
+}
+
 test "a program that keeps every list open gets no more" {
     provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
         let r = rig("")?
@@ -178,7 +238,7 @@ test "a list that is full takes no more, and still runs" {
 }
 
 /// Waits by the clock, because a busy machine can take long to draw.
-priv fn wait_for(r: Rig, mut render: Renderer, fence: u64) needs { host.Native, Drawing } {
+priv fn wait_done(r: Rig, mut render: Renderer, fence: u64) needs { host.Native, Drawing } {
     let start = host.monotonic()
     while shared_of(r.g).done < fence && host.monotonic() - start < 20_000_000_000 { render.pass_fences() }
 }
@@ -201,7 +261,7 @@ test "a draw that fails doesn't stop the others" {
         assert put(r.g, list, "use_program", program) && paint(r, list)
         let fence = send_list(r.g, list) ?? 0
         run_next(mut render)
-        wait_for(r, mut render, fence)
+        wait_done(r, mut render, fence)
         assert shared_of(r.g).done == fence && shows(r, RED)
         assert render.said.contains("there is no program 77")
         assert render.gpu[0].messages() == ""
@@ -226,7 +286,7 @@ test "after losing the GPU, state and programs are there again" {
         assert paint(r, next)
         let fence = send_list(r.g, next) ?? 0
         run_next(mut render)
-        wait_for(r, mut render, fence)
+        wait_done(r, mut render, fence)
         assert shared_of(r.g).done == fence
         assert shows(r, BLUE)
         // A GPU that keeps failing is given up, and nobody waits for it.

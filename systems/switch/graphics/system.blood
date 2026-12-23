@@ -236,22 +236,85 @@ priv fn present(mut ctx: image.Context, guest: u64, address: u64) {
 @c_fn("bogo_graphics_wait")
 priv fn wait(mut ctx: image.Context, guest: u64, address: u64) {
     provide { host.C, std.Unsafe } { provide { host.Call } {
-        let clock = host.host_of(guest).clock
-        let fence = ctx.x[0]
-        let until = std.u64.saturating_add(host.clock_time(clock), ctx.x[1])
-        loop {
-            let done = wait_fence(graphics_at(address), fence, .Some(host.machine_time(clock, until)))
-            // The program's clock may have stood still in between.
-            if done == .Some(false) && host.clock_time(clock) < until {
-                host.wait_while_paused(clock)
-                continue
-            }
-            ctx.x[0] = match done {
-                .None => FAILED
-                .Some(true) => 0
-                .Some(false) => 1
-            }
-            return
+        ctx.x[0] = match wait_for(System { address }, host.host_of(guest).clock, ctx.x[0], ctx.x[1]) {
+            .None => FAILED
+            .Some(true) => 0
+            .Some(false) => 1
         }
     } }
+}
+
+// For packages that put a system's own graphics library on this one. They pass what they have checked.
+
+/// Starts the threads the first time. False if there is no GPU.
+pub fn is_ready(s: System, h: host.Host) -> bool needs { host.C, std.Unsafe, Entry } { start(graphics_at(s.address), s.address, h) }
+
+/// Lets the GPU use memory of the program's from now on. Fine to say again for the same memory.
+pub fn use_memory(s: System, guest: u64, r: Range) -> bool needs { host.Native, Entry } {
+    let g = graphics_at(s.address)
+    if !is_ready(s, host.host_of(guest)) { return false }
+    holds_range(g, r) || host.lend(guest, r.at, r.bytes) && add_range(g, r)
+}
+
+/// `.None` if the shaders are too large or there is no room for more.
+pub fn new_program(s: System, vertex: Range, fragment: Range, signed_depth: bool) -> Option<u32> needs { host.C, std.Unsafe } {
+    if vertex.bytes > MAX_SHADER_BYTES || fragment.bytes > MAX_SHADER_BYTES { return .None }
+    add_program(graphics_at(s.address), vertex, fragment, signed_depth)
+}
+
+pub fn new_list(s: System) -> Option<u64> needs { host.C, std.Unsafe } { begin_list(graphics_at(s.address)) }
+
+/// The fence it reaches, or `.None` if the list isn't open.
+pub fn send(s: System, list: u64) -> Option<u64> needs { host.C, std.Unsafe } { send_list(graphics_at(s.address), list) }
+
+/// Shows a texture like `bogo_gfx_present`. `upside_down` if its first row is the picture's lowest.
+pub fn show(s: System, picture: TextureRecord, upside_down: bool) -> Option<u64> needs { host.C, std.Unsafe } {
+    if (try picture.slice()).is_err() || picture.level > 15 { return .None }
+    .Some(send_picture(graphics_at(s.address), picture, upside_down))
+}
+
+/// Whether the GPU got to a fence within `ns` of the time that `clock` shows. `.None` for one that
+/// nobody was given.
+pub fn wait_for(s: System, clock: u64, fence: u64, ns: u64) -> Option<bool> needs { host.Native } {
+    let until = std.u64.saturating_add(host.clock_time(clock), ns)
+    loop {
+        let done = wait_fence(graphics_at(s.address), fence, .Some(host.machine_time(clock, until)))
+        // The program's clock may have stood still in between.
+        if done != .Some(false) || host.clock_time(clock) >= until { return done }
+        host.wait_while_paused(clock)
+    }
+}
+
+/// A command and its struct.
+@derive(Copy)
+pub enum Record {
+    Targets(TargetsRecord), Viewport(ViewportRecord), Scissor(ScissorRecord), UseProgram(u32), VertexLayout(LayoutRecord)
+    VertexBuffer(BufferRecord), IndexBuffer(BufferRecord), Uniform(BufferRecord), Texture(TextureUse), State(StateRecord)
+    ClearColor(ClearRecord), ClearDepth(f32), Draw(DrawRecord), DrawIndexed(IndexedRecord), ReadTexture(ReadRecord)
+}
+
+/// Adds a command to a list. False if it makes no sense or doesn't fit.
+pub fn add(s: System, list: u64, r: Record) -> bool needs { host.C, std.Unsafe } {
+    let g = graphics_at(s.address)
+    match r {
+        .Targets(v) => put_record(g, list, 0, v)
+        .Viewport(v) => put_record(g, list, 1, v)
+        .Scissor(v) => put_record(g, list, 2, v)
+        .UseProgram(v) => put_record(g, list, 3, v)
+        .VertexLayout(v) => put_record(g, list, 4, v)
+        .VertexBuffer(v) => put_record(g, list, 5, v)
+        .IndexBuffer(v) => put_record(g, list, 6, v)
+        .Uniform(v) => put_record(g, list, 7, v)
+        .Texture(v) => put_record(g, list, 8, v)
+        .State(v) => put_record(g, list, 9, v)
+        .ClearColor(v) => put_record(g, list, 10, v)
+        .ClearDepth(v) => put_record(g, list, 11, v)
+        .Draw(v) => put_record(g, list, 12, v)
+        .DrawIndexed(v) => put_record(g, list, 13, v)
+        .ReadTexture(v) => put_record(g, list, 14, v)
+    }
+}
+
+priv fn put_record<T: std.Copy>(g: Graphics, list: u64, kind: u64, value: T) -> bool needs { host.C, std.Unsafe } {
+    append(g, list, kind) { to => host.at<T>(to).write(value.clone()) }
 }

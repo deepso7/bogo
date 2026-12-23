@@ -1,0 +1,191 @@
+# NVN: what it needs, and how we'll meet it
+
+Written 2026-12-23, without a copy of any game. NVN is the Switch's own graphics interface. Most games use it; Hades doesn't. The games meant here are Link's Awakening and Animal Crossing: New Horizons.
+
+**[N]** is measured or stated by nxnative (MIT, commit `90b7cef`), in the file named. **[M]** is measured here. **[S]** is read in another source, linked at the end. **[G]** is a guess until we see a real game.
+
+`02-graphics-and-shaders.md` looked at the same problem before we had a translator or `pkg/gfx`. This file replaces its section 1 and milestones; its notes on formats and layouts still hold.
+
+## Verdict
+
+- **Answer NVN's functions by name.** Don't run the SDK's driver and emulate the GPU underneath it.
+- **Record small commands into the game's own command memory, and turn them into `pkg/gfx` commands when they are submitted.** The size of a record is visible to games, so it may not exceed what the real driver writes.
+- **Our run-time shader translator is the largest gain over nxnative.** It takes away the search for shaders in game files, and the facts it lacks are known at the draw.
+- **What we have fits.** Clearing, drawing, textures, uniforms and showing a picture need no change to `pkg/gfx`, `textures` or `maxwell`, and only an opening in `graphics`.
+- **The hard part is still ahead of us: memory that is a texture and a buffer at once, and sparse pools.** Neither can be judged without a game.
+
+## What the two games ask for
+
+| | Link's Awakening 1.1.0 | Animal Crossing 3.0.3 |
+|---|---|---|
+| SDK, NVN version | 8.2.0, 53 [N] | 20.5.4, 55 [N, G for the version] |
+| Shaders in its files | 9,698 [N] | 9,766 [N] |
+| Compiles shaders while it runs | It has the compiler (`subsdk0`), but up to the house, beach and menus every shader was in its files [N] | No [N] |
+| Known pipelines after a short run | 172 lines in nxnative's list, shaders included [N] | 967 [N] |
+| Speed on the Switch | 60, cutscenes 30 [N] | 30 [N] |
+| Window origin | Lower left, NVN's default [N] | Not stated |
+| Depth range | 0 to 1 [N] | Not stated |
+| Also needs | Compute (light culling), storage buffers, stencil in copies, scaled and mirrored copies, 16-bit float shadow and foliage inputs [N] | Render conditions around its clears: wrong ones made every frame black [N]. Movies |
+| Doesn't work in nxnative | 2 pixel shaders | 8 geometry shaders, behind the keyboard |
+
+Sources: the README of each in nxnative's `dm/games`. A copy of a game will add to this list.
+
+## The options
+
+### A. Answer NVN's functions by name
+
+A game imports a single function, `nvnBootstrapLoader`. It answers the address of `nvnDeviceGetProcAddress`, and the game asks that for every other function by name. [N: `dm/gfx/nvn/hle_nvn.c`] So the whole interface passes through one place, and `host.address_of` already answers names this way. [M]
+
+nxnative knows 743 names and implements about 420, some of them for the Switch 2. [M, counted in `names.txt` and `hle_nvn.c`] Our first part, a clear and a lit scene, has 139. [M]
+
+### B. Run the SDK's driver, and emulate the GPU
+
+The driver is in the game's `sdk` module. It asks the system for memory and channels through `nvdrv` and hands over lists of register writes for the GPU. We would answer the first and run the second.
+
+| Part | Size | Public source |
+|---|---|---|
+| `nvdrv` devices: `nvhost-ctrl`, `nvmap`, `nvhost-as-gpu`, `nvhost-ctrl-gpu`, `nvhost-gpu` | Some 60 calls, with events and a GPU address space | Switchbrew [S] |
+| 3D class | 2,558 definitions in NVIDIA's header [M] | open-gpu-doc and Mesa, MIT [S] |
+| Compute, 2D and the two copy classes | 1,020 more [M] | The same |
+| Small programs the driver loads into the GPU's command reader, which our side would have to interpret | Unknown without the driver | deko3d has its own, zlib [S] |
+| Which registers NVN really uses, and how it relies on them | Unknown | None that we may use: the emulators that know are GPL |
+
+### C. Answer by name, but record real GPU commands
+
+It would make record sizes exact by construction. But we'd write commands only to read them back, and no source says exactly what NVN writes for each call. Nothing is won over A with a limit on sizes.
+
+### Compared
+
+| | A, by name | B, the driver |
+|---|---|---|
+| Work before the first picture | 86 functions, as our fixture has it | The devices, address space, command reader, its programs, and most of the 3D class |
+| Object layouts and record sizes | We must keep to the SDK's sizes, and find what games touch directly | Right by themselves |
+| New SDK versions | New names, sometimes smaller objects | Mostly nothing |
+| What a call means | Plain: "bind this texture" | Must be worked out again from registers |
+| Cost of a call | One trip to the host | None: the game's own code writes the commands |
+| Cost of a draw | State is known as objects | Every register write is decoded, and state hashed from registers |
+| Programs that bring their own driver, such as deko3d homebrew | No | Yes |
+| Testable without a game | Yes, with our own C program | The reader, yes. The driver itself, no: we may not ship one |
+| When something is missing | The log names a function | The log names a register |
+
+**Choice: A.** B's advantages are real, but its unknowns sit exactly where we have no permitted source and nothing to test with.
+
+**Changes our mind:** a game that spends its frame on calls (see below), one that patches objects in ways we can't follow, or a wish to run homebrew. B would reuse everything below `pkg/gfx` commands.
+
+## How it fits what we have
+
+```
+game ─ NVN calls ─► records in the game's command memory
+                        │ nvnQueueSubmitCommands
+                        ▼
+      switch.nvn: follows bindings, pools and programs
+                        │ the commands of switch.graphics
+                        ▼
+      switch.graphics: render thread, translation and its cache, fences, window
+                        ▼
+      pkg/gfx ─► Vulkan
+```
+
+| NVN | Ours |
+|---|---|
+| Memory pool, buffer address | `add_memory`. The GPU address is the game's own address, as in nxnative |
+| Texture, view | `gfx.Texture`, `gfx.View`, with the block-linear layout of `textures` |
+| Texture and sampler pool, handle | A table in the pool's memory: number to texture or sampler. Looked up when a list is submitted |
+| Program | `graphics` translates it as soon as `nvnProgramSetShaders` is called |
+| Uniform slot *r* | `c(3 + r)` in the shader [N: `dmsh_abi.h`], uniform slot `3 + r` in `graphics` |
+| Texture slot *r* | The handle at byte `0x20 + 8r` of `c2` [N], so handle word `8 + 2r` in the translator and `graphics` |
+| Separate texture *r*, sampler *r* | Bytes `0x168 + 8r` and `0x568 + 8r` of `c2` [N]. The translator doesn't join separate handles yet |
+| Storage buffer *r* | Address and size at `0x110 + 16r` of `c0` for vertex and `0x510 + 16r` for pixel shaders [N]. The translator finds them; `graphics` doesn't bind them yet |
+| The program's own constants, `c1` | The part of its code that the control section points to [N], as a uniform buffer |
+| Depth from -1 to 1, NVN's default | `maxwell.Options.signed_depth`, there already. `graphics` passes it on |
+| Lower-left origin, NVN's default | A viewport turned around, and the front face with it |
+| Sync, events | Fences of `graphics` |
+| Window | The game's own textures. `present` of `graphics` shows and paces |
+
+Nothing shared learns about NVN.
+
+## Where ours is better or worse than nxnative's
+
+| | nxnative | Ours | |
+|---|---|---|---|
+| Shaders | Translated before the game starts. It has to find them in the game's files, with 3,550 lines for the splitter alone and more for each kind of archive, and a missing one draws nothing [N: `dm/gfx/tools`] | Translated when the game hands them over | **Better.** Also for shaders the game compiles itself |
+| Facts missing in machine code, such as whole-number attributes | Guessed, with tables for each game: 32 and 33 lines for these two. A wrong guess lost Link's palm trees [N] | Taken from the state at the draw | **Better** |
+| First use | Ready, apart from the pipeline | One translation, once on each device | Worse, a little: see below |
+| Shader coverage | Ryujinx's translator, used on hundreds of games | Ours, tested on our shaders and Mesa's | **Worse**, until games have shown us what is missing |
+| Memory | Textures written by the GPU and read as buffers, sparse pools, large pools: years of cases [N] | One owner for each range, no sparse pools | **Worse** |
+| Record sizes | At or below the driver's for the common calls [N: `docs/reference/memory.md`] | The same limit, from the start | Equal |
+| Calls | C, called directly | Through our gate, 45 ns on a fast core [M] | Worse in games with very many calls |
+| Portability | Metal, with Apple's memory model | Vulkan | Different jobs |
+
+### Measurements
+
+On this PC in a release build, unless it says otherwise. [M]
+
+| | |
+|---|---|
+| Write a 32-byte record, first use of its memory included | 10 ns |
+| Read it back and follow the binding | 4 ns |
+| One command through a list of `graphics` (lock, copy, check) | 49 ns |
+| Record a draw with its own uniforms in `pkg/gfx` | 0.40 to 0.55 µs |
+| Translate a small vertex and fragment shader | 70 µs |
+| Translate and store the demo's ten programs, on the target device | 4.6 ms |
+
+What follows from them:
+
+- **Calls.** nxnative counts 1,100 calls a frame in one game's quiet scene, 19,000 in another, and 82,000 to 287,000 in the heaviest. [N] At 45 ns for the gate and 10 for the record, 19,000 calls take 1.0 ms of a fast core. 287,000 take 16 ms, a whole frame at 60. We don't know the number for our two games.
+- **Record first, `graphics` at submission.** Many calls replace a binding that no draw used. Following them in 4 ns and passing on only what a draw needs is cheaper than sending each through a list at 49.
+- **Translation.** At 0.5 ms a program, a thousand programs take half a second of a thread of their own. They are kept on disk after that.
+
+If calls turn out to be the limit, the cure is to record without leaving the game's side: a few common functions as generated code that writes the record itself. That's an addition to A, not another design.
+
+## Rules the layer must keep
+
+All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memory.md`]
+
+1. **Objects live in the game's memory, at the SDK's size,** which shrank over time: a texture has 0x80 bytes, a texture view 16. What doesn't fit goes elsewhere.
+2. **Games copy small state objects** (blend, depth, vertex layout). They hold values only, never our addresses.
+3. **Games write into objects without calling.** Buffers have their offset at 0x18 and size at 0x20. The byte at 0x10 of a command buffer is the game's.
+4. **Games hash objects.** Equal samplers must have equal bytes from byte 8 on, so every byte is written.
+5. **`GetCommandMemoryUsed` sizes heaps.** Limits, from the driver or, for the texture, from what nxnative found to be enough:
+
+   | Call | Bytes at most |
+   |---|---:|
+   | Draw, instanced | 16, 24 |
+   | Draw with indices | 24 |
+   | One uniform buffer | 20 |
+   | One vertex buffer | 24 |
+   | One texture | 24, with the handle 16 bytes in: one game changes it there |
+
+6. **Booleans define only their low 8 bits.**
+7. **A sync that was never used counts as finished,** and a finished one stays finished.
+8. **`nvnDeviceGetInteger` must answer the console's numbers,** the version included: some games refuse to start.
+9. **The crop may be set on the display layer** instead of the window. Link's Awakening in handheld mode draws 1280x720 into 1080p textures that way.
+
+## What can be tested without a game
+
+| | How |
+|---|---|
+| Object sizes, record sizes, hashes, lookup by name | Unit tests |
+| Every call's effect on a picture | Our tests make the calls and compare pixels on a PC, with the Vulkan validation layer |
+| Real shaders | Mesa compiles our GLSL to the same machine code; its handles are moved to where NVN's compiler puts them |
+| Calls from ARM64 code, on its own threads and stacks | A C program of ours, on the emulator and the device |
+| Record sizes against the driver | Only nxnative's numbers |
+| Which functions a game asks for, and in what order | **Needs a game.** Unknown names are logged and answered with 0 |
+| NVIDIA's compiler: what it writes that Mesa doesn't | **Needs a game** |
+| Memory used as texture and buffer at once; sparse pools | Our own cases can be tested; which ones matter **needs a game** |
+
+## Order of work
+
+1. **Done:** device, pools, buffers, textures, programs, command buffers, queue, sync, window: a clear and a textured, lit scene, from our own program. Depth from -1 to 1 in `graphics`. See `systems/switch/nvn`.
+2. What is missing in `graphics`: storage buffers, stencil, compute.
+3. Copies, clears of textures, events, counters, render conditions.
+4. Separate textures and samplers.
+5. With a game: log every name it asks for and every call without an answer, and fill the gaps in the order it meets them.
+
+## Sources
+
+- nxnative: https://github.com/seedds/nxnative, MIT.
+- NVIDIA's class headers: https://github.com/NVIDIA/open-gpu-doc, MIT. Mesa carries the same files.
+- deko3d: https://github.com/devkitPro/deko3d, zlib. A homebrew library for the same GPU, by people who studied NVN.
+- Switchbrew: [NV services](https://switchbrew.org/wiki/NV_services).
+- Not used: emulators under the GPL.

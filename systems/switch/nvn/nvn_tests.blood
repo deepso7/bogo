@@ -1,0 +1,617 @@
+/// Calls the functions as a program would, and looks at what they leave in its memory. Draws with
+/// whatever Vulkan driver there is.
+///
+/// Asking the program for more memory, finding functions and windows need a running program:
+/// tests/fixtures/nvn does that.
+namespace switch.nvn
+
+/// From tests/fixtures/nvn/shaders.h.
+priv const LIT_VERTEX: [u32; 96] = [
+    0x00020461, 0x00000000, 0x00000000, 0x00000000, 0x000FF000, 0x00000000, 0x00000FFF, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x001FF000, 0x00000000, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xE5C00701, 0x083F8400, 0x0807FF00, 0xEFD8FF80
+    0x0887FF02, 0xEFD87F80, 0x00470103, 0x4C68100C, 0xFC2207E1, 0x001F8C40, 0x00570104, 0x4C68100C
+    0x00670105, 0x4C68100C, 0x00770101, 0x4C68100C, 0xFC2207E1, 0x081F8440, 0x00070003, 0x49A0018C
+    0x00170004, 0x49A0020C, 0x00270005, 0x49A0028C, 0xFC2007E3, 0x081F8442, 0x00370000, 0x49A0008C
+    0x00870201, 0x49A0018C, 0x00970203, 0x49A0020C, 0xFC6207E1, 0x001F8400, 0x00A70204, 0x49A0028C
+    0x00B70205, 0x49A0000C, 0x00C70100, 0x4C58100C, 0xFC2007E1, 0x001F9800, 0x00D70301, 0x4C58100C
+    0x00E70402, 0x4C58100C, 0x00F70503, 0x4C58100C, 0xE1E000E2, 0x003F8401, 0x0707FF00, 0xEFF1FF80
+    0x0907FF00, 0xEFD8FF80, 0x00170005, 0x5C980780, 0xE02007E1, 0x001CBC00, 0x00070004, 0x5C980780
+    0x0987FF06, 0xEFD87F80, 0x0A07FF00, 0xEFD8FF80, 0x1C2017E6, 0x00078801, 0x00070007, 0x5C980780
+    0x0807FF04, 0xEFF1FF80, 0x0907FF01, 0xEFF07F80, 0x0001FFEF, 0x00000000, 0x0007000F, 0xE3000000
+]
+priv const LIT_FRAGMENT: [u32; 92] = [
+    0x00025462, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x80000000, 0x000002AA, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000
+    0x00000000, 0x00000000, 0x0000000F, 0x00000000, 0xE1A0070F, 0x00240401, 0xCFF7FF00, 0xE003FF87
+    0x00470000, 0x50800000, 0x0007FF01, 0xE043FF89, 0xB0200341, 0x00168800, 0x0007FF02, 0xE043FF88
+    0x4007FF03, 0xE043FF88, 0x8007FF04, 0xE043FF88, 0xE021572F, 0x001F9803, 0xC007FF00, 0xE043FF88
+    0x50170000, 0xD8200080, 0x00470406, 0x5C681000, 0xFCC087E6, 0x001CB404, 0x00370306, 0x59A00300
+    0x00270206, 0x59A00300, 0x00570606, 0x50800000, 0xFC2417E1, 0x001F9880, 0x00670202, 0x5C681000
+    0x00670303, 0x5C681000, 0x00670404, 0x5C681000, 0xFCC007E6, 0x001F9800, 0x00270404, 0x4C68100C
+    0x00170303, 0x49A0020C, 0x00070202, 0x49A0018C, 0xFC2007E6, 0x081F8440, 0x0FF70202, 0x5C601780
+    0x00070203, 0x4C581004, 0x00170204, 0x4C581004, 0xFC2007E4, 0x001F8401, 0x00270202, 0x4C581004
+    0x00370000, 0x5C681000, 0x00470101, 0x5C681000, 0xFC2007E1, 0x07FFBC00, 0x00270502, 0x5C681000
+    0x0007F003, 0x0103F800, 0x0007000F, 0xE3000000
+]
+
+/// Lends all memory. A program's system would ask whether it's the program's.
+@c_fn("bogo_nvn_test_lend")
+priv fn lend_all(_data: u64, _at: u64, _size: u64) -> u64 { 1 }
+
+shareable extern service TestSystem { @c_symbol("bogo_nvn_test_lend") fn lend() -> std.ffi.CFn<fn(u64, u64, u64) -> u64> }
+
+bundle Rigged = { Native, host.Entry, gfx.C, TestSystem }
+
+/// A program's memory with a device and a memory pool over all of it.
+@derive(Copy)
+priv struct Rig { c: Call, memory: u64, device: u64, pool: u64, buffer: u64 }
+
+priv const MEMORY: u64 = 0x20_0000
+/// Offsets in the memory. Objects come first, 0x100 bytes for each.
+priv const COMMANDS: u64 = 0x1_0000
+priv const CONTROL: u64 = 0x2_0000
+priv const LISTS: u64 = 0x2_8000
+priv const VERTICES: u64 = 0x3_0000
+priv const INDICES: u64 = 0x3_4000
+priv const UNIFORMS: u64 = 0x3_8000
+priv const CODE: u64 = 0x4_0000
+priv const TABLES: u64 = 0x5_0000
+priv const TEXELS: u64 = 0x6_0000
+priv const TEXTURES: u64 = 0x8_0000
+priv const RESULT: u64 = 0x10_0000
+
+priv fn Rig.object(r: Rig, n: u64) -> u64 { r.memory + n * 0x100 }
+
+/// Calls a function by its name and answers its x0.
+priv fn Rig.call(r: Rig, name: str, arguments: [u64]) -> u64 needs { Native } {
+    let known = false
+    for n in NAMES { if n == name { known = true } }
+    assert known
+    // What is left from other calls must not matter.
+    for k in 0..8u64 { host.at<u64>(r.c.x).write_at(k, if k < arguments.len() { arguments[k] } else { 0xEEEE_EEEE_EEEE_EEEE }) }
+    r.c.run(name)
+}
+
+/// The floats of the next call.
+priv fn Rig.floats(r: Rig, values: [f32]) needs { std.Unsafe } {
+    for k in 0..values.len() { host.at<f32>(r.c.x + image.CTX_Q.to_u64()).write_at(k * 4, values[k]) }
+}
+
+priv fn Rig.put<T: std.Copy>(r: Rig, at: u64, values: [T]) needs { std.Unsafe } { for k in 0..values.len() { host.at<T>(r.memory + at).write_at(k, values[k].clone()) } }
+
+priv fn Rig.word(r: Rig, at: u64) -> u32 needs { std.Unsafe } { host.at<u32>(r.memory + at).read() }
+
+/// Whether a warning was given.
+priv fn Rig.said(r: Rig, note: u64) -> bool needs { std.Unsafe } { host.at<u8>(host.at<Shared>(r.c.shared).read().said + note).read() != 0 }
+
+priv fn rig() -> Rig needs { Rigged } fails { host.Error } {
+    let graphics = switch.graphics.new_graphics(switch.graphics.Options { validate: true })?
+    let s = new_nvn(graphics)?
+    let h = host.new_host(host.Options { functions: [] })?
+    let known = host.at<host.Host>(h).read()
+    host.at<host.Host>(h).write(host.Host { system: host.System { lend: TestSystem.lend().raw(), ..known.system }, ..known })
+    let guest = host.allocate(image.HOST_PAGE)?
+    host.at<u64>(guest).write(h)
+    let memory = host.allocate(MEMORY)?
+    let r = Rig { c: Call { shared: s.address, guest, x: guest + 0x400 }, memory, device: memory, pool: memory + 0x100, buffer: memory + 0x200 }
+    assert r.call("nvnDeviceInitialize", [r.device, 0]) == 1
+    let builder = r.object(3)
+    r.call("nvnMemoryPoolBuilderSetDefaults", [builder])
+    r.call("nvnMemoryPoolBuilderSetStorage", [builder, memory, MEMORY])
+    r.call("nvnMemoryPoolBuilderSetFlags", [builder, 0x22])
+    assert r.call("nvnMemoryPoolInitialize", [r.pool, builder]) == 1
+    assert r.call("nvnCommandBufferInitialize", [r.buffer, r.device]) == 1
+    r.call("nvnCommandBufferAddCommandMemory", [r.buffer, r.pool, COMMANDS, 0x1_0000])
+    r.call("nvnCommandBufferAddControlMemory", [r.buffer, memory + CONTROL, 0x1000])
+    r
+}
+
+/// Records with `record` and answers the list's handle.
+priv fn Rig.record(r: Rig, commands: () -> () from { commands }) -> u64 needs { Native } {
+    r.call("nvnCommandBufferBeginRecording", [r.buffer])
+    commands()
+    r.call("nvnCommandBufferEndRecording", [r.buffer])
+}
+
+/// Submits a list and waits for it.
+priv fn Rig.submit(r: Rig, queue: u64, list: u64) needs { Native } {
+    host.at<u64>(r.memory + LISTS).write(list)
+    r.call("nvnQueueSubmitCommands", [queue, 1, r.memory + LISTS])
+    let _ = r.call("nvnQueueFinish", [queue])
+}
+
+priv fn Rig.make_queue(r: Rig) -> u64 needs { Native } {
+    let (queue, builder) = (r.object(4), r.object(5))
+    r.call("nvnQueueBuilderSetDevice", [builder, r.device])
+    r.call("nvnQueueBuilderSetDefaults", [builder])
+    assert r.call("nvnQueueInitialize", [queue, builder]) == 1
+    queue
+}
+
+/// Object `n`: a texture of `side` by `side` in the pool at `at`.
+priv fn Rig.make_texture(r: Rig, n: u64, at: u64, side: u64, format: u64) -> u64 needs { Native } {
+    let builder = r.object(6)
+    r.call("nvnTextureBuilderSetDevice", [builder, r.device])
+    r.call("nvnTextureBuilderSetDefaults", [builder])
+    r.call("nvnTextureBuilderSetTarget", [builder, 1])
+    r.call("nvnTextureBuilderSetSize2D", [builder, side, side])
+    r.call("nvnTextureBuilderSetFormat", [builder, format])
+    r.call("nvnTextureBuilderSetStorage", [builder, r.pool, at])
+    assert r.call("nvnTextureInitialize", [r.object(n), builder]) == 1
+    r.object(n)
+}
+
+priv const RGBA8: u64 = 0x25
+priv const D32F: u64 = 0x34
+priv const SIDE: u64 = 64
+
+/// A texel of the picture, whose sides are 4.
+priv fn texel(x: u64, y: u64) -> [u32; 3] { [40 + (x * 60).to_u32(), 40 + (y * 60).to_u32(), if (x + y) % 2 == 0 { 250 } else { 50 }] }
+
+/// A flat shape across the view: where it is in clip space, how far away, and which way it's lit.
+@derive(Copy)
+priv struct Card { left: f32, bottom: f32, right: f32, top: f32, far: f32, normal: [f32; 3], backwards: bool }
+
+/// The wall fills the picture. The card is in front of it. The third is behind the wall, and the last
+/// one is seen from its back.
+priv const CARDS: [Card; 4] = [
+    Card { left: -1.0, bottom: -1.0, right: 1.0, top: 1.0, far: 4.0, normal: [0.0, 0.0, -1.0], backwards: false }
+    Card { left: -0.5, bottom: 0.0, right: 0.25, top: 0.75, far: 1.5, normal: [0.6, 0.0, -0.8], backwards: false }
+    Card { left: -0.25, bottom: -0.5, right: 0.5, top: 0.5, far: 6.0, normal: [0.0, 1.0, 0.0], backwards: false }
+    Card { left: -1.0, bottom: -1.0, right: 0.0, top: 0.0, far: 1.2, normal: [0.0, 1.0, 0.0], backwards: true }
+]
+
+priv fn Rig.put_cards(r: Rig) needs { std.Unsafe } {
+    for n in 0..CARDS.len() {
+        let c = CARDS[n]
+        for k in 0..4u64 {
+            let (u, v) = ((k % 2).to_f32(), (k / 2).to_f32())
+            let x = c.left + (c.right - c.left) * u
+            let y = c.bottom + (c.top - c.bottom) * v
+            r.put<f32>(VERTICES + (n * 4 + k) * 32, [x * c.far, y * c.far, c.far, c.normal[0], c.normal[1], c.normal[2], u, v])
+        }
+        let order: [u64; 6] = if c.backwards { [0, 2, 1, 2, 3, 1] } else { [0, 1, 2, 2, 1, 3] }
+        for k in 0..6u64 { r.put<u16>(INDICES + (n * 6 + k) * 2, [(n * 4 + order[k]).to_u16()]) }
+    }
+}
+
+/// OpenGL's perspective, for depth from 1 to 10. Clip space's depth starts at -1.
+priv const CAMERA: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.2222222, 1.0, 0.0, 0.0, -2.2222222, 0.0]
+priv const TOWARD_LIGHT: [f32; 4] = [0.0, 0.6, -0.8, 0.0]
+priv const AMBIENT: f32 = 0.2
+/// Where the constants are in the code of the fragment shader.
+priv const CONSTANTS: u32 = 0x300
+
+/// The program as the SDK's compiler would hand it over.
+priv fn Rig.make_program(r: Rig) -> u64 needs { Native } {
+    let program = r.object(9)
+    assert r.call("nvnProgramInitialize", [program, r.device]) == 1
+    let (vertex, fragment, controls) = (CODE, CODE + 0x1000, CODE + 0x2000)
+    r.put<u32>(vertex + CODE_START, LIT_VERTEX)
+    r.put<u32>(fragment + CODE_START, LIT_FRAGMENT)
+    r.put<f32>(fragment + CONSTANTS.to_u64(), [AMBIENT, AMBIENT, AMBIENT, 0.0])
+    r.put<u32>(controls, [CONTROL_MAGIC])
+    r.put<u32>(controls + CONTROL_CONSTANTS, [0, CODE_START.to_u32() + LIT_VERTEX.len().to_u32() * 4])
+    r.put<u32>(controls + 0x1000, [CONTROL_MAGIC])
+    r.put<u32>(controls + 0x1000 + CONTROL_CONSTANTS, [CONSTANTS, CONSTANTS + 16])
+    r.put<u64>(LISTS, [r.memory + vertex, r.memory + controls, r.memory + fragment, r.memory + controls + 0x1000])
+    assert r.call("nvnProgramSetShaders", [program, 2, r.memory + LISTS]) == 1
+    // The control sections are only there during the call.
+    r.put<u32>(controls, [0u32; 0x800])
+    program
+}
+
+/// The handle of a picture with a sampler, in tables that the lists set.
+priv fn Rig.make_picture(r: Rig) -> u64 needs { Native } {
+    let picture = r.make_texture(10, TEXTURES, 4, RGBA8)
+    for y in 0..4u64 { for x in 0..4u64 {
+        let t = texel(x, y)
+        r.put<u32>(TEXELS + (y * 4 + x) * 4, [t[0] | t[1] << 8 | t[2] << 16 | 0xFF00_0000])
+    } }
+    r.put<u32>(LISTS, [0, 0, 0, 4, 4, 1])
+    r.call("nvnTextureWriteTexels", [picture, 0, r.memory + LISTS, r.memory + TEXELS])
+    let (builder, sampler) = (r.object(11), r.object(12))
+    r.call("nvnSamplerBuilderSetDevice", [builder, r.device])
+    r.call("nvnSamplerBuilderSetDefaults", [builder])
+    r.call("nvnSamplerBuilderSetMinMagFilter", [builder, 0, 0])
+    r.call("nvnSamplerBuilderSetWrapMode", [builder, 7, 7, 7])
+    assert r.call("nvnSamplerInitialize", [sampler, builder]) == 1
+    assert r.call("nvnTexturePoolInitialize", [r.object(13), r.pool, TABLES, 300]) == 1
+    assert r.call("nvnSamplerPoolInitialize", [r.object(14), r.pool, TABLES + 0x8000, 300]) == 1
+    r.call("nvnTexturePoolRegisterTexture", [r.object(13), 257, picture, 0])
+    r.call("nvnSamplerPoolRegisterSampler", [r.object(14), 258, sampler])
+    r.call("nvnDeviceGetTextureHandle", [r.device, 257, 258])
+}
+
+/// Records the scene. The card is drawn a second time, added to itself except for red.
+priv fn Rig.draw_scene(r: Rig, target: u64, depth: u64, program: u64, handle: u64) needs { Native } {
+    let (at, b) = (r.object(16), r.buffer)
+    let state = r.object(17)
+    host.at<u64>(at).write(target)
+    r.call("nvnCommandBufferSetRenderTargets", [b, 1, at, 0, depth, 0])
+    r.call("nvnCommandBufferSetViewport", [b, 0, 0, SIDE, SIDE])
+    r.call("nvnCommandBufferSetScissor", [b, 0, 0, SIDE, SIDE])
+    host.at<[f32; 4]>(at).write([1.0, 0.0, 1.0, 1.0])
+    r.call("nvnCommandBufferClearColor", [b, 0, at, 15])
+    r.floats([1.0])
+    r.call("nvnCommandBufferClearDepthStencil", [b, 1, 0, 0])
+
+    r.call("nvnPolygonStateSetDefaults", [state])
+    r.call("nvnPolygonStateSetCullFace", [state, 2])
+    r.call("nvnCommandBufferBindPolygonState", [b, state])
+    r.call("nvnDepthStencilStateSetDefaults", [state])
+    r.call("nvnDepthStencilStateSetDepthTestEnable", [state, 1])
+    r.call("nvnCommandBufferBindDepthStencilState", [b, state])
+    let formats: [(u64, u64); 3] = [(0x22, 0), (0x22, 12), (0x16, 24)]
+    for k in 0..3u64 {
+        r.call("nvnVertexAttribStateSetDefaults", [state + k * 4])
+        r.call("nvnVertexAttribStateSetFormat", [state + k * 4, formats[k].0, formats[k].1])
+        r.call("nvnVertexAttribStateSetStreamIndex", [state + k * 4, 0])
+    }
+    r.call("nvnCommandBufferBindVertexAttribState", [b, 3, state])
+    r.call("nvnVertexStreamStateSetDefaults", [state])
+    r.call("nvnVertexStreamStateSetStride", [state, 32])
+    r.call("nvnCommandBufferBindVertexStreamState", [b, 1, state])
+    r.call("nvnCommandBufferBindVertexBuffer", [b, 0, r.memory + VERTICES, 32 * 16])
+    r.call("nvnCommandBufferSetTexturePool", [b, r.object(13)])
+    r.call("nvnCommandBufferSetSamplerPool", [b, r.object(14)])
+    r.call("nvnCommandBufferBindProgram", [b, program, 31])
+    r.call("nvnCommandBufferBindUniformBuffer", [b, 0, 0, r.memory + UNIFORMS, 256])
+    r.call("nvnCommandBufferBindUniformBuffer", [b, 1, 0, r.memory + UNIFORMS + 256, 256])
+    r.call("nvnCommandBufferBindTexture", [b, 1, 0, handle])
+    r.call("nvnCommandBufferDrawElements", [b, 4, 1, 24, r.memory + INDICES])
+
+    r.call("nvnBlendStateSetDefaults", [state])
+    r.call("nvnBlendStateSetBlendFunc", [state, 5, 2, 2, 2])
+    r.call("nvnCommandBufferBindBlendState", [b, state])
+    r.call("nvnColorStateSetDefaults", [state])
+    r.call("nvnColorStateSetBlendEnable", [state, 0, 1])
+    r.call("nvnCommandBufferBindColorState", [b, state])
+    r.call("nvnChannelMaskStateSetDefaults", [state])
+    r.call("nvnChannelMaskStateSetChannelMask", [state, 0, 0, 1, 1, 1])
+    r.call("nvnCommandBufferBindChannelMaskState", [b, state])
+    r.call("nvnDepthStencilStateSetDefaults", [state])
+    r.call("nvnDepthStencilStateSetDepthTestEnable", [state, 1])
+    r.call("nvnDepthStencilStateSetDepthFunc", [state, 4])
+    r.call("nvnCommandBufferBindDepthStencilState", [b, state])
+    // The card again: with its own indices, or with the wall's and 4 more.
+    r.call("nvnCommandBufferDrawElementsBaseVertex", [b, 4, 1, 6, r.memory + INDICES, 4])
+
+    host.at<[u32; 6]>(at).write([0, 0, 0, SIDE.to_u32(), SIDE.to_u32(), 1])
+    let _ = r.call("nvnCommandBufferCopyTextureToBuffer", [b, target, 0, at, r.memory + RESULT, 0])
+}
+
+/// What the scene looks like where clip space is `x` and `y`, between 0 and 1.
+priv fn scene_at(x: f32, y: f32) -> [f32; 3] {
+    let is_card = x > CARDS[1].left && x < CARDS[1].right && y > CARDS[1].bottom && y < CARDS[1].top
+    let c = if is_card { CARDS[1] } else { CARDS[0] }
+    let light = c.normal[1] * TOWARD_LIGHT[1] + c.normal[2] * TOWARD_LIGHT[2] + AMBIENT
+    let t = texel(((x - c.left) / (c.right - c.left) * 4.0).to_u64(), ((y - c.bottom) / (c.top - c.bottom) * 4.0).to_u64())
+    let out: [f32; 3] = [t[0].to_f32() / 255.0 * light, t[1].to_f32() / 255.0 * light, t[2].to_f32() / 255.0 * light]
+    if is_card { for k in 1..3u64 { out[k] = std.num.min(out[k] * 2.0, 1.0) } }
+    out
+}
+
+/// How many pixels of the result aren't what the scene looks like.
+priv fn Rig.wrong_pixels(r: Rig, top_first: bool) -> u64 needs { std.Unsafe } {
+    let wrong: u64 = 0
+    for row in 0..SIDE { for x in 0..SIDE {
+        let up = (row.to_f32() + 0.5) / 32.0 - 1.0
+        let want = scene_at((x.to_f32() + 0.5) / 32.0 - 1.0, if top_first { 0.0 - up } else { up })
+        let got = r.word(RESULT + (row * SIDE + x) * 4)
+        let good = true
+        for k in 0..3u32 { if ((got >> (k * 8) & 255).to_f32() - want[k] * 255.0).abs() > 2.0 { good = false } }
+        if !good { wrong += 1 }
+    } }
+    wrong
+}
+
+test "draws a textured, lit scene, whichever way up the program wants its textures" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        for upper_left in [0u64, 1] {
+            let r = rig()?
+            r.call("nvnDeviceSetWindowOriginMode", [r.device, upper_left])
+            r.put_cards()
+            r.put<f32>(UNIFORMS, CAMERA)
+            r.put<f32>(UNIFORMS + 256, TOWARD_LIGHT)
+            let queue = r.make_queue()
+            let target = r.make_texture(7, 0xA_0000, SIDE, RGBA8)
+            let depth = r.make_texture(8, 0xC_0000, SIDE, D32F)
+            let program = r.make_program()
+            let handle = r.make_picture()
+            let list = r.record() { r.draw_scene(target, depth, program, handle) }
+            r.submit(queue, list)
+            assert r.wrong_pixels(upper_left == 1) == 0
+            // State stays, and a list can be submitted again.
+            r.put<f32>(UNIFORMS + 256, [0.0, 0.0, 0.0])
+            r.submit(queue, list)
+            assert r.wrong_pixels(upper_left == 1) > SIDE * SIDE / 2
+            for note in 0..NOTE_COUNT { assert !r.said(note) }
+        }
+    } }
+}
+
+test "what a queue has bound stays for its next lists" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.put_cards()
+        r.put<f32>(UNIFORMS, CAMERA)
+        r.put<f32>(UNIFORMS + 256, TOWARD_LIGHT)
+        let queue = r.make_queue()
+        let (target, depth) = (r.make_texture(7, 0xA_0000, SIDE, RGBA8), r.make_texture(8, 0xC_0000, SIDE, D32F))
+        let (program, handle) = (r.make_program(), r.make_picture())
+        r.submit(queue, r.record() { r.draw_scene(target, depth, program, handle) })
+        // The first draw has no target, and the second one still leaves out red.
+        let (at, b) = (r.object(16), r.buffer)
+        r.submit(queue, r.record() {
+            r.call("nvnCommandBufferSetRenderTargets", [b, 0, 0, 0, depth, 0])
+            // More than fit in one list of `switch.graphics`.
+            for _ in 0..MOST_DRAWS + 10 { r.call("nvnCommandBufferDrawElementsBaseVertex", [b, 4, 1, 6, r.memory + INDICES, 4]) }
+            host.at<u64>(at).write(target)
+            r.call("nvnCommandBufferSetRenderTargets", [b, 1, at, 0, depth, 0])
+            host.at<[f32; 4]>(at).write([0.0, 0.0, 0.0, 1.0])
+            r.call("nvnCommandBufferClearColor", [b, 0, at, 15])
+            r.call("nvnCommandBufferDrawElementsBaseVertex", [b, 4, 1, 6, r.memory + INDICES, 4])
+            host.at<[u32; 6]>(at).write([0, 0, 0, SIDE.to_u32(), SIDE.to_u32(), 1])
+            let _ = r.call("nvnCommandBufferCopyTextureToBuffer", [b, target, 0, at, r.memory + RESULT, 0])
+        })
+        let green: u64 = 0
+        for k in 0..SIDE * SIDE {
+            let got = r.word(RESULT + k * 4)
+            assert got & 255 == 0
+            if got >> 8 & 255 != 0 { green += 1 }
+        }
+        assert green == 24 * 24
+    } }
+}
+
+test "a program for a clip space whose depth starts at 0 loses what is before it" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.call("nvnDeviceSetDepthMode", [r.device, 1])
+        r.put_cards()
+        r.put<f32>(UNIFORMS, CAMERA)
+        r.put<f32>(UNIFORMS + 256, TOWARD_LIGHT)
+        let queue = r.make_queue()
+        let (target, depth) = (r.make_texture(7, 0xA_0000, SIDE, RGBA8), r.make_texture(8, 0xC_0000, SIDE, D32F))
+        let (program, handle) = (r.make_program(), r.make_picture())
+        r.submit(queue, r.record() { r.draw_scene(target, depth, program, handle) })
+        // The card, and nothing else.
+        assert r.wrong_pixels(false) == 24 * 24
+    } }
+}
+
+test "objects are no larger than the SDK's" {
+    let sizes: [(u64, u64); 21] = [
+        (std.mem.size_of<Device>(), 0x3000), (std.mem.size_of<Pool>(), 0x40), (std.mem.size_of<Buffer>(), 0x30), (std.mem.size_of<Texture>(), 0x80)
+        (std.mem.size_of<Sampler>(), 0x30), (std.mem.size_of<Table>(), 0x20), (std.mem.size_of<TextureEntry>(), 32), (std.mem.size_of<SamplerEntry>(), 32)
+        (std.mem.size_of<Program>(), 112), (std.mem.size_of<Blend>(), 8), (std.mem.size_of<Polygon>(), 4), (std.mem.size_of<DepthTest>(), 8)
+        (std.mem.size_of<Attribute>(), 4), (std.mem.size_of<Stream>(), 8), (std.mem.size_of<CommandBuffer>(), 0xA0), (std.mem.size_of<Queue>(), 0x2000)
+        (std.mem.size_of<Sync>(), 0x40), (std.mem.size_of<WindowBuilder>(), 0x40), (std.mem.size_of<Window>(), 384), (std.mem.size_of<Region>(), 24)
+        (std.mem.size_of<ShaderData>(), 16)
+    ]
+    for s in sizes { assert s.0 <= s.1 }
+}
+
+test "records take no more of the program's memory than the driver's" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let (b, at) = (r.buffer, r.object(16))
+        r.call("nvnCommandBufferBeginRecording", [b])
+        for (name, most) in [
+            ("nvnCommandBufferDrawArrays", 16u64), ("nvnCommandBufferDrawArraysInstanced", 24), ("nvnCommandBufferDrawElements", 24)
+            ("nvnCommandBufferDrawElementsBaseVertex", 24), ("nvnCommandBufferBindUniformBuffer", 20), ("nvnCommandBufferBindVertexBuffer", 24)
+            ("nvnCommandBufferBindTexture", 24), ("nvnCommandBufferSetViewport", 36), ("nvnCommandBufferSetScissor", 24)
+        ] {
+            let before = r.call("nvnCommandBufferGetCommandMemoryUsed", [b])
+            r.call(name, [b, 1, 1, 1, at])
+            let bytes = r.call("nvnCommandBufferGetCommandMemoryUsed", [b]) - before
+            assert bytes > 0 && bytes <= most
+        }
+    } }
+}
+
+test "a program can change a texture's handle in its command memory" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.call("nvnCommandBufferBeginRecording", [r.buffer])
+        r.call("nvnCommandBufferBindTexture", [r.buffer, 1, 0, 0x1234_5678])
+        assert r.word(COMMANDS + 16) == 0x1234_5678
+    } }
+}
+
+test "equal samplers have equal bytes where programs look" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        // One is made where there was something else before.
+        r.put<u32>(0x1200, [0xCCCC_CCCCu32; 64])
+        for n in [17u64, 18] {
+            r.call("nvnSamplerBuilderSetDevice", [r.object(19), r.device])
+            r.call("nvnSamplerBuilderSetDefaults", [r.object(19)])
+            r.call("nvnSamplerBuilderSetMinMagFilter", [r.object(19), 1, 1])
+            assert r.call("nvnSamplerInitialize", [r.object(n), r.object(19)]) == 1
+        }
+        for k in 2..12u64 { assert r.word(0x1100 + k * 4) == r.word(0x1200 + k * 4) }
+        r.call("nvnSamplerBuilderSetMinMagFilter", [r.object(19), 1, 0])
+        r.call("nvnSamplerInitialize", [r.object(18), r.object(19)])
+        let differ = false
+        for k in 2..12u64 { if r.word(0x1100 + k * 4) != r.word(0x1200 + k * 4) { differ = true } }
+        assert differ
+    } }
+}
+
+/// The first words of a list's records, as (kind, first argument).
+priv fn records_of(list: u64) -> Vec<(u32, u32)> needs { std.Unsafe } {
+    let out: Vec<(u32, u32)> = []
+    let good = each_piece(list) { at, words =>
+        let k: u64 = 0
+        while k < words {
+            let first = host.at<u32>(at).read_at(k)
+            out.push((first & 255, host.at<u32>(at).read_at(k + 1)))
+            k += (first >> 16).to_u64() + 1
+        }
+    }
+    assert good
+    out
+}
+
+priv fn Rig.scissor(r: Rig, n: u64) needs { Native } { let _ = r.call("nvnCommandBufferSetScissor", [r.buffer, n, 0, 1, 1]) }
+
+test "a list keeps its order over added memory and other lists" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let inner = r.record() { r.scissor(10) }
+        let empty = r.record() {}
+        assert inner != 0 && empty != 0 && records_of(empty).len() == 0
+        r.put<u64>(LISTS, [inner, empty, inner])
+        let list = r.record() {
+            r.scissor(1)
+            r.call("nvnCommandBufferCallCommands", [r.buffer, 3, r.memory + LISTS])
+            r.scissor(2)
+            r.call("nvnCommandBufferAddCommandMemory", [r.buffer, r.pool, COMMANDS + 0x8000, 0x1000])
+            r.scissor(3)
+            r.call("nvnCommandBufferAddControlMemory", [r.buffer, r.memory + COMMANDS + 0xC000, 0x1000])
+            r.scissor(4)
+        }
+        let got = records_of(list)
+        let want: [u32; 6] = [1, 10, 10, 2, 3, 4]
+        assert got.len() == want.len()
+        for k in 0..want.len() { assert got[k] == (SET_SCISSOR, want[k]) }
+        for note in 0..NOTE_COUNT { assert !r.said(note) }
+    } }
+}
+
+test "a list may have more commands than one of its entries can hold" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.call("nvnCommandBufferAddCommandMemory", [r.buffer, r.pool, RESULT, 0x10_0000])
+        let list = r.record() { for n in 0..20_000u64 { r.scissor(n) } }
+        let got = records_of(list)
+        assert got.len() == 20_000
+        for k in 0..got.len() { assert got[k].1 == k }
+    } }
+}
+
+test "commands without room are left out, and nothing is written past the memory" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        // Room for two of 20 bytes.
+        r.call("nvnCommandBufferAddCommandMemory", [r.buffer, r.pool, COMMANDS + 0x8000, 56])
+        r.put<u32>(COMMANDS + 0x8000 + 56, [0x1234_5678])
+        let list = r.record() { for n in 0..5u64 { r.scissor(n) } }
+        assert records_of(list).len() == 2 && r.said(NOTE_COMMANDS) && !r.said(NOTE_CONTROL)
+        assert r.word(COMMANDS + 0x8000 + 56) == 0x1234_5678
+
+        // Room for two pieces and a link.
+        r.call("nvnCommandBufferAddCommandMemory", [r.buffer, r.pool, COMMANDS, 0x1000])
+        r.call("nvnCommandBufferAddControlMemory", [r.buffer, r.memory + CONTROL + 0x2000, 24])
+        r.put<u32>(CONTROL + 0x2000 + 24, [0x1234_5678])
+        let short = r.record() {
+            for n in 0..5u64 {
+                r.scissor(n)
+                r.call("nvnCommandBufferAddCommandMemory", [r.buffer, r.pool, COMMANDS + 0x1000 + n * 0x100, 0x100])
+            }
+        }
+        assert records_of(short).len() == 2 && r.said(NOTE_CONTROL)
+        assert r.word(CONTROL + 0x2000 + 24) == 0x1234_5678
+    } }
+}
+
+test "a command outside of a recording, and lists that aren't any, do nothing" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.scissor(1)
+        assert r.said(NOTE_CLOSED) && r.call("nvnCommandBufferGetCommandMemoryUsed", [r.buffer]) == 0
+        let queue = r.make_queue()
+        r.submit(queue, 0)
+        assert r.said(NOTE_LIST)
+        // A record of a kind that doesn't exist, one that is longer than its list, and one too short
+        // for what it is.
+        for word in [0x0000_0063u32, 0x0009_0001, 0x0001_0002] {
+            host.at<u8>(host.at<Shared>(r.c.shared).read().said + NOTE_LIST).write(0)
+            r.put<u32>(COMMANDS, [word, 0, 0, 0])
+            r.put<u64>(CONTROL, [entry(r.memory + COMMANDS, 2) | 1 << 62])
+            r.submit(queue, r.memory + CONTROL)
+            assert r.said(NOTE_LIST)
+        }
+        assert !each_piece(8 | 1) { _, _ => {} }
+        r.put<u64>(CONTROL, [entry(r.memory + CONTROL, 0) | 1 << 63])
+        assert !each_piece(r.memory + CONTROL) { _, _ => {} }
+    } }
+}
+
+test "a part of a texture can be written, and a texture read back" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let (queue, at) = (r.make_queue(), r.object(16))
+        let t = r.make_texture(7, TEXTURES, 32, RGBA8)
+        for k in 0..32 * 32u64 { r.put<u32>(TEXELS + k * 4, [k.to_u32()]) }
+        host.at<[u32; 6]>(at).write([0, 0, 0, 32, 32, 1])
+        r.call("nvnTextureWriteTexels", [t, 0, at, r.memory + TEXELS])
+        host.at<[u32; 6]>(at).write([5, 20, 0, 3, 2, 1])
+        r.put<u32>(TEXELS, [9001u32, 9002, 9003, 9004, 9005, 9006])
+        r.call("nvnTextureWriteTexels", [t, 0, at, r.memory + TEXELS])
+        host.at<[u32; 6]>(at).write([0, 0, 0, 32, 32, 1])
+        r.submit(queue, r.record() { let _ = r.call("nvnCommandBufferCopyTextureToBuffer", [r.buffer, t, 0, at, r.memory + RESULT, 0]) })
+        for y in 0..32u64 { for x in 0..32u64 {
+            let want = if x >= 5 && x < 8 && y >= 20 && y < 22 { 9001 + (y - 20) * 3 + x - 5 } else { y * 32 + x }
+            assert r.word(RESULT + (y * 32 + x) * 4) == want
+        } }
+    } }
+}
+
+test "a sync is done once what was sent before it is, or if it was never used" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let (queue, sync) = (r.make_queue(), r.object(16))
+        assert r.call("nvnSyncInitialize", [sync, r.device]) == 1
+        assert r.call("nvnSyncWait", [sync, 0]) == ALREADY_DONE
+        r.submit(queue, r.record() { r.scissor(0) })
+        r.call("nvnQueueFenceSync", [queue, sync, 0, 0])
+        assert host.at<Sync>(sync).read().fence > 0 && r.call("nvnSyncWait", [sync, 0]) == ALREADY_DONE
+        host.at<Sync>(sync).write(Sync { fence: 1000 })
+        assert r.call("nvnSyncWait", [sync, 0]) == WAIT_FAILED
+    } }
+}
+
+test "a draw with a texture that nobody registered is left out" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.put_cards()
+        r.put<f32>(UNIFORMS, CAMERA)
+        let queue = r.make_queue()
+        let (target, depth) = (r.make_texture(7, 0xA_0000, SIDE, RGBA8), r.make_texture(8, 0xC_0000, SIDE, D32F))
+        let (program, handle) = (r.make_program(), r.make_picture())
+        r.submit(queue, r.record() { r.draw_scene(target, depth, program, handle + 1) })
+        assert r.said(NOTE_HANDLE)
+        for k in 0..SIDE * SIDE { assert r.word(RESULT + k * 4) == 0xFFFF_00FF }
+    } }
+}
+
+test "what isn't supported is refused, and said" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let (builder, texture) = (r.object(6), r.object(7))
+        let good = r.make_texture(7, TEXTURES, 64, RGBA8)
+        assert r.call("nvnTextureBuilderGetStorageSize", [builder]) == 64 * 64 * 4
+        for (name, value) in [("nvnTextureBuilderSetFormat", 0x31u64), ("nvnTextureBuilderSetTarget", 2), ("nvnTextureBuilderSetFlags", 0x10), ("nvnTextureBuilderSetSize2D", 0)] {
+            r.make_texture(8, TEXTURES, 64, RGBA8)
+            r.call(name, [builder, value, value])
+            host.at<u8>(host.at<Shared>(r.c.shared).read().said + NOTE_FORMAT).write(0)
+            assert r.call("nvnTextureInitialize", [texture, builder]) == 0 && r.said(NOTE_FORMAT)
+        }
+        // Writing outside of a texture.
+        r.put<u32>(LISTS, [61, 0, 0, 4, 4, 1])
+        r.call("nvnTextureWriteTexels", [good, 0, r.memory + LISTS, r.memory + TEXELS])
+        assert r.said(NOTE_COPY)
+        // A pool that would get its memory later.
+        r.call("nvnMemoryPoolBuilderSetFlags", [r.object(3), 0x220])
+        assert r.call("nvnMemoryPoolInitialize", [r.pool, r.object(3)]) == 0 && r.said(NOTE_POOL)
+    } }
+}
+
+test "NVN's block heights" {
+    for (height, want) in [(4u32, 0u32), (8, 0), (10, 0), (11, 1), (16, 1), (32, 2), (64, 3), (128, 4), (720, 4)] { assert block_height(height, .Rgba8) == want }
+    assert block_height(64, .Bc1) == 1 && block_height(256, .Bc1) == 3
+}

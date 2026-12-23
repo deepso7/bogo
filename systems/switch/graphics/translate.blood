@@ -7,7 +7,12 @@ priv const VERSION: u32 = 2
 
 /// A program as it gave it to us: the machine code of its shaders, with their headers. Without a
 /// fragment shader only depth is drawn.
-struct Source { vertex: Vec<u8>, fragment: Vec<u8> }
+struct Source {
+    vertex: Vec<u8>
+    fragment: Vec<u8>
+    /// Clip space's depth goes from -1 to 1 instead of 0 to 1.
+    signed_depth: bool = false
+}
 
 /// Something that changes the translation and isn't in the shaders: that a vertex attribute, colour
 /// target or texture holds whole numbers. Whatever has no fact holds floats.
@@ -17,9 +22,9 @@ struct Fact { about: About, index: u32, number: gfx.Number }
 @derive(Copy, Eq, Hash)
 enum About { Attribute, Color, VertexTexture, FragmentTexture }
 
-/// A program that pkg/gfx can use.
+/// A program that pkg/gfx can use. `doubts` says where its meaning isn't certain; `pack` leaves it out.
 @derive(Eq)
-struct Ready { vertex: gfx.Shader, fragment: Option<gfx.Shader> }
+struct Ready { vertex: gfx.Shader, fragment: Option<gfx.Shader>, doubts: Vec<str> = [] }
 
 /// Why a program can't be translated: everything that was found, one problem to a line.
 struct Refused { why: str }
@@ -39,21 +44,24 @@ priv fn to_maxwell(n: gfx.Number) -> maxwell.Number {
 
 fn translate(s: Source, facts: [Fact], floats: u32) -> Ready fails { Refused } {
     let problems: Vec<str> = []
-    let vertex = translate_one(s.vertex, .Vertex, facts, floats, mut problems)
-    let fragment = if s.fragment.is_empty() { Option<gfx.Shader>.None } else { translate_one(s.fragment, .Fragment, facts, floats, mut problems) }
-    if problems.is_empty() && vertex is .Some(v) { return Ready { vertex: v.clone(), fragment } }
+    let doubts: Vec<str> = []
+    let vertex = translate_one(s, .Vertex, facts, floats, mut problems, mut doubts)
+    let fragment = if s.fragment.is_empty() { Option<gfx.Shader>.None } else { translate_one(s, .Fragment, facts, floats, mut problems, mut doubts) }
+    if problems.is_empty() && vertex is .Some(v) { return Ready { vertex: v.clone(), fragment, doubts } }
     fail Refused { why: std.text.join(problems, "\n") }
 }
 
-/// Adds what is wrong to `problems`.
-priv fn translate_one(program: [u8], stage: gfx.Stage, facts: [Fact], floats: u32, mut problems: Vec<str>) -> Option<gfx.Shader> {
+/// Adds what is wrong to `problems`, and what may be to `doubts`.
+priv fn translate_one(s: Source, stage: gfx.Stage, facts: [Fact], floats: u32, mut problems: Vec<str>, mut doubts: Vec<str>) -> Option<gfx.Shader> {
     let name = if stage == .Vertex { "vertex shader" } else { "fragment shader" }
-    let s = try { maxwell.translate(program, options(stage, facts, floats))? } catch {
+    let o = maxwell.Options { signed_depth: s.signed_depth, ..options(stage, facts, floats) }
+    let s = try { maxwell.translate(if stage == .Vertex { s.vertex } else { s.fragment }, o)? } catch {
         maxwell.Refused { problems: found } => {
-            for p in found { problems.push("$name, at ${host.hex(p.at.to_u64())}: ${p.why}") }
+            for p in found { problems.push(line(name, p)) }
             return .None
         }
     }
+    for d in s.doubts { doubts.push(line(name, d)) }
     if (s.stage is .Vertex) != (stage == .Vertex) {
         problems.push("$name: this shader is for another stage")
         return .None
@@ -65,6 +73,8 @@ priv fn translate_one(program: [u8], stage: gfx.Stage, facts: [Fact], floats: u3
         }
     }
 }
+
+priv fn line(shader: str, e: maxwell.Error) -> str { "$shader, at ${host.hex(e.at.to_u64())}: ${e.why}" }
 
 /// What the GPU promises about floats, in one number.
 fn float_bits(can: gfx.Abilities) -> u32 {
@@ -168,7 +178,7 @@ priv fn one_of<T: std.Copy>(all: [T], n: u32) -> Option<T> { if n.to_u64() < all
 /// Names a translation by everything it depends on.
 priv fn cache_name(s: Source, facts: [Fact], floats: u32) -> str {
     let all = std.bytes.Bytes.new()
-    for n in [VERSION, floats, s.vertex.len().to_u32(), facts.len().to_u32()] { all.push_u32_le(n) }
+    for n in [VERSION, floats | (if s.signed_depth { 0x8000_0000 } else { 0 }), s.vertex.len().to_u32(), facts.len().to_u32()] { all.push_u32_le(n) }
     for f in facts { for n in [place_in(ABOUTS, f.about), f.index, place_in(NUMBERS, f.number)] { all.push_u32_le(n) } }
     all.push_bytes(s.vertex)
     all.push_bytes(s.fragment)
@@ -194,12 +204,20 @@ priv fn store_translation(path: str, bytes: [u8]) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.write_atomic(path, file)
 }
 
-/// The packed translation of a program, and whether it was in `folder`. An empty folder's name means
-/// there is none.
-fn translated(s: Source, facts: [Fact], floats: u32, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { Refused } {
+struct Translated {
+    packed: Vec<u8>
+    /// Whether it was in the folder.
+    known: bool
+    doubts: Vec<str>
+}
+
+/// The packed translation of a program. An empty folder's name means there is none. A translation with
+/// doubts isn't kept, so that every run speaks of them.
+fn translated(s: Source, facts: [Fact], floats: u32, folder: str) -> Translated needs { std.sys.Fs } fails { Refused } {
     let path = "$folder/${cache_name(s, facts, floats)}.shader"
-    if !folder.is_empty() && load_translation(path) is .Some(found) { return (found.clone(), true) }
-    let bytes = pack(translate(s, facts, floats)?)
-    if !folder.is_empty() { store_translation(path, bytes) }
-    (bytes, false)
+    if !folder.is_empty() && load_translation(path) is .Some(found) { return Translated { packed: found.clone(), known: true, doubts: [] } }
+    let r = translate(s, facts, floats)?
+    let packed = pack(r)
+    if !folder.is_empty() && r.doubts.is_empty() { store_translation(path, packed) }
+    Translated { packed, known: false, doubts: r.doubts.clone() }
 }

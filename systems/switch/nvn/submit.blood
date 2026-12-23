@@ -1,0 +1,479 @@
+/// Submitting lists: follows what they bind, and passes on what each draw needs to `switch.graphics`.
+/// Syncs and windows are here too, because they are about what was submitted.
+namespace switch.nvn
+
+/// What a queue has bound. It stays from list to list, and is in our memory: a queue object has no
+/// room for it.
+@repr(C) @derive(Copy)
+struct State {
+    targets: switch.graphics.TargetsRecord
+    viewport: switch.graphics.ViewportRecord
+    scissor: switch.graphics.ScissorRecord
+    attribute_count: u32
+    stream_count: u32
+    attributes: [Attribute; 16]
+    streams: [Stream; 16]
+    polygon: Polygon
+    depth: DepthTest
+    /// Which targets blend, and which channels are written: 1 and 4 bits for each.
+    blending: u32
+    channels: u32
+    blends: [Blend; 8]
+    program: BoundProgram
+    vertex_buffers: [Constants; 16]
+    /// By stage and slot. The slots are the shader's: `c1` has the program's constants, and slot N of
+    /// NVN is `c3` and up.
+    uniforms: [Constants; 64]
+    /// By stage and slot.
+    handles: [u32; 64]
+    textures: Table
+    samplers: Table
+}
+
+priv const FIRST_UNIFORM: u32 = 3
+/// Slot N's handle is in words 8 + 2 N of `c2`. From dm/gfx/dmsh_abi.h of nxnative; see NOTICE.
+priv const FIRST_HANDLE_WORD: u32 = 8
+
+/// Address space for a scissor that was never set.
+priv const WHOLE: switch.graphics.ScissorRecord = switch.graphics.ScissorRecord { x: 0, y: 0, width: MAX_SIDE, height: MAX_SIDE }
+
+/// `nvnQueueInitialize(queue, builder)`
+fn Call.make_queue(c: Call) -> u64 needs { Native } {
+    let device = host.at<u64>(c.arg(1)).read()
+    let state = host.allocate(std.mem.size_of<State>()) ?? { return 0 }
+    if !switch.graphics.is_ready(c.graphics(), host.host_of(c.guest)) {
+        c.log("warning: there is no GPU to make a queue for")
+        return 0
+    }
+    // The memory is zeros, which is right for everything else.
+    let s = host.at<State>(state).read()
+    host.at<State>(state).write(State {
+        scissor: WHOLE, polygon: FIRST_POLYGON, depth: FIRST_DEPTH, channels: 0xFFFF_FFFF, blends: [FIRST_BLEND; 8]
+        viewport: switch.graphics.ViewportRecord { far: 1.0, ..s.viewport }, ..s
+    })
+    let lower_left: u64 = if host.at<Device>(device).read().upper_left == 0 { 1 } else { 0 }
+    host.at<Queue>(c.arg(0)).write(Queue { device, state, fence: 0, lower_left })
+    1
+}
+
+// What has changed since it was passed on. Uniforms, handles and vertex buffers have a bit each.
+
+priv const VIEW: u32 = 1
+priv const LAYOUT: u32 = 2
+priv const STATE: u32 = 4
+priv const PROGRAM: u32 = 8
+priv const TARGETS: u32 = 16
+priv const ALL: u32 = 31
+
+/// Follows lists and fills one of ours.
+struct Follower {
+    c: Call
+    graphics: switch.graphics.System
+    list: u64
+    s: State
+    lower_left: bool
+    changed: u32
+    changed_buffers: u32
+    changed_uniforms: u64
+    changed_handles: u64
+    draws: u32
+    /// Of the last list that was sent.
+    fence: u64
+}
+
+/// A list of ours has room for 4 MB, which this many draws don't fill even if each changes everything
+/// it usually does.
+const MOST_DRAWS: u32 = 1024
+
+/// `nvnQueueSubmitCommands(queue, count, handles)`
+fn Call.submit(c: Call) needs { Native } {
+    let q = host.at<Queue>(c.arg(0)).read()
+    if q.state == 0 { return }
+    let graphics = c.graphics()
+    let .Some(list) = switch.graphics.new_list(graphics) else { return }
+    let f = Follower {
+        c, graphics, list, s: host.at<State>(q.state).read(), lower_left: q.lower_left != 0
+        changed: ALL, changed_buffers: 0xFFFF, changed_uniforms: std.u64.MAX, changed_handles: std.u64.MAX, draws: 0, fence: q.fence
+    }
+    for k in 0..c.int(1).to_u64() {
+        let good = each_piece(host.at<u64>(c.arg(2)).read_at(k)) { at, words => f.follow(at, words) }
+        if !good { c.warn(NOTE_LIST, "something that isn't a command list was submitted") }
+    }
+    f.send()
+    host.at<State>(q.state).write(f.s)
+    host.at<Queue>(c.arg(0)).write(Queue { fence: f.fence, ..q })
+}
+
+priv fn Follower.send(mut f: Follower) needs { Native } {
+    if switch.graphics.send(f.graphics, f.list) is .Some(fence) { f.fence = fence }
+}
+
+/// Goes on with an empty list. Another queue may have changed what the GPU's thread remembers.
+priv fn Follower.turn_over(mut f: Follower) needs { Native } {
+    f.send()
+    let .Some(list) = switch.graphics.new_list(f.graphics) else { return }
+    f.list = list
+    f.draws = 0
+    f.changed = ALL
+    f.changed_buffers = 0xFFFF
+    f.changed_uniforms = std.u64.MAX
+    f.changed_handles = std.u64.MAX
+}
+
+/// Runs the records of one piece.
+priv fn Follower.follow(mut f: Follower, start: u64, words: u64) needs { Native } {
+    let at = start
+    let end = start + words * 4
+    while at < end {
+        let first = host.at<u32>(at).read()
+        let size = (first >> 16).to_u64() * 4 + 4
+        // A program may already have recorded over a list that it submits.
+        if size > end - at || !f.run(first & 255, first >> 8 & 255, at + 4, first >> 16) {
+            f.c.warn(NOTE_LIST, "a command list has something in it that isn't a command")
+            return
+        }
+        at += size
+    }
+}
+
+/// Runs one record. False if it isn't one.
+priv fn Follower.run(mut f: Follower, kind: u32, more: u32, at: u64, words: u32) -> bool needs { Native } {
+    let w = host.at<u32>(at)
+    if words < fewest_words(kind, more) { return false }
+    match kind {
+        SET_PROGRAM => {
+            let vertex = Constants { at: address(w.read_at(1), w.read_at(2)), bytes: w.read_at(3).to_u64() }
+            let fragment = Constants { at: address(w.read_at(4), w.read_at(5)), bytes: w.read_at(6).to_u64() }
+            f.s.program = BoundProgram { number: w.read(), is_set: more, vertex, fragment }
+            f.changed |= PROGRAM
+            f.set_uniform(1, vertex)
+            f.set_uniform(33, fragment)
+        }
+        DRAW => { f.draw(more, w.read(), w.read_at(1), 0, 1) }
+        DRAW_INSTANCES => { f.draw(more, w.read(), w.read_at(1), w.read_at(2), w.read_at(3)) }
+        DRAW_INDEXED => { f.draw_indexed(more, w.read(), host.at<i32>(at).read_at(1), address(w.read_at(2), w.read_at(3)), 0, 1) }
+        DRAW_INDEXED_INSTANCES => { f.draw_indexed(more, w.read(), host.at<i32>(at).read_at(1), address(w.read_at(2), w.read_at(3)), w.read_at(4), w.read_at(5)) }
+        SET_UNIFORM => {
+            // Other stages than the first two aren't supported yet. Their programs were refused.
+            if more < 64 && (more & 31) + FIRST_UNIFORM < 32 { f.set_uniform(more.to_u64() + FIRST_UNIFORM.to_u64(), constants_at(w)) }
+        }
+        SET_VERTEX_BUFFER => {
+            if more < 16 {
+                f.s.vertex_buffers[more] = constants_at(w)
+                f.changed_buffers |= 1 << more
+            }
+        }
+        SET_TEXTURE => {
+            if more < 64 {
+                f.s.handles[more] = w.read_at(3)
+                f.changed_handles |= 1u64 << more
+            }
+        }
+        SET_TABLE => {
+            let t = Table { at: address(w.read(), w.read_at(1)), count: w.read_at(2).to_u64() }
+            if more == 0 { f.s.textures = t } else { f.s.samplers = t }
+            f.changed_handles = std.u64.MAX
+        }
+        SET_VIEWPORT => {
+            let v = host.at<[f32; 4]>(at).read()
+            // Clip space points up in NVN. With the origin at the lower left, so do a texture's rows.
+            let (y, height) = if more == 0 { (v[1], v[3]) } else { (v[1] + v[3], 0.0 - v[3]) }
+            f.s.viewport = switch.graphics.ViewportRecord { x: v[0], y, width: v[2], height, ..f.s.viewport }
+            f.changed |= VIEW
+        }
+        SET_SCISSOR => {
+            f.s.scissor = host.at<switch.graphics.ScissorRecord>(at).read()
+            f.changed |= VIEW
+        }
+        SET_STATE => { f.set_state(more, at) }
+        SET_ATTRIBUTES => {
+            f.s.attribute_count = more
+            for k in 0..more.to_u64() { f.s.attributes[k] = host.at<Attribute>(at).read_at(k) }
+            f.changed |= LAYOUT
+        }
+        SET_STREAMS => {
+            f.s.stream_count = more
+            for k in 0..more.to_u64() { f.s.streams[k] = host.at<Stream>(at).read_at(k) }
+            f.changed |= LAYOUT
+        }
+        SET_TARGETS => {
+            let count = more & 15
+            for k in 0..count.to_u64() { f.s.targets.colors[k] = target_at(at + k * TARGET_WORDS * 4) }
+            if more >= 16 { f.s.targets.depth = target_at(at + count.to_u64() * TARGET_WORDS * 4) }
+            f.s.targets.color_count = count
+            f.s.targets.has_depth = more >> 4
+            f.changed |= TARGETS | STATE
+        }
+        CLEAR_COLOR => {
+            f.pass_targets()
+            f.add(.ClearColor(switch.graphics.ClearRecord { target: more, color: host.at<[f32; 4]>(at).read() }))
+        }
+        CLEAR_DEPTH => {
+            f.pass_targets()
+            if f.s.targets.has_depth != 0 { f.add(.ClearDepth(host.at<f32>(at).read())) }
+        }
+        READ_TEXTURE => {
+            let texture = target_at(at)
+            let to = address(w.read_at(TARGET_WORDS), w.read_at(TARGET_WORDS + 1))
+            f.add(.ReadTexture(switch.graphics.ReadRecord { texture, to, stride: row_bytes(texture), unused: 0 }))
+        }
+        _ => return false
+    }
+    true
+}
+
+/// How many words must follow a record's first. More than any has for a kind that doesn't exist.
+priv fn fewest_words(kind: u32, more: u32) -> u32 {
+    match kind {
+        CLEAR_DEPTH => 1
+        SET_STATE => if more == STATE_BLEND || more == STATE_DEPTH { 2 } else { 1 }
+        DRAW => 2
+        SET_UNIFORM | SET_VERTEX_BUFFER | SET_TABLE => 3
+        DRAW_INSTANCES | DRAW_INDEXED | SET_TEXTURE | SET_VIEWPORT | SET_SCISSOR | CLEAR_COLOR => 4
+        DRAW_INDEXED_INSTANCES => 6
+        SET_PROGRAM => 7
+        READ_TEXTURE => 11
+        SET_ATTRIBUTES => if more <= 16 { more } else { 0xFFFF_FFFF }
+        SET_STREAMS => if more <= 16 { more * 2 } else { 0xFFFF_FFFF }
+        SET_TARGETS => if more & 15 <= 8 && more < 32 { ((more & 15) + (more >> 4)) * 9 } else { 0xFFFF_FFFF }
+        _ => 0xFFFF_FFFF
+    }
+}
+
+/// An address and a size.
+priv fn constants_at(w: std.ffi.MutPtr<u32>) -> Constants needs { std.Unsafe } { Constants { at: address(w.read(), w.read_at(1)), bytes: w.read_at(2).to_u64() } }
+
+priv fn row_bytes(t: switch.graphics.TextureRecord) -> u32 {
+    let f = if t.format.to_u64() < switch.graphics.FORMATS.len() { switch.graphics.FORMATS[t.format].storage() } else { return 0 }
+    (std.num.min(t.width, MAX_SIDE) + f.width - 1) / f.width * f.bytes
+}
+
+priv fn Follower.set_uniform(mut f: Follower, k: u64, b: Constants) {
+    f.s.uniforms[k] = b
+    f.changed_uniforms |= 1 << k
+}
+
+priv fn Follower.set_state(mut f: Follower, which: u32, at: u64) needs { std.Unsafe } {
+    match which {
+        STATE_BLEND => {
+            let b = host.at<Blend>(at).read()
+            if b.target < 8 { f.s.blends[b.target] = b }
+        }
+        STATE_COLOR => { f.s.blending = host.at<u32>(at).read() }
+        STATE_MASK => { f.s.channels = host.at<u32>(at).read() }
+        STATE_POLYGON => { f.s.polygon = host.at<Polygon>(at).read() }
+        STATE_DEPTH => { f.s.depth = host.at<DepthTest>(at).read() }
+        _ => {}
+    }
+    f.changed |= STATE
+}
+
+// Passing it on
+
+priv fn Follower.add(mut f: Follower, r: switch.graphics.Record) needs { Native } {
+    if !switch.graphics.add(f.graphics, f.list, r) { f.c.warn(NOTE_REFUSED, "a command that makes no sense, or more commands than fit") }
+}
+
+/// What clears need too.
+priv fn Follower.pass_targets(mut f: Follower) needs { Native } {
+    if f.changed & TARGETS != 0 { f.add(.Targets(f.s.targets)) }
+    if f.changed & VIEW != 0 {
+        f.add(.Viewport(f.s.viewport))
+        f.add(.Scissor(f.s.scissor))
+    }
+    f.changed &= ~(TARGETS | VIEW)
+}
+
+/// Passes on everything a draw needs that has changed.
+priv fn Follower.prepare(mut f: Follower) needs { Native } {
+    if f.draws == MOST_DRAWS { f.turn_over() }
+    f.draws += 1
+    f.pass_targets()
+    if f.changed & PROGRAM != 0 { f.add(.UseProgram(f.s.program.number)) }
+    if f.changed & LAYOUT != 0 { f.pass_layout() }
+    if f.changed & STATE != 0 { f.pass_state() }
+    f.changed = 0
+    for k in 0..16u32 {
+        let b = f.s.vertex_buffers[k]
+        if f.changed_buffers >> k & 1 != 0 && b.bytes != 0 { f.add(.VertexBuffer(switch.graphics.BufferRecord { at: b.at, bytes: b.bytes, number: k, slot: 0 })) }
+    }
+    f.changed_buffers = 0
+    for k in 0..64u32 {
+        let b = f.s.uniforms[k]
+        if f.changed_uniforms >> k & 1 != 0 && b.bytes != 0 { f.add(.Uniform(switch.graphics.BufferRecord { at: b.at, bytes: b.bytes, number: k / 32, slot: k % 32 })) }
+        if f.changed_handles >> k & 1 != 0 && f.s.handles[k] != 0 { f.pass_texture(k, f.s.handles[k]) }
+    }
+    f.changed_uniforms = 0
+    f.changed_handles = 0
+}
+
+priv fn Follower.pass_layout(mut f: Follower) needs { Native } {
+    let out = switch.graphics.LayoutRecord {
+        attribute_count: 0, stream_count: f.s.stream_count
+        attributes: [switch.graphics.AttributeRecord { location: 0, buffer: 0, offset: 0, format: 0 }; 16]
+        streams: [switch.graphics.StreamRecord { stride: 0, per_instance: 0 }; 16]
+    }
+    for k in 0..f.s.attribute_count {
+        let a = f.s.attributes[k]
+        // A program can leave out numbers, and its shader doesn't read them.
+        if a.format == 0 { continue }
+        let .Some(format) = format_of(a.format.to_u32()) else {
+            f.c.warn(NOTE_FORMAT, "vertices with format ${a.format}, which isn't supported yet")
+            continue
+        }
+        out.attributes[out.attribute_count] = switch.graphics.AttributeRecord { location: k, buffer: a.stream.to_u32(), offset: a.offset.to_u32(), format: number_of(format) }
+        out.attribute_count += 1
+    }
+    for k in 0..f.s.stream_count {
+        let s = f.s.streams[k]
+        if s.divisor > 1 { f.c.warn(NOTE_DIVISOR, "vertices that stay for ${s.divisor} instances, which isn't supported yet") }
+        out.streams[k] = switch.graphics.StreamRecord { stride: s.stride, per_instance: if s.divisor != 0 { 1 } else { 0 } }
+    }
+    f.add(.VertexLayout(out))
+}
+
+/// NVN counts comparisons from 1, blend equations too.
+priv fn from_one(n: u8) -> u32 { std.u32.wrapping_sub(n.to_u32(), 1) }
+
+/// The places in `switch.graphics`' list of what NVN numbers from 1 to 11, and from 0x61 on.
+priv fn factor(n: u8) -> u32 {
+    let first: [u32; 11] = [0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 14]
+    if n >= 1 && n <= 11 { return first[n - 1] }
+    if n >= 0x61 && n <= 0x64 { n.to_u32() - 0x61 + 10 } else { 99 }
+}
+
+priv fn Follower.pass_state(mut f: Follower) needs { Native } {
+    let s = f.s
+    let blends = [switch.graphics.BlendRecord { on: 0, source: 1, target: 0, mix: 0, source_alpha: 1, target_alpha: 0, mix_alpha: 0, write_mask: 15 }; 8]
+    for k in 0..s.targets.color_count {
+        let b = s.blends[k]
+        let write_mask = s.channels >> (k * 4) & 15
+        blends[k] = if s.blending >> k & 1 == 0 { switch.graphics.BlendRecord { write_mask, ..blends[k] } } else {
+            switch.graphics.BlendRecord {
+                on: 1, write_mask, source: factor(b.source), target: factor(b.below), mix: from_one(b.mix)
+                source_alpha: factor(b.source_alpha), target_alpha: factor(b.below_alpha), mix_alpha: from_one(b.mix_alpha)
+            }
+        }
+    }
+    // A picture that is stored bottom row first is seen from behind, so to say.
+    let clockwise = (s.polygon.front == 0) != f.lower_left
+    f.add(.State(switch.graphics.StateRecord {
+        cull: s.polygon.cull.to_u32(), front_clockwise: if clockwise { 1 } else { 0 }
+        depth_test: s.depth.on.to_u32(), depth_write: s.depth.write.to_u32(), depth_compare: from_one(s.depth.compare)
+        bias: 0.0, slope_bias: 0.0, bias_limit: 0.0, blend_count: s.targets.color_count, blend_constant: [0.0; 4], unused: [0; 3], blends
+    }))
+}
+
+/// Looks up what a handle stands for now, as late as possible: programs may bind first and register
+/// after that.
+priv fn Follower.pass_texture(mut f: Follower, k: u32, handle: u32) needs { Native } {
+    let (id, sampler_id) = ((handle & 0xF_FFFF).to_u64(), (handle >> 20).to_u64())
+    if id >= f.s.textures.count || sampler_id >= f.s.samplers.count {
+        f.c.warn(NOTE_HANDLE, "a texture handle that is past the end of its pool: ${host.hex(handle.to_u64())}")
+        return
+    }
+    let t = host.at<TextureEntry>(f.s.textures.at + id * TEXTURE_BYTES).read()
+    let s = host.at<SamplerEntry>(f.s.samplers.at + sampler_id * SAMPLER_BYTES).read()
+    if t.kind != A_TEXTURE || s.kind != A_SAMPLER {
+        f.c.warn(NOTE_HANDLE, "a texture handle whose texture or sampler wasn't registered: ${host.hex(handle.to_u64())}")
+        return
+    }
+    f.add(.Texture(switch.graphics.TextureUse {
+        stage: k / 32, slot: FIRST_HANDLE_WORD + k % 32 * 2, unused: 0
+        texture: switch.graphics.TextureRecord {
+            at: t.at, format: t.format, width: t.width, height: t.height, layers: t.layers.to_u32(), levels: t.levels.to_u32(), layout: t.layout, level: 0, layer: 0
+        }
+        sampler: switch.graphics.SamplerRecord {
+            shrink: s.shrink.to_u32(), grow: s.grow.to_u32(), mix: s.mix.to_u32(), wrap_x: s.wrap_x.to_u32(), wrap_y: s.wrap_y.to_u32(), border: 0, compare: 0
+            bias: 0.0, min_level: s.min_level, max_level: s.max_level, anisotropy: s.anisotropy
+        }
+    }))
+}
+
+/// The place of an NVN primitive in the shapes of `switch.graphics`.
+priv fn Follower.shape(f: Follower, primitive: u32) -> Option<u32> needs { Native } {
+    match primitive {
+        0 | 1 => .Some(primitive)
+        3 | 4 | 5 | 6 => .Some(primitive - 1)
+        _ => {
+            f.c.warn(NOTE_DRAW, "primitive $primitive isn't supported yet")
+            .None
+        }
+    }
+}
+
+priv fn Follower.draw(mut f: Follower, primitive: u32, first: u32, count: u32, first_instance: u32, instances: u32) needs { Native } {
+    if f.s.program.is_set == 0 || count == 0 || instances == 0 { return }
+    let .Some(shape) = f.shape(primitive) else { return }
+    f.prepare()
+    f.add(.Draw(switch.graphics.DrawRecord { shape, first, count, instances, first_instance }))
+}
+
+/// `more` is the index type and the primitive.
+priv fn Follower.draw_indexed(mut f: Follower, more: u32, count: u32, base: i32, at: u64, first_instance: u32, instances: u32) needs { Native } {
+    if f.s.program.is_set == 0 || count == 0 || instances == 0 { return }
+    let .Some(shape) = f.shape(more & 31) else { return }
+    let wide = more >> 5
+    if wide != 1 && wide != 2 {
+        f.c.warn(NOTE_DRAW, "indices of 8 bits aren't supported yet")
+        return
+    }
+    f.prepare()
+    f.add(.IndexBuffer(switch.graphics.BufferRecord { at, bytes: count.to_u64() * 2 * wide.to_u64(), number: wide - 1, slot: 0 }))
+    f.add(.DrawIndexed(switch.graphics.IndexedRecord { shape, first: 0, count, base, instances, first_instance, restart: 0 }))
+}
+
+// Syncs. A `Sync` holds the fence of what was sent before it, and 0 if it was never used.
+
+priv const ALREADY_DONE: u64 = 0
+priv const DONE: u64 = 1
+priv const TOO_LATE: u64 = 2
+priv const WAIT_FAILED: u64 = 3
+
+/// Waits for a fence and answers an `NVNsyncWaitResult`.
+fn Call.wait(c: Call, fence: u64, ns: u64) -> u64 needs { Native } {
+    let clock = host.host_of(c.guest).clock
+    for limit in [0u64, ns] {
+        match switch.graphics.wait_for(c.graphics(), clock, fence, limit) {
+            .None => return WAIT_FAILED
+            .Some(true) => return if limit == 0 { ALREADY_DONE } else { DONE }
+            .Some(false) => {}
+        }
+    }
+    TOO_LATE
+}
+
+// Windows
+
+/// `nvnWindowBuilderSetTextures(builder, count, textures)`
+fn Call.set_window_textures(c: Call) needs { std.Unsafe } {
+    let count = std.num.min(c.int(1), 4)
+    change<WindowBuilder>(c.arg(0)) { w =>
+        let out = WindowBuilder { count, ..w }
+        for k in 0..count.to_u64() { out.textures[k] = host.at<u64>(c.arg(2)).read_at(k) }
+        out
+    }
+}
+
+/// Answers which texture to draw next, at `index_at`, and the fence of when it was last shown.
+fn Call.acquire(c: Call, window: u64, index_at: u64) -> u64 needs { std.Unsafe } {
+    let w = host.at<Window>(window).read()
+    let k = w.next % std.num.max(w.made.count.to_u64(), 1)
+    host.at<u32>(index_at).write(k.to_u32())
+    host.at<Window>(window).write(Window { next: k + 1, ..w })
+    w.fences[k]
+}
+
+/// `nvnQueuePresentTexture(queue, window, index)`. Waits while the program is two frames ahead.
+fn Call.present(c: Call) needs { Native } {
+    let w = host.at<Window>(c.arg(1)).read()
+    let k = c.int(2)
+    if k >= w.made.count { return }
+    if w.made.interval > 1 { c.warn(NOTE_INTERVAL, "the program wants each frame shown ${w.made.interval} times, which isn't supported yet") }
+    let q = host.at<Queue>(c.arg(0)).read()
+    let .Some(t) = host.at<Texture>(w.made.textures[k]).read().shape() else { return }
+    let .Some(fence) = switch.graphics.show(c.graphics(), record_of(t), host.at<Device>(q.device).read().upper_left == 0) else { return }
+    host.at<Queue>(c.arg(0)).write(Queue { fence, ..q })
+    w.fences[k] = fence
+    host.at<Window>(c.arg(1)).write(w)
+}

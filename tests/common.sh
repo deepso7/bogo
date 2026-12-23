@@ -46,7 +46,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d vulkan"
+fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -244,8 +244,16 @@ clear_cache() {
 test_graphics() {
     expect "$1" graphics 0 0 '*result: returned 0' || return 0
     case $output in *skipped*) echo "$1: no GPU, so graphics aren't tested"; return ;; esac
+    test_nvn "$1"
     clear_cache "$1"
     test_pictures "$1" "0 of 10" && test_pictures "$1" "10 of 10"
+}
+
+# Right after the `graphics` fixture, whose output says whether there is a GPU.
+test_nvn() {
+    case $output in *skipped*) return ;; esac
+    expect "$1" nvn 0 0 "*result: returned 0" || return 0
+    case $output in *"Validation Error"*) fail "$1 nvn: Vulkan's validation layer" "$output" ;; esac
 }
 
 # The second run must find what the driver compiled in the first.

@@ -1,0 +1,89 @@
+/// Starting, the functions by name, and what every call needs. See README.md.
+namespace switch.nvn
+
+/// The function that C code calls.
+pub shareable extern service Entry {
+    @c_symbol("bogo_nvn_call") fn call() -> std.ffi.CFn<fn(u64, u64, u64)>
+}
+
+/// NVN for one program, by the address of its records.
+@derive(Copy)
+pub struct System { address: u64 }
+
+/// Written once, before any thread uses it.
+@repr(C) @derive(Copy)
+struct Shared {
+    graphics: switch.graphics.System
+    /// Address of one byte for each `NOTE_*`: whether it has been said.
+    said: u64
+}
+
+bundle Native = { host.Native, switch.graphics.Entry }
+
+pub fn new_nvn(graphics: switch.graphics.System) -> System needs { host.C, std.Unsafe } fails { host.Error } {
+    // `functions` needs a multiple of `HOST_PAGE`, and the machine's own pages can be smaller.
+    let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
+    host.at<Shared>(page).write(Shared { graphics, said: page + 0x100 })
+    System { address: page }
+}
+
+/// What the program can ask for by name. It imports only the first.
+pub fn functions(s: System) -> Vec<host.Function> needs { Entry } {
+    [host.Function { name: NAMES[k].clone(), address: Entry.call().raw(), data: s.address + k, overrides: k == 0, by_address: true } for k in 0..NAMES.len()]
+}
+
+/// `data` is the address of the `Shared`, plus the place of a function in `NAMES`.
+@c_fn("bogo_nvn_call")
+priv fn call(ctx: u64, guest: u64, data: u64) {
+    provide { host.C, std.Unsafe, switch.graphics.Entry } { provide { host.Call } {
+        let address = host.align_down(data, image.HOST_PAGE)
+        let c = Call { shared: address, guest, x: ctx }
+        let answer = c.run(NAMES[data - address])
+        host.at<u64>(ctx).write(answer)
+    } }
+}
+
+/// A call by the program. `x` is the address of its registers.
+///
+/// Objects are read and written without asking whether the program could, as the driver does: it's
+/// part of the program too, and a bad pointer crashes in it. What the GPU's thread reads is checked.
+@derive(Copy)
+struct Call { shared: u64, guest: u64, x: u64 }
+
+fn Call.arg(c: Call, n: u64) -> u64 needs { std.Unsafe } { host.at<u64>(c.x).read_at(n) }
+fn Call.int(c: Call, n: u64) -> u32 needs { std.Unsafe } { low(c.arg(n)) }
+/// Only the low 8 bits of a boolean mean something.
+fn Call.flag(c: Call, n: u64) -> bool needs { std.Unsafe } { c.arg(n) & 255 != 0 }
+fn Call.bit(c: Call, n: u64) -> u32 needs { std.Unsafe } { if c.flag(n) { 1 } else { 0 } }
+/// Floats have registers of their own, and are counted apart.
+fn Call.float(c: Call, n: u64) -> f32 needs { std.Unsafe } { host.at<f32>(c.x + image.CTX_Q.to_u64()).read_at(n * 4) }
+
+fn Call.graphics(c: Call) -> switch.graphics.System needs { std.Unsafe } { host.at<Shared>(c.shared).read().graphics }
+fn Call.log(c: Call, text: str) needs { host.Native } { host.say(host.host_of(c.guest), "nvn: $text") }
+
+// Problems that are said once each.
+
+const NOTE_LIST: u64 = 0
+const NOTE_CONTROL: u64 = 1
+const NOTE_COMMANDS: u64 = 2
+const NOTE_CLOSED: u64 = 3
+const NOTE_FORMAT: u64 = 4
+const NOTE_VIEW: u64 = 5
+const NOTE_POOL: u64 = 6
+const NOTE_DRAW: u64 = 7
+const NOTE_CLEAR: u64 = 8
+const NOTE_WRAP: u64 = 9
+const NOTE_HANDLE: u64 = 10
+const NOTE_REFUSED: u64 = 11
+const NOTE_COPY: u64 = 12
+const NOTE_DIVISOR: u64 = 13
+const NOTE_INTERVAL: u64 = 14
+const NOTE_PROGRAM: u64 = 15
+const NOTE_COUNT: u64 = 16
+
+fn Call.warn(c: Call, note: u64, what: str) needs { host.Native } {
+    let said = host.at<u8>(host.at<Shared>(c.shared).read().said + note)
+    if said.read() != 0 { return }
+    said.write(1)
+    c.log("warning: $what")
+}

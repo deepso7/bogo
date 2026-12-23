@@ -1,0 +1,253 @@
+/// What calls do that make objects or ask about them.
+namespace switch.nvn
+
+/// Changes an object in the program's memory.
+fn change<T: std.Copy>(at: u64, f: T -> T) needs { std.Unsafe } { host.at<T>(at).write(f(host.at<T>(at).read())) }
+
+/// Makes an object from its builder, which has the same layout.
+fn copy_made<T: std.Copy>(c: Call) -> u64 needs { std.Unsafe } {
+    host.at<T>(c.arg(0)).write(host.at<T>(c.arg(1)).read())
+    1
+}
+
+fn Call.byte(c: Call, n: u64) -> u8 needs { std.Unsafe } { (c.arg(n) & 255).to_u8() }
+
+/// Puts `bits` where `mask` is, `n` bits up, if there is such a place.
+fn with_bits(all: u32, n: u32, mask: u32, bits: u32) -> u32 { if n < 32 { all & ~(mask << n) | bits << n } else { all } }
+
+/// A 32-bit number that may be negative.
+fn signed(v: u32) -> f32 { if v < 0x8000_0000 { v.to_f32() } else { 0.0 - std.u32.wrapping_sub(0, v).to_f32() } }
+
+// NVN's defaults: no blending, counterclockwise fronts, no depth test but depth writes, mirrored
+// from OpenGL.
+
+const FIRST_BLEND: Blend = Blend { target: 0, mix: 1, mix_alpha: 1, source: 2, below: 1, source_alpha: 2, below_alpha: 1, unused: 0 }
+const FIRST_POLYGON: Polygon = Polygon { cull: 0, front: 1, unused: 0 }
+const FIRST_DEPTH: DepthTest = DepthTest { on: 0, write: 1, compare: 2, unused: [0; 5] }
+const FIRST_SAMPLER: Sampler = Sampler { unused: 0, shrink: 4, grow: 1, wrap_x: 1, wrap_y: 1, min_level: -1000.0, max_level: 1000.0, anisotropy: 1.0, unused_too: [0; 3] }
+const NO_CONSTANTS: Constants = Constants { at: 0, bytes: 0 }
+const NO_PROGRAM: BoundProgram = BoundProgram { number: 0, is_set: 0, vertex: NO_CONSTANTS, fragment: NO_CONSTANTS }
+const NO_BUFFER: CommandBuffer = CommandBuffer {
+    device: 0, recording: 0, unused: 0, next: 0, start: 0, end: 0, piece: 0, list_next: 0, list_start: 0, list_end: 0, first: 0, last: 0, callback: 0, callback_data: 0
+}
+
+/// How much memory NVN asks for with the sizes it starts with. Ours is elsewhere.
+const QUEUE_MEMORY: u64 = 0x5_4000
+
+/// Where a function is, or 0. A program that asks for one we don't have will most likely call it.
+fn Call.find(c: Call, name_at: u64) -> u64 needs { host.Native } {
+    let name = if name_at == 0 { "" } else { host.read_c_text(name_at) }
+    let found = host.address_of(host.host_of(c.guest), name)
+    if found == 0 { c.log("warning: the program asked for $name, which isn't there") }
+    found
+}
+
+/// What the Switch's driver answers for each `NVNdeviceInfo`: the version 55.15, limits, sizes and
+/// alignments. From dm/gfx/nvn/hle_nvn.c of nxnative; see NOTICE.
+const INTEGERS: [u32; 96] = [
+    55, 15, 14, 65536, 256, 8, 16, 4, 16, 32, 16, 4, 4, 4, 16, 32
+    32, 256, 256, 4, 8, 512, 256, 2, 256, 4096, 131072, 16, 1536, 1024, 64, 1536
+    65535, 65535, 65535, 8, 1048576, 4096, 16, 4096, 1, 1, 1, 262144, 15, 2048, 1, 1
+    14, 5, 1, 8, 8, 4, 32, 128, 32, 128, 65536, 1, 4, 16384, 134217728, 2048
+    16384, 16384, 1, 1, 1, 1, 5, 1, 1, 1, 1, 1, 1, 16, 1024, 32
+    4096, 65536, 65536, 256, 16384, 262144, 4096, 1, 4, 2, 0, 4096, 16384, 4096, 128, 4096
+]
+
+/// `nvnDeviceGetInteger(device, what, int *)`
+fn Call.get_integer(c: Call) needs { host.Native } {
+    let what = c.int(1).to_u64()
+    if what >= INTEGERS.len() { c.log("warning: the program asked for the device's number ${host.hex(what)}, which isn't known") }
+    host.at<u32>(c.arg(2)).write(if what < INTEGERS.len() { INTEGERS[what] } else { 0 })
+}
+
+/// `nvnMemoryPoolInitialize(pool, builder)`
+fn Call.make_pool(c: Call) -> u64 needs { Native } {
+    let p = host.at<Pool>(c.arg(1)).read()
+    if p.flags & POOL_VIRTUAL != 0 || p.at == 0 {
+        c.warn(NOTE_POOL, "a memory pool without memory of its own, which isn't supported yet")
+        return 0
+    }
+    if p.flags & POOL_GPU_NO_ACCESS == 0 && !switch.graphics.use_memory(c.graphics(), c.guest, switch.graphics.Range { at: p.at, bytes: p.bytes }) {
+        c.warn(NOTE_POOL, "the GPU can't use a memory pool of ${p.bytes} bytes at ${host.hex(p.at)}")
+        return 0
+    }
+    host.at<Pool>(c.arg(0)).write(p)
+    1
+}
+
+/// How much memory a builder's texture needs. `.None` if it can't be made.
+fn Call.storage_size(c: Call, builder: u64) -> Option<u64> needs { host.Native } {
+    let t = host.at<Texture>(builder).read()
+    let .Some(shape) = t.shape() else {
+        c.warn(NOTE_FORMAT, "a texture with format ${t.format}, target ${t.target} and flags ${host.hex(t.flags.to_u64())}, which isn't supported yet")
+        return .None
+    }
+    let size = try storage_bytes(gfx.Texture { at: 0, ..shape })
+    match size {
+        .Ok(n) => .Some(n)
+        .Err(e) => {
+            c.warn(NOTE_FORMAT, e.problem)
+            .None
+        }
+    }
+}
+
+/// What a copy goes over. `depth` counts layers for a texture that has them.
+@repr(C) @derive(Copy)
+struct Region { x: u32, y: u32, layer: u32, width: u32, height: u32, depth: u32 }
+
+/// `nvnTextureWriteTexels(texture, view, region, rows)`
+fn Call.write_texels(c: Call) needs { Native } {
+    if !c.has_no_view(1) { return }
+    let r = host.at<Region>(c.arg(2)).read()
+    let .Some(t) = host.at<Texture>(c.arg(0)).read().shape() else { return }
+    let written = provide { textures.BlockLinear } { try write_rows(t, r, c.arg(3)) }
+    if written.is_err() { c.warn(NOTE_COPY, "texels were written outside of a texture") }
+}
+
+/// Puts plain rows into the first level of one layer or more.
+fn write_rows(t: gfx.Texture, r: Region, from: u64) needs { host.C, gfx.Tiling } fails { gfx.Error } {
+    let places = t.places()?
+    let l = places.levels[0]
+    let f = t.format.storage()
+    let fits = r.x <= t.width && r.width <= t.width - r.x && r.y <= t.height && r.height <= t.height - r.y && r.layer <= t.layers && r.depth <= t.layers - r.layer
+    if !fits || r.x % f.width != 0 || r.y % f.height != 0 { fail gfx.Error { problem: "" } }
+    let row = ((r.width + f.width - 1) / f.width * f.bytes).to_u64()
+    let count = ((r.height + f.height - 1) / f.height).to_u64()
+    let start = (r.y / f.height * l.row_bytes + r.x / f.width * f.bytes).to_u64()
+    for k in 0..r.depth.to_u64() {
+        let at = t.at + (r.layer.to_u64() + k) * places.layer_bytes
+        let tiled = host.read_bytes(at, l.bytes)
+        let rows: Vec<u8> = []
+        gfx.Tiling.untile(t, l, tiled, mut rows)
+        let new = host.read_bytes(from + k * row * count, row * count)
+        for y in 0..count {
+            let to = start + y * l.row_bytes.to_u64()
+            let _ = std.slice.copy_bytes(mut rows[to..to + row], new[y * row..(y + 1) * row])
+        }
+        gfx.Tiling.tile(t, l, rows, mut tiled)
+        let _ = host.C.copy_in(at, tiled)
+    }
+}
+
+/// Views aren't supported yet. False, and says so, if argument `n` is one.
+fn Call.has_no_view(c: Call, n: u64) -> bool needs { host.Native } {
+    if c.arg(n) != 0 { c.warn(NOTE_VIEW, "a texture is used through a view, which isn't supported yet") }
+    c.arg(n) == 0
+}
+
+/// `nvnTexturePoolRegisterTexture(pool, id, texture, view)`
+fn Call.register_texture(c: Call) needs { Native } {
+    let table = host.at<Table>(c.arg(0)).read()
+    let id = c.int(1).to_u64()
+    let .Some(shape) = host.at<Texture>(c.arg(2)).read().shape() else { return }
+    if id >= table.count || !c.has_no_view(3) { return }
+    let t = record_of(shape)
+    host.at<TextureEntry>(table.at + id * TEXTURE_BYTES).write(TextureEntry {
+        at: t.at, format: t.format, width: t.width, height: t.height, layers: t.layers.to_u16(), levels: t.levels.to_u16(), layout: t.layout, kind: A_TEXTURE
+    })
+}
+
+/// `nvnSamplerPoolRegisterSampler(pool, id, sampler)`
+fn Call.register_sampler(c: Call) needs { Native } {
+    let table = host.at<Table>(c.arg(0)).read()
+    let id = c.int(1).to_u64()
+    if id >= table.count { return }
+    host.at<SamplerEntry>(table.at + id * SAMPLER_BYTES).write(c.sampler_entry(host.at<Sampler>(c.arg(2)).read()))
+}
+
+/// Without levels, OpenGL still says whether a texture is shrunk or grown, and this keeps to that.
+const ONE_LEVEL: f32 = 0.25
+
+priv fn Call.sampler_entry(c: Call, s: Sampler) -> SamplerEntry needs { host.Native } {
+    let has_levels = s.shrink >= 2
+    let max_level = if s.max_level < 0.0 { 0.0 } else if s.max_level > 15.0 { 15.0 } else { s.max_level }
+    SamplerEntry {
+        min_level: if s.min_level > 0.0 && has_levels { if s.min_level < max_level { s.min_level } else { max_level } } else { 0.0 }
+        max_level: if has_levels { max_level } else { ONE_LEVEL }
+        anisotropy: if s.anisotropy >= 1.0 && s.anisotropy <= 16.0 { s.anisotropy } else { 1.0 }
+        // Odd numbers are linear within a level. From 4 on, between levels too.
+        shrink: (s.shrink & 1).to_u8(), grow: (s.grow & 1).to_u8(), mix: if s.shrink >= 4 { 1 } else { 0 }
+        wrap_x: c.wrap_of(s.wrap_x), wrap_y: c.wrap_of(s.wrap_y), unused: [0; 7], kind: A_SAMPLER
+    }
+}
+
+/// Repeat, mirror, edge or border, as `switch.graphics` counts them.
+priv fn Call.wrap_of(c: Call, n: u32) -> u8 needs { host.Native } {
+    match n {
+        1 => 0
+        6 => 1
+        5 => 3
+        0 | 7 => 2
+        _ => {
+            c.warn(NOTE_WRAP, "a texture that is mirrored once, which isn't supported yet")
+            2
+        }
+    }
+}
+
+// Programs
+
+/// Where the code of a shader is, and what describes it. The second is only there during the call.
+@repr(C) @derive(Copy)
+priv struct ShaderData { code: u64, control: u64 }
+
+/// The code starts with this many bytes for NVN itself. The shader's own header follows.
+const CODE_START: u64 = 0x30
+priv const CONTROL_MAGIC: u32 = 0x9876_1234
+/// In the control section: where the constants start in the code, and how long the code is.
+priv const CONTROL_CONSTANTS: u64 = 0x700
+priv const CONTROL_SIZE: u64 = 0x704
+
+/// A shader's machine code with its header, and its constants.
+@derive(Copy)
+priv struct Shader { code: switch.graphics.Range, constants: Constants }
+
+/// `nvnProgramSetShaders(program, count, { code, control } *)`. The offsets in the control section
+/// are from dm/gfx/tools/shader_split.py and dmsh_build.py of nxnative; see NOTICE.
+fn Call.set_shaders(c: Call) -> u64 needs { Native } {
+    let none = Shader { code: switch.graphics.Range { at: 0, bytes: 0 }, constants: NO_CONSTANTS }
+    let (vertex, fragment) = (none, none)
+    let count = c.int(1).to_u64()
+    for k in 0..std.num.min(count, 6) {
+        let .Some((stage, s)) = read_shader(host.at<ShaderData>(c.arg(2)).read_at(k)) else {
+            c.warn(NOTE_PROGRAM, "a shader in a form that isn't known")
+            return 0
+        }
+        match stage {
+            VERTEX_KIND => { vertex = s }
+            FRAGMENT_KIND => { fragment = s }
+            _ => {
+                c.warn(NOTE_PROGRAM, "a shader of kind $stage, which isn't supported yet")
+                return 0
+            }
+        }
+    }
+    let p = host.at<Program>(c.arg(0)).read()
+    let signed_depth = host.at<Device>(p.device).read().zero_depth == 0
+    let number: Option<u32> = if vertex.code.bytes == 0 { .None } else { switch.graphics.new_program(c.graphics(), vertex.code, fragment.code, signed_depth) }
+    let .Some(n) = number else {
+        c.warn(NOTE_PROGRAM, "a program without a vertex shader, or one more than fit")
+        return 0
+    }
+    host.at<Program>(c.arg(0)).write(Program { bound: BoundProgram { number: n, is_set: 1, vertex: vertex.constants, fragment: fragment.constants }, ..p })
+    1
+}
+
+const VERTEX_KIND: u32 = 1
+const FRAGMENT_KIND: u32 = 5
+
+/// The kind of a shader, from its own header, and where its parts are.
+priv fn read_shader(d: ShaderData) -> Option<(u32, Shader)> needs { std.Unsafe } {
+    if d.code == 0 || d.control == 0 || host.at<u32>(d.control).read() != CONTROL_MAGIC { return .None }
+    let size = host.at<u32>(d.control + CONTROL_SIZE).read().to_u64()
+    let constants = host.at<u32>(d.control + CONTROL_CONSTANTS).read().to_u64()
+    if size <= CODE_START + 0x50 || constants > size { return .None }
+    // Without constants, the offset is 0 or the end.
+    let end = if constants > CODE_START { constants } else { size }
+    let kind = host.at<u32>(d.code + CODE_START).read() >> 10 & 15
+    .Some((kind, Shader {
+        code: switch.graphics.Range { at: d.code + CODE_START, bytes: end - CODE_START }
+        constants: Constants { at: d.code + end, bytes: size - end }
+    }))
+}

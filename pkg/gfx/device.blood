@@ -14,6 +14,8 @@ pub struct Options {
 /// What this driver can do.
 @derive(Copy, Eq, Show)
 pub struct Abilities {
+    /// Whether the processor does the drawing.
+    pub software: bool = false
     pub bc: bool = false
     pub astc: bool = false
     pub anisotropy: f32 = 1.0
@@ -23,7 +25,17 @@ pub struct Abilities {
     /// The highest version of SPIR-V, as in a module's second word.
     pub spirv: u32 = 0x1_0300
     pub window: bool = false
+    /// Whether `WriteCount` gives the number of samples. Otherwise only whether there were any.
+    pub exact_counts: bool = false
+    /// What shaders can ask for with 32-bit floats: to treat denormals as 0, to keep them, and to keep
+    /// the sign of 0, infinity and NaN.
+    pub flushes_denormals: bool = false
+    pub keeps_denormals: bool = false
+    pub keeps_special: bool = false
 }
+
+/// Something shaders can need that this GPU lacks, by its number as a SPIR-V capability.
+struct Lack { capability: u32, what: str }
 
 struct Device {
     f: vk.Functions
@@ -35,6 +47,14 @@ struct Device {
     limits: vk.PhysicalDeviceLimits
     memory: vk.PhysicalDeviceMemoryProperties
     can: Abilities
+    lacks: Vec<Lack>
+    /// Whether vertex and fragment shaders can write to buffers and images.
+    vertex_writes: bool
+    fragment_writes: bool
+    /// Whether one indirect draw can have several records.
+    many_indirect: bool
+    /// What optimally tiled images of a Vulkan format can do.
+    features: Map<u32, u32>
     /// Which surfaces the instance can make.
     android: bool
     headless: bool
@@ -92,6 +112,7 @@ fn Device.open(options: Options) -> Device needs { Native } fails { Error } {
     let d = Device {
         f: vk.Functions {}, instance: 0, physical: 0, at: 0, queue: 0, family: 0
         limits: vk.PhysicalDeviceLimits {}, memory: vk.PhysicalDeviceMemoryProperties {}, can: Abilities {}
+        lacks: [], vertex_writes: false, fragment_writes: false, many_indirect: false, features: Map.new()
         android: false, headless: false, name: "", scratch: Scratch.new(), log: 0, messenger: 0
     }
     d.f.load_global(get, 0)
@@ -156,6 +177,8 @@ fn Device.choose(mut d: Device) needs { Native } fails { Error } {
             d.family = k.to_u32()
             d.limits = p.limits
             d.name = name_of(p.device_name)
+            // Android's emulator passes on its host's software driver as a real GPU.
+            d.can.software = p.device_type == vk.PHYSICAL_DEVICE_TYPE_CPU || d.name.contains("SwiftShader")
             d.can.spirv = if p.api_version >= VULKAN_1_3 { 0x1_0600 } else if p.api_version >= VULKAN_1_2 { 0x1_0500 } else { 0x1_0300 }
             let memory = d.scratch.put(vk.PhysicalDeviceMemoryProperties {})
             d.f.get_physical_device_memory_properties(physical, memory)
@@ -174,32 +197,34 @@ fn Device.make_device(mut d: Device, options: Options) needs { Native } fails { 
     for e in offered { let _ = have.insert(name_of(e.extension_name)) }
     d.can.window = (d.android || d.headless) && have.contains("VK_KHR_swapchain")
 
+    d.ask_floats()
     // The feature structs are asked for, trimmed to what is used, and then given back to turn on.
+    let more: u64 = 0
     let demote: u64 = 0
-    if d.can.spirv >= 0x1_0600 { demote = d.scratch.put(vk.PhysicalDeviceShaderDemoteToHelperInvocationFeatures {}) }
-    let parameters = d.scratch.put(vk.PhysicalDeviceShaderDrawParametersFeatures { p_next: demote })
+    if d.can.spirv >= 0x1_0600 {
+        demote = d.scratch.put(vk.PhysicalDeviceShaderDemoteToHelperInvocationFeatures {})
+        more = d.scratch.put(vk.PhysicalDeviceImageRobustnessFeatures { p_next: demote })
+    }
+    let robust = have.contains("VK_EXT_robustness2")
+    let past_end = if robust { d.scratch.put(vk.PhysicalDeviceRobustness2FeaturesEXT { p_next: more }) } else { more }
+    let parameters = d.scratch.put(vk.PhysicalDeviceShaderDrawParametersFeatures { p_next: past_end })
     let at = d.scratch.put(vk.PhysicalDeviceFeatures2 { p_next: parameters })
     d.f.get_physical_device_features2(d.physical, at)
-    let all: vk.PhysicalDeviceFeatures2 = load(at)
-    let got = all.features
-    d.can.bc = got.texture_compression_bc == 1 && !options.without_bc
-    d.can.astc = got.texture_compression_astc_ldr == 1 && !options.without_astc
-    d.can.separate_blends = got.independent_blend == 1
-    d.can.bias_limit = got.depth_bias_clamp == 1
-    if got.sampler_anisotropy == 1 { d.can.anisotropy = d.limits.max_sampler_anisotropy }
-    all.features = vk.PhysicalDeviceFeatures {
-        robust_buffer_access: 1
-        texture_compression_bc: flag(d.can.bc), texture_compression_astc_ldr: flag(d.can.astc)
-        independent_blend: got.independent_blend, depth_bias_clamp: got.depth_bias_clamp
-        sampler_anisotropy: got.sampler_anisotropy
-        // For shaders that need them.
-        image_cube_array: got.image_cube_array, shader_image_gather_extended: got.shader_image_gather_extended
-        sample_rate_shading: got.sample_rate_shading
+    if robust {
+        let r: vk.PhysicalDeviceRobustness2FeaturesEXT = load(past_end)
+        store(past_end, vk.PhysicalDeviceRobustness2FeaturesEXT { null_descriptor: 0, ..r })
     }
+    let all: vk.PhysicalDeviceFeatures2 = load(at)
+    all.features = d.choose_features(all.features, options)
     store(at, all)
+    let can_demote = demote != 0 && load<vk.PhysicalDeviceShaderDemoteToHelperInvocationFeatures>(demote).shader_demote_to_helper_invocation == 1
+    if !can_demote { d.lacks.push(Lack { capability: 5379, what: "discard pixels as helpers" }) }
+    // Shaders that need a draw's first instance aren't refused without `shaderDrawParameters`: the
+    // driver of Android's emulator denies having it, and yet they work there.
 
     let queue = d.scratch.put(vk.DeviceQueueCreateInfo { queue_family_index: d.family, queue_count: 1, p_queue_priorities: d.scratch.list([1.0f32]) })
     let extensions: Vec<u64> = if d.can.window { [d.scratch.text("VK_KHR_swapchain")] } else { [] }
+    if robust { extensions.push(d.scratch.text("VK_EXT_robustness2")) }
     let info = d.scratch.put(vk.DeviceCreateInfo {
         p_next: at, queue_create_info_count: 1, p_queue_create_infos: queue
         enabled_extension_count: extensions.len().to_u32(), pp_enabled_extension_names: d.scratch.list(extensions)
@@ -209,11 +234,59 @@ fn Device.make_device(mut d: Device, options: Options) needs { Native } fails { 
     d.at = load(out)
 }
 
+/// The features to turn on, of those there are.
+priv fn Device.choose_features(mut d: Device, got: vk.PhysicalDeviceFeatures, options: Options) -> vk.PhysicalDeviceFeatures {
+    d.can.bc = got.texture_compression_bc == 1 && !options.without_bc
+    d.can.astc = got.texture_compression_astc_ldr == 1 && !options.without_astc
+    d.can.separate_blends = got.independent_blend == 1
+    d.can.bias_limit = got.depth_bias_clamp == 1
+    d.can.exact_counts = got.occlusion_query_precise == 1
+    if got.sampler_anisotropy == 1 { d.can.anisotropy = d.limits.max_sampler_anisotropy }
+    d.vertex_writes = got.vertex_pipeline_stores_and_atomics == 1
+    d.fragment_writes = got.fragment_stores_and_atomics == 1
+    d.many_indirect = got.multi_draw_indirect == 1
+    for c in [
+        (25u32, got.shader_image_gather_extended, "gather texels with offsets"), (35u32, got.sample_rate_shading, "run for each sample")
+        (45u32, got.image_cube_array, "use arrays of cubes"), (49u32, got.shader_storage_image_extended_formats, "use images of this format")
+        (55u32, got.shader_storage_image_read_without_format, "read images of any format")
+        (56u32, got.shader_storage_image_write_without_format, "write images of any format")
+    ] { if c.1 == 0 { d.lacks.push(Lack { capability: c.0, what: c.2.clone() }) } }
+    vk.PhysicalDeviceFeatures {
+        robust_buffer_access: 1
+        texture_compression_bc: flag(d.can.bc), texture_compression_astc_ldr: flag(d.can.astc)
+        independent_blend: got.independent_blend, depth_bias_clamp: got.depth_bias_clamp
+        sampler_anisotropy: got.sampler_anisotropy, occlusion_query_precise: got.occlusion_query_precise
+        multi_draw_indirect: got.multi_draw_indirect, draw_indirect_first_instance: got.draw_indirect_first_instance
+        // For shaders that need them.
+        image_cube_array: got.image_cube_array, shader_image_gather_extended: got.shader_image_gather_extended
+        sample_rate_shading: got.sample_rate_shading
+        vertex_pipeline_stores_and_atomics: got.vertex_pipeline_stores_and_atomics, fragment_stores_and_atomics: got.fragment_stores_and_atomics
+        shader_storage_image_extended_formats: got.shader_storage_image_extended_formats
+        shader_storage_image_read_without_format: got.shader_storage_image_read_without_format
+        shader_storage_image_write_without_format: got.shader_storage_image_write_without_format
+    }
+}
+
+/// Drivers with Vulkan 1.2 or later say what shaders can ask of floats.
+priv fn Device.ask_floats(mut d: Device) needs { Native } {
+    if d.can.spirv < 0x1_0500 { return }
+    let floats = d.scratch.put(vk.PhysicalDeviceFloatControlsProperties {})
+    let at = d.scratch.put(vk.PhysicalDeviceProperties2 { p_next: floats })
+    d.f.get_physical_device_properties2(d.physical, at)
+    let got: vk.PhysicalDeviceFloatControlsProperties = load(floats)
+    d.can.flushes_denormals = got.shader_denorm_flush_to_zero_float32 == 1
+    d.can.keeps_denormals = got.shader_denorm_preserve_float32 == 1
+    d.can.keeps_special = got.shader_signed_zero_inf_nan_preserve_float32 == 1
+}
+
 /// Whether optimally tiled images of a format can do all of `features`.
 fn Device.supports(mut d: Device, format: u32, features: u32) -> bool needs { Native } {
+    if d.features.lookup(format) is .Some(known) { return known & features == features }
     let at = d.scratch.put(vk.FormatProperties {})
     d.f.get_physical_device_format_properties(d.physical, format, at)
-    load<vk.FormatProperties>(at).optimal_tiling_features & features == features
+    let known = load<vk.FormatProperties>(at).optimal_tiling_features
+    d.features.insert(format, known)
+    known & features == features
 }
 
 fn Device.close(mut d: Device) needs { Native } {

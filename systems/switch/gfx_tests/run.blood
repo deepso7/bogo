@@ -12,28 +12,72 @@ priv fn bytes_of(words: [u32]) -> Vec<u8> {
     out
 }
 
+/// The number we give what a shader finds with a word of a constant buffer.
+fn slot_of(w: maxwell.Word) -> u32 { w.bank << 16 | w.byte }
+
+priv fn slot_of_handle(h: maxwell.Handle) -> u32 {
+    match h {
+        .Bound(slot) => slot
+        .Loaded(from) => slot_of(from)
+    }
+}
+
 /// Translates a program and tells the GPU how to use it.
-fn shader(program: [u32], set: u32) -> gfx.Shader fails { Failed } {
-    let s = try { maxwell.translate(bytes_of(program), maxwell.Options { set })? } catch {
+fn shader(program: [u32], options: maxwell.Options) -> gfx.Shader fails { Failed } {
+    let s = try { maxwell.translate(bytes_of(program), options)? } catch {
         maxwell.Refused { problems } => { fail Failed { why: "a shader was refused: ${problems[0].why}" } }
     }
-    let used: Vec<gfx.TextureSlot> = []
-    for t in s.textures {
-        let .Bound(slot) = t.handle else { fail Failed { why: "a shader with a texture handle of its own" } }
-        used.push(gfx.TextureSlot { slot, binding: t.binding })
-    }
     gfx.Shader {
-        words: s.words.clone(), textures: used
+        words: s.words.clone()
+        textures: [
+            gfx.TextureSlot { slot: slot_of_handle(t.handle), binding: t.binding, shape: shape(t.view), number: number(t.number), compares: t.compares, multisampled: t.view.multisampled }
+            for t in s.textures
+        ]
+        images: [
+            gfx.ImageSlot { slot: slot_of_handle(i.handle), binding: i.binding, shape: shape(i.view), number: number(i.number), written: i.written, format: raw_format(i.format)? }
+            for i in s.images
+        ]
+        storage: [gfx.StorageSlot { slot: slot_of(b.pointer), binding: b.binding, written: b.written } for b in s.buffers]
         uniforms: [gfx.UniformSlot { slot: b.index, binding: b.binding, bytes: b.bytes } for b in s.banks]
         inputs: [gfx.Port { location: n } for n in s.inputs], outputs: [gfx.Port { location: n } for n in s.outputs]
     }
 }
 
+priv fn shape(v: spirv.View) -> gfx.TextureShape {
+    match v.shape {
+        .Line => if v.layered { .Lines } else { .Line }
+        .Plane => if v.layered { .Layers } else { .Plane }
+        .Volume => .Volume
+        .Cube => if v.layered { .Cubes } else { .Cube }
+        .Buffer => .Buffer
+    }
+}
+
+priv fn number(n: maxwell.Number) -> gfx.Number {
+    match n {
+        .Float => .Float
+        .Int => .Int
+        .Uint => .Uint
+    }
+}
+
+/// The format a shader moves raw bits with.
+priv fn raw_format(f: spirv.Format) -> Option<gfx.Format> fails { Failed } {
+    match f {
+        .Unknown => .None
+        .R32ui => .Some(.R32Uint)
+        _ => { fail Failed { why: "an image of $f" } }
+    }
+}
+
 fn add_programs(mut g: gfx.Gpu) needs { gfx.Native } fails { Failed, gfx.Error } {
+    let can = g.abilities()
+    let floats = maxwell.FloatControls { flushes_denormals: can.flushes_denormals, keeps_denormals: can.keeps_denormals, keeps_special: can.keeps_special }
     for p in [
         (COLOR_VERTEX.to_vec(), COLOR_FRAGMENT.to_vec()), (CUBE_VERTEX.to_vec(), CUBE_FRAGMENT.to_vec())
         (INSTANCE_VERTEX.to_vec(), INSTANCE_FRAGMENT.to_vec()), (MOVED_VERTEX.to_vec(), MOVED_FRAGMENT.to_vec())
-    ] { let _ = g.add_program(shader(p.0, 0)?, .Some(shader(p.1, 1)?))? }
+    ] { let _ = g.add_program(shader(p.0, maxwell.Options { floats })?, .Some(shader(p.1, maxwell.Options { set: 1, floats })?))? }
+    let _ = g.add_compute(shader(PAINT_COMPUTE, maxwell.Options { compute: .Some(maxwell.Compute { size: [8, 8, 1] }), floats })?)?
 }
 
 /// How many pixels are wrong, and how many could be judged.
@@ -52,13 +96,19 @@ fn compare(image: [u8], want: [Option<[f32; 4]>]) -> (u64, u64) {
     (wrong, judged)
 }
 
-/// Draws a scene in fresh guest memory, checks the GPU's pixels, and that the guest sees the same.
-fn run(s: Scene) needs { gfx.Native, gfx.Tiling } fails { Failed, gfx.Error } {
+/// A GPU with the programs and fresh guest memory for a scene, and where that memory is.
+fn prepared(s: Scene, validate: bool) -> (gfx.Gpu, u64) needs { gfx.Native } fails { Failed, gfx.Error } {
     let host = gfx.C.calloc(END - BASE, 1)
     for m in s.memory { let _ = gfx.C.copy_in(host + (m.0 - BASE), m.1) }
-    let g = gfx.Gpu.open(gfx.Options { validate: true })?
+    let g = gfx.Gpu.open(gfx.Options { validate })?
     g.add_memory(gfx.Memory { span: gfx.Span { at: BASE, bytes: END - BASE }, host })?
     add_programs(mut g)?
+    (move g, host)
+}
+
+/// Draws a scene in fresh guest memory, checks the GPU's pixels, and that the guest sees the same.
+fn run(s: Scene) needs { gfx.Native, gfx.Tiling } fails { Failed, gfx.Error } {
+    let (g, host) = prepared(s, true)?
     g.submit(s.commands)?
     let image = g.read(gfx.Slice { texture: s.shows })?
     let (wrong, judged) = compare(image, s.want)
@@ -70,8 +120,12 @@ fn run(s: Scene) needs { gfx.Native, gfx.Tiling } fails { Failed, gfx.Error } {
     let seen = Vec.zeroed_u8(bytes.len())
     let _ = gfx.C.copy_out(mut seen, host + (s.shows.at - BASE), bytes.len())
     if seen != bytes { fail Failed { why: "guest memory has other pixels than the GPU" } }
-
     g.wait_all()?
+    for m in s.leaves {
+        let left = Vec.zeroed_u8(m.1.len())
+        let _ = gfx.C.copy_out(mut left, host + (m.0 - BASE), m.1.len())
+        if left != m.1 { fail Failed { why: "guest memory at ${m.0} is wrong" } }
+    }
     let said = g.messages()
     g.close()
     gfx.C.free(host)

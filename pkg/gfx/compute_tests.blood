@@ -1,0 +1,184 @@
+/// Shaders that write memory, and what comes after them.
+namespace gfx
+
+priv const SOURCE: u64 = RESULT + 0x1_0000
+priv const COPY: u64 = RESULT + 0x2_0000
+
+priv fn words(v: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for w in v { for k in 0..4u32 { out.push(((w >> (k * 8)) & 255).to_u8()) } }
+    out
+}
+
+priv fn squares(more: u32) -> Vec<u8> {
+    let out: Vec<u32> = []
+    for k in 0..64u32 { out.push(k * k + more) }
+    words(out)
+}
+
+/// Copies `bytes` with `adding_compute`, which must be the program, and adds what is at `more`.
+priv fn add_to(from: u64, to: u64, bytes: u64, more: u64) -> Vec<Command> {
+    [
+        .SetStorage { stage: .Compute, slot: 0, span: Span { at: from, bytes } }, .SetStorage { stage: .Compute, slot: 1, span: Span { at: to, bytes } }
+        .SetUniform { stage: .Compute, slot: 2, span: Span { at: more, bytes: 16 } }, .Dispatch([(bytes / 4).to_u32(), 1, 1])
+    ]
+}
+
+test "dispatches wait for each other, and the guest sees the last at a signal" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_compute(adding_compute())?
+        b.write(SOURCE, squares(0))
+        b.write(UNIFORMS, words([3, 0, 0, 0, 100]))
+        let commands: Vec<Command> = [.SetComputeProgram(p)]
+        // There and back again, so each reads what the one before wrote.
+        for _ in 0..5u32 {
+            add(mut commands, add_to(SOURCE, COPY, 256, UNIFORMS))
+            add(mut commands, add_to(COPY, SOURCE, 256, UNIFORMS))
+        }
+        add(mut commands, [.CopyBuffer { from: Span { at: SOURCE + 8, bytes: 16 }, to: RESULT }, .Signal(1)])
+        b.g.submit(commands)?
+        b.g.wait(1)?
+        assert b.read(SOURCE, 256) == squares(30)
+        assert b.read(COPY, 256) == squares(27)
+        assert b.read(RESULT, 16) == words([34, 39, 46, 55])
+
+        // The guest and a shader write next to each other in different lists, with nothing waited for.
+        b.g.submit(add_to(SOURCE, COPY, 64, UNIFORMS))?
+        b.write(COPY + 64, words([777]))
+        b.write(SOURCE + 4, words([1000]))
+        b.g.submit([.Signal(3)])?
+        b.g.submit(add_to(SOURCE, COPY + 256, 8, UNIFORMS))?
+        b.g.submit([.CopyBuffer { from: Span { at: COPY, bytes: 512 }, to: RESULT }, .Signal(4)])?
+        b.g.wait(4)?
+        assert b.read(COPY, 72) == b.read(RESULT, 72)
+        assert b.read(RESULT, 4) == words([33]) && b.read(RESULT + 60, 8) == words([15 * 15 + 33, 777])
+        assert b.read(RESULT + 256, 8) == words([33, 1003])
+
+        // The same inside a range that a shader could write, while what it wrote is still on its way.
+        let part = add_to(SOURCE, COPY, 512, UNIFORMS)
+        part[3] = .Dispatch([16, 1, 1])
+        add(mut part, [.Signal(5)])
+        b.g.submit(part)?
+        b.write(COPY + 400, words([4242]))
+        let all = add_to(COPY, RESULT, 512, UNIFORMS)
+        add(mut all, [.Signal(6)])
+        b.g.submit(all)?
+        b.g.wait(6)?
+        assert b.read(COPY + 400, 4) == words([4242]) && b.read(RESULT + 400, 4) == words([4245])
+        b.close()?
+    } }
+}
+
+test "a uniform, a vertex and an index buffer that shaders wrote" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_compute(adding_compute())?
+        let paint = b.g.add_program(moving_vertex(), .Some(color_fragment()))?
+        // The left half in red, moved to the right by a uniform.
+        b.write(SOURCE, box(-1.0, -1.0, 0.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+        b.write(SOURCE + 0x100, words([0, 1, 2, 3, 4, 5]))
+        b.write(SOURCE + 0x200, floats([1.0, 0.0, 0.0, 0.0]))
+        // The records of two indirect draws with indices, one without, and of a dispatch.
+        b.write(SOURCE + 0x300, words([3, 1, 0, 0, 0, 0, 3, 1, 3, 0, 0, 0, 6, 1, 0, 0, 48, 1, 1]))
+        let commands: Vec<Command> = [.SetComputeProgram(p)]
+        add(mut commands, add_to(SOURCE + 0x300, RESULT, 76, UNIFORMS))
+        // As many workgroups as the shader just wrote.
+        add(mut commands, add_to(SOURCE, VERTICES, 192, UNIFORMS)[..3])
+        add(mut commands, [.DispatchIndirect { at: RESULT + 64 }])
+        add(mut commands, add_to(SOURCE + 0x100, VERTICES + 0x100, 24, UNIFORMS))
+        add(mut commands, add_to(SOURCE + 0x200, VERTICES + 0x200, 16, UNIFORMS))
+        add(mut commands, setup(target(), paint, 192))
+        add(mut commands, [
+            .SetUniform { stage: .Vertex, slot: 2, span: Span { at: VERTICES + 0x200, bytes: 16 } }
+            .SetIndexBuffer { span: Span { at: VERTICES + 0x100, bytes: 24 }, wide: true }
+            .DrawIndexedIndirect { shape: .Triangles, at: RESULT, draws: 2, stride: 24, restart: false }
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == (if x >= 16 { [255u8, 0, 0, 255] } else { [0u8; 4] }) } }
+        b.g.submit([
+            .ClearColor { target: 0, value: BLACK }, .SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }
+            .DrawIndirect { shape: .Triangles, at: RESULT + 48, draws: 1, stride: 0 }
+        ])?
+        let again = b.g.read(Slice { texture: target() })?
+        assert pixel(again, 3, 30) == [255, 0, 0, 255] && pixel(again, 20, 5) == [0; 4]
+        b.close()?
+    } }
+}
+
+test "a fragment shader counts pixels across draws and passes" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(counting_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        b.write(RESULT, words([5, 6]))
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .SetStorage { stage: .Fragment, slot: 9, span: Span { at: RESULT, bytes: 4 } }, draw(0, 6), draw(0, 6)
+            .SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .None }, draw(0, 6), .Signal(1)
+        ])
+        b.g.submit(commands)?
+        b.g.submit([draw(0, 6), .Signal(2)])?
+        b.g.wait(2)?
+        assert b.read(RESULT, 8) == words([5 + 1024 * 4, 6])
+        b.close()?
+    } }
+}
+
+test "images that shaders write and read, then sampled, drawn to and copied" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let paint = b.g.add_compute(painting_compute(.Plane))?
+        let copy_ = b.g.add_compute(copying_compute())?
+        let show = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        b.write(VERTICES, picture_box())
+        let (picture, other) = (target(PICTURE), target(OTHER_TARGET, .Bgra8))
+        let commands = setup(target(), show, 192)
+        add(mut commands, [
+            // Used in a draw first, as an image that shaders can't write yet.
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: picture }, sampler: Sampler {} }, draw(0, 6)
+            .SetComputeProgram(paint), .SetImage { stage: .Compute, slot: 4, view_: View { texture: picture } }, .Dispatch([16, 16, 1]), draw(0, 6)
+            .SetComputeProgram(copy_), .SetImage { stage: .Compute, slot: 5, view_: View { texture: picture } }
+            .SetImage { stage: .Compute, slot: 6, view_: View { texture: other } }, .Dispatch([32, 32, 1])
+            // The guest's memory gets it when something else reads it.
+            .CopyBuffer { from: Span { at: OTHER_TARGET, bytes: 4096 }, to: RESULT }
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let want: [u8; 4] = if x < 16 && y < 16 { [((x * 255 + 8) / 16).to_u8(), ((y * 255 + 8) / 16).to_u8(), 0, 255] } else { [0; 4] }
+                let got = pixel(image, x, y)
+                for k in 0..4u64 { assert got[k].to_i32() - want[k].to_i32() <= 1 && want[k].to_i32() - got[k].to_i32() <= 1 }
+            }
+        }
+        assert b.read(RESULT, 4096) == image
+        b.close()?
+    } }
+}
+
+test "a dispatch that needs something nobody set or can't be done fails" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_compute(adding_compute())?
+        let q = b.g.add_compute(painting_compute(.Plane))?
+        let draws = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let cases: Vec<(Vec<Command>, str)> = [
+            ([.Dispatch([1, 1, 1])], "without a program"), ([.SetComputeProgram(draws), .Dispatch([1, 1, 1])], "no compute program")
+            ([.SetTargets { colors: [Slice { texture: target() }], depth: .None }, .SetProgram(p), draw(0, 3)], "no program")
+            ([.SetComputeProgram(p), .Dispatch([1, 1, 1])], "no uniform buffer"), ([.SetComputeProgram(p), .Dispatch([0xFFFF_FFFF, 1, 1])], "workgroups")
+            ([.SetComputeProgram(q), .Dispatch([1, 1, 1])], "no image")
+            ([.SetImage { stage: .Compute, slot: 4, view_: View { texture: target(PICTURE, .Rgba8Uint) } }, .Dispatch([1, 1, 1])], "uses Number.Float")
+            ([.SetImage { stage: .Compute, slot: 4, view_: View { texture: target(PICTURE, .D32Float) } }, .Dispatch([1, 1, 1])], "D32Float")
+            ([.SetStorage { stage: .Compute, slot: 0, span: Span { at: RESULT + 128, bytes: 4 } }], "multiple of 256")
+            ([.WriteCount { at: RESULT + 4 }], "multiple of 8"), ([.DrawIndirect { shape: .Points, at: RESULT, draws: 2, stride: 8 }], "8 bytes apart")
+        ]
+        for c in cases {
+            let result = try b.g.submit(c.0)
+            let .Err(e) = result else { fail bad("this should have failed: ${c.1}") }
+            if !e.problem.contains(c.1) { assert e.problem == c.1 }
+        }
+        b.close()?
+    } }
+}

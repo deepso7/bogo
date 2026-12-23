@@ -1,4 +1,4 @@
-/// Render passes, clears and draws.
+/// Render passes, clears, draws and dispatches.
 namespace gfx
 
 /// A Vulkan framebuffer and the views in it.
@@ -21,11 +21,18 @@ fn Gpu.set_targets(mut g: Gpu, colors: [Slice], depth: Option<Slice>) needs { Na
     g.state.colors = colors.to_vec()
     g.state.depth = depth
     g.state.ready = false
+    g.state.steady = false
 }
 
 priv fn Slice.size(s: Slice) -> (u32, u32) {
     let l = s.texture.level(s.level)
     (l.width, l.height)
+}
+
+/// How many samples the targets have. `check` made sure it's the same for all.
+priv fn State.samples(s: State) -> u32 {
+    if s.colors.len() > 0 { return s.colors[0].texture.samples }
+    if s.depth is .Some(d) { d.texture.samples } else { 1 }
 }
 
 /// The size all targets have in common.
@@ -103,23 +110,23 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.state.depth is .Some(d) { images.push(g.image(d.texture)?) }
 
     let commands = g.commands()
-    let key = PassKey { colors: [], depth: .None }
+    let key = PassKey { colors: [], depth: .None, samples: g.state.samples() }
     let views: Vec<u64> = []
     let clears: Vec<[u32; 4]> = []
     for k in 0..colors.len() {
         let c = colors[k]
         let format = c.texture.format
         if !g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { fail bad("this GPU can't draw to $format") }
-        g.use_image(commands, images[k], c.level, 1, c.layer, DRAWN_TO)
-        views.push(g.view_of(images[k], format, .Plane, Range { layer: c.layer, level: c.level }, PLAIN_PARTS, true)?)
+        g.use_image(commands, images[k], Range { layer: c.texture.array_layer(c.layer), level: c.level }, DRAWN_TO)
+        views.push(g.view_of(images[k], format, .Plane, Range { layer: c.layer, level: c.level }, PLAIN_PARTS, .Target)?)
         key.colors.push(ColorKey { format: format.storage().vk, clear: g.state.clear_colors[k].is_some() })
         clears.push(g.state.clear_colors[k] ?? [0; 4])
         g.mark_ahead(images[k])
     }
     if g.state.depth is .Some(d) {
         let k = images[colors.len()]
-        g.use_image(commands, k, d.level, 1, d.layer, DEPTH_USE)
-        views.push(g.view_of(k, d.texture.format, .Plane, Range { layer: d.layer, level: d.level }, PLAIN_PARTS, true)?)
+        g.use_image(commands, k, Range { layer: d.layer, level: d.level }, DEPTH_USE)
+        views.push(g.view_of(k, d.texture.format, .Plane, Range { layer: d.layer, level: d.level }, PLAIN_PARTS, .Target)?)
         key.depth = .Some(DepthKey {
             format: g.images[k].format.storage().vk, clear: g.state.clear_depth.is_some(), clear_stencil: g.state.clear_stencil.is_some()
         })
@@ -135,6 +142,7 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.d.f.cmd_begin_render_pass(commands, info, 0)
     g.state.drawing = true
     g.state.forget_clears()
+    g.begin_query()?
 }
 
 priv fn State.forget_clears(mut s: State) {
@@ -172,115 +180,281 @@ fn Gpu.do_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 /// Ends the render pass, if there is one, after clears no draw came after.
 fn Gpu.leave_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.do_clears()?
-    if g.state.drawing { g.d.f.cmd_end_render_pass(g.commands()) }
+    if g.state.drawing {
+        g.end_query()
+        g.d.f.cmd_end_render_pass(g.commands())
+    }
     g.state.drawing = false
     g.state.ready = false
 }
 
-// Draws.
+// Draws and dispatches.
 
-/// What a shader's texture slot turned out to be.
+/// What a shader's slots turned out to be.
+struct Found { storage: Vec<Stored>, texels: Vec<TexelsFound>, images: Vec<ImageFound>, textures: Vec<Sampled> }
+
+@derive(Copy)
+priv struct Stored { buffer: u64, span: Span, slot: StorageSlot }
+@derive(Copy)
+priv struct TexelsFound { buffer: u64, span: Span, format: Format, slot: TextureSlot }
+@derive(Copy)
+priv struct ImageFound { image: u64, format: Format, range_: Range, slot: ImageSlot }
 @derive(Copy)
 priv struct Sampled { image: u64, view_: View, range_: Range, sampler: u64, slot: TextureSlot }
 
-/// Gets everything ready for a draw. `indices` is how many the index buffer must have.
-fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>) needs { Native, Tiling } fails { Error } {
+/// Gets everything ready for a draw. `indices` is how many the index buffer must have, and `records`
+/// is where an indirect draw reads its numbers.
+fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, records: Option<Span>) needs { Native, Tiling } fails { Error } {
     if indices is .Some(n) {
-        let have: u64 = if g.state.indices is .Some(s) { s.bytes / (if g.state.wide_indices { 4 } else { 2 }) } else { 0 }
+        let .Some(s) = g.state.indices else { fail bad("an indexed draw without an index buffer") }
+        let have = s.bytes / (if g.state.wide_indices { 4 } else { 2 })
         if n > have { fail bad("a draw with $n indices, but the index buffer has $have") }
     }
     let same = g.state.shape == shape && g.state.restart == restart && g.state.indexed == indices.is_some()
-    if g.state.ready && same { return }
+    if g.state.ready && same && records is .None { return }
     let program = g.state.program ?? { fail bad("a draw without a program") }
-    if program >= g.programs.len() { fail bad("there is no program $program") }
+    if program >= g.programs.len() || g.programs[program].pipeline != 0 { fail bad("there is no program $program") }
+    let stages: Vec<Stage> = if g.programs[program].shaders.len() > 1 { [.Vertex, .Fragment] } else { [.Vertex] }
 
-    // Bringing memory up to date can end the pass or the whole submission, so it comes first, for
-    // everything the draw reads. After that nothing can.
-    g.settle_draw(program)?
-    let vertices = g.vertex_buffers()?
-    let index_buffer: (u64, u64) = if indices.is_some() { g.buffer(g.state.indices ?? Span { at: 0, bytes: 0 })? } else { (0, 0) }
-    let textures = [g.sampled(program, .Vertex)?, g.sampled(program, .Fragment)?]
+    let reads = g.vertex_reads(indices.is_some(), records)?
+    g.bring_up_to_date(program, stages, reads, true)?
+    let found = [g.find_slots(program, s)? for s in stages]
+    g.put_resources_in_order(found, reads)?
     g.enter_pass()?
-    g.check_feedback(textures)?
+    g.check_feedback(found)?
 
     let commands = g.commands()
-    let pipeline = g.pipeline(g.pipeline_key(program, shape, restart))?
-    if pipeline != g.state.pipeline {
-        g.d.f.cmd_bind_pipeline(commands, 0, pipeline)
-        g.state.pipeline = pipeline
+    if !g.state.steady || !same {
+        let pipeline = g.pipeline(g.pipeline_key(program, shape, restart))?
+        if pipeline != g.state.pipeline {
+            g.d.f.cmd_bind_pipeline(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, pipeline)
+            g.state.pipeline = pipeline
+        }
+        g.set_dynamic(commands)
+        g.state.steady = true
     }
-    g.set_dynamic(commands)
-    if vertices.len() > 0 {
-        let handles = g.d.scratch.list([v.0 for v in vertices])
-        let offsets = g.d.scratch.list([v.1 for v in vertices])
-        g.d.f.cmd_bind_vertex_buffers(commands, 0, vertices.len().to_u32(), handles, offsets)
-    }
-    if indices.is_some() {
-        g.d.f.cmd_bind_index_buffer(commands, index_buffer.0, index_buffer.1, if g.state.wide_indices { vk.INDEX_TYPE_UINT32 } else { vk.INDEX_TYPE_UINT16 })
-    }
-    g.bind_set(commands, program, .Vertex, textures[0])?
-    g.bind_set(commands, program, .Fragment, textures[1])?
+    g.bind_vertices(commands, indices.is_some())?
+    for k in 0..stages.len() { g.bind_set(commands, program, stages[k], found[k])? }
     g.state.shape = shape
     g.state.restart = restart
     g.state.indexed = indices.is_some()
-    g.state.ready = true
+    // What it writes, the next draw may have to wait for.
+    g.state.ready = !g.programs[program].writes
 }
 
-priv fn Gpu.settle_draw(mut g: Gpu, program: u32) needs { Native, Tiling } fails { Error } {
-    let spans: Vec<Span> = [u.span for u in g.state.uniforms]
-    for v in g.state.vertices { if v is .Some(s) { spans.push(s) } }
-    if g.state.indices is .Some(s) { spans.push(s) }
-    for s in spans { g.settle(s, .None)? }
-    // Twice, because bringing one image up to date can start a new submission.
-    for _ in 0..2 {
-        if !g.state.drawing {
+/// `count` records of `bytes` each, `stride` apart.
+fn records(at: u64, count: u32, stride: u32, bytes: u64) -> Span {
+    Span { at, bytes: (std.num.max(count, 1) - 1).to_u64() * stride.to_u64() + bytes }
+}
+
+fn Gpu.draw_indirect(mut g: Gpu, span: Span, draws: u32, stride: u32, indexed: bool) needs { Native, Tiling } fails { Error } {
+    let (buffer, at) = g.place_of(g.buffer(span)?, span)
+    let commands = g.commands()
+    let (calls, each) = if g.d.many_indirect || draws <= 1 { (1u32, draws) } else { (draws, 1u32) }
+    for k in 0..calls {
+        let offset = at + k.to_u64() * stride.to_u64()
+        if indexed { g.d.f.cmd_draw_indexed_indirect(commands, buffer, offset, each, stride) } else { g.d.f.cmd_draw_indirect(commands, buffer, offset, each, stride) }
+    }
+}
+
+fn Gpu.dispatch(mut g: Gpu, groups: [u32; 3]) needs { Native, Tiling } fails { Error } {
+    for k in 0..3u64 {
+        let most = g.d.limits.max_compute_work_group_count[k]
+        if groups[k] > most { fail bad("a dispatch of ${groups[k]} workgroups, and this GPU can do $most") }
+    }
+    g.prepare_compute(.None)?
+    g.d.f.cmd_dispatch(g.commands(), groups[0], groups[1], groups[2])
+}
+
+fn Gpu.dispatch_indirect(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
+    g.prepare_compute(.Some(span))?
+    let (buffer, at) = g.place_of(g.buffer(span)?, span)
+    g.d.f.cmd_dispatch_indirect(g.commands(), buffer, at)
+}
+
+priv fn Gpu.prepare_compute(mut g: Gpu, records: Option<Span>) needs { Native, Tiling } fails { Error } {
+    let program = g.state.compute ?? { fail bad("a dispatch without a program") }
+    if program >= g.programs.len() || g.programs[program].pipeline == 0 { fail bad("there is no compute program $program") }
+    let reads: Vec<Access> = if records is .Some(span) { [Access { span, ..INDIRECT_READS }] } else { [] }
+    g.bring_up_to_date(program, [.Compute], reads, false)?
+    g.leave_pass()?
+    let found = [g.find_slots(program, .Compute)?]
+    g.put_resources_in_order(found, reads)?
+    g.check_feedback(found)?
+    let commands = g.commands()
+    if g.state.compute_pipeline != g.programs[program].pipeline {
+        g.state.compute_pipeline = g.programs[program].pipeline
+        g.d.f.cmd_bind_pipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g.state.compute_pipeline)
+    }
+    g.bind_set(commands, program, .Compute, found[0])?
+}
+
+priv const VERTEX_READS: Access = Access { span: NOWHERE, stages: vk.PIPELINE_STAGE_VERTEX_INPUT_BIT, access: vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk.ACCESS_INDEX_READ_BIT }
+priv const INDIRECT_READS: Access = Access { span: NOWHERE, stages: vk.PIPELINE_STAGE_DRAW_INDIRECT_BIT, access: vk.ACCESS_INDIRECT_COMMAND_READ_BIT }
+priv const SHADER_READS: Access = Access { span: NOWHERE, stages: SHADER_STAGES, access: vk.ACCESS_SHADER_READ_BIT }
+priv const SHADER_WRITES: Access = Access { span: NOWHERE, stages: SHADER_STAGES, access: vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT, writes: true }
+
+/// The buffers a draw reads outside its shaders.
+priv fn Gpu.vertex_reads(g: Gpu, indexed: bool, records: Option<Span>) -> Vec<Access> fails { Error } {
+    let out: Vec<Access> = []
+    for k in 0..g.state.streams.len() {
+        let .Some(span) = g.state.vertices[k] else { fail bad("vertex buffer $k isn't bound") }
+        out.push(Access { span, ..VERTEX_READS })
+    }
+    if indexed && g.state.indices is .Some(span) { out.push(Access { span, ..VERTEX_READS }) }
+    if records is .Some(span) { out.push(Access { span, ..INDIRECT_READS }) }
+    out
+}
+
+/// Bringing memory up to date can end the render pass or the whole submission, so it comes first, for
+/// everything the draw or dispatch uses. After that nothing can.
+priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], reads: [Access], draws: bool) needs { Native, Tiling } fails { Error } {
+    let before = g.submission
+    // Again if that started a new submission, where everything must be looked at anew.
+    for _ in 0..3 {
+        for r in reads { let _ = g.buffer(r.span)? }
+        for s in stages { g.refresh_slots(program, s)? }
+        if draws && !g.state.drawing {
             for k in 0..g.state.colors.len() { let _ = g.image(g.state.colors[k].texture, g.state.clear_colors[k].is_some())? }
             if g.state.depth is .Some(d) { let _ = g.image(d.texture)? }
         }
-        let _ = g.sampled(program, .Vertex)?
-        let _ = g.sampled(program, .Fragment)?
+        if g.submission == before { return }
+        before = g.submission
     }
 }
 
-/// The buffer and offset for each stream of the vertex layout.
-priv fn Gpu.vertex_buffers(mut g: Gpu) -> Vec<(u64, u64)> needs { Native, Tiling } fails { Error } {
-    let out: Vec<(u64, u64)> = []
-    for k in 0..g.state.streams.len() {
-        let .Some(span) = g.state.vertices[k] else { fail bad("vertex buffer $k isn't bound") }
-        out.push(g.buffer(span)?)
+priv fn Gpu.refresh_slots(mut g: Gpu, program: u32, stage: Stage) needs { Native, Tiling } fails { Error } {
+    let s = stage.set_index()
+    for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
+        let slot = g.programs[program].shaders[s].shader.uniforms[n].slot
+        g.settle(g.bound_uniform(stage, slot)?, .None)?
+    }
+    for n in 0..g.programs[program].shaders[s].shader.storage.len() {
+        let slot = g.programs[program].shaders[s].shader.storage[n].slot
+        let _ = g.buffer(g.bound_storage(stage, slot)?)?
+    }
+    for n in 0..g.programs[program].shaders[s].shader.images.len() {
+        let slot = g.programs[program].shaders[s].shader.images[n].slot
+        let _ = g.storage_image(g.bound_image(stage, slot)?.texture)?
+    }
+    for n in 0..g.programs[program].shaders[s].shader.textures.len() {
+        let r = g.programs[program].shaders[s].shader.textures[n]
+        if r.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, r.slot)?.span)? } else { let _ = g.image(g.bound_texture(stage, r.slot)?.view_.texture)? }
+    }
+}
+
+priv fn Gpu.bound_uniform(g: Gpu, stage: Stage, slot: u32) -> Span fails { Error } {
+    for u in g.state.uniforms { if u.stage == stage && u.slot == slot { return u.span } }
+    fail bad("no uniform buffer is bound to slot $slot of the $stage shader")
+}
+
+priv fn Gpu.bound_storage(g: Gpu, stage: Stage, slot: u32) -> Span fails { Error } {
+    for u in g.state.storage { if u.stage == stage && u.slot == slot { return u.span } }
+    fail bad("no storage buffer is bound to slot $slot of the $stage shader")
+}
+
+priv fn Gpu.bound_image(g: Gpu, stage: Stage, slot: u32) -> View fails { Error } {
+    for i in g.state.images { if i.stage == stage && i.slot == slot { return i.view_ } }
+    fail bad("no image is bound to slot $slot of the $stage shader")
+}
+
+priv fn Gpu.bound_texels(g: Gpu, stage: Stage, slot: u32) -> BoundTexels fails { Error } {
+    for t in g.state.texels { if t.stage == stage && t.slot == slot { return t } }
+    fail bad("no buffer of texels is bound to slot $slot of the $stage shader")
+}
+
+priv fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: u32) -> BoundTexture fails { Error } {
+    for t in g.state.textures { if t.stage == stage && t.slot == slot { return t } }
+    fail bad("no texture is bound to slot $slot of the $stage shader")
+}
+
+/// Finds what a shader uses, and makes its images ready.
+priv fn Gpu.find_slots(mut g: Gpu, program: u32, stage: Stage) -> Found needs { Native, Tiling } fails { Error } {
+    let s = stage.set_index()
+    let out = Found { storage: [], texels: [], images: [], textures: [] }
+    for n in 0..g.programs[program].shaders[s].shader.storage.len() {
+        let slot = g.programs[program].shaders[s].shader.storage[n]
+        let span = g.bound_storage(stage, slot.slot)?
+        if span.bytes > g.d.limits.max_storage_buffer_range { fail bad("a storage buffer of ${span.bytes} bytes") }
+        out.storage.push(Stored { buffer: g.buffer(span)?, span, slot })
+    }
+    for n in 0..g.programs[program].shaders[s].shader.textures.len() {
+        let slot = g.programs[program].shaders[s].shader.textures[n]
+        if slot.shape is .Buffer { out.texels.push(g.find_texels(stage, slot)?) } else { out.textures.push(g.find_texture(stage, slot)?) }
+    }
+    for n in 0..g.programs[program].shaders[s].shader.images.len() {
+        out.images.push(g.find_image(stage, g.programs[program].shaders[s].shader.images[n])?)
     }
     out
 }
 
-priv fn Gpu.shader(g: Gpu, program: u32, stage: Stage) -> Option<Shader> {
-    if stage is .Vertex { return .Some(g.programs[program].vertex.shader.clone()) }
-    if g.programs[program].fragment is .Some(f) { .Some(f.shader.clone()) } else { .None }
+priv fn Gpu.find_texels(mut g: Gpu, stage: Stage, slot: TextureSlot) -> TexelsFound needs { Native, Tiling } fails { Error } {
+    let t = g.bound_texels(stage, slot.slot)?
+    let f = t.format.storage()
+    if f.number != slot.number { fail bad("a buffer of texels is ${t.format}, but the shader reads ${slot.number}") }
+    if t.span.bytes / f.bytes.to_u64() > g.d.limits.max_texel_buffer_elements { fail bad("a buffer of ${t.span.bytes} bytes of texels") }
+    TexelsFound { buffer: g.buffer(t.span)?, span: t.span, format: t.format, slot }
 }
 
-/// Finds the images a shader samples and makes them ready for that.
-priv fn Gpu.sampled(mut g: Gpu, program: u32, stage: Stage) -> Vec<Sampled> needs { Native, Tiling } fails { Error } {
-    let out: Vec<Sampled> = []
-    let .Some(shader) = g.shader(program, stage) else { return out }
-    for r in shader.textures {
-        let found = false
-        for t in g.state.textures.clone() {
-            if t.stage != stage || t.slot != r.slot { continue }
-            found = true
-            let v = t.view_
-            let range_ = sampled_range(v, r)?
-            let k = g.image(v.texture)?
-            if !g.images[k].is_ready(range_, SAMPLED) {
-                g.leave_pass()?
-                for layer in v.layer..v.layer + range_.layers { g.use_image(g.commands(), k, range_.level, range_.levels, layer, SAMPLED) }
-            }
-            g.images[k].used = g.submission
-            let format = g.images[k].format
-            let s = if r.compares { t.sampler } else { Sampler { compare: .None, ..t.sampler } }
-            out.push(Sampled { image: k, view_: v, range_, sampler: g.sampler(s, format)?, slot: r })
+priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled needs { Native, Tiling } fails { Error } {
+    let t = g.bound_texture(stage, slot.slot)?
+    let range_ = sampled_range(t.view_, slot)?
+    let k = g.image(t.view_.texture)?
+    if !g.images[k].is_ready(range_, SAMPLED) {
+        g.leave_pass()?
+        g.use_image(g.commands(), k, range_, SAMPLED)
+    }
+    g.images[k].used = g.submission
+    let s = if slot.compares { t.sampler } else { Sampler { compare: .None, ..t.sampler } }
+    Sampled { image: k, view_: t.view_, range_, sampler: g.sampler(s, g.images[k].format)?, slot }
+}
+
+priv fn Gpu.find_image(mut g: Gpu, stage: Stage, slot: ImageSlot) -> ImageFound needs { Native, Tiling } fails { Error } {
+    let v = g.bound_image(stage, slot.slot)?
+    let t = v.texture
+    let format = slot.format ?? t.format.plain()
+    if format.storage().bytes != t.format.storage().bytes || t.format.storage().kind != .Color { fail bad("a ${t.format} image, which the shader sees as $format") }
+    if format.storage().number != slot.number { fail bad("an image is $format, but the shader uses ${slot.number}") }
+    if !g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_STORAGE_IMAGE_BIT) { fail bad("this GPU's shaders can't use $format images") }
+    let range_ = shape_range(View { levels: 1, ..v }, slot.shape)?
+    let k = g.storage_image(t)?
+    let next = if slot.written { STORED } else { LOADED }
+    if slot.written || !g.images[k].is_ready(range_, next) {
+        g.leave_pass()?
+        g.use_image(g.commands(), k, range_, next)
+    }
+    if slot.written { g.mark_ahead(k) }
+    ImageFound { image: k, format, range_, slot }
+}
+
+/// Makes the buffers wait for earlier writes, and says what will be written now.
+priv fn Gpu.put_resources_in_order(mut g: Gpu, found: [Found], reads: [Access]) needs { Native, Tiling } fails { Error } {
+    let all: Vec<Access> = reads.to_vec()
+    for f in found {
+        for s in f.storage {
+            all.push(if s.slot.written { Access { span: s.span, ..SHADER_WRITES } } else { Access { span: s.span, ..SHADER_READS } })
+            if s.slot.written { g.mark_written(s.buffer, s.span) }
         }
-        if !found { fail bad("no texture is bound to slot ${r.slot} of the $stage shader") }
+        for t in f.texels { all.push(Access { span: t.span, ..SHADER_READS }) }
     }
-    out
+    g.put_in_order(all)?
+}
+
+priv fn Gpu.bind_vertices(mut g: Gpu, commands: u64, indexed: bool) needs { Native, Tiling } fails { Error } {
+    let handles: Vec<u64> = []
+    let offsets: Vec<u64> = []
+    for k in 0..g.state.streams.len() {
+        let span = g.state.vertices[k] ?? NOWHERE
+        let (handle, at) = g.place_of(g.buffer(span)?, span)
+        handles.push(handle)
+        offsets.push(at)
+    }
+    if handles.len() > 0 { g.d.f.cmd_bind_vertex_buffers(commands, 0, handles.len().to_u32(), g.d.scratch.list(handles), g.d.scratch.list(offsets)) }
+    if indexed {
+        let span = g.state.indices ?? NOWHERE
+        let (handle, at) = g.place_of(g.buffer(span)?, span)
+        g.d.f.cmd_bind_index_buffer(commands, handle, at, if g.state.wide_indices { vk.INDEX_TYPE_UINT32 } else { vk.INDEX_TYPE_UINT16 })
+    }
 }
 
 /// The part of a texture the shader can look at, if the texture is what the shader expects.
@@ -288,22 +462,38 @@ priv fn sampled_range(v: View, s: TextureSlot) -> Range fails { Error } {
     let t = v.texture
     if t.format.storage().number != s.number { fail bad("a texture is ${t.format}, but the shader reads ${s.number}") }
     if s.compares && !t.format.is_depth() { fail bad("the shader compares with a ${t.format} texture, which has no depth") }
-    let layers = match s.shape {
-        .Plane => 1
-        .Layers => t.layers - v.layer
-        .Cube => 6
-    }
-    if s.shape is .Cube && (!t.can_be_cube() || layers > t.layers - v.layer) { fail bad("a texture of ${t.width} by ${t.height} with ${t.layers} layers isn't a cube") }
-    Range { layer: v.layer, layers, level: v.first_level, levels: if v.levels == 0 { t.levels - v.first_level } else { v.levels } }
+    if s.multisampled != (t.samples > 1) { fail bad("a texture has ${t.samples} samples, and the shader expects ${if s.multisampled { "several" } else { "one" }}") }
+    shape_range(v, s.shape)?
 }
 
-/// A shader can't read what the same draw writes.
-priv fn Gpu.check_feedback(g: Gpu, textures: [Vec<Sampled>]) fails { Error } {
-    for list in textures {
-        for t in list {
-            if !g.images[t.image].is_ready(t.range_, SAMPLED) {
-                fail bad("a draw reads the texture it draws to")
-            }
+priv fn shape_range(v: View, shape: TextureShape) -> Range fails { Error } {
+    let t = v.texture
+    let form: Form = match shape {
+        .Line | .Lines => .Line
+        .Volume => .Volume
+        _ => .Plane
+    }
+    if t.form != form { fail bad("a texture is a ${t.form}, but the shader uses a $shape") }
+    let left = t.layers - v.layer
+    let layers = match shape {
+        .Lines | .Layers => left
+        .Cube => 6
+        .Cubes => left / 6 * 6
+        _ => 1
+    }
+    if shape is .Cube | .Cubes && (!t.can_be_cube() || layers == 0 || layers > left) {
+        fail bad("a texture of ${t.width} by ${t.height} with ${t.layers} layers isn't a cube")
+    }
+    Range { layer: t.array_layer(v.layer), layers, level: v.first_level, levels: if v.levels == 0 { t.levels - v.first_level } else { v.levels } }
+}
+
+/// A shader can't sample what the same draw or dispatch writes.
+priv fn Gpu.check_feedback(g: Gpu, found: [Found]) fails { Error } {
+    for f in found {
+        for t in f.textures { if !g.images[t.image].is_ready(t.range_, SAMPLED) { fail bad("a draw reads the texture it draws to") } }
+        for i in f.images {
+            let l = i.range_.layer * g.images[i.image].texture.levels + i.range_.level
+            if g.images[i.image].uses[l].layout != STORED.layout { fail bad("a draw uses an image it also draws to") }
         }
     }
 }
@@ -321,7 +511,7 @@ priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Nativ
     let info = g.d.scratch.put(vk.SamplerCreateInfo {
         mag_filter: filter_of(known.grow), min_filter: filter_of(known.shrink)
         mipmap_mode: if known.mix is .Linear { vk.SAMPLER_MIPMAP_MODE_LINEAR } else { vk.SAMPLER_MIPMAP_MODE_NEAREST }
-        address_mode_u: wrap(known.wrap_x), address_mode_v: wrap(known.wrap_y), address_mode_w: wrap(known.wrap_x)
+        address_mode_u: wrap(known.wrap_x), address_mode_v: wrap(known.wrap_y), address_mode_w: wrap(known.wrap_z)
         mip_lod_bias: known.bias, min_lod: known.min_level, max_lod: known.max_level
         compare_enable: flag(known.compare.is_some()), compare_op: compare_op(known.compare ?? .Always)
         anisotropy_enable: flag(known.anisotropy > 1.0), max_anisotropy: known.anisotropy
@@ -359,6 +549,7 @@ priv fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, restart: bool) 
         cull: g.state.raster.cull, front_clockwise: g.state.raster.front_clockwise, depth: s, blends: g.state.blends.clone()
         colors: [c.texture.format.storage().vk for c in g.state.colors]
         depth_format: if g.state.depth is .Some(d) { (g.d.stored(d.texture.format) ?? d.texture.format).storage().vk } else { 0 }
+        samples: g.state.samples()
     }
 }
 
@@ -383,46 +574,68 @@ priv fn Gpu.set_dynamic(mut g: Gpu, commands: u64) needs { Native } {
 
 priv const SETS_IN_POOL: u32 = 256
 
-/// Binds a shader's uniforms and textures, unless the same are bound already.
-priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, textures: [Sampled]) needs { Native } fails { Error } {
-    let .Some(shader) = g.shader(program, stage) else { return }
-    if shader.uniforms.len() + shader.textures.len() == 0 { return }
-    let index: u32 = if stage is .Vertex { 0 } else { 1 }
-    let layout = if stage is .Vertex { g.programs[program].vertex.set_layout } else { g.fragment_layout(program) }
+/// Binds what a shader uses, unless the same is bound already.
+priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, found: Found) needs { Native } fails { Error } {
+    let s = stage.set_index()
+    let layout = g.programs[program].shaders[s].set_layout
+    let moves = g.programs[program].shaders[s].moves
     let writes: Vec<vk.WriteDescriptorSet> = []
-    let bound: Vec<u64> = [layout, g.programs[program].layout]
-    for r in shader.uniforms {
-        let place = g.bound_uniform(stage, r)?
-        let info = g.d.scratch.put(vk.DescriptorBufferInfo { buffer: place.buffer, offset: place.offset, range: r.bytes.to_u64() })
-        writes.push(vk.WriteDescriptorSet {
-            dst_binding: r.binding, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, p_buffer_info: info
-        })
-        for v in [place.buffer, place.offset] { bound.push(v) }
+    // Everything in the set, and what isn't in it.
+    let key: Vec<u64> = [layout]
+    let offsets: Vec<u32> = []
+    for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
+        let r = g.programs[program].shaders[s].shader.uniforms[n]
+        let place = g.uniform(g.bound_uniform(stage, r.slot)?, r.bytes.to_u64())?
+        let fixed = if moves { 0 } else { place.offset }
+        if moves { offsets.push(place.offset.to_u32()) }
+        writes.push(g.d.buffer_write(r.binding, uniform_kind(moves), place.buffer, fixed, r.bytes.to_u64()))
+        for v in [place.buffer, fixed] { key.push(v) }
     }
-    for t in textures {
-        let v = t.view_
-        let image_view = g.view_of(t.image, v.texture.format, t.slot.shape, t.range_, v.parts, false)?
-        let info = g.d.scratch.put(vk.DescriptorImageInfo { sampler: t.sampler, image_view, image_layout: SAMPLED.layout })
-        writes.push(vk.WriteDescriptorSet {
-            dst_binding: t.slot.binding, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, p_image_info: info
-        })
-        for x in [image_view, t.sampler] { bound.push(x) }
+    for b in found.storage {
+        let (buffer, at) = g.place_of(b.buffer, b.span)
+        writes.push(g.d.buffer_write(b.slot.binding, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, buffer, at, b.span.bytes))
+        for v in [buffer, at, b.span.bytes] { key.push(v) }
     }
-    if g.state.sets[index] == bound { return }
-    let set_ = g.take_set(layout)?
-    for w in mut writes { w.dst_set = set_ }
-    g.d.f.update_descriptor_sets(g.d.at, writes.len().to_u32(), g.d.scratch.list(writes), 0, 0)
-    g.d.f.cmd_bind_descriptor_sets(commands, 0, g.programs[program].layout, index, 1, g.d.scratch.list([set_]), 0, 0)
-    g.state.sets[index] = move bound
+    for t in found.texels {
+        let view_ = g.texel_view(t.buffer, t.span, t.format)?
+        writes.push(vk.WriteDescriptorSet {
+            dst_binding: t.slot.binding, descriptor_count: 1, descriptor_type: vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, p_texel_buffer_view: g.d.scratch.put(view_)
+        })
+        key.push(view_)
+    }
+    for i in found.images {
+        let view_ = g.view_of(i.image, i.format, i.slot.shape, i.range_, PLAIN_PARTS, .Store)?
+        writes.push(g.d.image_write(i.slot.binding, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, 0, view_, STORED.layout))
+        key.push(view_)
+    }
+    for t in found.textures {
+        let view_ = g.view_of(t.image, t.view_.texture.format, t.slot.shape, t.range_, t.view_.parts, .Sample)?
+        writes.push(g.d.image_write(t.slot.binding, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, t.sampler, view_, SAMPLED.layout))
+        for x in [view_, t.sampler] { key.push(x) }
+    }
+    if writes.len() == 0 { return }
+    let set_ = g.sets.lookup(key) ?? 0
+    if set_ == 0 {
+        set_ = g.take_set(layout)?
+        for w in mut writes { w.dst_set = set_ }
+        g.d.f.update_descriptor_sets(g.d.at, writes.len().to_u32(), g.d.scratch.list(writes), 0, 0)
+        g.sets.insert(move key, set_)
+    }
+    let bound = Bound { layout: g.programs[program].layout, set_, offsets: move offsets }
+    if g.state.sets[stage.index()] == bound { return }
+    let point = if stage is .Compute { vk.PIPELINE_BIND_POINT_COMPUTE } else { vk.PIPELINE_BIND_POINT_GRAPHICS }
+    g.d.f.cmd_bind_descriptor_sets(commands, point, bound.layout, s.to_u32(), 1, g.d.scratch.list([set_]), bound.offsets.len().to_u32(), g.d.scratch.list(bound.offsets))
+    g.state.sets[stage.index()] = move bound
 }
 
-priv fn Gpu.fragment_layout(g: Gpu, program: u32) -> u64 {
-    if g.programs[program].fragment is .Some(f) { f.set_layout } else { 0 }
+priv fn Device.buffer_write(mut d: Device, dst_binding: u32, descriptor_type: u32, buffer: u64, offset: u64, bytes: u64) -> vk.WriteDescriptorSet needs { Native } {
+    let info = d.scratch.put(vk.DescriptorBufferInfo { buffer, offset, range: bytes })
+    vk.WriteDescriptorSet { dst_binding, descriptor_count: 1, descriptor_type, p_buffer_info: info }
 }
 
-priv fn Gpu.bound_uniform(mut g: Gpu, stage: Stage, r: UniformSlot) -> Place needs { Native } fails { Error } {
-    for u in g.state.uniforms { if u.stage == stage && u.slot == r.slot { return g.uniform(u.span, r.bytes.to_u64())? } }
-    fail bad("no uniform buffer is bound to slot ${r.slot} of the $stage shader")
+priv fn Device.image_write(mut d: Device, dst_binding: u32, descriptor_type: u32, sampler: u64, image_view: u64, image_layout: u32) -> vk.WriteDescriptorSet needs { Native } {
+    let info = d.scratch.put(vk.DescriptorImageInfo { sampler, image_view, image_layout })
+    vk.WriteDescriptorSet { dst_binding, descriptor_count: 1, descriptor_type, p_image_info: info }
 }
 
 /// A new descriptor set from this submission's pools.
@@ -447,11 +660,12 @@ priv fn Gpu.take_set(mut g: Gpu, layout: u64) -> u64 needs { Native } fails { Er
 }
 
 priv fn Device.make_set_pool(mut d: Device) -> u64 needs { Native } fails { Error } {
-    let sizes = d.scratch.list([
-        vk.DescriptorPoolSize { type_: vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: SETS_IN_POOL * 4 }
-        vk.DescriptorPoolSize { type_: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: SETS_IN_POOL * 4 }
-    ])
-    let info = d.scratch.put(vk.DescriptorPoolCreateInfo { max_sets: SETS_IN_POOL, pool_size_count: 2, p_pool_sizes: sizes })
+    let kinds = [
+        vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE
+        vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+    ]
+    let sizes = d.scratch.list([vk.DescriptorPoolSize { type_: k, descriptor_count: SETS_IN_POOL * 4 } for k in kinds])
+    let info = d.scratch.put(vk.DescriptorPoolCreateInfo { max_sets: SETS_IN_POOL, pool_size_count: kinds.len().to_u32(), p_pool_sizes: sizes })
     let out = d.scratch.take(8)
     ok(d.f.create_descriptor_pool(d.at, info, 0, out), "making a descriptor pool")?
     load(out)

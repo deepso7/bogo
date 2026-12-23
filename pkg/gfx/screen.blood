@@ -1,0 +1,241 @@
+/// Shows an app's pictures in a window that comes, turns, changes its size and goes away.
+///
+/// Android tells an app about its window on one thread, pictures come from others, and only one thread
+/// may use a `Gpu`. So a `Screen` has a thread of its own, and the others leave messages for it:
+///
+///     let screen = gfx.Screen.start()                 // once
+///     screen.open_window(.Android(window))            // onNativeWindowCreated
+///     screen.window_resized()                         // onNativeWindowResized, onConfigurationChanged
+///     screen.show(pixels, width, height)              // any thread
+///     screen.close_window()                           // onNativeWindowDestroyed
+///
+/// - A `Screen` is a plain address, so C memory can hold it. Any thread may call any of these at any
+///   time, except `stop`, after which nothing may.
+/// - Only `close_window` waits: once it returns, nothing uses the window any more. That takes as long as
+///   a frame that is being shown, and at most about a second.
+/// - `show` copies the picture, so the caller can change it as soon as it returns. If pictures come
+///   faster than the window shows them, the older ones are left out.
+/// - The last picture is shown again in every new window and after every change of size.
+/// - Nothing else may draw to the window, `ANativeWindow_lock` included, not even before.
+namespace gfx
+
+@derive(Copy)
+pub struct Screen { at: u64 }
+
+/// Behind a `Screen`, guarded by its lock.
+@repr(C) @derive(Copy)
+struct Shared {
+    /// What the app has open now. `changes` counts what happened to it, up to `followed` of which the
+    /// drawing thread has seen.
+    window: Option<Surface>
+    changes: u64
+    followed: u64
+    /// Two places for pictures. The drawing thread uses one, and `show` writes to the other.
+    pictures: [Picture; 2]
+    used: u64
+    fresh: bool
+    /// The size of the window when something was last shown.
+    width: u32
+    height: u32
+    validate: bool
+    stop: bool
+    ended: bool
+}
+
+@repr(C) @derive(Copy)
+struct Picture { width: u32, height: u32 }
+
+// Where the parts of the C memory are.
+priv const LOCK: u64 = 0
+priv const CONDITION: u64 = 64
+priv const SHARED: u64 = 128
+priv const PROBLEM: u64 = 1024
+priv const PROBLEM_BYTES: u64 = 1000
+priv const THREAD: u64 = 2048
+priv const PICTURES: u64 = 4096
+priv const MOST_SIDE: u32 = 4096
+priv const PICTURE_BYTES: u64 = MOST_SIDE.to_u64() * MOST_SIDE.to_u64() * 4
+
+/// Starts the thread, which then opens the GPU. See `problem`.
+pub fn Screen.start(validate: bool = false) -> Screen needs { C, std.Unsafe } fails { Error } {
+    // The system gives pages of this only once something is written there.
+    let s = Screen { at: C.calloc(PICTURES + PICTURE_BYTES * 2, 1) }
+    let none = Picture { width: 0, height: 0 }
+    store(s.at + SHARED, Shared {
+        window: .None, changes: 0, followed: 0, pictures: [none, none], used: 0, fresh: false, width: 0, height: 0, validate, stop: false, ended: false
+    })
+    let _ = C.mutex_init(s.at + LOCK, 0)
+    let _ = C.cond_init(s.at + CONDITION, 0)
+    if C.pthread_create(s.at + THREAD, 0, C.screen_thread(), s.at) != 0 {
+        C.free(s.at)
+        fail bad("can't start a thread")
+    }
+    s
+}
+
+/// `window` must stay valid until `close_window` has returned.
+pub fn Screen.open_window(s: Screen, window: Surface) needs { C, std.Unsafe } { s.change_window(.Some(window)) }
+
+/// Says that the window's size may have changed, or that the screen turned.
+pub fn Screen.window_resized(s: Screen) needs { C, std.Unsafe } { s.change_window(s.now().window) }
+
+/// Returns once nothing uses the window any more.
+pub fn Screen.close_window(s: Screen) needs { C, std.Unsafe } {
+    s.change_window(.None)
+    s.lock()
+    loop {
+        let now: Shared = load(s.at + SHARED)
+        if now.followed == now.changes || now.ended { break }
+        s.sleep()
+    }
+    s.unlock()
+}
+
+/// Shows `width * height` pixels, a byte each of red, green, blue and an unused one, without gaps.
+pub fn Screen.show(s: Screen, pixels: u64, width: u32, height: u32) needs { C, std.Unsafe } {
+    if width == 0 || height == 0 || width > MOST_SIDE || height > MOST_SIDE {
+        s.report("a picture of $width by $height")
+        return
+    }
+    s.change { now =>
+        let k = 1 - now.used
+        let _ = C.copy(s.at + PICTURES + k * PICTURE_BYTES, pixels, width.to_u64() * height.to_u64() * 4)
+        let pictures = now.pictures
+        pictures[k] = Picture { width, height }
+        Shared { pictures, fresh: true, ..now }
+    }
+}
+
+/// The window's size in pixels when something was last shown, to find what is under a finger. The
+/// picture is as large as fits, in the middle. 0 before that.
+pub fn Screen.size(s: Screen) -> (u32, u32) needs { C, std.Unsafe } {
+    let now = s.now()
+    (now.width, now.height)
+}
+
+/// What went wrong last, or nothing. If the GPU can't be used, this says so soon after `start`, the
+/// window stays untouched, and the app can draw some other way.
+pub fn Screen.problem(s: Screen) -> str needs { C, std.Unsafe } {
+    s.lock()
+    let out = read_text(s.at + PROBLEM, PROBLEM_BYTES)
+    s.unlock()
+    out
+}
+
+/// Ends the thread and gives everything back. Answers `problem`.
+pub fn Screen.stop(s: Screen) -> str needs { C, std.Unsafe } {
+    s.close_window()
+    s.change { now => Shared { stop: true, ..now } }
+    let _ = C.pthread_join(load(s.at + THREAD), 0)
+    let problem = s.problem()
+    let _ = C.mutex_destroy(s.at + LOCK)
+    let _ = C.cond_destroy(s.at + CONDITION)
+    C.free(s.at)
+    problem
+}
+
+/// For a thread that draws with a `Gpu` of its own instead of `start`'s: makes `g` use the window the
+/// app has open now. Call it between lists, and often, because `close_window` waits for it. Answers
+/// whether anything changed, so that the last frame must be shown again.
+pub fn Screen.follow(s: Screen, mut g: Gpu) -> bool needs { Native } {
+    let now = s.now()
+    if now.followed == now.changes { return false }
+    if now.window.is_some() && g.window.kind == now.window { g.window_changed() } else {
+        // The app may already be about to close a window that can't be used.
+        g.set_window(now.window) catch { Error { problem, .. } => s.report(problem) }
+    }
+    s.change { later => Shared { followed: now.changes, ..later } }
+    true
+}
+
+priv fn Screen.lock(s: Screen) needs { C } { let _ = C.mutex_lock(s.at + LOCK) }
+priv fn Screen.unlock(s: Screen) needs { C } { let _ = C.mutex_unlock(s.at + LOCK) }
+priv fn Screen.sleep(s: Screen) needs { C } { let _ = C.cond_wait(s.at + CONDITION, s.at + LOCK) }
+
+fn Screen.now(s: Screen) -> Shared needs { C, std.Unsafe } {
+    s.lock()
+    let now: Shared = load(s.at + SHARED)
+    s.unlock()
+    now
+}
+
+priv fn Screen.change(s: Screen, f: |Shared| -> Shared) needs { C, std.Unsafe } {
+    s.lock()
+    store(s.at + SHARED, f(load(s.at + SHARED)))
+    let _ = C.cond_broadcast(s.at + CONDITION)
+    s.unlock()
+}
+
+priv fn Screen.change_window(s: Screen, window: Option<Surface>) needs { C, std.Unsafe } {
+    s.change { now => Shared { window, changes: now.changes + 1, ..now } }
+}
+
+priv fn Screen.report(s: Screen, problem: str) needs { C, std.Unsafe } {
+    let text = std.bytes.of_str(problem)
+    s.lock()
+    let n = std.num.min(text.len(), PROBLEM_BYTES - 1)
+    let _ = C.copy_in(s.at + PROBLEM, text[..n])
+    store(s.at + PROBLEM + n, 0u8)
+    s.unlock()
+}
+
+@c_fn("bogo_gfx_screen")
+fn screen_thread(at: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let s = Screen { at }
+        s.draw_pictures() catch { Error { problem, .. } => s.report(problem) }
+        s.change { now => Shared { ended: true, ..now } }
+    } }
+    0
+}
+
+priv fn Screen.draw_pictures(s: Screen) needs { Native, Tiling } fails { Error } {
+    let g = Gpu.open(Options { validate: s.now().validate })?
+    let result = try s.draw_with(mut g)
+    let said = g.messages()
+    g.close()
+    result?
+    if said != "" { fail bad(said) }
+}
+
+priv fn Screen.draw_with(s: Screen, mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    g.add_memory(Memory { span: Span { at: PICTURES, bytes: PICTURE_BYTES * 2 }, host: s.at + PICTURES })?
+    // How often to look again whether the window's size changed, because Android says so too early.
+    let looks: u32 = 0
+    loop {
+        let now = s.next(looks == 0)
+        if now.stop { return }
+        let changed = s.follow(mut g)
+        if changed { looks = LOOKS } else if !now.fresh {
+            looks -= 1
+            let _ = C.usleep(20_000)
+            // A window that is gone is noticed when something is shown.
+            g.check_size() catch { _ => {} }
+            if !g.window.stale { continue }
+        }
+        let p = now.pictures[now.used]
+        if p.width == 0 { continue }
+        let at = PICTURES + now.used * PICTURE_BYTES
+        g.submit([.Present(Slice { texture: Texture { at, format: .Rgba8, width: p.width, height: p.height, layout: .Linear { stride: p.width * 4 } } })])?
+        let (width, height) = (g.window.width, g.window.height)
+        s.change { later => Shared { width, height, ..later } }
+    }
+}
+
+priv const LOOKS: u32 = 50
+
+/// Takes a new picture if there is one, and `fresh` then says so. `waits` until there is something to do.
+priv fn Screen.next(s: Screen, waits: bool) -> Shared needs { C, std.Unsafe } {
+    s.lock()
+    let now: Shared = load(s.at + SHARED)
+    while waits && !now.fresh && !now.stop && now.followed == now.changes {
+        s.sleep()
+        now = load(s.at + SHARED)
+    }
+    if now.fresh {
+        now.used = 1 - now.used
+        store(s.at + SHARED, Shared { fresh: false, ..now })
+    }
+    s.unlock()
+    now
+}

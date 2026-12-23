@@ -16,16 +16,26 @@ pub fn Span.overlaps(a: Span, b: Span) -> bool { a.at < b.end() && b.at < a.end(
 
 pub fn Span.holds(a: Span, b: Span) -> bool { a.at <= b.at && b.end() <= a.end() }
 
-/// A 2D texture or an array of them. Two textures are the same image if they only differ in sRGB
+/// Whether texels are in a row, a plane or a box.
+@derive(Copy, Eq, Hash, Show)
+pub enum Form { Line, Plane, Volume }
+
+/// A texture or an array of them. Two textures are the same image if they only differ in sRGB
 /// conversion.
 @derive(Copy, Eq, Hash, Show)
 pub struct Texture {
     pub at: u64
     pub format: Format
+    pub form: Form = .Plane
     pub width: u32
     pub height: u32
+    /// Only a volume has more than one slice.
+    pub depth: u32 = 1
     pub layers: u32 = 1
     pub levels: u32 = 1
+    /// For each pixel: 1, 2, 4 or 8. With more than one, only the GPU ever has the contents. They
+    /// start as 0, and reach guest memory through `Resolve`.
+    pub samples: u32 = 1
     pub layout: Layout
 }
 
@@ -34,6 +44,7 @@ pub struct Texture {
 pub struct Slice {
     pub texture: Texture
     pub level: u32 = 0
+    /// Or the slice of a volume.
     pub layer: u32 = 0
 }
 
@@ -41,7 +52,7 @@ pub struct Slice {
 pub enum Part { R, G, B, A, Zero, One }
 
 /// What a shader samples: some levels and layers, with its parts in any order. The shader decides
-/// how many layers it looks at.
+/// how many layers it looks at. A storage image is one level, without `parts`.
 @derive(Copy, Eq, Hash, Show)
 pub struct View {
     pub texture: Texture
@@ -70,6 +81,7 @@ pub struct Sampler {
     pub mix: Filter = .Nearest
     pub wrap_x: Wrap = .Repeat
     pub wrap_y: Wrap = .Repeat
+    pub wrap_z: Wrap = .Repeat
     pub border: Border = .Transparent
     pub bias: f32 = 0.0
     pub min_level: f32 = 0.0
@@ -81,7 +93,7 @@ pub struct Sampler {
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Stage { Vertex, Fragment }
+pub enum Stage { Vertex, Fragment, Compute }
 
 @derive(Copy, Eq, Hash, Show)
 pub struct Attribute {
@@ -188,6 +200,9 @@ pub struct Pixels {
     pub stride: u32
 }
 
+/// What the start of a storage buffer must be a multiple of. No GPU asks for more.
+pub const STORAGE_ALIGNMENT: u64 = 256
+
 /// A uniform buffer a shader uses, by the number commands give it and its binding in the SPIR-V.
 @derive(Copy, Eq, Show)
 pub struct UniformSlot {
@@ -197,9 +212,10 @@ pub struct UniformSlot {
     pub bytes: u32
 }
 
-/// `Layers` has all from the view's first one, and `Cube` has six.
+/// What a texture is to the shader. `Lines`, `Layers` and `Cubes` are arrays with all layers from the
+/// view's first one, and a cube has six. `Buffer` is texels one after another in a buffer.
 @derive(Copy, Eq, Hash, Show)
-pub enum TextureShape { Plane, Layers, Cube }
+pub enum TextureShape { Line, Lines, Plane, Layers, Volume, Cube, Cubes, Buffer }
 
 @derive(Copy, Eq, Show)
 pub struct TextureSlot {
@@ -209,28 +225,48 @@ pub struct TextureSlot {
     pub number: Number = .Float
     /// Whether the shader compares instead of reading.
     pub compares: bool = false
+    /// Whether the shader reads samples by their number.
+    pub multisampled: bool = false
 }
+
+/// An image a shader reads or writes without a sampler.
+@derive(Copy, Eq, Show)
+pub struct ImageSlot {
+    pub slot: u32
+    pub binding: u32
+    pub shape: TextureShape = .Plane
+    pub number: Number = .Float
+    /// The format the shader moves raw bits in. Without one the texture's own is used.
+    pub format: Option<Format> = .None
+    pub written: bool = false
+}
+
+/// A storage buffer.
+@derive(Copy, Eq, Show)
+pub struct StorageSlot { pub slot: u32, pub binding: u32, pub written: bool = false }
 
 /// A shader input or output.
 @derive(Copy, Eq, Show)
 pub struct Port { pub location: u32, pub number: Number = .Float }
 
 /// A shader and what the pipeline must know about it. Its entry point is `main`. Resources are in
-/// descriptor set 0 for vertex shaders and 1 for fragment shaders; textures are combined with their
-/// samplers. The SPIR-V must be valid: it comes from a translator, never straight from the guest.
+/// descriptor set 1 for fragment shaders and 0 for others; textures are combined with their samplers.
+/// The SPIR-V must be valid: it comes from a translator, never straight from the guest.
 @derive(Eq)
 pub struct Shader {
     pub words: Vec<u32>
     pub uniforms: Vec<UniformSlot> = []
     pub textures: Vec<TextureSlot> = []
+    pub images: Vec<ImageSlot> = []
+    pub storage: Vec<StorageSlot> = []
     /// Vertex attributes or varyings read, and varyings or colour targets written.
     pub inputs: Vec<Port> = []
     pub outputs: Vec<Port> = []
 }
 
 /// State stays until a command changes it, also from one list to the next. The scissor applies to
-/// clears. Uniforms are read, and buffers written by `Update` and `CopyBuffer` are visible, in the
-/// order of the list.
+/// clears. Everything a command reads is as the commands before it left it, whether they drew it,
+/// copied it or wrote it from a shader.
 @derive(Eq, Show)
 pub enum Command {
     SetTargets { colors: Vec<Slice>, depth: Option<Slice> }
@@ -238,12 +274,20 @@ pub enum Command {
     SetScissor(Area)
     /// A number from `Gpu.add_program`.
     SetProgram(u32)
+    /// A number from `Gpu.add_compute`.
+    SetComputeProgram(u32)
     SetVertexLayout { attributes: Vec<Attribute>, streams: Vec<Stream> }
     SetVertexBuffer { index: u32, span: Span }
     SetIndexBuffer { span: Span, wide: bool }
     /// Slots are the numbers in the program's `Shader`s.
     SetUniform { stage: Stage, slot: u32, span: Span }
+    /// Must start at a multiple of `STORAGE_ALIGNMENT`. What is past its end reads as 0 or as what
+    /// follows it.
+    SetStorage { stage: Stage, slot: u32, span: Span }
     SetTexture { stage: Stage, slot: u32, view_: View, sampler: Sampler }
+    /// For a texture slot whose shape is `Buffer`. Starts at a multiple of `STORAGE_ALIGNMENT` too.
+    SetTexels { stage: Stage, slot: u32, span: Span, format: Format }
+    SetImage { stage: Stage, slot: u32, view_: View }
     SetRaster(Raster)
     SetDepth(Depth)
     /// One for each colour target; missing ones don't blend.
@@ -254,6 +298,16 @@ pub enum Command {
     Draw { shape: Shape, first: u32, count: u32, instances: u32, first_instance: u32 }
     /// `restart` makes the highest index start a new strip.
     DrawIndexed { shape: Shape, first: u32, count: u32, base: i32, instances: u32, first_instance: u32, restart: bool }
+    /// Reads `draws` records `stride` bytes apart from a buffer: the numbers of vertices and instances,
+    /// the first vertex and the first instance, as 32-bit words.
+    DrawIndirect { shape: Shape, at: u64, draws: u32, stride: u32 }
+    /// The numbers of indices and instances, the first index, what to add to each, and the first
+    /// instance.
+    DrawIndexedIndirect { shape: Shape, at: u64, draws: u32, stride: u32, restart: bool }
+    /// Runs this many workgroups along each axis.
+    Dispatch([u32; 3])
+    /// Reads those three numbers from a buffer.
+    DispatchIndirect { at: u64 }
     /// Writes bytes to a buffer.
     Update { at: u64, bytes: Vec<u8> }
     CopyBuffer { from: Span, to: u64 }
@@ -261,7 +315,15 @@ pub enum Command {
     CopyFromTexture { from: Slice, area: Area, to: Pixels }
     /// Scales if the areas differ in size.
     CopyTexture { from: Slice, from_area: Area, to: Slice, to_area: Area, filter: Filter }
-    /// Marks a point that `Gpu.is_done` and `Gpu.wait` can ask about.
+    /// Averages the samples of a multisampled colour texture into a plain one of the same size.
+    Resolve { from: Slice, to: Slice }
+    /// Counts the samples that pass the depth and stencil tests from here on, starting at 0.
+    StartCounting
+    StopCounting
+    /// Writes the count so far to a buffer, as a 64-bit number.
+    WriteCount { at: u64 }
+    /// Marks a point that `Gpu.is_done` and `Gpu.wait` can ask about. What shaders wrote to buffers
+    /// before it is in guest memory once it's done.
     Signal(u64)
     /// Shows a texture in the window, if there is one.
     Present(Slice)

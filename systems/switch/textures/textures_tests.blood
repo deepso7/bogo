@@ -20,7 +20,7 @@ test "every block height, with widths and heights that don't fill a block" {
             for format in [gfx.Format.R8, .Rgba8, .Rgba16Float, .Rgba32Float, .Bc1, .Bc7, .Astc(.B6x5)] {
                 let t = texture(format, size.0, size.1, gobs_log2)
                 let l = places(t)?.levels[0]
-                let g = level_gobs(l.rows, gobs_log2)
+                let g = Block { gobs: gobs_log2 }.lowered(l).gobs
                 let row_bytes = l.row_bytes.to_u64()
                 let tiled: Vec<u8> = [((k * 7 + k / 251) % 256).to_u8() for k in 0..l.bytes]
                 provide { BlockLinear } {
@@ -59,7 +59,7 @@ test "addresses worked out by hand" {
 
 test "levels follow each other, with lower blocks for small ones" {
     let p = places(texture(.Rgba8, 256, 256, 4, 9))?
-    assert [level_gobs(l.rows, 4) for l in p.levels] == [4, 4, 3, 2, 1, 0, 0, 0, 0]
+    assert [Block { gobs: 4 }.lowered(l).gobs for l in p.levels] == [4, 4, 3, 2, 1, 0, 0, 0, 0]
     assert [l.offset for l in p.levels] == [0, 262144, 327680, 344064, 348160, 349184, 349696, 350208, 350720]
     assert p.layer_bytes == 351232
     assert p.levels[8] == gfx.Level { offset: 350720, bytes: 512, width: 1, height: 1, row_bytes: 4, rows: 1 }
@@ -77,7 +77,46 @@ test "compressed levels count blocks" {
 }
 
 test "layouts the hardware doesn't have are refused" {
-    for t in [texture(.Rgba8, 8, 8, 6), gfx.Texture { at: 256, ..texture(.Rgba8, 8, 8, 0) }] {
+    for t in [texture(.Rgba8, 8, 8, 6), gfx.Texture { layout: block_linear(0, 6), ..texture(.Rgba8, 8, 8, 0) }, gfx.Texture { at: 256, ..texture(.Rgba8, 8, 8, 0) }] {
         assert (try places(t)).is_err()
     }
+}
+
+test "volumes, slice by slice" {
+    for c in [(100u32, 60u32, 9u32, 2u32, 2u32), (16, 8, 1, 3, 5), (40, 33, 32, 1, 4), (17, 200, 5, 5, 1)] {
+        let t = gfx.Texture { form: .Volume, depth: c.2, layout: block_linear(c.3, c.4), ..texture(.Rgba8, c.0, c.1, 0, 3) }
+        for l in places(t)?.levels {
+            let b = Block { gobs: c.3, slices: c.4 }.lowered(l)
+            let tiled: Vec<u8> = [((k * 7 + k / 251) % 256).to_u8() for k in 0..l.bytes]
+            let rows: Vec<u8> = []
+            untile(b, l, tiled, mut rows)
+            // Each slice of a block is laid out like a texture with blocks of one slice.
+            let (gobs, slices) = (1u64 << b.gobs, 1u64 << b.slices)
+            let across = (l.row_bytes.to_u64() + 63) / 64
+            let down = (l.rows.to_u64() + 8 * gobs - 1) / (8 * gobs)
+            let same = rows.len() == l.packed_bytes()
+            for k in 0..rows.len() {
+                let (x, y, z) = (k % l.row_bytes.to_u64(), k / l.row_bytes.to_u64() % l.rows.to_u64(), k / l.row_bytes.to_u64() / l.rows.to_u64())
+                let flat = slow_address(l, b.gobs, x, y)
+                let one = gobs * 512
+                let at = (flat / one + z / slices * across * down) * one * slices + z % slices * one + flat % one
+                same = same && rows[k] == tiled[at]
+            }
+            assert same
+            let again = tiled.clone()
+            for v in mut again { v = 0 }
+            tile(b, l, rows, mut again)
+            let back: Vec<u8> = []
+            untile(b, l, again, mut back)
+            assert back == rows
+        }
+    }
+}
+
+test "levels of a volume, worked out by hand" {
+    let t = gfx.Texture { form: .Volume, depth: 16, layout: block_linear(1, 2), ..texture(.Rgba8, 32, 32, 0, 4) }
+    let p = places(t)?
+    // 2 blocks across, 2 down and 4 deep, of 2 GOBs by 4 slices each. The last level has 2 slices.
+    assert [l.bytes for l in p.levels] == [65536, 8192, 2048, 1024]
+    assert [Block { gobs: 1, slices: 2 }.lowered(l) for l in p.levels][2] == Block { gobs: 0, slices: 2 }
 }

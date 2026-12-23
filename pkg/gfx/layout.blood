@@ -10,7 +10,7 @@ pub enum Layout {
     Tiled(u32)
 }
 
-/// One mip level of one layer.
+/// One mip level of one layer: a slice for each step of a volume's depth, one after another.
 @derive(Copy, Eq, Show)
 pub struct Level {
     /// In guest memory, from the start of the layer.
@@ -19,7 +19,9 @@ pub struct Level {
     /// In pixels.
     pub width: u32
     pub height: u32
-    /// In bytes and in rows of format blocks, without padding.
+    pub depth: u32 = 1
+    /// In bytes and in rows of format blocks, for one slice without padding. A multisampled texture
+    /// has a block for each sample.
     pub row_bytes: u32
     pub rows: u32
 }
@@ -32,7 +34,7 @@ pub struct Places {
 }
 
 /// Arranges the bytes of textures with a `Tiled` layout. "Rows" are rows of format blocks without
-/// gaps between them.
+/// gaps between them, for all slices.
 pub service Tiling {
     /// Fails if a texture can't have this layout.
     fn places(t: Texture) -> Places fails { Error }
@@ -53,17 +55,34 @@ priv fn blocks(pixels: u32, block: u32) -> u32 { (pixels + block - 1) / block }
 
 priv fn up_to(n: u64, step: u64) -> u64 { (n + step - 1) / step * step }
 
+/// How the samples of a pixel lie next to each other.
+priv fn sample_grid(samples: u32) -> (u32, u32) {
+    match samples {
+        2 => (2, 1)
+        4 => (2, 2)
+        8 => (4, 2)
+        _ => (1, 1)
+    }
+}
+
+/// All rows of a level, without padding.
+pub fn Level.packed_bytes(l: Level) -> u64 { l.row_bytes.to_u64() * l.rows.to_u64() * l.depth.to_u64() }
+
 /// A level's size without where it is.
 pub fn Texture.level(t: Texture, level: u32) -> Level {
     let s = t.format.storage()
     let width = std.num.max(t.width >> level, 1)
     let height = std.num.max(t.height >> level, 1)
-    Level { offset: 0, bytes: 0, width, height, row_bytes: blocks(width, s.width) * s.bytes, rows: blocks(height, s.height) }
+    let (across, down) = sample_grid(t.samples)
+    Level {
+        offset: 0, bytes: 0, width, height, depth: std.num.max(t.depth >> level, 1)
+        row_bytes: blocks(width, s.width) * s.bytes * across, rows: blocks(height, s.height) * down
+    }
 }
 
 pub fn Texture.places(t: Texture) -> Places needs { Tiling } fails { Error } {
     let .Linear(stride) = t.layout else { return Tiling.places(t)? }
-    if t.levels > 1 || t.layers > 1 { fail bad("a linear texture has one level and one layer") }
+    if t.levels > 1 || t.layers > 1 || t.depth > 1 { fail bad("a linear texture has one level, one layer and one slice") }
     let l = t.level(0)
     if stride > 1 << 20 || stride < l.row_bytes { fail bad("a texture's rows are $stride bytes apart") }
     l.bytes = (l.rows - 1).to_u64() * stride.to_u64() + l.row_bytes.to_u64()

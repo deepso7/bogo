@@ -73,8 +73,13 @@ fn Writer.uniform(mut w: Writer, slot: u32, binding: u32, rows: u32, row: u32) -
 /// Samples level 0 of a texture, compared with `reference` if there is one.
 fn Writer.sample(mut w: Writer, slot: TextureSlot, place: spirv.Id, reference: Option<spirv.Id> = .None) -> spirv.Id {
     let part = if slot.number is .Uint { w.m.u32_type() } else { w.m.f32_type() }
-    let shape: spirv.Shape = if slot.shape is .Cube { .Cube } else { .Plane }
-    let image = w.m.texture_type(part, spirv.View { shape, layered: slot.shape is .Layers }, slot.compares)
+    let shape: spirv.Shape = match slot.shape {
+        .Line | .Lines => .Line
+        .Volume => .Volume
+        .Cube | .Cubes => .Cube
+        _ => .Plane
+    }
+    let image = w.m.texture_type(part, spirv.View { shape, layered: slot.shape is .Lines | .Layers | .Cubes }, slot.compares)
     let of = w.m.sampled_type(image)
     let id = w.m.global(.UniformConstant, of)
     w.place(id, slot.binding)
@@ -144,6 +149,157 @@ fn shadow_fragment() -> Shader {
     let lit = w.sample(TextureSlot { slot: 7, binding: 0, compares: true }, place, .Some(reference))
     let of = w.vec4()
     let color = w.m.op(.CompositeConstruct, of, [lit, lit, lit, lit])
+    w.write(0, color)
+    w.finish(.Fragment)
+}
+
+// Compute shaders, with workgroups of one thread.
+
+fn Writer.finish_compute(move w: Writer) -> Shader {
+    w.m.mode(.LocalSize, [1, 1, 1])
+    w.finish(.Compute)
+}
+
+/// The number of the workgroup along each axis.
+fn Writer.group(mut w: Writer) -> spirv.Id {
+    let u = w.m.u32_type()
+    let of = w.m.vector_type(u, 3)
+    let id = w.m.global(.Input, of)
+    w.m.decorate(id, .BuiltIn, .Some(spirv.BuiltIn.WorkgroupId.code()))
+    w.m.op(.Load, of, [id])
+}
+
+/// A storage buffer of words.
+fn Writer.words(mut w: Writer, slot: StorageSlot) -> spirv.Id {
+    let block = w.m.open_block_type()
+    let id = w.m.global(.StorageBuffer, block)
+    w.place(id, slot.binding)
+    w.s.storage.push(slot)
+    id
+}
+
+fn Writer.word(mut w: Writer, words: spirv.Id, index: spirv.Id) -> spirv.Id {
+    let u = w.m.u32_type()
+    let pointer = w.m.pointer_type(.StorageBuffer, u)
+    let zero = w.m.u32(0)
+    w.m.op(.AccessChain, pointer, [words, zero, index])
+}
+
+/// `out[i] = in[i] + uniform` for each workgroup, from storage 0 to storage 1 with uniform 2.
+fn adding_compute() -> Shader {
+    let w = Writer.new(0)
+    let u = w.m.u32_type()
+    let group = w.group()
+    let i = w.m.extract(u, group, 0)
+    let from = w.words(StorageSlot { slot: 0, binding: 0 })
+    let to = w.words(StorageSlot { slot: 1, binding: 1, written: true })
+    let row = w.uniform(2, 2, 1, 0)
+    let f = w.m.f32_type()
+    let first = w.m.extract(f, row, 0)
+    let more = w.m.op(.Bitcast, u, [first])
+    let source = w.word(from, i)
+    let value = w.m.op(.Load, u, [source])
+    let sum = w.m.op(.IAdd, u, [value, more])
+    let target_ = w.word(to, i)
+    w.m.act(.Store, [target_, sum])
+    w.finish_compute()
+}
+
+/// Adds 1 to the first word of storage 9 for each pixel, and paints it like `color_fragment`.
+fn counting_fragment() -> Shader {
+    let w = Writer.new(1)
+    let color = w.read(0)
+    let words = w.words(StorageSlot { slot: 9, binding: 3, written: true })
+    let zero = w.m.u32(0)
+    let one = w.m.u32(1)
+    let at = w.word(words, zero)
+    let u = w.m.u32_type()
+    let _ = w.m.op(.AtomicIAdd, u, [at, one, zero, one])
+    w.write(0, color)
+    w.finish(.Fragment)
+}
+
+fn Writer.image(mut w: Writer, slot: ImageSlot, shape: spirv.Shape, format: spirv.Format) -> (spirv.Id, spirv.Id) {
+    let part = if slot.number is .Uint { w.m.u32_type() } else { w.m.f32_type() }
+    let of = w.m.storage_image_type(part, spirv.View { shape }, format)
+    if format is .Unknown { w.m.capability(if slot.written { .StorageImageWriteWithoutFormat } else { .StorageImageReadWithoutFormat }) }
+    let id = w.m.global(.UniformConstant, of)
+    w.place(id, slot.binding)
+    w.s.images.push(slot)
+    (w.m.op(.Load, of, [id]), part)
+}
+
+/// Gives each texel of image 4 its own coordinates, in sixteenths.
+fn painting_compute(shape: TextureShape) -> Shader {
+    let w = Writer.new(0)
+    let group = w.group()
+    let (image, f) = w.image(ImageSlot { slot: 4, binding: 0, shape, written: true }, if shape is .Volume { .Volume } else { .Plane }, .Unknown)
+    let u = w.m.u32_type()
+    let sixteenth = w.m.f32(0.0625)
+    let parts: Vec<spirv.Id> = []
+    for k in 0..3u32 {
+        let whole_ = w.m.extract(u, group, k)
+        let float = w.m.op(.ConvertUToF, f, [whole_])
+        parts.push(w.m.op(.FMul, f, [float, sixteenth]))
+    }
+    parts.push(w.m.f32(1.0))
+    let of = w.vec4()
+    let texel = w.m.op(.CompositeConstruct, of, parts)
+    let place = group
+    if shape is .Plane {
+        let pair = w.m.vector_type(u, 2)
+        let (x, y) = (w.m.extract(u, group, 0), w.m.extract(u, group, 1))
+        place = w.m.op(.CompositeConstruct, pair, [x, y])
+    }
+    w.m.act(.ImageWrite, [image, place, texel])
+    w.finish_compute()
+}
+
+/// Copies the bits of 4-byte texels from image 5 to image 6.
+fn copying_compute() -> Shader {
+    let w = Writer.new(0)
+    let group = w.group()
+    let u = w.m.u32_type()
+    let (from, _) = w.image(ImageSlot { slot: 5, binding: 0, number: .Uint, format: .Some(.R32Uint) }, .Plane, .R32ui)
+    let (to, _) = w.image(ImageSlot { slot: 6, binding: 1, number: .Uint, format: .Some(.R32Uint), written: true }, .Plane, .R32ui)
+    let pair = w.m.vector_type(u, 2)
+    let (x, y) = (w.m.extract(u, group, 0), w.m.extract(u, group, 1))
+    let place = w.m.op(.CompositeConstruct, pair, [x, y])
+    let four = w.m.vector_type(u, 4)
+    let texel = w.m.op(.ImageRead, four, [from, place])
+    w.m.act(.ImageWrite, [to, place, texel])
+    w.finish_compute()
+}
+
+/// Fetches texel or sample `x * 32` of texture 7 without a sampler: from a buffer of texels, or the
+/// first sample's right neighbour in a multisampled texture.
+fn fetching_fragment(slot: TextureSlot) -> Shader {
+    let w = Writer.new(1)
+    let place = w.read(0)
+    let f = w.m.f32_type()
+    let shape: spirv.Shape = if slot.shape is .Buffer { .Buffer } else { .Plane }
+    let image = w.m.texture_type(f, spirv.View { shape, multisampled: slot.multisampled }, false)
+    let of = if slot.shape is .Buffer { image } else { w.m.sampled_type(image) }
+    let id = w.m.global(.UniformConstant, of)
+    w.place(id, slot.binding)
+    w.s.textures.push(slot)
+    let both = w.m.op(.Load, of, [id])
+    let side = w.m.f32(32.0)
+    let i = w.m.i32_type()
+    let parts: Vec<spirv.Id> = []
+    for k in 0..2u32 {
+        let v = w.m.extract(f, place, k)
+        let scaled = w.m.op(.FMul, f, [v, side])
+        parts.push(w.m.op(.ConvertFToS, i, [scaled]))
+    }
+    let four = w.vec4()
+    let color = if slot.shape is .Buffer { w.m.image_op(.ImageFetch, four, [both, parts[0]], spirv.Extra {}) } else {
+        let pair = w.m.vector_type(i, 2)
+        let at = w.m.op(.CompositeConstruct, pair, parts)
+        let plain = w.m.op(.Image, image, [both])
+        let one = w.m.i32(1)
+        w.m.image_op(.ImageFetch, four, [plain, at], spirv.Extra { sample: .Some(one) })
+    }
     w.write(0, color)
     w.finish(.Fragment)
 }

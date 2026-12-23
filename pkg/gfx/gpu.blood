@@ -17,12 +17,19 @@ pub struct Gpu {
     reached: Set<u64>
     /// What `read` waits for.
     kept: Vec<u8>
+    /// The samples counted by finished submissions.
+    counted: u64
     images: Vec<Image>
     known: Map<Texture, u64>
+    /// Images that shaders have written, or read without a sampler.
+    stored: Set<Texture>
     /// Images the GPU changed since guest memory last had their contents.
     ahead: Vec<u64>
     buffers: Vec<Buffer>
+    order: Order
     uniforms: Map<UniformKey, Place>
+    /// Descriptor sets of this submission, by what is in them.
+    sets: Map<Vec<u64>, u64>
     samplers: Vec<(Sampler, u64)>
     programs: Vec<Program>
     pipelines: Map<PipelineKey, u64>
@@ -31,6 +38,27 @@ pub struct Gpu {
     frames: Vec<Frame>
     state: State
     window: Window
+    times: Times
+}
+
+/// Where the time of the thread that draws went since `open`, in nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Times {
+    /// Checking commands, comparing guest memory and recording, in `submit`.
+    pub recording: u64 = 0
+    /// Vulkan's calls to send work and to show frames.
+    pub submission: u64 = 0
+    /// Waiting for the GPU or the window, in any call.
+    pub waiting: u64 = 0
+}
+
+pub fn Gpu.times(g: Gpu) -> Times { g.times }
+
+/// The clock in nanoseconds.
+fn Gpu.now(mut g: Gpu) -> u64 needs { C, std.Unsafe } {
+    let at = g.d.scratch.take(16)
+    let _ = C.clock_gettime(1, at)
+    load<u64>(at) * 1_000_000_000 + load<u64>(at + 8)
 }
 
 /// A place in a GPU buffer, and where the CPU sees it.
@@ -39,6 +67,7 @@ struct Place { buffer: u64, offset: u64, mapped: u64 }
 
 priv const SLOTS: u64 = 3
 priv const STREAM_BYTES: u64 = 0x40_0000
+priv const MEMORY_STEP: u64 = 4096
 priv const WAIT_NS: u64 = 30_000_000_000
 
 /// What one submission uses until the GPU is done with it.
@@ -59,6 +88,9 @@ struct Slot {
     uploading: bool
     sets: Vec<u64>
     sets_at: u64
+    /// Pools of queries, each of which counts samples during one render pass or part of one.
+    queries: Vec<u64>
+    queries_used: u64
     retired: Vec<Retired>
     signals: Vec<u64>
     landings: Vec<Landing>
@@ -74,26 +106,42 @@ enum Retired {
     Image { handle: u64, piece: Piece }
     View(u64)
     Frame(u64)
+    Texels(u64)
 }
 
-/// Bytes from the GPU to put in guest memory when a submission is done.
+/// Something to do once a submission is done, in the order of its commands.
 @derive(Copy)
-struct Landing { from: u64, span: Span, what: LandingKind }
+struct Landing { span: Span, what: LandingKind }
 
 @derive(Copy)
 enum LandingKind {
-    Rows { row_bytes: u64, rows: u64, stride: u64 }
+    Rows { from: Fetched, row_bytes: u64, rows: u64, stride: u64 }
     /// A level of an image, by its place in `images`.
-    Level { image: u64, level: u32, layer: u32 }
-    Keep { bytes: u64 }
+    Level { from: Fetched, image: u64, level: u32, layer: u32 }
+    Keep(Fetched)
+    /// Part of a buffer, by its place in `buffers`.
+    Written { from: u64, buffer: u64 }
+    CountFromZero
+    AddCount { pool: u64, query: u32 }
+    PutCount
 }
+
+/// For landings that aren't about guest memory.
+const NOWHERE: Span = Span { at: 0, bytes: 0 }
+
+/// Part of an image where the CPU sees it, as the GPU copied it.
+@derive(Copy)
+struct Fetched { from: u64, bytes: u64, guest: Format, stored: Format }
+
+/// As the guest has it.
+fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored, read_bytes(f.from, f.bytes)) }
 
 /// Opens the GPU. `vk.Calls` must be provided inside the other services.
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
-        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, reached: Set.new(), kept: []
-        images: [], known: Map.new(), ahead: [], buffers: [], uniforms: Map.new(), samplers: [], programs: []
-        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new()
+        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, reached: Set.new(), kept: [], counted: 0
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], buffers: [], order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
+        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}
     }
     for _ in 0..SLOTS {
         let slot = g.d.make_slot()?
@@ -115,6 +163,7 @@ pub fn Gpu.messages(g: Gpu) -> str needs { C, std.Unsafe } { read_log(g.d.log) }
 /// `close`. Contents are read when a submission first uses them, so the guest may only change what
 /// submitted commands use after `wait`.
 pub fn Gpu.add_memory(mut g: Gpu, m: Memory) fails { Error } {
+    if m.span.at % MEMORY_STEP != 0 { fail bad("guest memory that doesn't start at a multiple of $MEMORY_STEP") }
     if m.span.bytes == 0 || m.span.bytes > std.u64.MAX - m.span.at { fail bad("an empty or endless range of memory") }
     for other in g.memory { if other.span.overlaps(m.span) { fail bad("ranges of guest memory overlap") } }
     g.memory.push(m)
@@ -133,7 +182,7 @@ priv fn Device.make_slot(mut d: Device) -> Slot needs { Native } fails { Error }
     let fence: u64 = load(out)
     Slot {
         submission: 0, running: false, pool, uploads, commands, fence, acquired: d.make_semaphore()?
-        stream: [], stream_at: 0, stream_used: 0, uploading: false, sets: [], sets_at: 0, retired: [], signals: [], landings: []
+        stream: [], stream_at: 0, stream_used: 0, uploading: false, sets: [], sets_at: 0, queries: [], queries_used: 0, retired: [], signals: [], landings: []
     }
 }
 
@@ -146,6 +195,14 @@ fn Device.make_semaphore(mut d: Device) -> u64 needs { Native } fails { Error } 
 
 /// Checks a list of commands and runs it. If one of them can't be drawn, those before it still are.
 pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
+    let (start, before) = (g.now(), g.times)
+    let result = try g.run_all(commands)
+    let apart = g.times.submission + g.times.waiting - before.submission - before.waiting
+    g.times.recording += g.now() - start - apart
+    result?
+}
+
+priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
     let spans = [m.span for m in g.memory]
     check(commands, spans)?
     g.begin()?
@@ -162,29 +219,42 @@ pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fail
 
 priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.d.scratch.clear()
-    if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Present(_) { g.do_clears()? }
+    if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) { g.do_clears()? }
     match c {
         .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
         .ClearColor { target, value } => { g.clear_color(target, value)? }
         .ClearDepth { depth, stencil } => { g.clear_depth(depth, stencil)? }
         .Draw { shape, first, count, instances, first_instance } => {
-            g.prepare(shape, false, .None)?
+            g.prepare(shape, false, .None, .None)?
             g.d.f.cmd_draw(g.commands(), count, instances, first, first_instance)
         }
         .DrawIndexed { shape, first, count, base, instances, first_instance, restart } => {
-            g.prepare(shape, restart, .Some(first.to_u64() + count.to_u64()))?
+            g.prepare(shape, restart, .Some(first.to_u64() + count.to_u64()), .None)?
             g.d.f.cmd_draw_indexed(g.commands(), count, instances, first, base, first_instance)
         }
-        .Update { at, bytes } => { g.write_guest(Span { at, bytes: bytes.len() }, bytes)? }
-        .CopyBuffer { from, to } => {
-            g.settle(from, .None)?
-            let bytes = read_bytes(g.host(from.at), from.bytes)
-            g.write_guest(Span { at: to, bytes: from.bytes }, bytes)?
+        .DrawIndirect { shape, at, draws, stride } => {
+            let span = records(at, draws, stride, 16)
+            g.prepare(shape, false, .None, .Some(span))?
+            g.draw_indirect(span, draws, stride, false)?
         }
+        .DrawIndexedIndirect { shape, at, draws, stride, restart } => {
+            let span = records(at, draws, stride, 20)
+            g.prepare(shape, restart, .Some(0), .Some(span))?
+            g.draw_indirect(span, draws, stride, true)?
+        }
+        .Dispatch(groups) => { g.dispatch(groups)? }
+        .DispatchIndirect { at } => { g.dispatch_indirect(Span { at, bytes: 12 })? }
+        .Update { at, bytes } => { g.write_guest(Span { at, bytes: bytes.len() }, bytes)? }
+        .CopyBuffer { from, to } => { g.copy_buffer(from, to)? }
         .CopyToTexture { from, to, area } => { g.copy_to_texture(from, to, area)? }
         .CopyFromTexture { from, area, to } => { g.copy_from_texture(from, area, to)? }
         .CopyTexture { from, from_area, to, to_area, filter } => { g.copy_texture(from, from_area, to, to_area, filter)? }
+        .Resolve { from, to } => { g.resolve(from, to)? }
+        .StartCounting => { g.start_counting()? }
+        .StopCounting => { g.stop_counting() }
+        .WriteCount { at } => { g.write_count(at)? }
         .Signal(n) => {
+            g.return_buffers()?
             let _ = g.reached.remove(n)
             let s = g.slot()
             g.slots[s].signals.push(n)
@@ -250,6 +320,7 @@ priv fn Gpu.close_slot(mut g: Gpu, k: u64) needs { Native } {
         g.d.release(mut g.heap, s.piece)
     }
     for p in g.slots[k].sets { g.d.f.destroy_descriptor_pool(g.d.at, p, 0) }
+    for q in g.slots[k].queries { g.d.f.destroy_query_pool(g.d.at, q, 0) }
     g.d.f.destroy_semaphore(g.d.at, g.slots[k].acquired, 0)
     g.d.f.destroy_fence(g.d.at, g.slots[k].fence, 0)
     g.d.f.destroy_command_pool(g.d.at, g.slots[k].pool, 0)
@@ -271,12 +342,15 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.slots[next].stream_used = 0
     g.slots[next].uploading = false
     g.slots[next].sets_at = 0
+    g.slots[next].queries_used = 0
     for p in g.slots[next].sets { let _ = g.d.f.reset_descriptor_pool(g.d.at, p, 0) }
     ok(g.d.f.reset_command_pool(g.d.at, g.slots[next].pool, 0), "starting over")?
     let info = g.d.scratch.put(vk.CommandBufferBeginInfo { flags: 1 })
     ok(g.d.f.begin_command_buffer(g.slots[next].uploads, info), "recording")?
     ok(g.d.f.begin_command_buffer(g.slots[next].commands, info), "recording")?
+    for q in g.slots[next].queries { g.d.f.cmd_reset_query_pool(g.slots[next].uploads, q, 0, QUERIES_IN_POOL) }
     g.uniforms.clear()
+    g.sets.clear()
     g.state.forget_bound()
 }
 
@@ -284,7 +358,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } {
     g.leave_pass()?
     let k = g.slot()
-    if g.slots[k].uploading { g.buffer_barrier(g.slots[k].uploads, false) }
+    if g.slots[k].uploading { g.upload_barrier(g.slots[k].uploads, false) }
     ok(g.d.f.end_command_buffer(g.slots[k].uploads), "recording")?
     ok(g.d.f.end_command_buffer(g.slots[k].commands), "recording")?
     let waits: u32 = if shown == 0 { 0 } else { 1 }
@@ -296,7 +370,10 @@ fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } 
     })
     let fences = g.d.scratch.list([g.slots[k].fence])
     ok(g.d.f.reset_fences(g.d.at, 1, fences), "sending work")?
-    ok(g.d.f.queue_submit(g.d.queue, 1, info, g.slots[k].fence), "sending work")?
+    let start = g.now()
+    let result = g.d.f.queue_submit(g.d.queue, 1, info, g.slots[k].fence)
+    g.times.submission += g.now() - start
+    ok(result, "sending work")?
     g.slots[k].running = true
 }
 
@@ -313,7 +390,10 @@ fn Gpu.finish(mut g: Gpu, submission: u64) needs { Native, Tiling } fails { Erro
         let k = n % SLOTS
         if !g.slots[k].running || g.slots[k].submission != n { continue }
         let fences = g.d.scratch.list([g.slots[k].fence])
-        ok(g.d.f.wait_for_fences(g.d.at, 1, fences, 1, WAIT_NS), "waiting for the GPU")?
+        let start = g.now()
+        let result = g.d.f.wait_for_fences(g.d.at, 1, fences, 1, WAIT_NS)
+        g.times.waiting += g.now() - start
+        ok(result, "waiting for the GPU")?
         g.slots[k].running = false
         let landings = std.mem.take(mut g.slots[k].landings)
         for l in landings { g.land(l) }
@@ -340,6 +420,7 @@ priv fn Gpu.destroy_retired(mut g: Gpu, k: u64) needs { Native } {
             }
             .View(v) => { g.d.f.destroy_image_view(g.d.at, v, 0) }
             .Frame(f) => { g.d.f.destroy_framebuffer(g.d.at, f, 0) }
+            .Texels(v) => { g.d.f.destroy_buffer_view(g.d.at, v, 0) }
         }
     }
 }
@@ -379,14 +460,24 @@ fn Gpu.host(g: Gpu, at: u64) -> u64 {
 /// `own`, whose contents are about to be used as they are. With `replaced`, images entirely inside
 /// lose their contents instead.
 fn Gpu.settle(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
+    g.fetch_buffers(span)?
+    g.finish_landings(span, true)?
+    g.settle_images(span, own, replaced)?
+}
+
+/// Waits until guest memory has what is on its way to it. Without `written`, that isn't said of what
+/// shaders wrote to buffers.
+fn Gpu.finish_landings(mut g: Gpu, span: Span, written: bool) needs { Native, Tiling } fails { Error } {
     let last: u64 = 0
     for s in g.slots {
-        for l in s.landings { if l.span.overlaps(span) { last = std.num.max(last, s.submission) } }
+        for l in s.landings { if l.span.overlaps(span) && (written || !(l.what is .Written { .. })) { last = std.num.max(last, s.submission) } }
     }
-    if last > 0 {
-        if last == g.submission { g.flush()? }
-        g.finish(last)?
-    }
+    if last == 0 { return }
+    if last == g.submission { g.flush()? }
+    g.finish(last)?
+}
+
+fn Gpu.settle_images(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
     let k: u64 = 0
     while k < g.ahead.len() {
         let n = g.ahead[k]
@@ -403,13 +494,16 @@ fn Gpu.settle(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = fal
 
 /// Everything read from this range so far must be read again.
 priv fn Gpu.touch(mut g: Gpu, span: Span) {
-    for i in mut g.images { if i.live && i.span.overlaps(span) { i.checked = 0 } }
+    g.touch_images(span)
     for b in mut g.buffers { if b.live && b.span.overlaps(span) { b.checked = 0 } }
     g.uniforms.clear()
     g.state.ready = false
 }
 
-priv fn Gpu.write_guest(mut g: Gpu, span: Span, bytes: [u8]) needs { Native, Tiling } fails { Error } {
+/// Only for images: guest memory isn't what changed.
+fn Gpu.touch_images(mut g: Gpu, span: Span) { for i in mut g.images { if i.live && i.span.overlaps(span) { i.checked = 0 } } }
+
+fn Gpu.write_guest(mut g: Gpu, span: Span, bytes: [u8]) needs { Native, Tiling } fails { Error } {
     g.settle(span, .None)?
     let _ = C.copy_in(g.host(span.at), bytes)
     g.touch(span)
@@ -420,17 +514,19 @@ fn Gpu.expect(mut g: Gpu, l: Landing) {
     g.slots[k].landings.push(l)
 }
 
-/// Puts bytes the GPU wrote where they belong.
+/// Puts what the GPU wrote where it belongs.
 priv fn Gpu.land(mut g: Gpu, l: Landing) needs { Native, Tiling } {
     match l.what {
-        .Keep(bytes) => {
-            g.kept = read_bytes(l.from, bytes)
-            return
+        .Keep(from) => { g.kept = from.rows() }
+        .Rows { from, row_bytes, rows, stride } => {
+            let bytes = from.rows()
+            for y in 0..rows { let _ = C.copy_in(g.host(l.span.at) + y * stride, bytes[y * row_bytes..(y + 1) * row_bytes]) }
         }
-        .Rows { row_bytes, rows, stride } => {
-            for y in 0..rows { let _ = C.copy(g.host(l.span.at) + y * stride, l.from + y * row_bytes, row_bytes) }
-        }
-        .Level { image, level, layer } => { g.land_level(l.from, image, level, layer) }
+        .Level { from, image, level, layer } => { g.land_level(from, image, level, layer) }
+        .Written { from, buffer } => { g.land_written(from, l.span, buffer) }
+        .CountFromZero => { g.counted = 0 }
+        .AddCount { pool, query } => { g.counted += g.query_result(pool, query) }
+        .PutCount => { store(g.host(l.span.at), g.counted) }
     }
-    g.touch(l.span)
+    if l.span.bytes > 0 { g.touch(l.span) }
 }

@@ -23,8 +23,32 @@ A system provides:
 What to know when recording:
 
 - Guest memory is compared with what the GPU last got, once per submitted list and range. The guest may change it between lists, but not while a list that uses it runs.
-- What the GPU draws goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. Depth textures never do.
-- `CopyFromTexture` has written its bytes when a later `Signal` is done.
+- Commands see what those before them did, however they did it: draws, dispatches, copies and indirect records wait for each other where they have to.
+- What shaders write to buffers is in guest memory once a later `Signal` is done. What they change next to the guest's own writes is merged byte by byte.
+- What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil.
+- `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
+- Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.
+- ASTC, BC and D24S8 textures are converted on the CPU for GPUs that lack them.
+
+Not supported, and refused with an error: storage images in buffers, sampling a depth texture while testing against it, and resolving depth. There is no way to ask for alpha to coverage or sample masks.
+
+## An app's window
+
+`gfx.Screen` shows an app's pictures in a window that turns, changes its size and goes away. `screen.blood` has the rules for threads and lifetimes:
+
+```blood
+let screen = gfx.Screen.start()?                // once; it has a thread of its own
+screen.open_window(.Android(window))            // onNativeWindowCreated
+screen.window_resized()                         // onNativeWindowResized and onConfigurationChanged
+screen.show(pixels, width, height)              // any thread; RGBX without gaps, copied before it returns
+let (width, height) = screen.size()             // the window, to find what is under a finger
+screen.close_window()                           // onNativeWindowDestroyed; waits until the window is free
+let why = screen.problem()                      // not empty if the GPU can't be used
+```
+
+A thread that draws with its own `Gpu` calls `screen.follow(mut g)` between lists instead, and then uses `Present`.
+
+`systems/switch/gfx_tests/card` is a small app that does this. Build it like `scenes` below, as `gfx_tests.card.main`, with `cc-app` and `build_apk` from `tests/run.sh`.
 
 ## Tests
 
@@ -41,6 +65,10 @@ export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json   # Mesa's software 
 BLOOD_CC=<cc-android, as in tests/run.sh> blood build --release --target android-arm64 -o scenes gfx_tests.main
 adb push scenes /data/local/tmp/ && adb shell /data/local/tmp/scenes
 ```
+
+`gfx_tests.speed.main` measures frames of 4,096 draws in the same way, or on Linux with `blood build --release -o speed gfx_tests.speed.main`. `Gpu.times` splits the time of the drawing thread into recording, submission and waiting.
+
+`astc_tests.blood` compares the ASTC decoder with hashes of what Arm's `astcenc` 5.2.0 makes of the same random blocks.
 
 Clang must be 19 or later: the NDK's own is too old for what Blood 0.0.19 writes for `Map`.
 

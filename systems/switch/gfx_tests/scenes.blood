@@ -9,6 +9,8 @@ struct Scene {
     shows: gfx.Texture
     /// By rows. `None` where rounding may decide.
     want: Vec<Option<[f32; 4]>>
+    /// What the GPU leaves in guest memory after a signal.
+    leaves: Vec<(u64, Vec<u8>)> = []
 }
 
 const BASE: u64 = 0x8000_0000
@@ -28,8 +30,9 @@ const COLOR: u32 = 0
 const TEXTURED: u32 = 1
 const INSTANCED: u32 = 2
 const MOVED: u32 = 3
+const PAINT: u32 = 4
 
-fn all_scenes() -> Vec<Scene> { [clear(), triangle(), cube(), blending(), render_to_texture(), instances(), many_draws()] }
+fn all_scenes() -> Vec<Scene> { [clear(), triangle(), cube(), blending(), render_to_texture(), instances(), many_draws(), painting()] }
 
 fn target(at: u64, format: gfx.Format = .Rgba8, side: u32 = SIDE) -> gfx.Texture {
     gfx.Texture { at, format, width: side, height: side, layout: textures.block_linear(4) }
@@ -363,4 +366,33 @@ fn many_draws() -> Scene {
     }
     let want = paint { x, y => .Some([(x / 2).to_f32() / 63.0, (y / 2).to_f32() / 63.0, 0.5, 1.0]) }
     Scene { name: "many draws", memory: [(VERTICES, unit_box()), (UNIFORMS, uniforms)], commands, shows: t, want }
+}
+
+/// A compute shader paints the target from a volume and a buffer of factors, and counts its threads.
+fn painting() -> Scene {
+    let t = target(TARGET)
+    // Red and green say where a texel is, and blue in which slice.
+    let volume = gfx.Texture { at: PICTURE, format: .Rgba8, form: .Volume, width: 4, height: 4, depth: 4, layout: textures.block_linear(0, 2) }
+    let rows: Vec<u8> = []
+    for z in 0..4u32 { for y in 0..4u32 { for x in 0..4u32 { for v in [x * 60 + 75, y * 80, z * 85, 255] { rows.push(v.to_u8()) } } } }
+    let factors: Vec<f32> = []
+    for k in 0..16u32 { factors.push(k.to_f32() / 15.0) }
+    // The pointer isn't a multiple of 256, which storage buffers must be bound at.
+    let list = VERTICES + 0x90
+    let look: Vec<u8> = Vec.zeroed_u8(80)
+    for k in 0..8u32 { look[(16 + k).to_u64()] = ((list >> (k * 8)) & 255).to_u8() }
+    let commands: Vec<gfx.Command> = [
+        .SetComputeProgram(PAINT), .SetUniform { stage: .Compute, slot: 2, span: gfx.Span { at: UNIFORMS, bytes: 80 } }
+        .SetStorage { stage: .Compute, slot: slot_of(maxwell.Word { bank: 2, byte: 0x10 }), span: gfx.Span { at: VERTICES, bytes: 0x90 + 68 } }
+        .SetTexture { stage: .Compute, slot: 8, view_: gfx.View { texture: volume }, sampler: gfx.Sampler {} }
+        .SetImage { stage: .Compute, slot: slot_of(maxwell.Word { bank: 2, byte: 0x40 }), view_: gfx.View { texture: t } }
+        .Dispatch([SIDE / 8, SIDE / 8, 1]), .Signal(1)
+    ]
+    let want = paint { x, y =>
+        .Some([(x % 4 * 60 + 75).to_f32() / 255.0 * (y % 16).to_f32() / 15.0, (y % 4 * 80).to_f32() / 255.0, (x / 32).to_f32() / 3.0, 1.0])
+    }
+    Scene {
+        name: "compute", commands, shows: t, want, memory: [(PICTURE, tiled(volume, rows)), (list, floats(factors)), (UNIFORMS, look)]
+        leaves: [(list + 64, [0, 0x40, 0, 0])]
+    }
 }

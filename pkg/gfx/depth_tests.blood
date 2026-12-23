@@ -1,0 +1,177 @@
+/// Depth in guest memory, several samples for each pixel, and counting them.
+namespace gfx
+
+/// Rows with a different depth and stencil for each pixel, and the depths.
+priv fn depth_rows(format: Format) -> (Vec<u8>, Vec<f32>) {
+    let rows: Vec<u8> = []
+    let depths: Vec<f32> = []
+    for k in 0..SIDE * SIDE {
+        let stencil = (k % 251).to_u8()
+        let unorm = match format {
+            .D16 => k * 64
+            .D24S8 => k * 16384 + 5
+            _ => 0
+        }
+        let depth = match format {
+            .D16 => unorm.to_f32() / 65535.0
+            .D24S8 => unorm.to_f32() / 16777215.0
+            _ => k.to_f32() / 1024.0
+        }
+        let word = if unorm > 0 || format is .D16 | .D24S8 { unorm } else { depth.to_bits() }
+        let size = format.storage().bytes
+        for i in 0..std.num.min(size, 4) { rows.push(((word >> (i * 8)) & 255).to_u8()) }
+        if format is .D24S8 { rows[(k * 4 + 3).to_u64()] = stencil }
+        if size == 8 { for v in [stencil, 0, 0, 0] { rows.push(v) } }
+        depths.push(depth)
+    }
+    (rows, depths)
+}
+
+test "depth comes from guest memory and goes back" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for format in [Format.D16, .D24S8, .D32Float, .D32FloatS8] {
+            let b = Bench.open()?
+            let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+            let vertices = box(-1.0, -1.0, 1.0, 1.0, 0.5, [1.0, 1.0, 1.0, 1.0])
+            b.write(VERTICES, vertices)
+            let (rows, depths) = depth_rows(format)
+            b.write(DEPTH_TARGET, rows)
+            let map = target(DEPTH_TARGET, format)
+            let depth = Slice { texture: map }
+            let commands = setup(target(), p, 192)
+            add(mut commands, [
+                .SetTargets { colors: [Slice { texture: target() }], depth: .Some(depth) }, .SetDepth(Depth { on: true, write: true, compare: .Less })
+                .ClearColor { target: 0, value: BLACK }, .SetScissor(Area { width: 32, height: 31 }), draw(0, 6)
+                .CopyFromTexture { from: depth, area: Area { x: 4, y: 20, width: 2, height: 2 }, to: Pixels { at: RESULT, stride: 64 } }
+                // Reading it as a buffer brings all of it back.
+                .CopyBuffer { from: Span { at: DEPTH_TARGET, bytes: rows.len() }, to: RESULT + 0x1000 }, .Signal(1)
+            ])
+            b.g.submit(commands)?
+            let image = b.g.read(Slice { texture: target() })?
+            b.g.wait(1)?
+            let size = format.storage().bytes.to_u64()
+            let back = b.read(RESULT + 0x1000, rows.len())
+            for k in 0..1024u64 {
+                // So close to a half that the format decides.
+                if k == 512 { continue }
+                let nearer = depths[k] > 0.5 && k < 31 * 32
+                assert "$format $k ${image[k * 4]}" == "$format $k ${if nearer { 255u8 } else { 0u8 }}"
+                let want = rows[k * size..(k + 1) * size].to_vec()
+                if nearer {
+                    // The new depth is a half; the stencil stays.
+                    let half: Vec<u8> = match format {
+                        .D16 => [0, 0x80]
+                        .D24S8 => [0, 0, 0x80, want[3]]
+                        .D32Float => [0, 0, 0, 0x3F]
+                        _ => [0, 0, 0, 0x3F, want[4], 0, 0, 0]
+                    }
+                    want = half
+                }
+                let got = back[k * size..(k + 1) * size].to_vec()
+                // Half of 65535 or 16777215 can be rounded either way.
+                if nearer && format is .D16 | .D24S8 && got[0] == 0xFF { continue }
+                if got != want { assert "$format $k $got" == "$format $k $want" }
+            }
+            assert b.read(RESULT, size * 2) == back[(20 * 32 + 4) * size..(20 * 32 + 6) * size].to_vec()
+
+            // And what the guest writes there is seen again.
+            for k in 0..rows.len() { rows[k] = 0 }
+            b.write(DEPTH_TARGET, rows)
+            b.g.submit([.SetDepth(Depth { on: true, compare: .Greater }), draw(0, 6)])?
+            b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.25, [0.0, 1.0, 0.0, 1.0]))
+            b.g.submit([draw(0, 6)])?
+            assert pixel(b.g.read(Slice { texture: target() })?, 7, 7) == [0, 255, 0, 255]
+            b.close()?
+        }
+    } }
+}
+
+test "D24S8 survives being kept as floats" {
+    let rows: Vec<u8> = []
+    for k in 0..4096u32 {
+        let depth = k * 4095 + k % 7
+        for i in 0..3u32 { rows.push(((depth >> (i * 8)) & 255).to_u8()) }
+        rows.push((k % 256).to_u8())
+    }
+    for v in [0xFFu8, 0xFF, 0xFF, 9] { rows.push(v) }
+    let .Some(kept) = to_gpu(.D24S8, .D32FloatS8, 4097, 1, 1, rows) else { fail bad("nothing changed") }
+    assert kept.len() == 4097 * 5 && std.f32.from_bits(word_at(kept, 4096 * 4)) == 1.0 && kept[4097 * 4 + 4096] == 9
+    assert from_gpu(.D24S8, .D32FloatS8, kept) == rows
+}
+
+test "depths that Vulkan doesn't take become ones it does" {
+    let bytes: Vec<u8> = []
+    for v in [2.0f32, -1.0, 0.0 / 0.0, 0.25] { bytes.append_copy(floats([v])) }
+    let .Some(kept) = to_gpu(.D32Float, .D32Float, 4, 1, 1, bytes) else { fail bad("nothing changed") }
+    assert kept == floats([1.0, 0.0, 0.0, 0.25])
+}
+
+/// A box over the left part of the target that ends in the middle of pixel 10, and the target it's
+/// drawn on with four samples.
+priv fn many_samples(format: Format = .Rgba8, at: u64 = OTHER_TARGET) -> Texture { Texture { samples: 4, layout: .Linear { stride: SIDE * 2 * format.storage().bytes }, ..target(at, format) } }
+
+test "samples are drawn, compared, counted, resolved and read" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let fetch = b.g.add_program(plain_vertex(), .Some(fetching_fragment(TextureSlot { slot: 7, binding: 0, multisampled: true })))?
+        let edge = 10.5 / 16.0 - 1.0
+        let vertices = box(-1.0, -1.0, edge, 1.0, 0.5, [1.0, 0.0, 0.0, 1.0])
+        vertices.append_copy(box(-1.0, -1.0, 1.0, 1.0, 0.75, [0.0, 0.0, 1.0, 1.0]))
+        vertices.append_copy(picture_box())
+        b.write(VERTICES, vertices)
+        let (many, depth) = (Slice { texture: many_samples() }, Slice { texture: many_samples(.D32Float, DEPTH_TARGET) })
+        let commands = setup(many_samples(), p, 576)
+        add(mut commands, [
+            .SetTargets { colors: [many], depth: .Some(depth) }, .ClearColor { target: 0, value: BLACK }, .ClearDepth { depth: .Some(1.0), stencil: .None }
+            .SetDepth(Depth { on: true, write: true }), .StartCounting, draw(0, 6), .WriteCount { at: RESULT }
+            // Only where the first box isn't.
+            draw(6, 6), .StopCounting, .WriteCount { at: RESULT + 8 }, .Resolve { from: many, to: Slice { texture: target() } }
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        assert pixel(image, 9, 5) == [255, 0, 0, 255] && pixel(image, 11, 5) == [0, 0, 255, 255]
+        let (red, blue) = (pixel(image, 10, 5)[0].to_u32(), pixel(image, 10, 5)[2].to_u32())
+        assert red >= 63 && red <= 192 && red + blue >= 254 && red + blue <= 256
+        let counts = b.read(RESULT, 16)
+        // Four samples for each pixel, and some of those in the column that is cut.
+        let first = word_at(counts, 0)
+        assert first == 32 * (40 + (red + 32) / 64) && word_at(counts, 8) == 32 * 32 * 4
+
+        b.g.submit([
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .SetDepth(Depth {}), .SetProgram(fetch)
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: many_samples() }, sampler: Sampler {} }, draw(12, 6)
+        ])?
+        let sampled = b.g.read(Slice { texture: target() })?
+        assert pixel(sampled, 9, 5) == [255, 0, 0, 255] && pixel(sampled, 11, 5) == [0, 0, 255, 255]
+        let one = pixel(sampled, 10, 5)
+        assert one == [255, 0, 0, 255] || one == [0, 0, 255, 255]
+        assert (try b.g.read(many)).is_err()
+        b.close()?
+    } }
+}
+
+test "a count goes on across passes and submissions, and starts again" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 1.0, 1.0, 1.0]))
+        let commands = setup(target(), p, 192)
+        let other: Command = .SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .None }
+        let back: Command = .SetTargets { colors: [Slice { texture: target() }], depth: .None }
+        add(mut commands, [
+            draw(0, 6), .StartCounting, .ClearColor { target: 0, value: BLACK }, .SetScissor(Area { width: 32, height: 1 }), draw(0, 6), draw(0, 6)
+            other.clone(), draw(0, 6), .SetScissor(Area { width: 1, height: 1 }), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let many: Vec<Command> = []
+        // More queries than fit in one pool.
+        for k in 0..600u32 { add(mut many, [if k % 2 == 0 { back.clone() } else { other.clone() }, draw(0, 6)]) }
+        add(mut many, [.WriteCount { at: RESULT }, .StartCounting, draw(0, 6), .WriteCount { at: RESULT + 8 }, .StopCounting, draw(0, 6), .Signal(9)])
+        b.g.submit(many)?
+        b.g.wait(9)?
+        let counts = b.read(RESULT, 16)
+        assert word_at(counts, 0) == 96 + 1 + 600 && word_at(counts, 8) == 1
+        b.close()?
+    } }
+}

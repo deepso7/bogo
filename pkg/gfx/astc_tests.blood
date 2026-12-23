@@ -1,0 +1,49 @@
+/// The ASTC decoder, on random blocks and through the GPU.
+namespace gfx
+
+/// Random blocks, and one in 16 of a single colour, half of which don't say where they are.
+priv fn astc_blocks(n: u64, seed: u64) -> Vec<u8> {
+    let r = seed * 2 + 1
+    let out: Vec<u8> = []
+    for k in 0..n * 16 {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let v = (r >> 56).to_u8()
+        if k % 256 == 0 { v = 0xFC }
+        if k % 256 == 1 { v = v & 0xF0 | 0x0D }
+        if k % 512 == 1 { v = 0xFD }
+        if k % 512 > 1 && k % 512 < 8 { v = 0xFF }
+        out.push(v)
+    }
+    out
+}
+
+test "4,096 random blocks of each size decode as Arm's astcenc 5.2.0 does" {
+    // The FNV-1a hash of what `astcenc -ds` makes of the same blocks, 64 across. Between a seventh and
+    // a fifteenth of them make sense; the others must be magenta.
+    for c in [
+        (AstcBlock.B4x4, 0x387D7CA9FCB0B7C3u64), (.B5x4, 0x2333AB5F10947DC2), (.B5x5, 0x0A7042FCF5B7AC41), (.B6x5, 0xBC7A5B6E99348509)
+        (.B6x6, 0x0CED4667084724C0), (.B8x5, 0x7A4D450007797F2B), (.B8x6, 0xB2612B6A28106FF8), (.B8x8, 0x423D55AF74CEC8CB)
+        (.B10x5, 0x1271D1DF240487A7), (.B10x6, 0xC01975ED6C85AF0C), (.B10x8, 0x1C766875ABD59C87), (.B10x10, 0xA1E80ED0C02346E0)
+        (.B12x10, 0xB8EED486426B916F), (.B12x12, 0x6E4D9A3655A851D6)
+    ] {
+        let s = Format.Astc(c.0).storage()
+        let hash: u64 = 0xCBF29CE484222325
+        for v in decode_astc(.Astc(c.0), s.width * 64, s.height * 64, astc_blocks(4096, s.vk.to_u64())) {
+            hash = (hash ^ v.to_u64()).wrapping_mul(0x100000001B3)
+        }
+        assert "${c.0} $hash" == "${c.0} ${c.1}"
+    }
+}
+
+test "ASTC textures on a GPU without them" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        // The last blocks are cut off.
+        let blocks = astc_blocks(42, 9)
+        let picture = Texture { at: PICTURE, format: .Astc(.B6x5), width: 32, height: 33, layout: .Linear { stride: 96 } }
+        let whole_ = decode_astc(.Astc(.B6x5), 36, 35, blocks)
+        let image = seen(Options { without_astc: true }, picture, blocks, .Rgba8)?
+        for y in 0..33u64 { assert image[y * 128..y * 128 + 128] == whole_[y * 144..y * 144 + 128] }
+        // sRGB is turned back into what it was when it's written to an sRGB target.
+        assert seen(Options { without_astc: true }, Texture { format: .AstcSrgb(.B6x5), ..picture }, blocks, .Rgba8Srgb)? == image
+    } }
+}

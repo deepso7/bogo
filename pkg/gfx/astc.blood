@@ -1,0 +1,455 @@
+/// Decodes ASTC's 2D blocks with 8 bits for each part, for GPUs that can't sample them. Written from
+/// the Khronos Data Format Specification, "ASTC Compressed Texture Image Formats".
+///
+/// A block has colours, two for each of up to four partitions, and a small grid of weights that says
+/// where between them each pixel is. Both are lists of numbers packed with `Packing`. Colours start at
+/// the bottom of the block, and weights at the top, upside down.
+namespace gfx
+
+/// Magenta, which the specification asks for where a block makes no sense.
+priv const BROKEN: [u8; 4] = [255, 0, 255, 255]
+priv const MOST_TEXELS: u64 = 144
+
+/// Decodes a level of `width` by `height` pixels into rows of RGBA without gaps.
+pub fn decode_astc(format: Format, width: u32, height: u32, data: [u8]) -> Vec<u8> {
+    let s = format.storage()
+    let (across, down) = (s.width.to_u64(), s.height.to_u64())
+    let pitch = width.to_u64() * 4
+    let out = Vec.zeroed_u8(pitch * height.to_u64())
+    let texels: [u8; 576] = [0; 576]
+    let at: u64 = 0
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let b = read_block(data, at, 16)
+            if !decode_astc_block(b, s.width, s.height, mut texels) { fill(mut texels, BROKEN) }
+            at += 16
+            let bytes = std.num.min(width.to_u64() - x, across) * 4
+            for row in 0..std.num.min(height.to_u64() - y, down) {
+                copy(mut out, (y + row) * pitch + x * 4, texels, row * across * 4, bytes)
+            }
+            x += across
+        }
+        y += down
+    }
+    out
+}
+
+priv fn fill(mut texels: [u8], color: [u8; 4]) {
+    for k in 0..MOST_TEXELS { for c in 0..4u64 { texels[k * 4 + c] = color[c] } }
+}
+
+/// How a list of numbers below `base << bits` is packed. `base` is 1, 3 or 5: the parts that aren't
+/// whole bits share some, five numbers below 3 in 8 bits and three below 5 in 7.
+@derive(Copy)
+priv struct Packing { base: u32, bits: u32 }
+
+/// For weights, by the block mode's range number, less 2.
+priv const WEIGHT_PACKINGS: [Packing; 12] = [
+    Packing { base: 1, bits: 1 }, Packing { base: 3, bits: 0 }, Packing { base: 1, bits: 2 }, Packing { base: 5, bits: 0 }
+    Packing { base: 3, bits: 1 }, Packing { base: 1, bits: 3 }, Packing { base: 5, bits: 1 }, Packing { base: 3, bits: 2 }
+    Packing { base: 1, bits: 4 }, Packing { base: 5, bits: 2 }, Packing { base: 3, bits: 3 }, Packing { base: 1, bits: 5 }
+]
+
+/// For colours, from the finest. The first that fits is used.
+priv const COLOR_PACKINGS: [Packing; 17] = [
+    Packing { base: 1, bits: 8 }, Packing { base: 3, bits: 6 }, Packing { base: 5, bits: 5 }, Packing { base: 1, bits: 7 }
+    Packing { base: 3, bits: 5 }, Packing { base: 5, bits: 4 }, Packing { base: 1, bits: 6 }, Packing { base: 3, bits: 4 }
+    Packing { base: 5, bits: 3 }, Packing { base: 1, bits: 5 }, Packing { base: 3, bits: 3 }, Packing { base: 5, bits: 2 }
+    Packing { base: 1, bits: 4 }, Packing { base: 3, bits: 2 }, Packing { base: 5, bits: 1 }, Packing { base: 1, bits: 3 }
+    Packing { base: 3, bits: 1 }
+]
+
+/// How many bits `n` numbers take.
+priv fn Packing.size(p: Packing, n: u32) -> u32 {
+    n * p.bits + match p.base {
+        3 => (n * 8 + 4) / 5
+        5 => (n * 7 + 2) / 3
+        _ => 0
+    }
+}
+
+/// What the block mode says about the weights.
+@derive(Copy)
+priv struct Grid { width: u32, height: u32, planes: u32, packing: Packing }
+
+priv fn Grid.count(g: Grid) -> u32 { g.width * g.height * g.planes }
+
+priv fn read_grid(mode: u32) -> Option<Grid> {
+    let (a, b) = ((mode >> 5) & 3, (mode >> 7) & 3)
+    let fine = (mode >> 9) & 1
+    let planes = ((mode >> 10) & 1) + 1
+    let range = (mode >> 4) & 1
+    let size: (u32, u32) = (0, 0)
+    if mode & 3 != 0 {
+        range |= (mode & 3) << 1
+        size = match (mode >> 2) & 3 {
+            0 => (b + 4, a + 2)
+            1 => (b + 8, a + 2)
+            2 => (a + 2, b + 8)
+            _ => if b < 2 { (a + 2, b + 6) } else { (b, a + 2) }
+        }
+    } else {
+        range |= ((mode >> 2) & 3) << 1
+        size = match b {
+            0 => (12, a + 2)
+            1 => (a + 2, 12)
+            2 => (a + 6, ((mode >> 9) & 3) + 6)
+            _ => if a < 2 { (6 + a * 4, 10 - a * 4) } else { (0, 0) }
+        }
+        if b == 2 {
+            fine = 0
+            planes = 1
+        }
+    }
+    if range < 2 || size.0 == 0 { return .None }
+    .Some(Grid { width: size.0, height: size.1, planes, packing: WEIGHT_PACKINGS[(range - 2 + fine * 6).to_u64()] })
+}
+
+/// False for a block that makes no sense, or that needs more than 8 bits.
+priv fn decode_astc_block(b: Block, width: u32, height: u32, mut out: [u8]) -> bool {
+    let mode = b.bits(0, 11)
+    if mode & 0x1FF == 0x1FC { return one_color(b, mut out) }
+    let .Some(g) = read_grid(mode) else { return false }
+    let weight_bits = g.packing.size(g.count())
+    if g.width > width || g.height > height || g.count() > 64 || weight_bits < 24 || weight_bits > 96 { return false }
+    let parts = b.bits(11, 2) + 1
+    if parts == 4 && g.planes == 2 { return false }
+
+    // How each partition's colours are given. What doesn't fit in the usual place is below the weights.
+    let top = 128 - weight_bits
+    let kinds: [u32; 4] = [b.bits(13, 4); 4]
+    let start: u32 = 17
+    if parts > 1 {
+        start = 29
+        let shared = b.bits(23, 2)
+        let fields = b.bits(25, 4)
+        if shared > 0 {
+            let more = parts * 3 - 4
+            top -= more
+            fields |= b.bits(top, more) << 4
+        }
+        for k in 0..parts {
+            kinds[k] = if shared == 0 { fields } else {
+                (shared - 1 + ((fields >> k) & 1)) * 4 + ((fields >> (parts + k * 2)) & 3)
+            }
+        }
+    }
+    // With two planes, one part of the colours has weights of its own.
+    let apart: u32 = 4
+    if g.planes == 2 {
+        top -= 2
+        apart = b.bits(top, 2)
+    }
+
+    let count: u32 = 0
+    for k in 0..parts { count += (kinds[k] / 4 + 1) * 2 }
+    if count > 18 || top < start { return false }
+    let packing: Option<Packing> = .None
+    for p in COLOR_PACKINGS {
+        if p.size(count) <= top - start {
+            packing = .Some(p)
+            break
+        }
+    }
+    let .Some(color_packing) = packing else { return false }
+    let values: [u32; 64] = [0; 64]
+    unpack(b, start, color_packing, count, mut values)
+    for k in 0..count { values[k] = wide_value(color_packing, values[k]) }
+    let ends: [[i32; 8]; 4] = [[0; 8]; 4]
+    let at: u64 = 0
+    for k in 0..parts {
+        let v: [i32; 8] = [0; 8]
+        let n = ((kinds[k] / 4 + 1) * 2).to_u64()
+        for i in 0..n { v[i] = values[at + i].to_i32() }
+        at += n
+        ends[k] = end_colors(kinds[k], v)
+    }
+
+    let weights: [u32; 64] = [0; 64]
+    unpack(Block { low: reversed(b.high), high: reversed(b.low) }, 0, g.packing, g.count(), mut weights)
+    for k in 0..g.count() { weights[k] = wide_weight(g.packing, weights[k]) }
+    let split = Split.new(b.bits(13, 10), parts, width * height < 31)
+    let (step_x, step_y) = ((1024 + width / 2) / (width - 1), (1024 + height / 2) / (height - 1))
+    let to: u64 = 0
+    for y in 0..height {
+        let gy = (step_y * y * (g.height - 1) + 32) >> 6
+        for x in 0..width {
+            let gx = (step_x * x * (g.width - 1) + 32) >> 6
+            let c = ends[split.at(x, y)]
+            let first = g.weight(weights, gx, gy, 0)
+            let second = if g.planes == 2 { g.weight(weights, gx, gy, 1) } else { first }
+            for i in 0..4u32 {
+                let w = (if i == apart { second } else { first }).to_i32()
+                // Mixed with 16 bits, of which the lower half starts at 0x80 to round the upper one.
+                let mixed = ((c[i] * 256 + 128) * (64 - w) + (c[i + 4] * 256 + 128) * w + 32) >> 6
+                out[to] = (mixed >> 8).to_u8()
+                to += 1
+            }
+        }
+    }
+    true
+}
+
+/// A block of a single colour, with 16 bits for each part.
+priv fn one_color(b: Block, mut out: [u8]) -> bool {
+    if b.bits(9, 3) != 6 { return false }
+    // Where in the texture the colour goes on. All bits set means it isn't said.
+    let (left, right, up, down) = (b.bits(12, 13), b.bits(25, 13), b.bits(38, 13), b.bits(51, 13))
+    let unsaid = left & right & up & down == 0x1FFF
+    if !unsaid && (left >= right || up >= down) { return false }
+    let color: [u8; 4] = [0; 4]
+    for c in 0..4u32 { color[c] = (b.bits(64 + c * 16, 16) >> 8).to_u8() }
+    fill(mut out, color)
+    true
+}
+
+priv fn reversed(v: u64) -> u64 {
+    let x = v
+    x = ((x >> 1) & 0x5555_5555_5555_5555) | ((x & 0x5555_5555_5555_5555) << 1)
+    x = ((x >> 2) & 0x3333_3333_3333_3333) | ((x & 0x3333_3333_3333_3333) << 2)
+    x = ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F) | ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4)
+    x = ((x >> 8) & 0x00FF_00FF_00FF_00FF) | ((x & 0x00FF_00FF_00FF_00FF) << 8)
+    x = ((x >> 16) & 0x0000_FFFF_0000_FFFF) | ((x & 0x0000_FFFF_0000_FFFF) << 16)
+    (x >> 32) | (x << 32)
+}
+
+/// Reads `n` packed numbers from bit `start`. Each becomes its part below `base`, above its plain bits.
+priv fn unpack(b: Block, start: u32, p: Packing, n: u32, mut out: [u32; 64]) {
+    let end = start + p.size(n)
+    let at = start
+    // How many numbers share bits, and which of those bits follow each.
+    let (group, shares): (u32, [u32; 5]) = match p.base {
+        3 => (5, [2, 2, 1, 2, 1])
+        5 => (3, [3, 2, 2, 0, 0])
+        _ => (1, [0; 5])
+    }
+    let k: u32 = 0
+    while k < n {
+        let shared: u32 = 0
+        let have: u32 = 0
+        for i in 0..std.num.min(group, n - k) {
+            out[k + i] = b.bits(at, p.bits)
+            at += p.bits
+            // The last group may be cut off; the rest is 0.
+            let take = std.num.min(shares[i], end - at)
+            shared |= b.bits(at, take) << have
+            have += shares[i]
+            at += take
+        }
+        if group > 1 {
+            let high = if group == 5 { split_threes(shared) } else { split_fives(shared) }
+            for i in 0..std.num.min(group, n - k) { out[k + i] |= high[i] << p.bits }
+        }
+        k += group
+    }
+}
+
+/// Five numbers below 3 in 8 bits.
+priv fn split_threes(t: u32) -> [u32; 5] {
+    let out: [u32; 5] = [0; 5]
+    let c = t & 31
+    if (t >> 2) & 7 == 7 {
+        c = ((t >> 5) & 7) << 2 | (t & 3)
+        out[3] = 2
+        out[4] = 2
+    } else if (t >> 5) & 3 == 3 {
+        out[4] = 2
+        out[3] = t >> 7
+    } else {
+        out[4] = t >> 7
+        out[3] = (t >> 5) & 3
+    }
+    if c & 3 == 3 {
+        out[2] = 2
+        out[1] = c >> 4
+        out[0] = pair_below_three(c >> 2)
+    } else if (c >> 2) & 3 == 3 {
+        out[2] = 2
+        out[1] = 2
+        out[0] = c & 3
+    } else {
+        out[2] = c >> 4
+        out[1] = (c >> 2) & 3
+        out[0] = pair_below_three(c)
+    }
+    out
+}
+
+/// The lower of two bits only counts without the upper one.
+priv fn pair_below_three(v: u32) -> u32 { if v & 2 != 0 { 2 } else { v & 1 } }
+
+/// Three numbers below 5 in 7 bits.
+priv fn split_fives(q: u32) -> [u32; 5] {
+    let low = q & 1
+    let full = (q >> 1) & 3 == 3
+    if full && q >> 5 == 0 { return [4, 4, if low == 1 { 4 } else { (q >> 3) & 3 }, 0, 0] }
+    let (last, c) = if full { (4u32, ((q >> 3) & 3) << 3 | ((q >> 5) ^ 3) << 1 | low) } else { (q >> 5, q & 31) }
+    if c & 7 == 5 { [c >> 3, 4, last, 0, 0] } else { [c & 7, c >> 3, last, 0, 0] }
+}
+
+/// Repeats the `bits` of `v` until there are `to`.
+priv fn repeated(v: u32, bits: u32, to: u32) -> u32 {
+    let out = v
+    let have = bits
+    while have < to {
+        out = out << bits | v
+        have += bits
+    }
+    out >> (have - to)
+}
+
+/// Turns a packed colour value into one from 0 to 255. For those that aren't only bits, the
+/// specification gives a circuit: a factor for the part below `base`, and where the other bits go.
+priv fn wide_value(p: Packing, v: u32) -> u32 {
+    if p.base == 1 { return repeated(v, p.bits, 8) }
+    let high = v >> p.bits
+    let x = (v & ((1 << p.bits) - 1)) >> 1
+    let (factor, spread): (u32, u32) = match p.base * 8 + p.bits {
+        25 => (204, 0)
+        26 => (93, x * 0b1_0001_0110)
+        27 => (44, x << 7 | x << 2 | x)
+        28 => (22, x << 6 | x)
+        29 => (11, x << 5 | x >> 2)
+        30 => (5, x << 4 | x >> 4)
+        41 => (113, 0)
+        42 => (54, x * 0b1_0000_1100)
+        43 => (26, x << 7 | x << 1 | x >> 1)
+        44 => (13, x << 6 | x >> 1)
+        _ => (6, x << 5 | x >> 3)
+    }
+    let flip: u32 = if v & 1 == 1 { 0x1FF } else { 0 }
+    (flip & 0x80) | ((high * factor + spread) ^ flip) >> 2
+}
+
+/// Turns a packed weight into one from 0 to 64.
+priv fn wide_weight(p: Packing, v: u32) -> u32 {
+    let wide = if p.base == 1 { repeated(v, p.bits, 6) } else if p.bits == 0 {
+        if p.base == 3 { [0u32, 32, 63][v] } else { [0u32, 16, 32, 47, 63][v] }
+    } else {
+        let high = v >> p.bits
+        let x = (v & ((1 << p.bits) - 1)) >> 1
+        let (factor, spread): (u32, u32) = match p.base * 8 + p.bits {
+            25 => (50, 0)
+            26 => (23, x * 0b100_0101)
+            27 => (11, x << 5 | x)
+            41 => (28, 0)
+            _ => (13, x * 0b100_0010)
+        }
+        let flip: u32 = if v & 1 == 1 { 0x7F } else { 0 }
+        (flip & 0x20) | ((high * factor + spread) ^ flip) >> 2
+    }
+    if wide > 32 { wide + 1 } else { wide }
+}
+
+/// The weight at a place in the grid, in sixteenths of a step.
+priv fn Grid.weight(g: Grid, weights: [u32; 64], x: u32, y: u32, plane: u32) -> u32 {
+    let (fx, fy) = (x & 15, y & 15)
+    let at = (x >> 4) + (y >> 4) * g.width
+    let both = (fx * fy + 8) >> 4
+    let sum = weights[at * g.planes + plane] * (16 + both - fx - fy) + 8
+    // At the edge there is no neighbour, and it doesn't count.
+    if fx > 0 { sum += weights[(at + 1) * g.planes + plane] * (fx - both) }
+    if fy > 0 { sum += weights[(at + g.width) * g.planes + plane] * (fy - both) }
+    if both > 0 { sum += weights[(at + g.width + 1) * g.planes + plane] * both }
+    sum >> 4
+}
+
+/// The two colours of a partition, one after the other. `kind` says what the values mean.
+priv fn end_colors(kind: u32, v: [i32; 8]) -> [i32; 8] {
+    match kind {
+        0 => [v[0], v[0], v[0], 255, v[1], v[1], v[1], 255]
+        1 => {
+            let low = v[0] >> 2 | (v[1] & 0xC0)
+            let high = std.num.min(low + (v[1] & 0x3F), 255)
+            [low, low, low, 255, high, high, high, 255]
+        }
+        4 => [v[0], v[0], v[0], v[2], v[1], v[1], v[1], v[3]]
+        5 => {
+            let (l, a) = (step_from(v[0], v[1]), step_from(v[2], v[3]))
+            clamped([l.0, l.0, l.0, a.0, l.0 + l.1, l.0 + l.1, l.0 + l.1, a.0 + a.1])
+        }
+        6 => [v[0] * v[3] >> 8, v[1] * v[3] >> 8, v[2] * v[3] >> 8, 255, v[0], v[1], v[2], 255]
+        10 => [v[0] * v[3] >> 8, v[1] * v[3] >> 8, v[2] * v[3] >> 8, v[4], v[0], v[1], v[2], v[5]]
+        8 | 12 => {
+            let (a, b): (i32, i32) = if kind == 12 { (v[6], v[7]) } else { (255, 255) }
+            if v[1] + v[3] + v[5] >= v[0] + v[2] + v[4] { [v[0], v[2], v[4], a, v[1], v[3], v[5], b] } else {
+                toward_blue([v[1], v[3], v[5], b, v[0], v[2], v[4], a])
+            }
+        }
+        9 | 13 => {
+            let (r, g, b) = (step_from(v[0], v[1]), step_from(v[2], v[3]), step_from(v[4], v[5]))
+            let a: (i32, i32) = if kind == 13 { step_from(v[6], v[7]) } else { (255, 0) }
+            clamped(if r.1 + g.1 + b.1 >= 0 { [r.0, g.0, b.0, a.0, r.0 + r.1, g.0 + g.1, b.0 + b.1, a.0 + a.1] } else {
+                toward_blue([r.0 + r.1, g.0 + g.1, b.0 + b.1, a.0 + a.1, r.0, g.0, b.0, a.0])
+            })
+        }
+        // The rest need more than 8 bits.
+        _ => [255, 0, 255, 255, 255, 0, 255, 255]
+    }
+}
+
+/// A value and the signed step to the other end. The step's top bit belongs to the value.
+priv fn step_from(value: i32, step: i32) -> (i32, i32) {
+    let s = (step >> 1) & 0x3F
+    (value >> 1 | (step & 0x80), if s >= 32 { s - 64 } else { s })
+}
+
+priv fn clamped(v: [i32; 8]) -> [i32; 8] {
+    let out = v
+    for k in 0..8u64 { out[k] = std.num.max(std.num.min(v[k], 255), 0) }
+    out
+}
+
+/// Red and green were stored as twice themselves less blue.
+priv fn toward_blue(v: [i32; 8]) -> [i32; 8] {
+    [(v[0] + v[2]) >> 1, (v[1] + v[2]) >> 1, v[2], v[3], (v[4] + v[6]) >> 1, (v[5] + v[6]) >> 1, v[6], v[7]]
+}
+
+/// Which pixel is in which partition: the largest of up to four waves with random slopes.
+@derive(Copy)
+priv struct Split { parts: u32, scale: u32, slopes: [u32; 8], starts: [u32; 4] }
+
+priv fn Split.new(seed: u32, parts: u32, small: bool) -> Split {
+    let out = Split { parts, scale: if small { 2 } else { 1 }, slopes: [0; 8], starts: [0; 4] }
+    if parts == 1 { return out }
+    let n = mixed_bits(seed + (parts - 1) * 1024)
+    let by_seed: u32 = if seed & 2 != 0 { 4 } else { 5 }
+    let by_parts: u32 = if parts == 3 { 6 } else { 5 }
+    let shifts = if seed & 1 == 1 { [by_seed, by_parts] } else { [by_parts, by_seed] }
+    for k in 0..8u32 {
+        let s = (n >> (k * 4)) & 15
+        out.slopes[k] = s * s >> shifts[k % 2]
+    }
+    out.starts = [n >> 14, n >> 10, n >> 6, n >> 2]
+    out
+}
+
+priv fn mixed_bits(seed: u32) -> u32 {
+    let p = seed
+    p ^= p >> 15
+    p = p.wrapping_sub(p << 17)
+    p = p.wrapping_add(p << 7)
+    p = p.wrapping_add(p << 4)
+    p ^= p >> 5
+    p = p.wrapping_add(p << 16)
+    p ^= p >> 7
+    p ^= p >> 3
+    p ^= p << 6
+    p ^ p >> 17
+}
+
+priv fn Split.at(s: Split, x: u32, y: u32) -> u64 {
+    if s.parts == 1 { return 0 }
+    let best: u64 = 0
+    let most: u32 = 0
+    for k in 0..s.parts.to_u64() {
+        let v = (s.slopes[k * 2] * x * s.scale + s.slopes[k * 2 + 1] * y * s.scale + (s.starts[k] & 63)) & 63
+        if v > most {
+            best = k
+            most = v
+        }
+    }
+    best
+}

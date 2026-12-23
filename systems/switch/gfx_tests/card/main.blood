@@ -1,0 +1,115 @@
+/// An Android app of its own that shows a test card with `gfx.Screen`: the smallest thing that treats
+/// its window right. It never reads input, so Android calls it unresponsive after a touch. Link it as
+/// a library; the README of `pkg/gfx` says how.
+namespace gfx_tests.card
+
+shareable extern service AppCalls {
+    @indirect fn log(f: u64, priority: i32, tag: std.ffi.CStr, @ptr text: [u8]) -> i32
+    @c_symbol("ANativeActivity_onCreate") fn on_create() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_card_thread") fn cards() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_card_created") fn created() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_card_resized") fn resized() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_card_destroyed") fn destroyed() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_card_configuration") fn configuration() -> std.ffi.CFn<fn(u64)>
+}
+
+// `ANativeActivity` and `ANativeActivityCallbacks`, from android/native_activity.h.
+priv const ACTIVITY_CALLBACKS: u64 = 0
+priv const ACTIVITY_INSTANCE: u64 = 56
+priv const ON_WINDOW_CREATED: u64 = 7 * 8
+priv const ON_WINDOW_RESIZED: u64 = 8 * 8
+priv const ON_WINDOW_DESTROYED: u64 = 10 * 8
+priv const ON_CONFIGURATION: u64 = 14 * 8
+
+priv const CARD_WIDTH: u32 = 320
+priv const CARD_HEIGHT: u32 = 180
+
+priv fn load(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+priv fn put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move v) }
+
+/// The app's `Screen`, which a callback finds behind its activity.
+priv fn screen_of(activity: u64) -> gfx.Screen needs { std.Unsafe } { std.ffi.Ptr.from_raw<gfx.Screen>(load(activity + ACTIVITY_INSTANCE)).read() }
+
+/// Never runs. Blood only keeps what `main` can reach.
+pub fn main() -> u8 {
+    provide { gfx.C, std.Unsafe } { provide { AppCalls } { if AppCalls.on_create().raw() == 0 { 1 } else { 0 } } }
+}
+
+@export("ANativeActivity_onCreate")
+pub fn on_create(activity: u64, _saved: u64, _size: u64) {
+    provide { gfx.C, std.Unsafe } { provide { AppCalls } {
+        let screen = gfx.Screen.start(true) ?? { return }
+        let kept = gfx.C.calloc(16, 1)
+        put(kept, screen)
+        put(activity + ACTIVITY_INSTANCE, kept)
+        let table = load(activity + ACTIVITY_CALLBACKS)
+        put(table + ON_WINDOW_CREATED, AppCalls.created().raw())
+        put(table + ON_WINDOW_RESIZED, AppCalls.resized().raw())
+        put(table + ON_WINDOW_DESTROYED, AppCalls.destroyed().raw())
+        put(table + ON_CONFIGURATION, AppCalls.configuration().raw())
+        let _ = gfx.C.pthread_create(kept + 8, 0, AppCalls.cards(), kept)
+    } }
+}
+
+@c_fn("bogo_card_created")
+priv fn on_window_created(activity: u64, window: u64) {
+    provide { gfx.C, std.Unsafe } { screen_of(activity).open_window(.Android(window)) }
+}
+
+@c_fn("bogo_card_resized")
+priv fn on_window_resized(activity: u64, _window: u64) {
+    provide { gfx.C, std.Unsafe } { screen_of(activity).window_resized() }
+}
+
+@c_fn("bogo_card_configuration")
+priv fn on_configuration(activity: u64) {
+    provide { gfx.C, std.Unsafe } { screen_of(activity).window_resized() }
+}
+
+@c_fn("bogo_card_destroyed")
+priv fn on_window_destroyed(activity: u64, _window: u64) {
+    provide { gfx.C, std.Unsafe } { provide { AppCalls } {
+        let screen = screen_of(activity)
+        screen.close_window()
+        let (width, height) = screen.size()
+        log("closed at $width by $height: ${screen.problem()}")
+    } }
+}
+
+priv fn log(line: str) needs { gfx.C, AppCalls } {
+    let text = std.bytes.of_str("$line\0")
+    let _ = AppCalls.log(gfx.C.dlsym(gfx.C.dlopen(c"liblog.so", 2), c"__android_log_write"), 4, c"bogo-card", text)
+}
+
+/// Red, green, blue and yellow quarters with a white column that moves. The unused byte is 0, which
+/// must not make anything transparent.
+fn card(frame: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..CARD_HEIGHT {
+        for x in 0..CARD_WIDTH {
+            let (right, low) = (x >= CARD_WIDTH / 2, y >= CARD_HEIGHT / 2)
+            let color: [u8; 4] = if x == frame % CARD_WIDTH { [255, 255, 255, 0] } else if low {
+                if right { [255, 255, 0, 0] } else { [0, 0, 255, 0] }
+            } else if right { [0, 255, 0, 0] } else { [255, 0, 0, 0] }
+            for v in color { out.push(v) }
+        }
+    }
+    out
+}
+
+@c_fn("bogo_card_thread")
+priv fn show_cards(kept: u64) -> u64 {
+    provide { gfx.C, std.Unsafe } { provide { AppCalls } {
+        let screen = std.ffi.Ptr.from_raw<gfx.Screen>(kept).read()
+        let pixels = gfx.C.calloc((CARD_WIDTH * CARD_HEIGHT * 4).to_u64(), 1)
+        let frame: u32 = 0
+        // Until the process ends.
+        while true {
+            let _ = gfx.C.copy_in(pixels, card(frame))
+            screen.show(pixels, CARD_WIDTH, CARD_HEIGHT)
+            let _ = gfx.C.usleep(16_000)
+            frame = frame.wrapping_add(1)
+        }
+    } }
+    0
+}

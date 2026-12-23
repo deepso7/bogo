@@ -1,0 +1,64 @@
+/// Counts the samples that pass the depth and stencil tests.
+///
+/// Vulkan counts within one render pass, but a count may go on across passes and submissions. So each
+/// pass has its own query, and they are added up as submissions finish.
+namespace gfx
+
+const QUERIES_IN_POOL: u32 = 256
+
+fn Gpu.start_counting(mut g: Gpu) needs { Native } fails { Error } {
+    g.end_query()
+    g.expect(Landing { span: NOWHERE, what: .CountFromZero })
+    g.state.counting = true
+    g.begin_query()?
+}
+
+fn Gpu.stop_counting(mut g: Gpu) needs { Native } {
+    g.end_query()
+    g.state.counting = false
+}
+
+fn Gpu.write_count(mut g: Gpu, at: u64) needs { Native, Tiling } fails { Error } {
+    let span = Span { at, bytes: 8 }
+    g.settle(span, .None)?
+    g.end_query()
+    g.expect(Landing { span, what: .PutCount })
+    g.begin_query()?
+}
+
+/// Counts in the render pass that is open, if any and if wanted.
+fn Gpu.begin_query(mut g: Gpu) needs { Native } fails { Error } {
+    if !g.state.counting || !g.state.drawing { return }
+    let k = g.slot()
+    let n = g.slots[k].queries_used
+    let pool = n / QUERIES_IN_POOL.to_u64()
+    if pool == g.slots[k].queries.len() {
+        let made = g.d.make_query_pool()?
+        g.slots[k].queries.push(made)
+        g.d.f.cmd_reset_query_pool(g.slots[k].uploads, made, 0, QUERIES_IN_POOL)
+    }
+    let query = (n % QUERIES_IN_POOL.to_u64()).to_u32()
+    g.slots[k].queries_used += 1
+    g.d.f.cmd_begin_query(g.commands(), g.slots[k].queries[pool], query, if g.d.can.exact_counts { vk.QUERY_CONTROL_PRECISE_BIT } else { 0 })
+    g.state.query = .Some((g.slots[k].queries[pool], query))
+}
+
+fn Gpu.end_query(mut g: Gpu) needs { Native } {
+    let .Some(q) = g.state.query else { return }
+    g.d.f.cmd_end_query(g.commands(), q.0, q.1)
+    g.state.query = .None
+    g.expect(Landing { span: NOWHERE, what: .AddCount { pool: q.0, query: q.1 } })
+}
+
+priv fn Device.make_query_pool(mut d: Device) -> u64 needs { Native } fails { Error } {
+    let info = d.scratch.put(vk.QueryPoolCreateInfo { query_type: vk.QUERY_TYPE_OCCLUSION, query_count: QUERIES_IN_POOL })
+    let out = d.scratch.take(8)
+    ok(d.f.create_query_pool(d.at, info, 0, out), "making a query pool")?
+    load(out)
+}
+
+fn Gpu.query_result(mut g: Gpu, pool: u64, query: u32) -> u64 needs { Native } {
+    let out = g.d.scratch.take(8)
+    let result = g.d.f.get_query_pool_results(g.d.at, pool, query, 1, 8, out, 8, vk.QUERY_RESULT_64_BIT | vk.QUERY_RESULT_WAIT_BIT)
+    if result == vk.SUCCESS { load(out) } else { 0 }
+}

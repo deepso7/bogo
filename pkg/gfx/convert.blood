@@ -1,0 +1,92 @@
+/// Turns texels from the guest's format into what this GPU copies, and back.
+///
+/// Vulkan copies depth and stencil apart: first all depths, as 16 or 32 bits each, then a byte of
+/// stencil for each pixel.
+namespace gfx
+
+/// The format to use instead of one the GPU lacks.
+fn Format.replacement(f: Format) -> Format {
+    match f {
+        .Astc(_) => .Rgba8
+        .AstcSrgb(_) => .Rgba8Srgb
+        .D24S8 => .D32FloatS8
+        _ => f.without_bc()
+    }
+}
+
+/// How many bytes each depth takes in a copy. The rest of the bytes are for stencil.
+fn depth_bytes(stored: Format) -> u64 { if stored is .D16 { 2 } else { 4 } }
+
+/// How many bytes a copy of `width` by `height` pixels in `slices` takes.
+fn copy_bytes(stored: Format, width: u32, height: u32, slices: u32) -> u64 {
+    let s = stored.storage()
+    let n = blocks(width, s.width).to_u64() * blocks(height, s.height).to_u64() * slices.to_u64()
+    match s.kind {
+        .DepthStencil => n * (depth_bytes(stored) + 1)
+        _ => n * s.bytes.to_u64()
+    }
+}
+
+/// Rows of `guest` as the GPU copies them, or `None` if they can stay as they are.
+fn to_gpu(guest: Format, stored: Format, width: u32, height: u32, slices: u32, rows: [u8]) -> Option<Vec<u8>> {
+    if guest.is_depth() { return if guest is .D16 { .None } else { .Some(split_depth(guest, stored, rows)) } }
+    if guest == stored { return .None }
+    let out: Vec<u8> = []
+    let step = rows.len() / slices.to_u64()
+    for k in 0..slices.to_u64() {
+        let slice = rows[k * step..(k + 1) * step]
+        out.append_copy(if guest.storage().kind is .Astc { decode_astc(guest, width, height, slice) } else { decode_bc(guest, width, height, slice) })
+    }
+    .Some(out)
+}
+
+/// The guest's rows for what the GPU copied.
+fn from_gpu(guest: Format, stored: Format, data: [u8]) -> Vec<u8> {
+    if guest.storage().kind != .DepthStencil { return data.to_vec() }
+    let n = data.len() / 5
+    let out: Vec<u8> = Vec.zeroed_u8(n * guest.storage().bytes.to_u64())
+    for k in 0..n {
+        let depth = word_at(data, k * 4)
+        let stencil = data[n * 4 + k]
+        if guest is .D24S8 {
+            if stored != guest { depth = to_unorm24(std.f32.from_bits(depth)) }
+            put_word(mut out, k * 4, (depth & 0xFF_FFFF) | stencil.to_u32() << 24)
+        } else {
+            put_word(mut out, k * 8, depth)
+            out[k * 8 + 4] = stencil
+        }
+    }
+    out
+}
+
+/// D24S8, D32Float and D32FloatS8.
+priv fn split_depth(guest: Format, stored: Format, rows: [u8]) -> Vec<u8> {
+    let size = guest.storage().bytes.to_u64()
+    let n = rows.len() / size
+    let has_stencil = guest.storage().kind is .DepthStencil
+    let out = Vec.zeroed_u8(n * (if has_stencil { 5 } else { 4 }))
+    for k in 0..n {
+        let word = word_at(rows, k * size)
+        let depth = if guest is .D24S8 {
+            if stored == guest { word & 0xFF_FFFF } else { from_unorm24(word & 0xFF_FFFF).to_bits() }
+        } else { usable_depth(std.f32.from_bits(word)).to_bits() }
+        put_word(mut out, k * 4, depth)
+        if has_stencil { out[n * 4 + k] = if guest is .D24S8 { (word >> 24).to_u8() } else { rows[k * 8 + 4] } }
+    }
+    out
+}
+
+/// Vulkan takes no depth outside 0 to 1, and guest memory can hold anything.
+priv fn usable_depth(v: f32) -> f32 { if v >= 0.0 { std.num.min(v, 1.0) } else { 0.0 } }
+
+priv const UNORM24: f64 = 16777215.0
+priv fn from_unorm24(v: u32) -> f32 { (v.to_f64() / UNORM24).to_f32() }
+priv fn to_unorm24(v: f32) -> u32 { (usable_depth(v).to_f64() * UNORM24 + 0.5).to_u32() }
+
+priv fn word_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
+}
+
+priv fn put_word(mut b: [u8], at: u64, v: u32) {
+    for k in 0..4u64 { b[at + k] = ((v >> (k * 8).to_u32()) & 255).to_u8() }
+}

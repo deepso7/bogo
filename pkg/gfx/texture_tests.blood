@@ -2,7 +2,7 @@
 namespace gfx
 
 /// Draws a texture over a target of the same size with nothing between them, and reads that back.
-priv fn seen(options: Options, picture: Texture, bytes: [u8], to: Format, number: Number = .Float) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+fn seen(options: Options, picture: Texture, bytes: [u8], to: Format, number: Number = .Float) -> Vec<u8> needs { Native, Tiling } fails { Error } {
     let b = Bench.open(options)?
     b.write(picture.at, bytes)
     b.write(VERTICES, picture_box())
@@ -19,7 +19,7 @@ priv fn seen(options: Options, picture: Texture, bytes: [u8], to: Format, number
     image
 }
 
-priv fn float_at(bytes: [u8], k: u64) -> f32 {
+fn float_at(bytes: [u8], k: u64) -> f32 {
     let bits: u32 = 0
     for i in 0..4u32 { bits |= bytes[k * 4 + i.to_u64()].to_u32() << (i * 8) }
     std.f32.from_bits(bits)
@@ -78,15 +78,6 @@ test "a BC4 ramp, by hand" {
     assert decode_bc(.Bc4Snorm, 4, 1, [0xEC, 100, 0b10_001_000, 0b1100, 0, 0, 0, 0]) == [0xEC, 100, 4, 0x81]
 }
 
-test "ASTC is refused without support, and the error says why" {
-    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
-        let picture = Texture { at: PICTURE, format: .Astc(.B8x8), width: 32, height: 32, layout: .Linear { stride: 64 } }
-        let result = try seen(Options { without_astc: true }, picture, random_bytes(256, 1), .Rgba8)
-        let .Err(e) = result else { fail bad("nothing failed") }
-        assert e.problem.contains("ASTC") && e.command == .Some(7)
-    } }
-}
-
 test "one ASTC block of a single colour goes through where the driver has it" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let g = Gpu.open(Options {})?
@@ -125,7 +116,7 @@ layer Stacked: Tiling {
         for k in 0..t.levels {
             let l = t.level(k)
             l.offset = at
-            l.bytes = l.rows.to_u64() * l.row_bytes.to_u64()
+            l.bytes = l.packed_bytes()
             at += l.bytes
             levels.push(l)
         }
@@ -176,6 +167,70 @@ test "levels, layers and cubes" {
         for k in 0..16u64 { bytes[3 * 84 + 64 + k] = 255 }
         assert b.read(RESULT, bytes.len()) == bytes
         assert b.read(PICTURE, bytes.len()) == bytes
+        b.close()?
+    } }
+}
+
+test "volumes, lines, arrays of cubes and buffers of texels" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let volume = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 1, shape: .Volume })))?
+        let lines = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 1, shape: .Lines })))?
+        let line = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 1, shape: .Line })))?
+        let cubes = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 1, shape: .Cubes })))?
+        let texels = b.g.add_program(plain_vertex(), .Some(fetching_fragment(TextureSlot { slot: 7, binding: 1, shape: .Buffer })))?
+        let flat = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let paint = b.g.add_compute(painting_compute(.Volume))?
+        // Two levels of 4 by 2 by 4 and 2 by 1 by 2, with slices in their own colours.
+        let box_ = Texture { at: PICTURE, format: .Rgba8, form: .Volume, width: 4, height: 2, depth: 4, levels: 2, layout: .Tiled(0) }
+        let bytes: Vec<u8> = []
+        for z in 0..4u32 { for _ in 0..8u32 { for v in [z * 50, 1, 2, 255] { bytes.push(v.to_u8()) } } }
+        for z in 0..2u32 { for _ in 0..2u32 { for v in [z * 50 + 7, 9, 9, 255] { bytes.push(v.to_u8()) } } }
+        b.write(PICTURE, bytes)
+        let row = Texture { at: OTHER_TARGET, format: .Rgba8, form: .Line, width: 8, height: 1, layers: 2, layout: .Tiled(0) }
+        let row_bytes: Vec<u8> = []
+        for k in 0..16u32 { for v in [k * 10, 0, 0, 255] { row_bytes.push(v.to_u8()) } }
+        b.write(OTHER_TARGET, row_bytes)
+        let sides = Texture { at: DEPTH_TARGET, format: .R8, width: 1, height: 1, layers: 13, layout: .Tiled(0) }
+        b.write(DEPTH_TARGET, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+        let vertices: Vec<u8> = []
+        for c in [[0.5f32, 0.5, 0.7, 0.0], [0.9, 1.0, 0.0, 0.0], [0.0, -1.0, 0.0, 1.0], [0.1, 0.0, 0.0, 1.0]] { vertices.append_copy(box(-1.0, -1.0, 1.0, 1.0, 0.0, c)) }
+        b.write(VERTICES, vertices)
+        for c in [
+            (volume, 0u32, View { texture: box_ }, [100u8, 1, 2, 255]), (volume, 0, View { texture: box_, first_level: 1 }, [57, 9, 9, 255])
+            (lines, 6, View { texture: row }, [150, 0, 0, 255]), (line, 6, View { texture: row }, [70, 0, 0, 255])
+            // The fourth side of the second cube, starting at the second layer.
+            (cubes, 12, View { texture: sides, layer: 1 }, [100, 0, 0, 255])
+        ] {
+            let commands = setup(target(), c.0, 768)
+            add(mut commands, [.SetTexture { stage: .Fragment, slot: 7, view_: c.2, sampler: Sampler { wrap_z: .Edge } }, draw(c.1, 6)])
+            b.g.submit(commands)?
+            let got = pixel(b.g.read(Slice { texture: target() })?, 9, 9)
+            for k in 0..4 { assert "${c.1}.$k ${got[k]}" == "${c.1}.$k ${c.3[k]}" }
+        }
+        // Texel 3 of a buffer.
+        b.g.submit([
+            .SetProgram(texels), .SetTexels { stage: .Fragment, slot: 7, span: Span { at: OTHER_TARGET, bytes: 64 }, format: .Rgba8 }, draw(18, 6)
+        ])?
+        assert pixel(b.g.read(Slice { texture: target() })?, 9, 9) == [30, 0, 0, 255]
+
+        // One slice is cleared and drawn to, a shader writes the smaller level, and one is copied.
+        let slice = Slice { texture: box_, layer: 2 }
+        b.g.submit([
+            .SetTargets { colors: [slice], depth: .None }, .SetViewport(Viewport { width: 2.0, height: 2.0 }), .ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 1.0) }
+            .SetProgram(flat), draw(12, 6), .SetComputeProgram(paint)
+            .SetImage { stage: .Compute, slot: 4, view_: View { texture: box_, first_level: 1 } }, .Dispatch([2, 1, 2])
+            .CopyFromTexture { from: Slice { layer: 1, ..slice }, area: Area { width: 4, height: 2 }, to: Pixels { at: RESULT + 0x1000, stride: 16 } }
+            .CopyBuffer { from: Span { at: PICTURE, bytes: bytes.len() }, to: RESULT }, .Signal(1)
+        ])?
+        b.g.wait(1)?
+        assert b.read(RESULT + 0x1000, 32) == bytes[32..64].to_vec()
+        for k in 0..8u64 {
+            let drawn: [u8; 4] = if k % 4 < 2 { [0, 0, 0, 255] } else { [0, 255, 0, 255] }
+            for i in 0..4u64 { bytes[64 + k * 4 + i] = drawn[i] }
+        }
+        for z in 0..2u64 { for x in 0..2u64 { for i in 0..4u64 { bytes[128 + z * 8 + x * 4 + i] = [(x * 16).to_u8(), 0, (z * 16).to_u8(), 255][i] } } }
+        assert b.read(RESULT, bytes.len()) == bytes
         b.close()?
     } }
 }

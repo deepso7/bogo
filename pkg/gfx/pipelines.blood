@@ -2,15 +2,31 @@
 namespace gfx
 
 struct Program {
-    live: bool
-    vertex: Made
-    /// Without one, only depth is drawn.
-    fragment: Option<Made>
+    /// One for each descriptor set: vertex and fragment, or compute. Without a fragment shader, only
+    /// depth is drawn.
+    shaders: Vec<Made>
     layout: u64
+    /// Whether it writes to buffers or images.
+    writes: bool
+    /// Only compute programs have one from the start.
+    pipeline: u64
 }
 
-/// A shader with its Vulkan objects.
-struct Made { shader: Shader, module_: u64, set_layout: u64 }
+/// A shader with its Vulkan objects. In `shader` the words are missing, and uniforms are by binding.
+/// With `moves`, their descriptors get an offset when they are bound, so that draws whose uniforms are
+/// in different places can share a descriptor set. A GPU may only have a few such descriptors.
+struct Made { shader: Shader, module_: u64, set_layout: u64, moves: bool }
+
+fn Stage.index(s: Stage) -> u64 {
+    match s {
+        .Vertex => 0
+        .Fragment => 1
+        .Compute => 2
+    }
+}
+
+/// The descriptor set of a stage's resources, which is also its place in `Program.shaders`.
+fn Stage.set_index(s: Stage) -> u64 { if s is .Fragment { 1 } else { 0 } }
 
 @derive(Copy, Eq, Hash)
 struct ColorKey { format: u32, clear: bool }
@@ -18,7 +34,7 @@ struct ColorKey { format: u32, clear: bool }
 struct DepthKey { format: u32, clear: bool, clear_stencil: bool }
 
 @derive(Eq, Hash)
-struct PassKey { colors: Vec<ColorKey>, depth: Option<DepthKey> }
+struct PassKey { colors: Vec<ColorKey>, depth: Option<DepthKey>, samples: u32 }
 
 /// Everything a pipeline depends on. The rest is set while drawing.
 @derive(Eq, Hash)
@@ -34,20 +50,48 @@ struct PipelineKey {
     blends: Vec<Blend>
     colors: Vec<u32>
     depth_format: u32
+    samples: u32
 }
 
 /// Adds a program and gives its number for `SetProgram`. The program doesn't change.
 pub fn Gpu.add_program(mut g: Gpu, vertex: Shader, fragment: Option<Shader>) -> u32 needs { Native } fails { Error } {
     g.d.scratch.clear()
     if fragment is .Some(f) { check_varyings(vertex, f)? }
-    let v = g.make_shader(vertex)?
-    let f: Option<Made> = if fragment is .Some(s) { .Some(g.make_shader(s)?) } else { .None }
-    let layouts = [v.set_layout, if f is .Some(m) { m.set_layout } else { v.set_layout }]
-    let info = g.d.scratch.put(vk.PipelineLayoutCreateInfo { set_layout_count: 2, p_set_layouts: g.d.scratch.list(layouts) })
+    let shaders: Vec<Made> = [g.make_shader(vertex, .Vertex)?]
+    if fragment is .Some(s) { shaders.push(g.make_shader(s, .Fragment)?) }
+    g.put_program(move shaders)?
+}
+
+/// Adds a compute shader and gives its number for `SetComputeProgram`.
+pub fn Gpu.add_compute(mut g: Gpu, shader: Shader) -> u32 needs { Native } fails { Error } {
+    g.d.scratch.clear()
+    let made = g.make_shader(shader, .Compute)?
+    let module_ = made.module_
+    let n = g.put_program([move made])?
+    let info = g.d.scratch.put(vk.ComputePipelineCreateInfo {
+        stage: shader_stage(vk.SHADER_STAGE_COMPUTE_BIT, module_, g.d.scratch.text("main")), layout: g.programs[n].layout
+    })
+    let out = g.d.scratch.take(8)
+    ok(g.d.f.create_compute_pipelines(g.d.at, g.pipeline_cache, 1, info, 0, out), "making a pipeline")?
+    g.programs[n].pipeline = load(out)
+    n
+}
+
+priv fn Gpu.put_program(mut g: Gpu, move shaders: Vec<Made>) -> u32 needs { Native } fails { Error } {
+    let layouts = [m.set_layout for m in shaders]
+    let info = g.d.scratch.put(vk.PipelineLayoutCreateInfo { set_layout_count: layouts.len().to_u32(), p_set_layouts: g.d.scratch.list(layouts) })
     let out = g.d.scratch.take(8)
     ok(g.d.f.create_pipeline_layout(g.d.at, info, 0, out), "making a pipeline layout")?
-    g.programs.push(Program { live: true, vertex: move v, fragment: move f, layout: load(out) })
+    let writes = false
+    for m in shaders { writes = writes || m.shader.writes() }
+    g.programs.push(Program { shaders: move shaders, layout: load(out), writes, pipeline: 0 })
     (g.programs.len() - 1).to_u32()
+}
+
+priv fn Shader.writes(s: Shader) -> bool {
+    for b in s.storage { if b.written { return true } }
+    for i in s.images { if i.written { return true } }
+    false
 }
 
 priv fn check_varyings(vertex: Shader, fragment: Shader) fails { Error } {
@@ -60,28 +104,60 @@ priv fn check_varyings(vertex: Shader, fragment: Shader) fails { Error } {
 
 priv const SPIRV_MAGIC: u32 = 0x0723_0203
 
-priv fn Gpu.make_shader(mut g: Gpu, s: Shader) -> Made needs { Native } fails { Error } {
+/// `OpCapability`.
+priv const CAPABILITY: u32 = 17
+
+/// Fails if the shader needs something the GPU lacks. SPIR-V starts with a list of what it needs.
+priv fn Device.check_needs(d: Device, s: Shader, stage: Stage) fails { Error } {
+    let at: u64 = 5
+    while at + 1 < s.words.len() && s.words[at] & 0xFFFF == CAPABILITY {
+        for l in d.lacks { if l.capability == s.words[at + 1] { fail bad("this GPU's shaders can't ${l.what}") } }
+        at += 2
+    }
+    let can_write = match stage {
+        .Vertex => d.vertex_writes
+        .Fragment => d.fragment_writes
+        .Compute => true
+    }
+    if !can_write && s.writes() { fail bad("this GPU's $stage shaders can't write to buffers or images") }
+}
+
+priv fn Gpu.make_shader(mut g: Gpu, s: Shader, stage: Stage) -> Made needs { Native } fails { Error } {
     if s.words.len() < 5 || s.words[0] != SPIRV_MAGIC { fail bad("a shader that isn't SPIR-V") }
     if s.words[1] > g.d.can.spirv { fail bad("this GPU's driver is too old for these shaders: they need SPIR-V 1.${(s.words[1] >> 8) & 255}") }
+    g.d.check_needs(s, stage)?
     for u in s.uniforms {
         if u.bytes == 0 || u.bytes > g.d.limits.max_uniform_buffer_range { fail bad("a shader with a uniform buffer of ${u.bytes} bytes") }
     }
+    for i in s.images { if i.shape is .Buffer { fail bad("images in buffers aren't supported") } }
     let info = g.d.scratch.put(vk.ShaderModuleCreateInfo { code_size: s.words.len() * 4, p_code: g.d.scratch.list(s.words) })
     let out = g.d.scratch.take(8)
     ok(g.d.f.create_shader_module(g.d.at, info, 0, out), "making a shader")?
     let module_: u64 = load(out)
-    let bindings = [binding(u.binding, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER) for u in s.uniforms]
-    for t in s.textures { bindings.push(binding(t.binding, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) }
+    let of = match stage {
+        .Vertex => vk.SHADER_STAGE_VERTEX_BIT
+        .Fragment => vk.SHADER_STAGE_FRAGMENT_BIT
+        .Compute => vk.SHADER_STAGE_COMPUTE_BIT
+    }
+    let moves = s.uniforms.len() <= g.d.limits.max_descriptor_set_uniform_buffers_dynamic / 2
+    let bindings: Vec<vk.DescriptorSetLayoutBinding> = [binding(u.binding, uniform_kind(moves), of) for u in s.uniforms]
+    for b in s.storage { bindings.push(binding(b.binding, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, of)) }
+    for i in s.images { bindings.push(binding(i.binding, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, of)) }
+    for t in s.textures {
+        let kind = if t.shape is .Buffer { vk.DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER } else { vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER }
+        bindings.push(binding(t.binding, kind, of))
+    }
     let layout = g.d.scratch.put(vk.DescriptorSetLayoutCreateInfo { binding_count: bindings.len().to_u32(), p_bindings: g.d.scratch.list(bindings) })
     ok(g.d.f.create_descriptor_set_layout(g.d.at, layout, 0, out), "making a shader")?
-    Made { shader: s.clone(), module_, set_layout: load(out) }
+    let uniforms = s.uniforms.clone()
+    uniforms.sort_by_key({ u => u.binding })
+    Made { shader: Shader { words: [], uniforms, ..s.clone() }, module_, set_layout: load(out), moves }
 }
 
-priv fn binding(n: u32, kind: u32) -> vk.DescriptorSetLayoutBinding {
-    vk.DescriptorSetLayoutBinding {
-        binding: n, descriptor_type: kind, descriptor_count: 1
-        stage_flags: vk.SHADER_STAGE_VERTEX_BIT | vk.SHADER_STAGE_FRAGMENT_BIT
-    }
+fn uniform_kind(moves: bool) -> u32 { if moves { vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC } else { vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER } }
+
+priv fn binding(n: u32, kind: u32, stage_flags: u32) -> vk.DescriptorSetLayoutBinding {
+    vk.DescriptorSetLayoutBinding { binding: n, descriptor_type: kind, descriptor_count: 1, stage_flags }
 }
 
 // The pipeline cache.
@@ -142,8 +218,8 @@ fn Gpu.close_pipelines(mut g: Gpu) needs { Native } {
     g.d.f.destroy_pipeline_cache(g.d.at, g.pipeline_cache, 0)
     for p in g.programs {
         g.d.f.destroy_pipeline_layout(g.d.at, p.layout, 0)
-        g.d.close_shader(p.vertex)
-        if p.fragment is .Some(f) { g.d.close_shader(f) }
+        if p.pipeline != 0 { g.d.f.destroy_pipeline(g.d.at, p.pipeline, 0) }
+        for m in p.shaders { g.d.close_shader(m) }
     }
 }
 
@@ -160,12 +236,12 @@ fn Gpu.render_pass(mut g: Gpu, key: PassKey) -> u64 needs { Native } fails { Err
     let references: Vec<vk.AttachmentReference> = []
     for c in key.colors {
         references.push(vk.AttachmentReference { attachment: attachments.len().to_u32(), layout: DRAWN_TO.layout })
-        attachments.push(attachment(c.format, DRAWN_TO.layout, c.clear, false))
+        attachments.push(attachment(c.format, key.samples, DRAWN_TO.layout, c.clear, false))
     }
     let depth: u64 = 0
     if key.depth is .Some(d) {
         depth = g.d.scratch.put(vk.AttachmentReference { attachment: attachments.len().to_u32(), layout: DEPTH_USE.layout })
-        attachments.push(attachment(d.format, DEPTH_USE.layout, d.clear, d.clear_stencil))
+        attachments.push(attachment(d.format, key.samples, DEPTH_USE.layout, d.clear, d.clear_stencil))
     }
     let subpass = g.d.scratch.put(vk.SubpassDescription {
         color_attachment_count: references.len().to_u32(), p_color_attachments: g.d.scratch.list(references), p_depth_stencil_attachment: depth
@@ -180,9 +256,9 @@ fn Gpu.render_pass(mut g: Gpu, key: PassKey) -> u64 needs { Native } fails { Err
     pass
 }
 
-priv fn attachment(format: u32, layout: u32, clear: bool, clear_stencil: bool) -> vk.AttachmentDescription {
+priv fn attachment(format: u32, samples: u32, layout: u32, clear: bool, clear_stencil: bool) -> vk.AttachmentDescription {
     vk.AttachmentDescription {
-        format, samples: vk.SAMPLE_COUNT_1_BIT, initial_layout: layout, final_layout: layout
+        format, samples, initial_layout: layout, final_layout: layout
         load_op: load_op(clear), store_op: vk.ATTACHMENT_STORE_OP_STORE
         stencil_load_op: load_op(clear_stencil), stencil_store_op: vk.ATTACHMENT_STORE_OP_STORE
     }
@@ -195,9 +271,10 @@ priv fn load_op(clear: bool) -> u32 { if clear { vk.ATTACHMENT_LOAD_OP_CLEAR } e
 fn Gpu.pipeline(mut g: Gpu, key: PipelineKey) -> u64 needs { Native } fails { Error } {
     if g.pipelines.lookup(key) is .Some(p) { return p }
     g.check_ports(key)?
-    let stages: Vec<vk.PipelineShaderStageCreateInfo> = [shader_stage(vk.SHADER_STAGE_VERTEX_BIT, g.programs[key.program].vertex.module_, g.d.scratch.text("main"))]
-    if g.programs[key.program].fragment is .Some(f) {
-        stages.push(shader_stage(vk.SHADER_STAGE_FRAGMENT_BIT, f.module_, g.d.scratch.text("main")))
+    let stages: Vec<vk.PipelineShaderStageCreateInfo> = []
+    let kinds = [vk.SHADER_STAGE_VERTEX_BIT, vk.SHADER_STAGE_FRAGMENT_BIT]
+    for k in 0..g.programs[key.program].shaders.len() {
+        stages.push(shader_stage(kinds[k], g.programs[key.program].shaders[k].module_, g.d.scratch.text("main")))
     }
     let input = g.vertex_input(key)
     let assembly = g.d.scratch.put(vk.PipelineInputAssemblyStateCreateInfo { topology: topology(key.shape), primitive_restart_enable: flag(key.restart) })
@@ -206,7 +283,7 @@ fn Gpu.pipeline(mut g: Gpu, key: PipelineKey) -> u64 needs { Native } fails { Er
         cull_mode: cull_mode(key.cull), front_face: if key.front_clockwise { vk.FRONT_FACE_CLOCKWISE } else { vk.FRONT_FACE_COUNTER_CLOCKWISE }
         depth_bias_enable: 1, line_width: 1.0
     })
-    let samples = g.d.scratch.put(vk.PipelineMultisampleStateCreateInfo { rasterization_samples: vk.SAMPLE_COUNT_1_BIT })
+    let samples = g.d.scratch.put(vk.PipelineMultisampleStateCreateInfo { rasterization_samples: key.samples })
     let depth = g.d.scratch.put(depth_stencil(key.depth))
     let blends = g.blend_states(key)?
     let blend = g.d.scratch.put(vk.PipelineColorBlendStateCreateInfo { attachment_count: blends.len().to_u32(), p_attachments: g.d.scratch.list(blends) })
@@ -219,6 +296,7 @@ fn Gpu.pipeline(mut g: Gpu, key: PipelineKey) -> u64 needs { Native } fails { Er
     let pass = g.render_pass(PassKey {
         colors: [ColorKey { format: f, clear: false } for f in key.colors]
         depth: if key.depth_format == 0 { .None } else { .Some(DepthKey { format: key.depth_format, clear: false, clear_stencil: false }) }
+        samples: key.samples
     })?
     let info = g.d.scratch.put(vk.GraphicsPipelineCreateInfo {
         stage_count: stages.len().to_u32(), p_stages: g.d.scratch.list(stages), p_vertex_input_state: input, p_input_assembly_state: assembly
@@ -238,8 +316,7 @@ priv fn shader_stage(stage: u32, module_: u64, name: u64) -> vk.PipelineShaderSt
 
 /// Whether the shaders see the vertices and targets as the numbers they are.
 priv fn Gpu.check_ports(g: Gpu, key: PipelineKey) fails { Error } {
-    let p = g.programs[key.program]
-    for i in p.vertex.shader.inputs {
+    for i in g.programs[key.program].shaders[0].shader.inputs {
         let found = false
         for a in key.attributes {
             if a.location != i.location { continue }
@@ -270,7 +347,9 @@ priv fn Gpu.blend_states(g: Gpu, key: PipelineKey) -> Vec<vk.PipelineColorBlendA
     let out: Vec<vk.PipelineColorBlendAttachmentState> = []
     for k in 0..key.colors.len() {
         let written = false
-        if g.programs[key.program].fragment is .Some(f) { for o in f.shader.outputs { written = written || o.location == k } }
+        if g.programs[key.program].shaders.len() > 1 {
+            for o in g.programs[key.program].shaders[1].shader.outputs { written = written || o.location == k }
+        }
         let b = if k < key.blends.len() { key.blends[k] } else { Blend {} }
         if !written { b = Blend { write_mask: 0 } }
         out.push(vk.PipelineColorBlendAttachmentState {

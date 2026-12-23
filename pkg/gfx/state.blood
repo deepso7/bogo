@@ -5,6 +5,16 @@ namespace gfx
 priv struct BoundTexture { stage: Stage, slot: u32, view_: View, sampler: Sampler }
 @derive(Copy)
 priv struct BoundUniform { stage: Stage, slot: u32, span: Span }
+@derive(Copy)
+priv struct BoundImage { stage: Stage, slot: u32, view_: View }
+@derive(Copy)
+priv struct BoundTexels { stage: Stage, slot: u32, span: Span, format: Format }
+
+/// A descriptor set as it was bound.
+@derive(Eq)
+struct Bound { layout: u64, set_: u64, offsets: Vec<u32> }
+
+priv fn unbound() -> [Bound; 3] { [Bound { layout: 0, set_: 0, offsets: [] }, Bound { layout: 0, set_: 0, offsets: [] }, Bound { layout: 0, set_: 0, offsets: [] }] }
 
 struct State {
     colors: Vec<Slice>
@@ -13,13 +23,17 @@ struct State {
     /// Everything, if nobody set one.
     scissor: Area
     program: Option<u32>
+    compute: Option<u32>
     attributes: Vec<Attribute>
     streams: Vec<Stream>
     vertices: Vec<Option<Span>>
     indices: Option<Span>
     wide_indices: bool
     uniforms: Vec<BoundUniform>
+    storage: Vec<BoundUniform>
     textures: Vec<BoundTexture>
+    texels: Vec<BoundTexels>
+    images: Vec<BoundImage>
     raster: Raster
     depth_state: Depth
     blends: Vec<Blend>
@@ -29,6 +43,8 @@ struct State {
     drawing: bool
     /// Whether the last draw's preparation still holds, for the same shape and indices.
     ready: bool
+    /// Whether the pipeline and dynamic state still hold, although a shader's resources changed.
+    steady: bool
     shape: Shape
     restart: bool
     indexed: bool
@@ -36,35 +52,45 @@ struct State {
     clear_colors: [Option<[u32; 4]>; 8]
     clear_depth: Option<f32>
     clear_stencil: Option<u32>
+    /// Whether samples are being counted, and the query of the open pass.
+    counting: bool
+    query: Option<(u64, u32)>
     /// What the command buffer has bound.
     pipeline: u64
-    sets: [Vec<u64>; 2]
+    compute_pipeline: u64
+    /// By `Stage.index`.
+    sets: [Bound; 3]
 }
 
 fn State.new() -> State {
     State {
         colors: [], depth: .None, viewport: Viewport { width: 1.0, height: 1.0 }, scissor: Area { width: MAX_SIZE, height: MAX_SIZE }
-        program: .None, attributes: [], streams: [], vertices: [Option<Span>.None for _ in 0..MAX_STREAMS]
-        indices: .None, wide_indices: false, uniforms: [], textures: [], raster: Raster {}, depth_state: Depth {}
-        blends: [], blend_constant: [0.0; 4], drawing: false, ready: false, shape: .Triangles, restart: false, indexed: false
-        clear_colors: [.None; 8], clear_depth: .None, clear_stencil: .None, pipeline: 0, sets: [[], []]
+        program: .None, compute: .None, attributes: [], streams: [], vertices: [Option<Span>.None for _ in 0..MAX_STREAMS]
+        indices: .None, wide_indices: false, uniforms: [], storage: [], textures: [], texels: [], images: [], raster: Raster {}, depth_state: Depth {}
+        blends: [], blend_constant: [0.0; 4], drawing: false, ready: false, steady: false, shape: .Triangles, restart: false, indexed: false
+        clear_colors: [.None; 8], clear_depth: .None, clear_stencil: .None, counting: false, query: .None, pipeline: 0
+        compute_pipeline: 0, sets: unbound()
     }
 }
 
 /// A new command buffer has nothing bound.
 fn State.forget_bound(mut s: State) {
     s.ready = false
+    s.steady = false
     s.pipeline = 0
-    s.sets = [[], []]
+    s.compute_pipeline = 0
+    s.sets = unbound()
 }
 
 /// Commands that only change what later draws use.
 fn State.set(mut s: State, c: Command) {
     s.ready = false
+    if !(c is .SetUniform { .. } | .SetStorage { .. } | .SetTexels { .. } | .SetImage { .. } | .SetTexture { .. } | .SetVertexBuffer { .. } | .SetIndexBuffer { .. }) { s.steady = false }
     match c {
         .SetViewport(v) => { s.viewport = v }
         .SetScissor(a) => { s.scissor = a }
         .SetProgram(p) => { s.program = .Some(p) }
+        .SetComputeProgram(p) => { s.compute = .Some(p) }
         .SetVertexLayout { attributes, streams } => {
             s.attributes = attributes.clone()
             s.streams = streams.clone()
@@ -82,6 +108,34 @@ fn State.set(mut s: State, c: Command) {
                 }
             }
             s.uniforms.push(BoundUniform { stage, slot, span })
+        }
+        .SetStorage { stage, slot, span } => {
+            for u in mut s.storage {
+                if u.stage == stage && u.slot == slot {
+                    u.span = span
+                    return
+                }
+            }
+            s.storage.push(BoundUniform { stage, slot, span })
+        }
+        .SetTexels { stage, slot, span, format } => {
+            for t in mut s.texels {
+                if t.stage == stage && t.slot == slot {
+                    t.span = span
+                    t.format = format
+                    return
+                }
+            }
+            s.texels.push(BoundTexels { stage, slot, span, format })
+        }
+        .SetImage { stage, slot, view_ } => {
+            for t in mut s.images {
+                if t.stage == stage && t.slot == slot {
+                    t.view_ = view_
+                    return
+                }
+            }
+            s.images.push(BoundImage { stage, slot, view_ })
         }
         .SetTexture { stage, slot, view_, sampler } => {
             for t in mut s.textures {

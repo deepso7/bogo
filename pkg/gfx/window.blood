@@ -58,7 +58,7 @@ pub fn Gpu.set_window(mut g: Gpu, kind: Option<Surface>) needs { Native } fails 
 /// Whether `Present` shows anything. A window that went away is forgotten; set it again when it's back.
 pub fn Gpu.has_window(g: Gpu) -> bool { g.window.surface != 0 }
 
-/// Says that the window's size changed, for drivers that don't notice by themselves.
+/// Says that the window changed in a way its size doesn't show.
 pub fn Gpu.window_changed(mut g: Gpu) { g.window.stale = true }
 
 fn Gpu.close_window(mut g: Gpu) needs { Native } {
@@ -145,10 +145,14 @@ priv fn Gpu.window_result(mut g: Gpu, result: i32, doing: str) needs { Native } 
 /// The number of the image to draw to, or none if this frame can't be shown.
 priv fn Gpu.acquire(mut g: Gpu) -> Option<u32> needs { Native } fails { Error } {
     let out = g.d.scratch.take(8)
+    // Android says that a window was resized before its surface has the new size, and never again.
+    g.check_size()?
     for _ in 0..3 {
         if g.window.stale || g.window.chain == 0 { g.make_chain()? }
         if g.window.chain == 0 { return .None }
+        let start = g.now()
         let result = g.d.f.acquire_next_image_khr(g.d.at, g.window.chain, ACQUIRE_NS, g.slots[g.slot()].acquired, 0, out)
+        g.times.waiting += g.now() - start
         if result == vk.SUCCESS || result == vk.SUBOPTIMAL_KHR { return .Some(load(out)) }
         if result == vk.TIMEOUT || result == vk.NOT_READY { return .None }
         if result != vk.ERROR_OUT_OF_DATE_KHR {
@@ -187,15 +191,17 @@ fn Gpu.present(mut g: Gpu, s: Slice) needs { Native, Tiling } fails { Error } {
         wait_semaphore_count: 1, p_wait_semaphores: g.d.scratch.list([drawn])
         swapchain_count: 1, p_swapchains: g.d.scratch.list([g.window.chain]), p_image_indices: g.d.scratch.list([n])
     })
+    let start = g.now()
     let result = g.d.f.queue_present_khr(g.d.queue, info)
+    g.times.submission += g.now() - start
     g.begin()?
-    if result == vk.ERROR_OUT_OF_DATE_KHR { g.window.stale = true } else if result == vk.SUBOPTIMAL_KHR { g.check_size()? } else {
-        g.window_result(result, "showing a frame")?
-    }
+    // "Suboptimal" can also mean the screen is turned, which a new swapchain wouldn't change.
+    if result == vk.ERROR_OUT_OF_DATE_KHR { g.window.stale = true } else if result != vk.SUBOPTIMAL_KHR { g.window_result(result, "showing a frame")? }
 }
 
-/// "Suboptimal" can also mean the screen is turned, which a new swapchain wouldn't change.
-priv fn Gpu.check_size(mut g: Gpu) needs { Native } fails { Error } {
+/// Notices when the window no longer has the size of its swapchain.
+fn Gpu.check_size(mut g: Gpu) needs { Native } fails { Error } {
+    if g.window.chain == 0 { return }
     let facts = g.surface_facts()?
     if g.window_size(facts) != (g.window.width, g.window.height) { g.window.stale = true }
 }
@@ -235,9 +241,10 @@ priv fn Gpu.copy_to_window(mut g: Gpu, commands: u64, k: u64, s: Slice, target: 
     g.d.f.cmd_clear_color_image(commands, target, COPIED_TO.layout, black, 1, range)
     let barrier = g.d.scratch.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT })
     g.d.f.cmd_pipeline_barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1, barrier, 0, 0, 0, 0)
-    g.use_image(commands, k, s.level, 1, s.layer, COPIED_FROM)
+    g.use_image(commands, k, Range { layer: s.texture.array_layer(s.layer), level: s.level }, COPIED_FROM)
     let part = g.d.scratch.put(vk.ImageBlit {
-        src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, s.level, s.layer), src_offsets: corners(Area { width: l.width, height: l.height })
+        src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, s.level, s.texture.array_layer(s.layer))
+        src_offsets: corners(Area { width: l.width, height: l.height }, (s.layer - s.texture.array_layer(s.layer)).to_i32())
         dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0), dst_offsets: corners(area)
     })
     let filter = g.usable_filter(.Linear, g.images[k].format)

@@ -1,0 +1,134 @@
+/// Writers for test fixtures: an ELF we compiled becomes an NSO or NRO.
+namespace formats
+
+/// A linked program, ready to be put in a container.
+pub struct Program {
+    pub text: Vec<u8>
+    pub ro: Vec<u8>
+    pub ro_at: u64
+    pub data: Vec<u8>
+    pub data_at: u64
+    pub bss_size: u64
+    /// 32 bytes, padded with zeros.
+    pub build_id: Vec<u8>
+}
+
+/// Reads an AArch64 shared object with exactly three load segments: text, read-only and writable.
+pub fn read_elf(elf: [u8]) -> Program fails { Error } {
+    let .Some(f) = binfmt.parse_elf64(elf) else { fail in_file(0, "not a 64-bit little-endian ELF") }
+    if f.ehdr.e_machine != binfmt.EM_AARCH64 || f.ehdr.e_type != binfmt.ET_DYN { fail in_file(16, "not an AArch64 shared object") }
+    let loads: Vec<binfmt.Phdr> = []
+    for p in f.phdrs {
+        if p.p_type == binfmt.PT_LOAD { loads.push(p) }
+    }
+    if loads.len() != 3 { fail in_file(f.ehdr.e_phoff, "expected 3 load segments, found ${loads.len()}") }
+    let flags: [u32; 3] = [5, 4, 6]
+    for i in 0..3 {
+        if loads[i].p_flags != flags[i] { fail in_file(f.ehdr.e_phoff, "load segment $i has permissions ${loads[i].p_flags}, expected ${flags[i]}") }
+    }
+    let data = loads[2]
+    if data.p_memsz < data.p_filesz { fail in_file(f.ehdr.e_phoff, "the writable segment is larger in the file than in memory") }
+    Program {
+        text: load_bytes(elf, loads[0])?
+        ro: load_bytes(elf, loads[1])?
+        ro_at: loads[1].p_vaddr
+        data: load_bytes(elf, data)?
+        data_at: data.p_vaddr
+        bss_size: data.p_memsz - data.p_filesz
+        build_id: read_build_id(elf, f)?
+    }
+}
+
+priv fn load_bytes(elf: [u8], p: binfmt.Phdr) -> Vec<u8> fails { Error } {
+    let .Some(b) = binfmt.span(elf, p.p_offset, p.p_filesz) else { fail in_file(p.p_offset, "a segment runs past the end of the ELF") }
+    std.slice.to_vec(b)
+}
+
+/// The digest in `.note.gnu.build-id`, after the note's 16-byte header.
+priv fn read_build_id(elf: [u8], f: binfmt.Elf64File) -> Vec<u8> fails { Error } {
+    let .Some(index) = binfmt.find_section(elf, f, ".note.gnu.build-id") else { fail in_file(0, "the ELF has no build ID") }
+    let .Some(note) = binfmt.section_bytes(elf, f, index) else { fail in_file(0, "the ELF's build ID is outside the file") }
+    if note.len() < 16 || note.len() > 48 { fail in_file(0, "the ELF's build ID has an unexpected size") }
+    let id = std.slice.to_vec(note[16..])
+    id.resize_u8(32, 0)
+    id
+}
+
+/// Flags for all three segments, each checked against its hash.
+pub fn write_nso(p: Program, compress: bool) -> Vec<u8> fails { Error } {
+    let out = Vec.zeroed_u8(NSO_HEADER)
+    out.copy_from_slice(0, b"NSO0", 0, 4)
+    out.put_u32_le(NSO_FLAGS, if compress { 0x3F } else { 0x38 })
+    // The module name: an empty string right after the header.
+    out.put_u32_le(0x1C, NSO_HEADER.to_u32())
+    out.put_u32_le(0x2C, 1)
+    out.push(0)
+    put_segment(mut out, 0, p.text, 0, compress)?
+    put_segment(mut out, 1, p.ro, p.ro_at, compress)?
+    put_segment(mut out, 2, p.data, p.data_at, compress)?
+    out.put_u32_le(NSO_BSS_SIZE, p.bss_size.to_u32())
+    out.copy_from_slice(NSO_BUILD_ID, p.build_id, 0, 32)
+    out
+}
+
+priv fn put_segment(mut out: Vec<u8>, index: u64, bytes: [u8], mem_at: u64, compress: bool) fails { Error } {
+    let field = NSO_SEGMENTS + index * 0x10
+    let file_at = out.len()
+    if compress {
+        let packed = lz4.compress_block(bytes) catch { e => fail in_file(field, "LZ4 can't compress the segment: $e") }
+        append(mut out, packed)
+    } else {
+        append(mut out, bytes)
+    }
+    out.put_u32_le(field, file_at.to_u32())
+    out.put_u32_le(field + 4, mem_at.to_u32())
+    out.put_u32_le(field + 8, bytes.len().to_u32())
+    out.put_u32_le(NSO_STORED_SIZES + index * 4, (out.len() - file_at).to_u32())
+    out.copy_from_slice(NSO_HASHES + index * 0x20, std.crypto.sha256(bytes), 0, 32)
+}
+
+/// The NRO header goes into the first 0x80 bytes of text, which the program must leave zero apart
+/// from its first two words.
+pub fn write_nro(p: Program) -> Vec<u8> fails { Error } {
+    for i in 8..NRO_HEADER {
+        if p.text.len() < NRO_HEADER || p.text[i] != 0 { fail in_image(i, "text has no room for the NRO header") }
+    }
+    let out = p.text.clone()
+    out.resize_u8(p.ro_at, 0)
+    append(mut out, p.ro)
+    out.resize_u8(p.data_at, 0)
+    append(mut out, p.data)
+    let data_end = image.align_up(out.len(), image.GUEST_PAGE)
+    let memory_end = image.align_up(out.len() + p.bss_size, image.GUEST_PAGE)
+    out.resize_u8(data_end, 0)
+    out.copy_from_slice(0x10, b"NRO0", 0, 4)
+    out.put_u32_le(NRO_SIZE, data_end.to_u32())
+    for (index, from, to) in [(0u64, 0u64, p.ro_at), (1, p.ro_at, p.data_at), (2, p.data_at, data_end)] {
+        out.put_u32_le(NRO_SEGMENTS + index * 8, from.to_u32())
+        out.put_u32_le(NRO_SEGMENTS + index * 8 + 4, (to - from).to_u32())
+    }
+    out.put_u32_le(NRO_BSS_SIZE, (memory_end - data_end).to_u32())
+    out.copy_from_slice(NRO_BUILD_ID, p.build_id, 0, 32)
+    out
+}
+
+/// An unsigned NPDM with only the fields `read_npdm` reads.
+pub fn write_npdm(n: Npdm) -> Vec<u8> {
+    let out = Vec.zeroed_u8(META_SIZE + ACI_SIZE)
+    out.copy_from_slice(0, b"META", 0, 4)
+    let space: u8 = match n.address_space {
+        .Bits32 => 0
+        .Bits36 => 1
+        .Bits32NoReserved => 2
+        .Bits39 => 3
+    }
+    std.bytes.set_byte(mut out, META_FLAGS, space << 1 | 1)
+    std.bytes.set_byte(mut out, META_PRIORITY, n.priority)
+    std.bytes.set_byte(mut out, META_CORE, n.core)
+    out.put_u32_le(META_STACK, n.stack_size)
+    out.put_u32_le(META_ACI, META_SIZE.to_u32())
+    out.put_u32_le(META_ACI + 4, ACI_SIZE.to_u32())
+    out.copy_from_slice(META_SIZE, b"ACI0", 0, 4)
+    out.put_u64_le(META_SIZE + ACI_TITLE, n.title_id)
+    out
+}

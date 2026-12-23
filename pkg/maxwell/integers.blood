@@ -1,0 +1,324 @@
+/// Integer arithmetic, shifts, logic and conversions.
+namespace maxwell
+
+priv fn Emitter.negate(mut e: Emitter, v: spirv.Id, on: bool) -> spirv.Id {
+    if !on { return v }
+    let zero = e.n(0)
+    e.uint(.ISub, [zero, v])
+}
+
+/// `Iadd`, and `Iscadd`, which shifts its first source left before adding.
+fn Emitter.iadd(mut e: Emitter, i: Instruction) {
+    let a = e.read(i.get(.A))
+    if i.op is .Iscadd {
+        let by = e.n(i.get(.Shift))
+        a = e.uint(.ShiftLeftLogical, [a, by])
+    }
+    let b = e.value(i.b())
+    // Negating both sources would be useless, so that encoding means "plus one" instead.
+    let plus_one = i.has(.NegA) && i.has(.NegB)
+    let x = e.negate(a, i.has(.NegA) && !plus_one)
+    let y = e.negate(b, i.has(.NegB) && !plus_one)
+    let v = e.uint(.IAdd, [x, y])
+    if plus_one {
+        let one = e.n(1)
+        v = e.uint(.IAdd, [v, one])
+    }
+    e.write(i.get(.Dst), v)
+}
+
+fn Emitter.iadd3(mut e: Emitter, i: Instruction) {
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let c = e.value(i.c())
+    let x = e.negate(a, i.has(.NegA))
+    let y = e.negate(b, i.has(.NegB))
+    let z = e.negate(c, i.has(.NegC))
+    let xy = e.uint(.IAdd, [x, y])
+    let v = e.uint(.IAdd, [xy, z])
+    e.write(i.get(.Dst), v)
+}
+
+fn Emitter.imnmx(mut e: Emitter, i: Instruction) {
+    let signed = i.has(.SignedA)
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let low = e.umath(if signed { .SMin } else { .UMin }, [a, b])
+    let high = e.umath(if signed { .SMax } else { .UMax }, [a, b])
+    let smaller = e.predicate_c(i)
+    let v = e.uint(.Select, [smaller, low, high])
+    e.write(i.get(.Dst), v)
+}
+
+priv fn Emitter.compare_integers(mut e: Emitter, how: u32, signed: bool, a: spirv.Id, b: spirv.Id) -> spirv.Id {
+    let code: spirv.Op = match how {
+        0 => { return e.m.bool(false) }
+        1 => if signed { .SLessThan } else { .ULessThan }
+        2 => .IEqual
+        3 => if signed { .SLessThanEqual } else { .ULessThanEqual }
+        4 => if signed { .SGreaterThan } else { .UGreaterThan }
+        5 => .INotEqual
+        6 => if signed { .SGreaterThanEqual } else { .UGreaterThanEqual }
+        _ => { return e.m.bool(true) }
+    }
+    e.truth(code, [a, b])
+}
+
+fn Emitter.icompare(mut e: Emitter, i: Instruction) fails { Error } {
+    if i.op is .Icmp {
+        let c = e.value(i.c())
+        let zero = e.n(0)
+        let on = e.compare_integers(i.get(.Compare), i.has(.SignedA), c, zero)
+        e.pick(i, on)
+        return
+    }
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let v = e.compare_integers(i.get(.Compare), i.has(.SignedA), a, b)
+    if i.op is .Iset { e.set_register(i, v)? } else { e.set_predicates(i, v)? }
+}
+
+/// The low or high half of `v`, widened to 32 bits.
+priv fn Emitter.half(mut e: Emitter, v: spirv.Id, high: bool, signed: bool) -> spirv.Id {
+    let sixteen = e.n(16)
+    if high { return e.uint(if signed { .ShiftRightArithmetic } else { .ShiftRightLogical }, [v, sixteen]) }
+    if signed {
+        let up = e.uint(.ShiftLeftLogical, [v, sixteen])
+        return e.uint(.ShiftRightArithmetic, [up, sixteen])
+    }
+    let mask = e.n(0xFFFF)
+    e.uint(.BitwiseAnd, [v, mask])
+}
+
+/// Multiplies two 16-bit halves and adds.
+fn Emitter.xmad(mut e: Emitter, i: Instruction) fails { Error } {
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let c = e.value(i.c())
+    let sixteen = e.n(16)
+    let b_up = e.uint(.ShiftLeftLogical, [b, sixteen])
+    let x = e.half(a, i.has(.HighA), i.has(.SignedA))
+    let y = e.half(b, i.has(.HighB), i.has(.SignedB))
+    let product = e.uint(.IMul, [x, y])
+    if i.has(.Shift) { product = e.uint(.ShiftLeftLogical, [product, sixteen]) }
+    let add = match i.get(.Carry) {
+        0 => c
+        1 => e.half(c, false, false)
+        2 => e.half(c, true, false)
+        4 => e.uint(.IAdd, [c, b_up])
+        _ => { fail e.refuse("XMAD.CSFU isn't supported") }
+    }
+    let v = e.uint(.IAdd, [product, add])
+    if i.has(.Merge) {
+        let low = e.half(v, false, false)
+        v = e.uint(.BitwiseOr, [low, b_up])
+    }
+    e.write(i.get(.Dst), v)
+}
+
+// SPIR-V shifts by 32 or more are undefined. On Maxwell they shift everything out.
+
+priv fn Emitter.shift_logical(mut e: Emitter, code: spirv.Op, v: spirv.Id, by: spirv.Id) -> spirv.Id {
+    let mask = e.n(31)
+    let small = e.uint(.BitwiseAnd, [by, mask])
+    let moved = e.uint(code, [v, small])
+    let size = e.n(32)
+    let fits = e.truth(.ULessThan, [by, size])
+    let zero = e.n(0)
+    e.uint(.Select, [fits, moved, zero])
+}
+
+priv fn Emitter.shift_signed(mut e: Emitter, v: spirv.Id, by: spirv.Id) -> spirv.Id {
+    let most = e.n(31)
+    let small = e.umath(.UMin, [by, most])
+    e.uint(.ShiftRightArithmetic, [v, small])
+}
+
+fn Emitter.shift(mut e: Emitter, i: Instruction) {
+    let a = e.read(i.get(.A))
+    let by = e.value(i.b())
+    if i.has(.Wrap) {
+        let mask = e.n(31)
+        by = e.uint(.BitwiseAnd, [by, mask])
+    }
+    let v = if i.op is .Shl { e.shift_logical(.ShiftLeftLogical, a, by) } else if i.has(.SignedA) {
+        e.shift_signed(a, by)
+    } else { e.shift_logical(.ShiftRightLogical, a, by) }
+    e.write(i.get(.Dst), v)
+}
+
+/// The position and length of a bit field, packed as `position | length << 8`.
+priv fn Emitter.span(mut e: Emitter, packed: spirv.Id) -> (spirv.Id, spirv.Id) {
+    let mask = e.n(0xFF)
+    let eight = e.n(8)
+    let at = e.uint(.BitwiseAnd, [packed, mask])
+    let rest = e.uint(.ShiftRightLogical, [packed, eight])
+    (at, e.uint(.BitwiseAnd, [rest, mask]))
+}
+
+/// The lowest `count` bits set.
+priv fn Emitter.low_bits(mut e: Emitter, count: spirv.Id) -> spirv.Id {
+    let one = e.n(1)
+    let end = e.shift_logical(.ShiftLeftLogical, one, count)
+    e.uint(.ISub, [end, one])
+}
+
+/// Takes out a bit field.
+fn Emitter.bfe(mut e: Emitter, i: Instruction) {
+    let a = e.read(i.get(.A))
+    let packed = e.value(i.b())
+    let (at, count) = e.span(packed)
+    let v = if i.has(.SignedA) {
+        let moved = e.shift_signed(a, at)
+        let size = e.n(32)
+        let limited = e.umath(.UMin, [count, size])
+        let up = e.uint(.ISub, [size, limited])
+        let top = e.shift_logical(.ShiftLeftLogical, moved, up)
+        e.shift_signed(top, up)
+    } else {
+        let moved = e.shift_logical(.ShiftRightLogical, a, at)
+        let mask = e.low_bits(count)
+        e.uint(.BitwiseAnd, [moved, mask])
+    }
+    e.write(i.get(.Dst), v)
+}
+
+/// Puts the low bits of the first source into a bit field of the third.
+fn Emitter.bfi(mut e: Emitter, i: Instruction) {
+    let a = e.read(i.get(.A))
+    let packed = e.value(i.b())
+    let base = e.value(i.c())
+    let (at, count) = e.span(packed)
+    let low = e.low_bits(count)
+    let mask = e.shift_logical(.ShiftLeftLogical, low, at)
+    let moved = e.shift_logical(.ShiftLeftLogical, a, at)
+    let others = e.uint(.Not, [mask])
+    let x = e.uint(.BitwiseAnd, [moved, mask])
+    let y = e.uint(.BitwiseAnd, [base, others])
+    let v = e.uint(.BitwiseOr, [x, y])
+    e.write(i.get(.Dst), v)
+}
+
+/// Builds a word from any four bytes of two registers. Each digit of the constant picks one; adding 8
+/// means eight copies of that byte's sign bit instead.
+fn Emitter.prmt(mut e: Emitter, i: Instruction) fails { Error } {
+    let picks: u32 = match i.b() {
+        .Constant(v) => v
+        .Register(RZ) => 0
+        _ => { fail e.refuse("only a constant PRMT is supported") }
+    }
+    let sources = [e.read(i.get(.A)), e.value(i.c())]
+    let mask = e.n(0xFF)
+    let v = e.n(0)
+    for k in 0..4u32 {
+        let pick = (picks >> (k * 4)) & 15
+        let up = e.n(k * 8)
+        let from = sources[pick / 4 % 2]
+        let moved = if pick < 8 {
+            let down = e.n(pick % 4 * 8)
+            e.uint(.ShiftRightLogical, [from, down])
+        } else {
+            let left = e.n(24 - pick % 4 * 8)
+            let top = e.uint(.ShiftLeftLogical, [from, left])
+            let all = e.n(31)
+            e.uint(.ShiftRightArithmetic, [top, all])
+        }
+        let byte = e.uint(.BitwiseAnd, [moved, mask])
+        let placed = e.uint(.ShiftLeftLogical, [byte, up])
+        v = e.uint(.BitwiseOr, [v, placed])
+    }
+    e.write(i.get(.Dst), v)
+}
+
+/// Stores a logic result, and what it says about the predicate if this form has one.
+priv fn Emitter.write_logic(mut e: Emitter, i: Instruction, v: spirv.Id) {
+    if i.find(.P) is .Some(p) {
+        let zero = e.n(0)
+        let told = match i.get(.Test) {
+            0 => e.m.bool(false)
+            1 => e.m.bool(true)
+            2 => e.truth(.IEqual, [v, zero])
+            _ => e.truth(.INotEqual, [v, zero])
+        }
+        e.write_predicate(p, told)
+    }
+    e.write(i.get(.Dst), v)
+}
+
+fn Emitter.lop(mut e: Emitter, i: Instruction) {
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    if i.has(.NotA) { a = e.uint(.Not, [a]) }
+    if i.has(.NotB) { b = e.uint(.Not, [b]) }
+    let v = match i.get(.Kind) {
+        0 => e.uint(.BitwiseAnd, [a, b])
+        1 => e.uint(.BitwiseOr, [a, b])
+        2 => e.uint(.BitwiseXor, [a, b])
+        _ => b
+    }
+    e.write_logic(i, v)
+}
+
+/// Any logic of three sources: bit `a * 4 + b * 2 + c` of the table is the result for those inputs.
+fn Emitter.lop3(mut e: Emitter, i: Instruction) {
+    let sources = [e.read(i.get(.A)), e.value(i.b()), e.value(i.c())]
+    let v = e.n(0)
+    for case_ in 0..8u32 {
+        if (i.get(.Table) >> case_) & 1 == 0 { continue }
+        let term = e.n(0xFFFF_FFFF)
+        for k in 0..3u32 {
+            let on = (case_ >> (2 - k)) & 1 == 1
+            let s = if on { sources[k] } else { e.uint(.Not, [sources[k]]) }
+            term = e.uint(.BitwiseAnd, [term, s])
+        }
+        v = e.uint(.BitwiseOr, [v, term])
+    }
+    e.write_logic(i, v)
+}
+
+fn Emitter.pset(mut e: Emitter, i: Instruction) fails { Error } {
+    let a = e.predicate(Predicate { index: i.get(.PredA), inverted: i.has(.PredANot) })
+    let b = e.predicate(Predicate { index: i.get(.PredB), inverted: i.has(.PredBNot) })
+    let ab = e.join(i.get(.LogicAb), a, b)?
+    if i.op is .Pset { e.set_register(i, ab)? } else { e.set_predicates(i, ab)? }
+}
+
+/// The integer source of a conversion: a byte, half or whole word, then absolute value and negation.
+priv fn Emitter.converted(mut e: Emitter, i: Instruction) -> spirv.Id fails { Error } {
+    let v = e.value(i.b())
+    let signed = i.has(.SignedB)
+    let width: u32 = match i.get(.Size) {
+        0 => 8
+        1 => 16
+        2 => 32
+        _ => { fail e.refuse("64-bit integers aren't supported") }
+    }
+    let first = i.get(.Byte) * 8
+    if first % width != 0 { fail e.refuse("the integer's position doesn't fit its size") }
+    if width < 32 {
+        let up = e.n(32 - width - first)
+        let down = e.n(32 - width)
+        v = e.uint(.ShiftLeftLogical, [v, up])
+        v = e.uint(if signed { .ShiftRightArithmetic } else { .ShiftRightLogical }, [v, down])
+    }
+    if i.has(.AbsB) && signed {
+        let minus = e.negate(v, true)
+        v = e.umath(.SMax, [v, minus])
+    }
+    e.negate(v, i.has(.NegB))
+}
+
+fn Emitter.i2f(mut e: Emitter, i: Instruction) fails { Error } {
+    let signed = i.has(.SignedB)
+    if !signed && i.has(.NegB) { fail e.refuse("I2F of a negated unsigned number isn't supported") }
+    let from = e.converted(i)?
+    let v = e.float(if signed { .ConvertSToF } else { .ConvertUToF }, [from])
+    // The most negative number has no positive twin, so its absolute value comes out negative.
+    if signed && i.has(.AbsB) && !i.has(.NegB) { v = e.fmath(.FAbs, [v]) }
+    e.write_float(i.get(.Dst), v)
+}
+
+fn Emitter.i2i(mut e: Emitter, i: Instruction) fails { Error } {
+    let v = e.converted(i)?
+    e.write(i.get(.Dst), v)
+}

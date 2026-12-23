@@ -1,0 +1,169 @@
+/// What the guest may see and do at each address. Guest pages are 4 KB; the machine's may be larger.
+namespace host
+
+/// Memory states, as switchbrew.org/wiki/SVC lists them. The low byte is the type a guest sees.
+pub const STATE_FREE: u32 = 0
+pub const STATE_CODE: u32 = 0x00DC_7E03
+pub const STATE_CODE_DATA: u32 = 0x03FE_BD04
+pub const STATE_NORMAL: u32 = 0x037E_BD05
+pub const STATE_STACK: u32 = 0x005C_3C0B
+pub const STATE_THREAD_LOCAL: u32 = 0x0040_200C
+pub const STATE_INACCESSIBLE: u32 = 0x10
+pub const CAN_REPROTECT: u32 = 1 << 8
+pub const CAN_ALIAS: u32 = 1 << 15
+pub const CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24
+
+pub const ATTRIBUTE_LOCKED: u32 = 1
+pub const ATTRIBUTE_UNCACHED: u32 = 8
+pub const ATTRIBUTE_PERMISSION_LOCKED: u32 = 16
+
+pub const READ: u32 = 1
+pub const WRITE: u32 = 2
+pub const READ_WRITE: u32 = 3
+pub const EXECUTE: u32 = 4
+
+/// No guest memory is at or above this address.
+pub const ADDRESS_END: u64 = 1 << 48
+
+/// `[from, to)`, with the same properties throughout.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Block {
+    pub from: u64
+    pub to: u64
+    pub state: u32
+    pub permission: u32
+    pub attribute: u32
+    pub unused: u32 = 0
+    /// For memory made by MapMemory, where its first byte came from.
+    pub source: u64 = 0
+}
+
+pub const MAX_BLOCKS: u64 = 4096
+
+/// Blocks in address order. Neighbours that could be one block are one. All zeros is an empty map.
+@repr(C) @derive(Copy)
+pub struct MemoryMap { pub count: u64, pub blocks: [Block; 4096] }
+
+/// Index of the first block that ends after `at`.
+priv fn MemoryMap.index_after(m: MemoryMap, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = m.count
+    while low < high {
+        let middle = (low + high) / 2
+        if m.blocks[middle].to > at { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+/// The block at `at`, or the free or unusable range around it.
+pub fn MemoryMap.at(m: MemoryMap, at: u64) -> Block {
+    if at >= ADDRESS_END { return Block { from: ADDRESS_END, to: std.u64.MAX, state: STATE_INACCESSIBLE, permission: 0, attribute: 0 } }
+    let i = m.index_after(at)
+    if i < m.count && m.blocks[i].from <= at { return m.blocks[i] }
+    Block {
+        from: if i > 0 { m.blocks[i - 1].to } else { 0 }
+        to: if i < m.count { m.blocks[i].from } else { ADDRESS_END }
+        state: STATE_FREE, permission: 0, attribute: 0
+    }
+}
+
+/// Whether the guest may access all of `[at, at + size)`. True for an empty range.
+pub fn MemoryMap.allows(m: MemoryMap, at: u64, size: u64, permission: u32) -> bool {
+    if size == 0 { return true }
+    if at >= ADDRESS_END || size > ADDRESS_END - at { return false }
+    m.all(at, at + size, { b => b.state != STATE_FREE && b.permission & permission == permission })
+}
+
+/// Whether `holds` is true for everything in `[from, to)`, free ranges included.
+pub fn MemoryMap.all(m: MemoryMap, from: u64, to: u64, holds: Block -> bool) -> bool {
+    let at = from
+    while at < to {
+        let b = m.at(at)
+        if !holds(b) { return false }
+        at = b.to
+    }
+    true
+}
+
+pub fn MemoryMap.is_free(m: MemoryMap, from: u64, to: u64) -> bool { m.all(from, to, { b => b.state == STATE_FREE }) }
+
+/// Makes `[b.from, b.to)` exactly `b`, or free. False, with nothing changed, if there are too many
+/// blocks.
+pub fn MemoryMap.set(mut m: MemoryMap, b: Block) -> bool {
+    if b.from >= b.to { return true }
+    let first = m.index_after(b.from)
+    let last = first
+    while last < m.count && m.blocks[last].from < b.to { last += 1 }
+    let pieces: [Block; 3] = [b, b, b]
+    let n: u64 = 0
+    if first < last && m.blocks[first].from < b.from {
+        pieces[n] = Block { to: b.from, ..m.blocks[first] }
+        n += 1
+    }
+    if b.state != STATE_FREE {
+        pieces[n] = b
+        n += 1
+    }
+    if first < last && m.blocks[last - 1].to > b.to {
+        pieces[n] = m.blocks[last - 1].starting_at(b.to)
+        n += 1
+    }
+    if m.count - (last - first) + n > MAX_BLOCKS { return false }
+    m.move_tail(last, first + n)
+    for i in 0..n { m.blocks[first + i] = pieces[i] }
+    m.merge(if first > 0 { first - 1 } else { 0 }, first + n)
+    true
+}
+
+pub fn Block.starting_at(b: Block, from: u64) -> Block {
+    Block { from, source: if b.source == 0 { 0 } else { b.source + (from - b.from) }, ..b }
+}
+
+/// Moves the blocks from `old` onwards so that they start at `new`.
+priv fn MemoryMap.move_tail(mut m: MemoryMap, old: u64, new: u64) {
+    let tail = m.count - old
+    if new < old { for i in 0..tail { m.blocks[new + i] = m.blocks[old + i] } }
+    if new > old { for i in 0..tail { m.blocks[new + tail - 1 - i] = m.blocks[old + tail - 1 - i] } }
+    m.count = new + tail
+}
+
+/// Whether `next` starts where `b` ends and differs in nothing else.
+pub fn Block.continues_as(b: Block, next: Block) -> bool {
+    b.to == next.from && b.state == next.state && b.permission == next.permission && b.attribute == next.attribute && b.starting_at(next.from).source == next.source
+}
+
+/// Joins neighbours that differ in nothing, from block `from` up to and including block `to`.
+priv fn MemoryMap.merge(mut m: MemoryMap, from: u64, to: u64) {
+    let i = from
+    let end = to
+    while i < end && i + 1 < m.count {
+        let next = m.blocks[i + 1]
+        if m.blocks[i].continues_as(next) {
+            m.blocks[i].to = next.to
+            m.move_tail(i + 2, i + 1)
+            end -= 1
+        } else { i += 1 }
+    }
+}
+
+/// How a run of machine pages must be protected.
+@derive(Copy, Eq, Show)
+pub struct PageRun { pub to: u64, pub permission: u32, pub is_free: bool }
+
+/// The protection for the machine page at `at`, and how far it stays the same without looking
+/// further. A machine page that holds several blocks gets everything any of them allows, so guard
+/// pages smaller than a machine page don't always guard.
+pub fn MemoryMap.pages_at(m: MemoryMap, at: u64, page: u64) -> PageRun {
+    let b = m.at(at)
+    if b.to >= at + page { return PageRun { to: b.to / page * page, permission: b.permission, is_free: b.state == STATE_FREE } }
+    let permission = b.permission
+    let is_free = b.state == STATE_FREE
+    let from = b.to
+    while from < at + page {
+        let next = m.at(from)
+        permission |= next.permission
+        if next.state != STATE_FREE { is_free = false }
+        from = next.to
+    }
+    PageRun { to: at + page, permission, is_free }
+}

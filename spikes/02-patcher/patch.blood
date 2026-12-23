@@ -1,0 +1,137 @@
+/// Finds every trapping instruction, points it at a veneer, and generates the veneers and the
+/// shared save/call/restore routine they enter.
+namespace patcher.patch
+
+pub enum Fault {
+    TooFar { at: u64 }
+}
+
+pub struct Code {
+    /// Patched text, then veneers, then the common routine.
+    pub bytes: Vec<u8>
+    pub text_len: u64
+    pub common: u64
+    pub svcs: u64
+    pub tls_reads: u64
+}
+
+pub const VENEER_WORDS: u64 = 6
+/// `code` bits 16 and up: 0 is a system call, 1 is a thread pointer read into register `code & 31`.
+pub const KIND_TLS: u32 = 1
+
+/// Layout of the saved context the handler gets. `x[31]` is the flags word.
+pub const CTX_RET: u32 = 256
+pub const CTX_SP: u32 = 264
+pub const CTX_Q: u32 = 272
+pub const CTX_SIZE: u32 = 784
+
+/// Offsets of the words to rewrite, in order.
+pub fn find_sites(text: [u8], skips: [patcher.image.Skip]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    for s in skips {
+        scan(text, at, s.from, mut out)
+        at = s.to
+    }
+    scan(text, at, text.len(), mut out)
+    out
+}
+
+priv fn scan(text: [u8], from: u64, to: u64, mut out: Vec<u32>) {
+    let at = from
+    while at + 4 <= to {
+        let w = std.bytes.load_u32_le(text, at)
+        // Both forms are system instructions, so one test on the top byte rejects nearly all code.
+        if (w & 0xFE00_0000) == 0xD400_0000 {
+            if patcher.a64.is_svc(w) || patcher.a64.is_mrs_tpidrro(w) { out.push(at.to_u32()) }
+        }
+        at += 4
+    }
+}
+
+/// Rewrites `text`. `slot_of` turns the end of the code into the address of the handler
+/// pointer and its `user` word, which must be within 1 MiB of it.
+pub fn rewrite(move text: Vec<u8>, skips: [patcher.image.Skip], slot_of: u64 -> u64) -> Code fails { Fault } {
+    let sites = find_sites(text, skips)
+    let text_len = text.len()
+    let common = text_len + sites.len() * VENEER_WORDS * 4
+    let out = std.bytes.Bytes.from_vec(move text)
+    out.reserve(sites.len() * VENEER_WORDS * 4 + 512)
+    let svcs: u64 = 0
+    let tls_reads: u64 = 0
+    for s in sites {
+        let at = s.to_u64()
+        let w = std.bytes.load_u32_le(out, at)
+        let v = out.len()
+        let kind: u32 = if patcher.a64.is_svc(w) { 0 } else { KIND_TLS }
+        let arg = if kind == 0 { patcher.a64.svc_imm(w) } else { patcher.a64.rt(w) }
+        if kind == 0 { svcs += 1 } else { tls_reads += 1 }
+        try {
+            out.put_u32_le(at, patcher.a64.b(at, v)?)
+            out.push_u32_le(patcher.a64.stp_pre(16, 30, patcher.a64.SP, -16))
+            out.push_u32_le(patcher.a64.movz_w(16, arg))
+            out.push_u32_le(patcher.a64.movk_w16(16, kind))
+            out.push_u32_le(patcher.a64.bl(v + 12, common)?)
+            out.push_u32_le(patcher.a64.ldp_post(16, 30, patcher.a64.SP, 16))
+            out.push_u32_le(patcher.a64.b(v + 20, at + 4)?)
+        } catch {
+            patcher.a64.OutOfRange { .. } => fail Fault.TooFar { at }
+        }
+    }
+    let end = common + COMMON_WORDS * 4
+    try { emit_common(mut out, slot_of(end))? } catch {
+        patcher.a64.OutOfRange { .. } => fail Fault.TooFar { at: common }
+    }
+    assert out.len() == end
+    Code { bytes: out.into_vec(), text_len, common, svcs, tls_reads }
+}
+
+pub const COMMON_WORDS: u64 = 86
+
+/// Saves every register into a context on the stack, calls `handler(ctx, code, user)`, and reloads the
+/// registers from the context, so the handler can change any of them. The veneer's own pushed
+/// pair is rewritten too, which is how x16 and x30 get their values back.
+priv fn emit_common(mut out: std.bytes.Bytes, slot: u64) fails { patcher.a64.OutOfRange } {
+    let sp = patcher.a64.SP
+    out.push_u32_le(patcher.a64.sub_i(sp, sp, CTX_SIZE))
+    for i in 0..15 {
+        let r: u32 = i.to_u32() * 2
+        out.push_u32_le(patcher.a64.stp(r, r + 1, sp, (r * 8).to_i32()))
+    }
+    out.push_u32_le(patcher.a64.str_x(30, sp, CTX_RET))
+    out.push_u32_le(patcher.a64.ldr_x(2, sp, CTX_SIZE))
+    out.push_u32_le(patcher.a64.ldr_x(3, sp, CTX_SIZE + 8))
+    out.push_u32_le(patcher.a64.str_x(2, sp, 128))
+    out.push_u32_le(patcher.a64.str_x(3, sp, 240))
+    out.push_u32_le(patcher.a64.mrs_nzcv(2))
+    out.push_u32_le(patcher.a64.str_x(2, sp, 248))
+    out.push_u32_le(patcher.a64.add_i(2, sp, CTX_SIZE + 16))
+    out.push_u32_le(patcher.a64.str_x(2, sp, CTX_SP))
+    for i in 0..16 {
+        let r: u32 = i.to_u32() * 2
+        out.push_u32_le(patcher.a64.stp_q(r, r + 1, sp, (CTX_Q + r * 16).to_i32()))
+    }
+    out.push_u32_le(patcher.a64.add_i(0, sp, 0))
+    out.push_u32_le(patcher.a64.mov_w(1, 16))
+    let here = out.len()
+    out.push_u32_le(patcher.a64.ldr_lit(2, here, slot + 8)?)
+    out.push_u32_le(patcher.a64.ldr_lit(17, here + 4, slot)?)
+    out.push_u32_le(patcher.a64.blr(17))
+    for i in 0..16 {
+        let r: u32 = i.to_u32() * 2
+        out.push_u32_le(patcher.a64.ldp_q(r, r + 1, sp, (CTX_Q + r * 16).to_i32()))
+    }
+    out.push_u32_le(patcher.a64.ldr_x(2, sp, 248))
+    out.push_u32_le(patcher.a64.msr_nzcv(2))
+    out.push_u32_le(patcher.a64.ldr_x(2, sp, 128))
+    out.push_u32_le(patcher.a64.str_x(2, sp, CTX_SIZE))
+    out.push_u32_le(patcher.a64.ldr_x(2, sp, 240))
+    out.push_u32_le(patcher.a64.str_x(2, sp, CTX_SIZE + 8))
+    out.push_u32_le(patcher.a64.ldr_x(30, sp, CTX_RET))
+    for i in 0..15 {
+        let r: u32 = i.to_u32() * 2
+        out.push_u32_le(patcher.a64.ldp(r, r + 1, sp, (r * 8).to_i32()))
+    }
+    out.push_u32_le(patcher.a64.add_i(sp, sp, CTX_SIZE))
+    out.push_u32_le(patcher.a64.RET)
+}

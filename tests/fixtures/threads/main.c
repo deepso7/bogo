@@ -1,0 +1,420 @@
+// Threads, locks, condition variables, events, timeouts and address waits. Returns 0, or the number
+// of the first test that failed.
+#define MEMORY_FUNCTIONS
+#include "sync.h"
+
+#define MAX 8
+#define SMALL_STACK 4096
+#define PRIORITY 44
+
+struct thread {
+    u32 handle;
+    u32 number;
+    void *argument;
+};
+
+static u8 stacks[MAX][SMALL_STACK] __attribute__((aligned(4096)));
+static struct thread threads[MAX];
+static u32 main_handle;
+
+static u32 self(void) {
+    struct thread *t;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(t));
+    return t ? t->handle : main_handle;
+}
+
+static void set_self(struct thread *t) { __asm__ volatile("msr tpidr_el0, %0" : : "r"(t)); }
+
+static int start_at(u32 i, void (*entry)(void *), void *argument, s32 priority) {
+    threads[i].number = i;
+    threads[i].argument = argument;
+    if (call_create_thread(&threads[i].handle, entry, &threads[i], stacks[i] + SMALL_STACK, priority, (s32)(i % 4))) return 0;
+    return call_start_thread(threads[i].handle, 0, 0, 0) == 0;
+}
+
+static int start(u32 i, void (*entry)(void *), void *argument) { return start_at(i, entry, argument, PRIORITY); }
+
+// Waits for the first `count` threads to exit and closes their handles.
+static int join(u32 count) {
+    u32 index;
+    for (u32 i = 0; i < count; i++) {
+        if (call_wait(&index, &threads[i].handle, 1, -1) != 0 || index != 0) return 0;
+        if (call_close(threads[i].handle, 0, 0, 0) != 0) return 0;
+    }
+    return 1;
+}
+
+static void does_nothing(void *t) { (void)t; }
+
+static int creation(void) {
+    u32 handle, second, index;
+    u64 id, other;
+    void *top = stacks[0] + SMALL_STACK;
+    CHECK(call_create_thread(&handle, does_nothing, 0, top, 64, 0) == INVALID_PRIORITY);
+    CHECK(call_create_thread(&handle, does_nothing, 0, top, -1, 0) == INVALID_PRIORITY);
+    CHECK(call_create_thread(&handle, does_nothing, 0, top, PRIORITY, 4) == INVALID_CORE);
+    CHECK(call_create_thread(&handle, does_nothing, 0, top, PRIORITY, -2) == 0);
+    CHECK(handle != 0 && (handle & 0xc0000000) == 0);
+    CHECK(call_thread_id(&id, handle) == 0 && call_thread_id(&other, CURRENT_THREAD) == 0 && id != other);
+    // It hasn't run, so it hasn't exited.
+    CHECK(call_wait(&index, &handle, 1, 0) == TIMED_OUT);
+    CHECK(call_start_thread(handle, 0, 0, 0) == 0);
+    CHECK(call_start_thread(handle, 0, 0, 0) == INVALID_STATE);
+    CHECK(call_wait(&index, &handle, 1, -1) == 0);
+    CHECK(call_start_thread(handle, 0, 0, 0) == INVALID_STATE);
+    CHECK(call_close(handle, 0, 0, 0) == 0);
+    CHECK(call_close(handle, 0, 0, 0) == INVALID_HANDLE);
+    CHECK(call_start_thread(handle, 0, 0, 0) == INVALID_HANDLE);
+    CHECK(call_create_thread(&second, does_nothing, 0, top, PRIORITY, 0) == 0);
+    CHECK(second != handle);
+    // Closing the handle of a thread that never ran frees it.
+    CHECK(call_close(second, 0, 0, 0) == 0);
+    CHECK(call_close(CURRENT_THREAD, 0, 0, 0) == INVALID_HANDLE);
+    return 1;
+}
+
+static int properties(void) {
+    s32 priority, core;
+    u64 mask;
+    CHECK(call_get_priority(&priority, CURRENT_THREAD) == 0 && priority == PRIORITY);
+    CHECK(call_set_priority(CURRENT_THREAD, 30, 0, 0) == 0);
+    CHECK(call_get_priority(&priority, main_handle) == 0 && priority == 30);
+    CHECK(call_set_priority(CURRENT_THREAD, 64, 0, 0) == INVALID_PRIORITY);
+    CHECK(call_set_priority(0x1234, 30, 0, 0) == INVALID_HANDLE);
+    CHECK(call_set_priority(CURRENT_THREAD, PRIORITY, 0, 0) == 0);
+    CHECK(call_get_core_mask(&core, &mask, CURRENT_THREAD) == 0 && core == 0 && mask == 1);
+    CHECK(call_set_core_mask(CURRENT_THREAD, 2, 0xc, 0) == 0);
+    CHECK(call_get_core_mask(&core, &mask, CURRENT_THREAD) == 0 && core == 2 && mask == 0xc);
+    CHECK(call_processor(0, 0, 0, 0) == 2);
+    CHECK(call_set_core_mask(CURRENT_THREAD, 1, 0xc, 0) == INVALID_COMBINATION);
+    CHECK(call_set_core_mask(CURRENT_THREAD, 0, 0x10, 0) == INVALID_CORE);
+    CHECK(call_set_core_mask(CURRENT_THREAD, (u32)-2, 0, 0) == 0);
+    CHECK(call_processor(0, 0, 0, 0) == 0);
+    return 1;
+}
+
+#define ROUNDS 2000
+static u32 mutex, key, other_key, trouble;
+static volatile u64 plain_counter;
+
+static void counts(void *argument) {
+    set_self(argument);
+    u32 me = self();
+    for (u32 i = 0; i < ROUNDS; i++) {
+        lock(&mutex, me);
+        u64 before = plain_counter;
+        // Gives the others a chance to break in.
+        if (i % 64 == 0) call_sleep(0, 0, 0, 0);
+        plain_counter = before + 1;
+        unlock(&mutex, me);
+    }
+    if (self() != me) add_to(&trouble, 1);
+}
+
+static int contention(void) {
+    plain_counter = 0;
+    for (u32 i = 0; i < MAX; i++) CHECK(start(i, counts, 0));
+    CHECK(join(MAX));
+    CHECK(plain_counter == MAX * ROUNDS);
+    CHECK(mutex == 0 && sdk_calls_failed == 0 && trouble == 0);
+    return 1;
+}
+
+#define ITEMS 500
+#define QUEUE 4
+static u32 queue[QUEUE], queued, taken;
+static u64 total;
+
+static void produces(void *argument) {
+    set_self(argument);
+    u32 me = self();
+    for (u32 i = 1; i <= ITEMS; i++) {
+        lock(&mutex, me);
+        while (queued == QUEUE) wait_on(&other_key, &mutex, me, -1);
+        queue[queued++] = i;
+        wake(&key, 1);
+        unlock(&mutex, me);
+    }
+}
+
+static void consumes(void *argument) {
+    set_self(argument);
+    u32 me = self();
+    for (u32 i = 0; i < ITEMS; i++) {
+        lock(&mutex, me);
+        while (queued == 0) wait_on(&key, &mutex, me, -1);
+        total += queue[--queued];
+        taken++;
+        wake(&other_key, 1);
+        unlock(&mutex, me);
+    }
+}
+
+static int conditions(void) {
+    total = taken = queued = 0;
+    for (u32 i = 0; i < MAX; i++) CHECK(start(i, i % 2 ? consumes : produces, 0));
+    CHECK(join(MAX));
+    CHECK(taken == MAX / 2 * ITEMS && total == (u64)MAX / 2 * ITEMS * (ITEMS + 1) / 2);
+    CHECK(mutex == 0 && queued == 0 && sdk_calls_failed == 0);
+    return 1;
+}
+
+static u32 waiting, woken, order[MAX];
+
+static void waits_its_turn(void *argument) {
+    struct thread *t = argument;
+    set_self(t);
+    lock(&mutex, t->handle);
+    waiting++;
+    wait_on(&key, &mutex, t->handle, -1);
+    order[woken++] = t->number;
+    unlock(&mutex, t->handle);
+}
+
+static void until(u32 *value, u32 wanted) {
+    for (;;) {
+        lock(&mutex, main_handle);
+        u32 now = *value;
+        unlock(&mutex, main_handle);
+        if (now == wanted) return;
+        call_sleep(MILLISECOND / 10, 0, 0, 0);
+    }
+}
+
+static int wake_order(void) {
+    waiting = woken = 0;
+    // Later threads matter more, so they wake first.
+    for (u32 i = 0; i < 4; i++) CHECK(start_at(i, waits_its_turn, 0, 50 - (s32)i));
+    until(&waiting, 4);
+    for (u32 i = 0; i < 3; i++) {
+        CHECK(load(&key) == 1);
+        wake(&key, 1);
+        until(&woken, i + 1);
+        CHECK(order[i] == 3 - i);
+    }
+    // Everybody at once.
+    CHECK(start_at(4, waits_its_turn, 0, 20));
+    until(&waiting, 5);
+    wake(&key, -1);
+    CHECK(join(5));
+    CHECK(woken == 5 && load(&key) == 0);
+    return 1;
+}
+
+static int timeouts(void) {
+    u32 index = 77, writer, reader;
+    lock(&mutex, main_handle);
+    u64 before = ticks();
+    CHECK(wait_on(&key, &mutex, main_handle, 5 * MILLISECOND) == TIMED_OUT);
+    CHECK(ticks() - before >= 5 * TICKS_PER_MILLISECOND);
+    CHECK(mutex == main_handle);
+    unlock(&mutex, main_handle);
+    CHECK(call_wait_key((u64)&mutex + 1, (u64)&key, main_handle, 0) == INVALID_ADDRESS);
+    CHECK(call_wait_key((u64)&mutex, 8, main_handle, 0) == INVALID_CURRENT_MEMORY);
+
+    CHECK(call_create_event(&writer, &reader) == 0);
+    before = ticks();
+    CHECK(call_wait(&index, &reader, 1, 5 * MILLISECOND) == TIMED_OUT);
+    CHECK(ticks() - before >= 5 * TICKS_PER_MILLISECOND);
+    before = ticks();
+    CHECK(call_wait(&index, 0, 0, 2 * MILLISECOND) == TIMED_OUT);
+    CHECK(ticks() - before >= 2 * TICKS_PER_MILLISECOND);
+    before = ticks();
+    call_sleep(3 * MILLISECOND, 0, 0, 0);
+    CHECK(ticks() - before >= 3 * TICKS_PER_MILLISECOND);
+    CHECK(call_close(writer, 0, 0, 0) == 0 && call_close(reader, 0, 0, 0) == 0);
+    return 1;
+}
+
+static u32 ping[2], pong[2];
+
+static void answers(void *argument) {
+    set_self(argument);
+    u32 index;
+    for (u32 i = 0; i < 1000; i++) {
+        if (call_wait(&index, &ping[1], 1, -1) || call_reset_signal(ping[1], 0, 0, 0)) add_to(&trouble, 1);
+        if (call_signal_event(pong[0], 0, 0, 0)) add_to(&trouble, 1);
+    }
+}
+
+static int events(void) {
+    u32 index = 0;
+    CHECK(call_create_event(&ping[0], &ping[1]) == 0 && call_create_event(&pong[0], &pong[1]) == 0);
+    u32 both[2] = {pong[1], ping[1]};
+    CHECK(call_wait(&index, both, 2, 0) == TIMED_OUT);
+    CHECK(call_signal_event(ping[1], 0, 0, 0) == INVALID_HANDLE);
+    CHECK(call_reset_signal(ping[0], 0, 0, 0) == INVALID_HANDLE);
+    CHECK(call_reset_signal(ping[1], 0, 0, 0) == INVALID_STATE);
+    CHECK(call_signal_event(ping[0], 0, 0, 0) == 0);
+    // It stays signaled until it is reset.
+    CHECK(call_wait(&index, both, 2, 0) == 0 && index == 1);
+    CHECK(call_wait(&index, both, 2, -1) == 0 && index == 1);
+    CHECK(call_reset_signal(ping[1], 0, 0, 0) == 0);
+    CHECK(call_wait(&index, both, 2, 0) == TIMED_OUT);
+    CHECK(call_signal_event(ping[0], 0, 0, 0) == 0 && call_clear_event(ping[0], 0, 0, 0) == 0);
+    CHECK(call_wait(&index, both, 2, 0) == TIMED_OUT);
+    CHECK(call_wait(&index, &ping[0], 1, 0) == INVALID_HANDLE);
+    CHECK(call_wait(&index, both, 65, 0) == OUT_OF_RANGE);
+    CHECK(call_wait(&index, (u32 *)16, 1, 0) == INVALID_POINTER);
+    u32 current = CURRENT_THREAD;
+    CHECK(call_wait(&index, &current, 1, 0) == INVALID_HANDLE);
+
+    trouble = 0;
+    CHECK(start(0, answers, 0));
+    for (u32 i = 0; i < 1000; i++) {
+        CHECK(call_signal_event(ping[0], 0, 0, 0) == 0);
+        CHECK(call_wait(&index, &pong[1], 1, -1) == 0);
+        CHECK(call_reset_signal(pong[1], 0, 0, 0) == 0);
+    }
+    CHECK(join(1) && trouble == 0);
+    for (u32 i = 0; i < 2; i++) CHECK(call_close(ping[i], 0, 0, 0) == 0 && call_close(pong[i], 0, 0, 0) == 0);
+    return 1;
+}
+
+static u32 cancel_result;
+
+static void gets_cancelled(void *argument) {
+    set_self(argument);
+    u32 index;
+    cancel_result = call_wait(&index, 0, 0, -1);
+}
+
+static int cancelling(void) {
+    u32 index;
+    CHECK(start(0, gets_cancelled, 0));
+    CHECK(call_cancel(threads[0].handle, 0, 0, 0) == 0);
+    CHECK(join(1) && cancel_result == CANCELLED);
+    // Without a wait in progress, the next one is cancelled, once.
+    CHECK(call_cancel(CURRENT_THREAD, 0, 0, 0) == 0);
+    CHECK(call_wait(&index, 0, 0, MILLISECOND) == CANCELLED);
+    CHECK(call_wait(&index, 0, 0, MILLISECOND) == TIMED_OUT);
+    CHECK(call_cancel(0x1234, 0, 0, 0) == INVALID_HANDLE);
+    return 1;
+}
+
+static u32 slots;
+
+// A semaphore: takes one, or waits until there is one.
+static void takes_slots(void *argument) {
+    set_self(argument);
+    for (u32 i = 0; i < 500; i++) {
+        for (;;) {
+            u32 seen = load(&slots);
+            if (seen != 0) {
+                if (swap_if(&slots, seen, seen - 1) == seen) break;
+                continue;
+            }
+            u32 result = call_wait_address((u64)&slots, 2, 0, (u64)-1l);
+            if (result != 0 && result != INVALID_STATE) add_to(&trouble, 1);
+        }
+    }
+}
+
+static int address_waits(void) {
+    enum { LESS, DECREMENT, EQUAL };
+    u32 word = 5;
+    CHECK(call_wait_address((u64)&word, EQUAL, 4, 0) == INVALID_STATE);
+    CHECK(call_wait_address((u64)&word, EQUAL, 5, 0) == TIMED_OUT);
+    CHECK(call_wait_address((u64)&word, EQUAL, 5, 2 * MILLISECOND) == TIMED_OUT);
+    CHECK(call_wait_address((u64)&word, LESS, 5, 0) == INVALID_STATE);
+    CHECK(call_wait_address((u64)&word, LESS, 6, 0) == TIMED_OUT && load(&word) == 5);
+    CHECK(call_wait_address((u64)&word, DECREMENT, 6, 0) == TIMED_OUT && load(&word) == 4);
+    CHECK(call_wait_address((u64)&word, DECREMENT, 4, 0) == INVALID_STATE && load(&word) == 4);
+    CHECK(call_wait_address((u64)&word, 3, 4, 0) == INVALID_ENUM);
+    CHECK(call_wait_address((u64)&word + 2, EQUAL, 4, 0) == INVALID_ADDRESS);
+    CHECK(call_wait_address(0x1000, EQUAL, 4, 0) == INVALID_CURRENT_MEMORY);
+    CHECK(call_signal_address((u64)&word, 1, 9, 1) == INVALID_STATE && load(&word) == 4);
+    CHECK(call_signal_address((u64)&word, 1, 4, 1) == 0 && load(&word) == 5);
+    // Nobody waits, so the count goes up.
+    CHECK(call_signal_address((u64)&word, 2, 5, 1) == 0 && load(&word) == 6);
+
+    slots = trouble = 0;
+    for (u32 i = 0; i < 4; i++) CHECK(start(i, takes_slots, 0));
+    for (u32 i = 0; i < 4 * 500; i++) {
+        add_to(&slots, 1);
+        CHECK(call_signal_address((u64)&slots, 0, 0, 1) == 0);
+    }
+    CHECK(join(4) && slots == 0 && trouble == 0);
+    return 1;
+}
+
+static u64 deep(u64 value) { return value == 0 ? 100 : bogo_host_call(deep, value - 1) + sdk_step(0); }
+
+// 4 KB of stack, host functions that need far more, and calls back into the program.
+static void runs_deep(void *argument) {
+    struct thread *t = argument;
+    set_self(t);
+    static const char name[] = "rom:/no/such/file";
+    for (u32 i = 0; i < 200; i++) {
+        if (bogo_host_call(deep, 4) != 104) add_to(&trouble, 1);
+        if (bogo_file_open(name, sizeof name - 1, 0) != -1) add_to(&trouble, 1);
+        if (sdk_step(i) != i + 1) add_to(&trouble, 1);
+    }
+    if (self() != t->handle) add_to(&trouble, 1);
+}
+
+static u64 exits(u64 value) {
+    call_exit_thread(0, 0, 0, 0);
+    add_to(&trouble, 1);
+    return value;
+}
+
+// ExitThread from inside two host functions.
+static u64 exits_deeper(u64 value) { return bogo_host_call(exits, value); }
+
+static void leaves_early(void *argument) {
+    set_self(argument);
+    bogo_host_call(exits_deeper, 1);
+    add_to(&trouble, 1);
+}
+
+static int small_stacks(void) {
+    trouble = 0;
+    for (u32 i = 0; i < MAX; i++) CHECK(start(i, i % 2 ? leaves_early : runs_deep, 0));
+    CHECK(join(MAX) && trouble == 0);
+    return 1;
+}
+
+static u64 regions[MAX];
+
+static void notes_region(void *argument) {
+    struct thread *t = argument;
+    set_self(t);
+    u64 at;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(at));
+    regions[t->number] = at;
+    for (u32 i = 0; i < 32; i++) if (((u64 *)at)[i] != 0) add_to(&trouble, 1);
+    for (u32 i = 0; i < 32; i++) ((volatile u64 *)at)[i] = t->number + 1;
+    call_sleep(MILLISECOND, 0, 0, 0);
+    for (u32 i = 0; i < 32; i++) if (((volatile u64 *)at)[i] != t->number + 1) add_to(&trouble, 1);
+}
+
+static int thread_local_regions(void) {
+    trouble = 0;
+    // Twice, so that the second round reuses the first one's memory and must find it clear.
+    for (u32 round = 0; round < 2; round++) {
+        for (u32 i = 0; i < MAX; i++) CHECK(start(i, notes_region, 0));
+        CHECK(join(MAX) && trouble == 0);
+        for (u32 i = 0; i < MAX; i++)
+            for (u32 j = 0; j < i; j++) CHECK(regions[i] != regions[j]);
+    }
+    return 1;
+}
+
+// More threads, one after another, than can exist at once.
+static int many_threads(void) {
+    for (u32 i = 0; i < 300; i++) CHECK(start(0, does_nothing, 0) && join(1));
+    return 1;
+}
+
+HIDDEN int fixture_entry(u64 zero, u32 handle) {
+    static int (*volatile const tests[])(void) = {
+        creation, properties, contention, conditions, wake_order, timeouts, events,
+        cancelling, address_waits, small_stacks, thread_local_regions, many_threads,
+    };
+    main_handle = handle;
+    if (zero != 0) return 100;
+    for (u32 i = 0; i < sizeof tests / sizeof *tests; i++)
+        if (!tests[i]()) return (int)i + 1;
+    return 0;
+}

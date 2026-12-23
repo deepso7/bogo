@@ -1,0 +1,318 @@
+/// Whether generated code does the right thing when it runs is tested in `tests-exec/`. These
+/// tests cover which words change, what is refused, and that `verify` notices damage. Instruction
+/// words come from clang.
+namespace rewrite.tests
+
+const NOP: u32 = 0xD503_201F
+const RET: u32 = 0xD65F_03C0
+const LDAXR_X18_X0: u32 = 0xC85F_FC12
+const ADD_X18: u32 = 0x9100_0652
+const STLXR_W2_X18_X0: u32 = 0xC802_FC12
+const CBNZ_W2_BACK_3: u32 = 0x35FF_FFA2
+const LDXR_X5_X0: u32 = 0xC85F_7C05
+const STXR_W6_X5_X0: u32 = 0xC806_7C05
+
+fn module(words: [u32]) -> image.Module {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    let end = b.len()
+    let none = image.Span { from: end, to: end }
+    image.Module {
+        name: "t", kind: .Nso, build_id: [], bytes: b.into_vec(), text: image.Span { from: 0, to: end }, ro: none, data: none, bss: none,
+        text_data: [], functions: [], dynamic: .None, relocs: [], symbols: [],
+    }
+}
+
+fn symbol(name: str, value: u64, defined: bool) -> image.Symbol {
+    image.Symbol { name: name.clone(), value, size: 0, defined, weak: false, is_function: true }
+}
+
+/// Rewrites and verifies, or says why not.
+fn outcome(m: image.Module) -> str {
+    try {
+        let r = rewrite.rewrite(m, .Android)?
+        rewrite.verify(m, r)?
+        "${r.sites.len()} sites"
+    } catch {
+        rewrite.Fault.Range { what } => "range $what"
+        rewrite.Fault.Refused { at, reason } => "$reason at $at"
+        rewrite.Unsound { at, what } => "unsound at $at: $what"
+    }
+}
+
+fn damage(m: image.Module, r: image.Rewritten) -> str {
+    try {
+        rewrite.verify(m, r)?
+        "accepted"
+    } catch { rewrite.Unsound { what, .. } => what }
+}
+
+fn words_of(bytes: [u8], from: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..count { out.push(std.bytes.load_u32_le(bytes, from + i * 4)) }
+    out
+}
+
+fn put(mut bytes: Vec<u8>, at: u64, w: u32) {
+    for i in 0..4u32 { bytes[at + i.to_u64()] = (w >> (i * 8)).to_u8() }
+}
+
+test "each kind of site is found, changed and nothing else is" {
+    // svc #0x27; mrs x3, tpidrro_el0; mrs x4, tpidr_el0; msr tpidr_el0, x5; mrs x6, cntvct_el0; add x18, x18, #1
+    let m = module([NOP, 0xD400_04E1, 0xD53B_D063, 0xD53B_D044, 0xD51B_D045, 0xD53B_E046, ADD_X18, RET])
+    let r = rewrite.rewrite(m, .Android)?
+    rewrite.verify(m, r)?
+    let kinds: [image.SiteKind; 6] = [.Svc, .ReadTpidrro, .ReadTpidr, .WriteTpidr, .Counter, .X18]
+    assert r.sites.len() == 6 && r.code_off == 0x4000
+    for i in 0..6 {
+        assert (r.sites[i].at, r.sites[i].kind) == (4 + i * 4, kinds[i])
+        assert std.bytes.load_u32_le(r.bytes, 4 + i * 4) == a64.b(r.sites[i].stub.to_i64() - (4 + i * 4).to_i64())?
+    }
+    assert std.bytes.load_u32_le(r.bytes, 0) == NOP && std.bytes.load_u32_le(r.bytes, 28) == RET
+}
+
+test "a thread pointer read is four instructions, and the target sets the slot" {
+    let m = module([0xD53B_D063, RET])
+    for (target, load_block) in [(image.Target.Android, 0xF940_0863u32), (.LinuxTest, 0xF940_0463)] {
+        let r = rewrite.rewrite(m, target)?
+        let stub = words_of(r.code, r.sites[0].stub - r.code_off, 4)
+        // mrs x3, tpidr_el0; ldr x3, [x3, #slot]; ldr x3, [x3, #8]; b
+        assert stub[0] == 0xD53B_D043 && stub[1] == load_block && stub[2] == 0xF940_0463
+        assert a64.decode(stub[3]).op == .Jump(4 - (r.sites[0].stub + 12).to_i64())
+    }
+}
+
+test "the same module gives the same bytes" {
+    let m = module([LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, 0xD400_0001, RET])
+    let (a, b) = (rewrite.rewrite(m, .Android)?, rewrite.rewrite(m, .Android)?)
+    assert a.bytes == b.bytes && a.code == b.code && a.sites == b.sites
+}
+
+test "declared data is left alone, and data that code loads must be declared" {
+    // ldr x0, .+8; ret; then eight bytes that read as two system calls
+    let m = module([0x5800_0040, RET, 0xD400_0001, 0xD400_0021])
+    assert outcome(m) == "Reason.ReadAsData at 8"
+    m.text_data = [image.Span { from: 8, to: 16 }]
+    assert outcome(m) == "0 sites"
+    m.text_data = [image.Span { from: 13, to: 14 }]
+    m.bytes[0] = 0
+    assert outcome(m) == "1 sites"
+}
+
+test "a sequence with x18 is copied whole, once, and its middle is closed" {
+    let m = module([NOP, LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET])
+    let r = rewrite.rewrite(m, .LinuxTest)?
+    rewrite.verify(m, r)?
+    assert r.sites.len() == 3
+    for s in r.sites { assert s.kind == .Exclusive }
+    assert r.sites[1].stub == r.sites[2].stub && std.bytes.load_u32_le(r.code, r.sites[1].stub - r.code_off) == a64.brk(rewrite.TRAP)
+    // The copy is the three instructions with nothing between them.
+    let from = r.sites[0].stub - r.code_off
+    let copy = words_of(r.code, from, (r.code.len() - from) / 4)
+    let at: u64 = 0
+    while a64.decode(copy[at]).op != .LoadExclusive { at += 1 }
+    assert a64.rename(LDAXR_X18_X0, 18, 16) == copy[at] && a64.rename(ADD_X18, 18, 16) == copy[at + 1] && a64.rename(STLXR_W2_X18_X0, 18, 16) == copy[at + 2]
+}
+
+test "a sequence without sites stays, with or without unwind data" {
+    let m = module([LDXR_X5_X0, NOP, STXR_W6_X5_X0, RET, ADD_X18])
+    assert outcome(m) == "1 sites"
+    m.functions = [image.Span { from: 0, to: 16 }]
+    assert outcome(m) == "1 sites"
+}
+
+test "sequences that can't be proven are refused" {
+    // No load-exclusive before the store.
+    assert outcome(module([NOP, STXR_W6_X5_X0, RET])) == "Reason.UnpairedStoreExclusive at 4"
+    // cbz x1, .+12 from outside lands after the load-exclusive.
+    assert outcome(module([0xB400_0061, LDXR_X5_X0, NOP, ADD_X18, STXR_W6_X5_X0, RET])) == "Reason.UnpairedStoreExclusive at 16"
+    // The same after a system call, which ends any reservation, so the path is known but still enters midway.
+    assert outcome(module([0xD400_0001, 0x1400_0003, LDXR_X5_X0, NOP, ADD_X18, STXR_W6_X5_X0, RET])) == "Reason.ExclusiveEnteredMidway at 4"
+    // bl into the middle.
+    assert outcome(module([LDXR_X5_X0, NOP, ADD_X18, STXR_W6_X5_X0, RET, 0x97FF_FFFC])) == "Reason.ExclusiveEnteredMidway at 0"
+    // ldxr; bl f; stxr
+    assert outcome(module([LDXR_X5_X0, 0x9400_0004, STXR_W6_X5_X0, RET, NOP, RET])) == "Reason.CallInExclusive at 8"
+    // svc, a counter read, a thread pointer write and another store, each beside an x18 use or by itself.
+    assert outcome(module([LDXR_X5_X0, 0xD53B_E046, STXR_W6_X5_X0, RET])) == "Reason.ExclusiveNotMovable at 4"
+    assert outcome(module([LDXR_X5_X0, 0xD51B_D045, STXR_W6_X5_X0, RET])) == "Reason.ExclusiveNotMovable at 4"
+    assert outcome(module([LDXR_X5_X0, ADD_X18, 0xF900_0021, STXR_W6_X5_X0, RET])) == "Reason.ExclusiveNotMovable at 8"
+}
+
+test "nothing may point into the middle of a copied sequence" {
+    let words = [LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET]
+    let m = module(words)
+    m.symbols = [symbol("start", 0, true)]
+    assert outcome(m) == "3 sites"
+    m.symbols.push(symbol("middle", 4, true))
+    assert outcome(m) == "Reason.ExclusiveEnteredMidway at 4"
+    let m = module(words)
+    m.relocs = [image.Reloc { at: 0x8000, kind: .Relative, symbol: 0, addend: 8 }]
+    assert outcome(m) == "Reason.ExclusiveEnteredMidway at 8"
+    // adr x1, .-12, right after the sequence
+    assert outcome(module([LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, 0x10FF_FFA1, RET])) == "Reason.ExclusiveEnteredMidway at 4"
+}
+
+test "jumps through x18 and register blocks that hold it are refused" {
+    assert outcome(module([0xD61F_0240])) == "Reason.JumpThroughX18 at 0"
+    assert outcome(module([NOP, 0xD65F_0240])) == "Reason.JumpThroughX18 at 4"
+    // blraa x18, x1
+    assert outcome(module([0xD73F_0A41, RET])) == "Reason.JumpThroughX18 at 0"
+    // casp x18, x19, x2, x3, [x0]
+    assert outcome(module([0x4832_7C02, RET])) == "Reason.X18InGroup at 0"
+    assert outcome(module([0xD63F_0240, RET])) == "1 sites"
+}
+
+test "a stub out of branch range is refused" {
+    let m = module([NOP, ADD_X18, RET])
+    m.bss = image.Span { from: 12, to: 0x7FF_0000 }
+    assert outcome(m) == "1 sites"
+    m.bss.to = 0x800_0000
+    assert outcome(m) == "Reason.TooFar at 4"
+}
+
+test "malformed ranges are refused, never trapped on" {
+    let m = module([NOP, RET])
+    m.text.to = 12
+    assert outcome(m) == "range text"
+    m.text = image.Span { from: 0, to: 6 }
+    assert outcome(m) == "range text"
+    m.text = image.Span { from: 8, to: 4 }
+    assert outcome(m) == "range text"
+    m.text = image.Span { from: 0, to: 8 }
+    m.text_data = [image.Span { from: 4, to: 8 }, image.Span { from: 0, to: 4 }]
+    assert outcome(m) == "range text_data"
+    m.text_data = [image.Span { from: 4, to: std.u64.MAX }]
+    assert outcome(m) == "range text_data"
+    m.text_data = []
+    m.bss.to = std.u64.MAX
+    assert outcome(m) == "range bss"
+}
+
+test "every undefined symbol gets a stub, numbered in order" {
+    let m = module([RET])
+    m.symbols = [symbol("", 0, false), symbol("a", 0, false), symbol("own", 0, true), symbol("b", 0, false)]
+    m.symbols[3].is_function = false
+    let r = rewrite.rewrite(m, .Android)?
+    rewrite.verify(m, r)?
+    assert r.imports.len() == 2 && r.imports[0].symbol == 1 && r.imports[1].symbol == 3
+    // movz w16, #1; movk w16, #(1 << 8), lsl #16
+    let stub = words_of(r.code, r.imports[1].stub - r.code_off, 4)
+    assert stub[2] == 0x5280_0030 && stub[3] == 0x72A0_2010
+    // Swapping two stubs' addresses in the import list gives each the other's number and address.
+    let (first, second) = (r.imports[0].stub, r.imports[1].stub)
+    r.imports[0].stub = second
+    r.imports[1].stub = first
+    assert damage(m, r) == "a host call stub is damaged"
+}
+
+test "an import stub reports its own address, not its caller's" {
+    let m = module([RET])
+    m.symbols = [symbol("a", 0, false)]
+    let r = rewrite.rewrite(m, .Android)?
+    let from = r.imports[0].stub - r.code_off
+    // adrp x17, 0 pages away; add x17, x17, #(stub within its page)
+    let pc = words_of(r.code, from + 16, 2)
+    assert pc[0] == 0x9000_0011 && pc[1] == 0x9100_0231 | (r.imports[0].stub % 4096).to_u32() << 10
+    assert damage(m, r) == "accepted"
+    put(mut r.code, from + 20, pc[1] + 0x400)
+    assert damage(m, r) == "a host call reports the wrong place"
+}
+
+/// A module with every kind of stub, and its rewritten form.
+fn sample() -> (image.Module, image.Rewritten) fails { rewrite.Fault } {
+    let m = module([0xD400_04E1, 0xD53B_D063, ADD_X18, LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, 0xB400_0052, 0x9100_0421, 0xD63F_0240, RET])
+    m.symbols = [symbol("a", 0, false)]
+    let r = rewrite.rewrite(m, .Android)?
+    (m, r)
+}
+
+test "verify notices any change to the module's words" {
+    let (m, r) = sample()?
+    assert damage(m, r) == "accepted"
+    for at in 0..11u64 {
+        let (_, bad) = sample()?
+        let old = std.bytes.load_u32_le(bad.bytes, at * 4)
+        put(mut bad.bytes, at * 4, old ^ 1)
+        assert damage(m, bad) != "accepted"
+        put(mut bad.bytes, at * 4, std.bytes.load_u32_le(m.bytes, at * 4))
+        assert (at, damage(m, bad) == "accepted") == (at, m.bytes.view_of()[at * 4..at * 4 + 4] == r.bytes.view_of()[at * 4..at * 4 + 4])
+    }
+}
+
+test "verify notices any stub that leaves for the wrong place" {
+    let (m, r) = sample()?
+    let broken: u64 = 0
+    for i in 0..r.code.len() / 4 {
+        let at = i * 4
+        let w = std.bytes.load_u32_le(r.code, at)
+        let .Jump(d) = a64.decode(w).op else { continue }
+        let (_, bad) = sample()?
+        put(mut bad.code, at, a64.retarget(w, d + 4)?)
+        assert (at, damage(m, bad) != "accepted") == (at, true)
+        broken += 1
+    }
+    assert broken >= 7
+}
+
+test "verify notices the loss of any instruction in a stub" {
+    let (m, r) = sample()?
+    let missed = ""
+    let first = r.sites[4].stub - r.code_off
+    for i in first / 4..r.code.len() / 4 {
+        let (_, bad) = sample()?
+        put(mut bad.code, i * 4, NOP)
+        if damage(m, bad) == "accepted" { missed.push("$i ") }
+    }
+    assert missed == ""
+}
+
+test "verify notices a wrong host call, a wrong register and memory use in a copied sequence" {
+    let (m, r) = sample()?
+    let tampered: u64 = 0
+    for i in 0..r.code.len() / 4 {
+        let w = std.bytes.load_u32_le(r.code, i * 4)
+        let replacement: u32 = if w == a64.movz_w(16, 0x27) {
+            a64.movz_w(16, 0x28)
+        } else if w == a64.rename(ADD_X18, 18, 16) {
+            // str x1, [x1] inside the sequence, and in place of the ordinary site
+            0xF900_0021
+        } else if w == a64.rename(STLXR_W2_X18_X0, 18, 16) {
+            a64.rename(STLXR_W2_X18_X0, 18, 17)
+        } else { continue }
+        let (_, bad) = sample()?
+        put(mut bad.code, i * 4, replacement)
+        assert (i, damage(m, bad) != "accepted") == (i, true)
+        tampered += 1
+    }
+    assert tampered == 4
+}
+
+test "whatever rewrite accepts, verify accepts" (seed: u64) {
+    // Loops, frames and x18 uses in random order; each is a complete piece of code.
+    let pieces: [[u32; 4]; 8] = [
+        [LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3], [LDXR_X5_X0, 0xD53B_D046, STXR_W6_X5_X0, NOP],
+        [0xB400_0052, 0xD400_0021, 0xAA12_03E0, 0x3618_0032], [0xA9BF_7BF2, 0x9100_03F2, 0xF940_07F2, 0xA8C1_7BF2],
+        [0x9000_0012, 0x1000_0012, 0x1800_0032, NOP], [NOP, NOP, NOP, NOP],
+        [0xCB32_63FF, 0xF832_6BE1, 0xD63F_0240, 0xD53B_D072], [LDXR_X5_X0, NOP, STXR_W6_X5_X0, 0xD53B_E052],
+    ]
+    let words: Vec<u32> = []
+    let s = seed * 7919 + 1
+    for _ in 0..200 {
+        s = (s * 48271) % 0x7FFF_FFFF
+        for w in pieces[s / 16 % 8] { words.push(w) }
+    }
+    words.push(RET)
+    let got = outcome(module(words))
+    assert got.ends_with(" sites")
+}
+
+test "the entry points of the enter routine are where the constants say" {
+    for t in [image.Target.Android, .LinuxTest] {
+        let code = rewrite.enter_guest_code(t)
+        // sub sp, sp, #192 on entry; mrs x9, tpidr_el0 where the guest returns; mov x9, x0 to leave.
+        assert words_of(code, rewrite.ENTER, 1)[0] == 0xD103_03FF
+        assert words_of(code, rewrite.ENTER_RETURN, 1)[0] == 0xD53B_D049
+        assert words_of(code, rewrite.ENTER_LEAVE, 1)[0] == 0xAA00_03E9
+        assert code.len() == rewrite.ENTER_LEAVE + 12
+    }
+}

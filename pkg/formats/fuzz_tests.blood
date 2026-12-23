@@ -1,0 +1,56 @@
+/// Damaged files must be read or refused. A trap anywhere fails the test.
+namespace formats
+
+test "a truncated file is always refused" {
+    for file in [write_nso(sample(), true)?, unhashed()] {
+        for size in 0..file.len() { assert problem_with(file.view_of()[..size]) != "accepted" }
+    }
+    let nro = write_nro(sample())?
+    for i in 0..0x100 { assert problem_with(nro.view_of()[..i * 0x70]) != "accepted" }
+}
+
+/// Every word of the header and tables, set to values that tend to break arithmetic.
+test "extreme words never trap" {
+    let refused: u64 = 0
+    for file in [unhashed(), write_nro(sample())?] {
+        let is_nso = has_magic(file, 0, b"NSO0")
+        let ranges = if is_nso { [image.Span { from: 0, to: 0x1B0 }, image.Span { from: 0x301, to: 0x601 }, image.Span { from: 0x701, to: 0x7E1 }] } else { [image.Span { from: 0, to: 0xB0 }, image.Span { from: RO, to: RO + 0x300 }, image.Span { from: DYNAMIC, to: DYNAMIC + 0xE0 }] }
+        for r in ranges {
+            for i in 0..(r.to - r.from) / 4 {
+                for word in [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFF8, 0xFFFF_FFFF] {
+                    if problem_with(patched(file, r.from + i * 4, word)) != "accepted" { refused += 1 }
+                }
+            }
+        }
+    }
+    assert refused > 1000
+}
+
+test "random damage never traps" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let files = [unhashed(), write_nso(sample(), true)?, write_nro(sample())?]
+    for round in 0..600 {
+        let file = files[round % 3].clone()
+        for _ in 0..1 + random.below(6) {
+            let at = random.below(std.num.min(file.len(), if random.below(2) == 0 { 0x100 } else { file.len() }))
+            std.bytes.set_byte(mut file, at, random.next().to_u8())
+        }
+        assert problem_with(file) != ""
+    }
+}
+
+test "random damage to the tables never traps" (seed: u64) {
+    let random = std.rand.seeded(seed + 1000)
+    let base = unhashed()
+    let accepted: u64 = 0
+    for _ in 0..1000 {
+        let file = base.clone()
+        for _ in 0..1 + random.below(3) {
+            let at = if random.below(3) == 0 { 0x701 + random.below(0xE0) } else { 0x301 + random.below(0x260) }
+            std.bytes.set_byte(mut file, at, random.next().to_u8())
+        }
+        if problem_with(file) == "accepted" { accepted += 1 }
+    }
+    // Both outcomes must occur, or the damage isn't reaching the readers.
+    assert accepted > 0 && accepted < 1000
+}

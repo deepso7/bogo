@@ -1,0 +1,51 @@
+# Fixtures
+
+Our own programs, built to look like Switch modules. They contain no Nintendo code, names or data.
+
+```
+bogo fixture program -o <dir>         main, sdk (LZ4-compressed NSO) and main.npdm
+bogo fixture program-plain -o <dir>   the same, uncompressed
+bogo fixture nro -o <dir>             main.nro and sdk.nro
+```
+
+This needs clang and `ld.lld` from the Android NDK (found through `ANDROID_HOME`), or another pair named by `BOGO_CLANG`. Run it from the project's root, or pass `--source`.
+
+| File | Contents |
+|---|---|
+| `main.c` | Imports from `sdk` and the host, and checks itself |
+| `sdk.c` | A library whose functions wrap system calls |
+| `start.S` | The first bytes of a module, and its module header |
+| `module.ld` | Three segments, with writable data at least 16 KB after text |
+
+## Running `main`
+
+Load both modules, bind them, then call offset 0 of `main` as a C function with no arguments. It returns 0, or the number of the first failed check in `enum check` in `main.c`.
+
+The host must provide:
+
+| What | Behaviour |
+|---|---|
+| `svc #0x0b` | `x0` is a time in nanoseconds; 0 only yields. May change `x0` and `x1`, and nothing else |
+| `svc #0x1e` | Returns a counter in `x0`: never 0, never lower than before |
+| `svc #0x27` | Prints `x1` bytes at `x0`. Returns 0 in `w0` |
+| `tpidrro_el0` | Points to at least 0x100 bytes the program may write to |
+| `tpidr_el0` | Holds whatever the program puts there |
+| `cntvct_el0`, `cntpct_el0` | Not 0, and `cntvct_el0` never goes backwards |
+| `bogo_host_add(a, b)` | Returns `a + b` |
+| `bogo_host_call(f, v)` | Calls the guest function `f(v)`, which itself calls the host, and returns its result |
+| `bogo_host_absent` | Must stay unbound, so that a missing weak symbol is seen as 0 |
+
+## Programs that test the host
+
+`tests/run.sh` builds and runs these. Each folder has a `main.c` and an `sdk.c`; build one by copying it, `*.h`, `start.S` and `module.ld` into a folder for `--source`. A failed check prints its line. The result is 0, or the number of the test that failed.
+
+| Folder | What it tests |
+|---|---|
+| `threads` | Locks and condition variables under contention, wake order, timeouts, events, cancelling, address waits, host calls and callbacks on 4 KB stacks, ending a thread inside a callback |
+| `memory` | The heap, permissions, attributes, mappings, queries, GetInfo and bad pointers |
+| `functions` | Host functions called from both modules, callbacks between them, and files. Needs `rom` as `rom:/` and an empty `save:/` |
+| `endings` | Every way to end other than returning. The host's argument picks one |
+| `missing` | An import nobody provides, and an unknown system call |
+| `bench` | The cost of one system call and one import call |
+
+`calls.h` wraps the system calls, and `sync.h` declares a mutex and condition variable made from them.

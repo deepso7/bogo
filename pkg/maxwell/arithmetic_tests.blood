@@ -1,0 +1,318 @@
+/// Runs each instruction on 4096 inputs and compares with the same sum done here.
+namespace maxwell
+
+@derive(Copy, Eq, Show)
+priv enum Case {
+    // Floats.
+    FaddSigns, FaddLong, FaddSaturate, FmulScale, FmulZeroWins, FmulLong, Ffma, FfmaLong, FfmaBank, Fmin, Fmax
+    Fset, FsetFloat, FsetpBoth, Fcmp, FcmpBank, Rcp, Sqrt, FloorToInt, TruncToUint, Ceil, RoundEven, Rro
+    // Whole numbers.
+    Isub, IaddPlusOne, Iadd3, Iadd3Imm, Iscadd, Imul, Xmad, XmadSigned, XmadHigh, Imin, Umax, Shl, Shr, ShrSigned, ShlWrap
+    Bfe, BfeSigned, Bfi, BfiBank, Prmt, LopXorNot, LopTest, Lop3, Lop3Imm, Lop3Bank, Pset, Psetp, Icmp, IcmpBank, Iset
+    ByteToFloat, AbsToFloat, HalfToInt, Guarded, Ldc64
+}
+
+priv const FLOATS: [Case; 23] = [
+    .FaddSigns, .FaddLong, .FaddSaturate, .FmulScale, .FmulZeroWins, .FmulLong, .Ffma, .FfmaLong, .FfmaBank, .Fmin, .Fmax
+    .Fset, .FsetFloat, .FsetpBoth, .Fcmp, .FcmpBank, .Rcp, .Sqrt, .FloorToInt, .TruncToUint, .Ceil, .RoundEven, .Rro
+]
+
+priv const WHOLES: [Case; 35] = [
+    .Isub, .IaddPlusOne, .Iadd3, .Iadd3Imm, .Iscadd, .Imul, .Xmad, .XmadSigned, .XmadHigh, .Imin, .Umax, .Shl, .Shr
+    .ShrSigned, .ShlWrap, .Bfe, .BfeSigned, .Bfi, .BfiBank, .Prmt, .LopXorNot, .LopTest, .Lop3, .Lop3Imm, .Lop3Bank
+    .Pset, .Psetp, .Icmp, .IcmpBank, .Iset, .ByteToFloat, .AbsToFloat, .HalfToInt, .Guarded, .Ldc64
+]
+
+/// A constant in the constant buffer after the inputs, at `c1[0x4010]`.
+priv const IN_BANK: u32 = 0x3FA0_0000
+priv const BANK_WORD: u32 = 0x1004
+
+priv fn banked(op: Op, source: Source, fields: [Fill]) -> u64 {
+    let all: Vec<Fill> = [set(.Bank, 1), set(.BankWord, BANK_WORD)]
+    for f in fields { all.push(f) }
+    encode(op, source, all)
+}
+
+/// `p0 = a < b` for floats, and `p1` its opposite.
+priv fn compare() -> u64 {
+    let all: Vec<Fill> = [set(.P, 0), set(.Q, 1), set(.A, 4), set(.B, 5), set(.Compare, 1), set(.PredC, PT)]
+    encode(.Fsetp, .Register, all)
+}
+
+/// Code that computes a case from r4, r5 and r6 into `d`. It may use r8 to r15.
+priv fn code_for(c: Case, d: u32) -> Vec<u64> {
+    match c {
+        .FaddSigns => [alu(.Fadd, d, 4, 5, [set(.AbsA), set(.NegB)])]
+        .FaddLong => [encode(.Fadd, .Word, [set(.Dst, d), set(.A, 4), set(.Word, 0x3F81_2345)])]
+        .FaddSaturate => [alu(.Fadd, d, 4, 5, [set(.Saturate)])]
+        .FmulScale => [alu(.Fmul, d, 4, 5, [set(.NegB), set(.Scale, 2)])]
+        .FmulZeroWins => [alu(.Fmul, d, 4, 5, [set(.ZeroWins)])]
+        .FmulLong => [encode(.Fmul, .Word, [set(.Dst, d), set(.A, 4), set(.Word, 0xBF81_2345)])]
+        .Ffma => [alu(.Ffma, d, 4, 5, [set(.C, 6), set(.NegC)])]
+        .FfmaLong => [
+            encode(.Mov, .Register, [set(.Dst, d), set(.B, 6)])
+            encode(.Ffma, .Word, [set(.Dst, d), set(.C, d), set(.A, 4), set(.Word, 0x3F81_2345)])
+        ]
+        .FfmaBank => [banked(.Ffma, .BankThird, [set(.Dst, d), set(.A, 4), set(.C, 5)])]
+        .Fmin => [alu(.Fmnmx, d, 4, 5, [set(.PredC, PT)])]
+        .Fmax => [alu(.Fmnmx, d, 4, 5, [set(.PredC, PT), set(.PredCNot)])]
+        .Fset => [alu(.Fset, d, 4, 5, [set(.Compare, 11), set(.PredC, PT)])]
+        .FsetFloat => [alu(.Fset, d, 4, 5, [set(.Compare, 5), set(.PredC, PT), set(.BoolFloat), set(.NegA)])]
+        .FsetpBoth => [
+            compare(), mov_imm(d, 0)
+            encode(.Iadd, .Int, [set(.Dst, d), set(.A, d), set(.Imm, 1), set(.Guard, 0)])
+            encode(.Iadd, .Int, [set(.Dst, d), set(.A, d), set(.Imm, 2), set(.Guard, 1)])
+        ]
+        .Fcmp => [alu(.Fcmp, d, 4, 5, [set(.C, 6), set(.Compare, 3)])]
+        .FcmpBank => [banked(.Fcmp, .BankThird, [set(.Dst, d), set(.A, 4), set(.C, 5), set(.Compare, 4)])]
+        .Rcp => [encode(.Mufu, .Register, [set(.Dst, d), set(.A, 4), set(.Kind, 4)])]
+        .Sqrt => [encode(.Mufu, .Register, [set(.Dst, d), set(.A, 4), set(.Kind, 8), set(.AbsA)])]
+        .FloorToInt => [encode(.F2i, .Register, [set(.Dst, d), set(.B, 4), set(.Round, 1), set(.SignedDst)])]
+        .TruncToUint => [encode(.F2i, .Register, [set(.Dst, d), set(.B, 4), set(.Round, 3)])]
+        .Ceil => [encode(.F2f, .Register, [set(.Dst, d), set(.B, 4), set(.Round, 2), set(.Whole)])]
+        .RoundEven => [encode(.F2f, .Register, [set(.Dst, d), set(.B, 4), set(.Whole), set(.NegB)])]
+        .Rro => [encode(.Rro, .Register, [set(.Dst, d), set(.B, 4), set(.AbsB), set(.NegB)])]
+
+        .Isub => [alu(.Iadd, d, 4, 5, [set(.NegB)])]
+        .IaddPlusOne => [alu(.Iadd, d, 4, 5, [set(.NegA), set(.NegB)])]
+        .Iadd3 => [alu(.Iadd3, d, 4, 5, [set(.C, 6), set(.NegA), set(.NegC)])]
+        .Iadd3Imm => [encode(.Iadd3, .Int, [set(.Dst, d), set(.A, 4), set(.C, 6), set(.Imm, 0x7FFFE), set(.ImmSign)])]
+        .Iscadd => [alu(.Iscadd, d, 4, 5, [set(.Shift, 5), set(.NegB)])]
+        .Imul => [alu(.Imul, d, 4, 5, [])]
+        .Xmad => [
+            alu(.Xmad, 8, 4, 5, [set(.C, RZ)])
+            alu(.Xmad, 9, 4, 5, [set(.C, RZ), set(.HighB), set(.Merge)])
+            alu(.Xmad, d, 4, 9, [set(.C, 8), set(.HighA), set(.HighB), set(.Shift), set(.Carry, 4)])
+        ]
+        .XmadSigned => [alu(.Xmad, d, 4, 5, [set(.C, 6), set(.SignedA), set(.HighA), set(.SignedB)])]
+        .XmadHigh => [alu(.Xmad, d, 4, 5, [set(.C, 6), set(.Carry, 2)])]
+        .Imin => [alu(.Imnmx, d, 4, 5, [set(.SignedA), set(.PredC, PT)])]
+        .Umax => [alu(.Imnmx, d, 4, 5, [set(.PredC, PT), set(.PredCNot)])]
+        .Shl => [small(8), alu(.Shl, d, 4, 8, [])]
+        .Shr => [small(8), alu(.Shr, d, 4, 8, [])]
+        .ShrSigned => [small(8), alu(.Shr, d, 4, 8, [set(.SignedA)])]
+        .ShlWrap => [alu(.Shl, d, 4, 5, [set(.Wrap)])]
+        .Bfe => [span(8), alu(.Bfe, d, 4, 8, [])]
+        .BfeSigned => [span(8), alu(.Bfe, d, 4, 8, [set(.SignedA)])]
+        .Bfi => [span(8), alu(.Bfi, d, 4, 8, [set(.C, 6)])]
+        .BfiBank => [span(8), banked(.Bfi, .BankThird, [set(.Dst, d), set(.A, 4), set(.C, 8)])]
+        .Prmt => [encode(.Prmt, .Int, [set(.Dst, d), set(.A, 4), set(.C, 5), set(.Imm, 0x3D61)])]
+        .LopXorNot => [alu(.Lop, d, 4, 5, [set(.Kind, 2), set(.NotB), set(.P, PT)])]
+        .LopTest => [alu(.Lop, d, 4, 5, [set(.Test, 2), set(.P, 0)]), choose(d)]
+        .Lop3 => [alu(.Lop3, d, 4, 5, [set(.C, 6), set(.Table, 0xD8), set(.P, PT)])]
+        .Lop3Imm => [encode(.Lop3, .Int, [set(.Dst, d), set(.A, 4), set(.C, 6), set(.Imm, 0x12345), set(.Table, 0x96)])]
+        .Lop3Bank => [banked(.Lop3, .Bank, [set(.Dst, d), set(.A, 4), set(.C, 6), set(.Table, 0x1E)])]
+        .Pset => [
+            less_whole(0, 4, 5), less_whole(1, 5, 6)
+            encode(.Pset, .Register, [set(.Dst, d), set(.PredA, 0), set(.PredB, 1), set(.PredC, 0), set(.LogicAb, 2), set(.Logic, 1)])
+        ]
+        .Psetp => [
+            less_whole(0, 4, 5), less_whole(1, 5, 6)
+            encode(.Psetp, .Register, [
+                set(.P, 0), set(.Q, 2), set(.PredA, 0), set(.PredB, 1), set(.PredBNot), set(.PredC, PT)
+            ])
+            choose(d)
+        ]
+        .Icmp => [alu(.Icmp, d, 4, 5, [set(.C, 6), set(.SignedA), set(.Compare, 6)])]
+        .IcmpBank => [banked(.Icmp, .BankThird, [set(.Dst, d), set(.A, 4), set(.C, 5), set(.Compare, 2)])]
+        .Iset => [alu(.Iset, d, 4, 5, [set(.SignedA), set(.Compare, 3), set(.PredC, PT), set(.BoolFloat)])]
+        .ByteToFloat => [encode(.I2f, .Register, [set(.Dst, d), set(.B, 4), set(.Byte, 2), set(.SignedB)])]
+        .AbsToFloat => [encode(.I2f, .Register, [set(.Dst, d), set(.B, 4), set(.Size, 2), set(.SignedB), set(.AbsB)])]
+        .HalfToInt => [encode(.I2i, .Register, [set(.Dst, d), set(.B, 4), set(.Size, 1), set(.Byte, 2), set(.SignedB), set(.NegB)])]
+        .Guarded => [
+            less_whole(0, 4, 5), encode(.Mov, .Register, [set(.Dst, d), set(.B, 6)])
+            encode(.Mov, .Register, [set(.Dst, d), set(.B, 4), set(.Guard, 0), set(.GuardNot)])
+        ]
+        // The second register of a pair.
+        .Ldc64 => [
+            encode(.Ldc, .Register, [set(.Dst, 8), set(.A, 20), set(.Bank, 1), set(.Size, 5)])
+            encode(.Mov, .Register, [set(.Dst, d), set(.B, 9)])
+        ]
+    }
+}
+
+/// `d = r5 & 63`, for shifts beyond the register.
+priv fn small(d: u32) -> u64 { encode(.Lop, .Int, [set(.Dst, d), set(.A, 5), set(.Imm, 63), set(.P, PT)]) }
+
+/// `d = r5 & 0x3F3F`, a bit field that may go past the register.
+priv fn span(d: u32) -> u64 { encode(.Lop, .Int, [set(.Dst, d), set(.A, 5), set(.Imm, 0x3F3F), set(.P, PT)]) }
+
+/// `d = p0 ? r5 : r6`.
+priv fn choose(d: u32) -> u64 { alu(.Sel, d, 5, 6, [set(.PredC, 0)]) }
+
+/// `p = a < b`, signed.
+priv fn less_whole(p: u32, a: u32, b: u32) -> u64 {
+    encode(.Isetp, .Register, [set(.P, p), set(.Q, PT), set(.A, a), set(.B, b), set(.Compare, 1), set(.SignedA), set(.PredC, PT)])
+}
+
+priv fn clamp01(x: f32) -> f32 { if x > 0.0 { if x > 1.0 { 1.0 } else { x } } else { 0.0 } }
+
+priv fn expected(k: Case, a: u32, b: u32, c: u32) -> u32 {
+    let x = std.f32.from_bits(a)
+    let y = std.f32.from_bits(b)
+    let z = std.f32.from_bits(c)
+    let long = std.f32.from_bits(0x3F81_2345)
+    let banked = std.f32.from_bits(IN_BANK)
+    let nan = x.is_nan() || y.is_nan()
+    
+    let at = b & 63
+    let count = (b >> 8) & 63
+    match k {
+        .FaddSigns => (x.abs() - y).to_bits()
+        .FaddLong => (x + long).to_bits()
+        .FaddSaturate => clamp01(x + y).to_bits()
+        .FmulScale => (x * -y * 0.25).to_bits()
+        .FmulZeroWins => (if x == 0.0 || y == 0.0 { 0.0 } else { x * y }).to_bits()
+        .FmulLong => (x * -long).to_bits()
+        .Ffma => std.f32.fma(x, y, -z).to_bits()
+        .FfmaLong => std.f32.fma(x, long, z).to_bits()
+        .FfmaBank => std.f32.fma(x, y, banked).to_bits()
+        .Fmin => (if x.is_nan() { y } else if y.is_nan() || x < y { x } else { y }).to_bits()
+        .Fmax => (if x.is_nan() { y } else if y.is_nan() || x > y { x } else { y }).to_bits()
+        .Fset => all_ones(nan || x <= y)
+        .FsetFloat => if !nan && -x != y { 0x3F80_0000 } else { 0 }
+        .FsetpBoth => if x < y { 1 } else { 2 }
+        .Fcmp => if z <= 0.0 { a } else { b }
+        .FcmpBank => if banked > 0.0 { a } else { b }
+        .Rcp => (1.0 / x).to_bits()
+        .Sqrt => std.f32.sqrt(x.abs()).to_bits()
+        .FloorToInt => std.f32.floor(x).to_i32().to_u32()
+        .TruncToUint => x.to_u32()
+        .Ceil => std.f32.ceil(x).to_bits()
+        .RoundEven => std.f32.round_ties_even(-x).to_bits()
+        .Rro => (-x.abs()).to_bits()
+
+        .Isub => a.wrapping_sub(b)
+        .IaddPlusOne => a.wrapping_add(b).wrapping_add(1)
+        .Iadd3 => b.wrapping_sub(a).wrapping_sub(c)
+        .Iadd3Imm => a.wrapping_add(c).wrapping_sub(2)
+        .Iscadd => (a << 5).wrapping_sub(b)
+        .Imul | .Xmad => a.wrapping_mul(b)
+        .XmadSigned => ((a.to_i32() >> 16) * b.to_i16().to_i32()).to_u32().wrapping_add(c)
+        .XmadHigh => (a & 0xFFFF).wrapping_mul(b & 0xFFFF).wrapping_add(c >> 16)
+        .Imin => if a.to_i32() < b.to_i32() { a } else { b }
+        .Umax => if a > b { a } else { b }
+        .Shl => if at > 31 { 0 } else { a << at }
+        .Shr => if at > 31 { 0 } else { a >> at }
+        .ShrSigned => (a.to_i32() >> (if at > 31 { 31 } else { at.to_i32() })).to_u32()
+        .ShlWrap => a << (b & 31)
+        .Bfe => field(a.to_u64(), at, count)
+        .BfeSigned => {
+            // Bits past the top are copies of the sign.
+            let part = field((a.to_i32().to_i64() >> at.to_i64()).to_u64(), 0, count)
+            let top = if count == 0 || count > 31 { 0 } else { 32 - count }
+            ((part << top).to_i32() >> top.to_i32()).to_u32()
+        }
+        .Bfi => insert(a, c, at, count)
+        .BfiBank => insert(a, IN_BANK, at, count)
+        .Prmt => {
+            // Digits 1, 6, D, 3: byte 1 of a, byte 2 of b, the sign of byte 1 of b, byte 3 of a.
+            let sign = if (b >> 15) & 1 == 1 { 0xFF_0000 } else { 0 }
+            ((a >> 8) & 0xFF) | (((b >> 16) & 0xFF) << 8) | sign | (a & 0xFF00_0000)
+        }
+        .LopXorNot => a ^ ~b
+        .LopTest => if a & b == 0 { b } else { c }
+        // Table D8 is b where c is set, and a elsewhere.
+        .Lop3 => (c & b) | (~c & a)
+        .Lop3Imm => a ^ 0x12345 ^ c
+        // Table 1E is a ^ (b | c).
+        .Lop3Bank => a ^ (IN_BANK | c)
+        .Pset => all_ones((less(a, b) != less(b, c)) || less(a, b))
+        .Psetp => if less(a, b) && !less(b, c) { b } else { c }
+        .Icmp => if c.to_i32() >= 0 { a } else { b }
+        .IcmpBank => if IN_BANK == 0 { a } else { b }
+        .Iset => if a.to_i32() <= b.to_i32() { 0x3F80_0000 } else { 0 }
+        .ByteToFloat => (a >> 16).to_i8().to_f32().to_bits()
+        .AbsToFloat => a.to_i32().to_f32().abs().to_bits()
+        .HalfToInt => (-((a >> 16).to_i16().to_i32())).to_u32()
+        .Guarded => if less(a, b) { c } else { a }
+        .Ldc64 => b
+    }
+}
+
+priv fn less(a: u32, b: u32) -> bool { a.to_i32() < b.to_i32() }
+
+/// `count` bits of `v` from bit `at` up.
+priv fn field(v: u64, at: u32, count: u32) -> u32 {
+    if count > 31 { return (v >> at).to_u32() }
+    ((v >> at) & ((1u64 << count) - 1)).to_u32()
+}
+
+priv fn insert(v: u32, base: u32, at: u32, count: u32) -> u32 {
+    let mask = (((1u64 << count) - 1) << at).to_u32()
+    ((v.to_u64() << at).to_u32() & mask) | (base & ~mask)
+}
+
+priv fn random(mut state: u64) -> u32 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33).to_u32() ^ (state >> 20).to_u32()
+}
+
+/// Special values, then a mix of ordinary and extreme ones. Denormal floats become 0, because Vulkan
+/// lets a driver treat them as 0.
+priv fn inputs(floats: bool) -> Vec<u32> {
+    let special: [u32; 16] = [
+        0, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x4F00_0000
+        0xCF00_0000, 0x4F80_0000, 0x7F7F_FFFF, 0x3F00_0000, 0x4020_0000, 0xFFFF_FFFF, 0x7FFF_FFFF, 1
+    ]
+    let state: u64 = 12345
+    let out: Vec<u32> = []
+    for k in 0..(SIDE * SIDE + 4).to_u64() {
+        let r = random(mut state)
+        let v = if k % 3 == 0 { special[(r % 16).to_u64()] } else if k % 3 == 1 { r } else if floats {
+            // Between 2^-7 and 2^8, either sign.
+            (r & 0x807F_FFFF) | ((120 + (r >> 23) % 16) << 23)
+        } else { r % 100 }
+        out.push(if floats && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v })
+    }
+    out
+}
+
+/// Whether two results are the same, for floats up to denormals and kinds of not-a-number.
+priv fn same(floats: bool, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if !floats { return false }
+    let tiny = a & 0x7FFF_FFFF <= 0x0080_0000 && b & 0x7FFF_FFFF <= 0x0080_0000
+    tiny || (std.f32.from_bits(a).is_nan() && std.f32.from_bits(b).is_nan())
+}
+
+/// The first wrong result, or nothing.
+priv fn check(cases: [Case], floats: bool) -> str needs { std.Unsafe, C, Call } fails { Error } {
+    let data = inputs(floats)
+    let bank = data.clone()
+    while bank.len() < BANK_WORD.to_u64() { bank.push(0) }
+    bank.push(IN_BANK)
+    let scenes: Vec<Scene> = []
+    let first: u64 = 0
+    while first < cases.len() {
+        // r4, r5 and r6 are three words of the buffer from the pixel's number on.
+        let code = pixel_number()
+        code.push(alu(.Iscadd, 20, 21, 20, [set(.Shift, 6)]))
+        code.push(encode(.Shl, .Int, [set(.Dst, 20), set(.A, 20), set(.Imm, 2)]))
+        for k in 0..3u32 {
+            code.push(encode(.Ldc, .Register, [set(.Dst, 4 + k), set(.A, 20), set(.BankByte, k * 4), set(.Bank, 1), set(.Size, 4)]))
+        }
+        for k in 0..4 { if first + k < cases.len() { for w in code_for(cases[first + k], k.to_u32()) { code.push(w) } } }
+        code.push(encode(.Exit, .Register, []))
+        let s = pair(whole_screen(), assemble(fragment_header(0), code), .Uint)?
+        s.banks = [(1, bank.clone())]
+        scenes.push(move s)
+        first += 4
+    }
+    let images = draw(scenes)
+    for n in 0..cases.len() {
+        for p in 0..(SIDE * SIDE).to_u64() {
+            let got = images[n / 4][p * 4 + n % 4]
+            let want = expected(cases[n], data[p], data[p + 1], data[p + 2])
+            if !same(floats, got, want) {
+                return "${cases[n]} of ${data[p]}, ${data[p + 1]}, ${data[p + 2]} gave $got, not $want"
+            }
+        }
+    }
+    ""
+}
+
+test "float instructions match the CPU" { provide { std.Unsafe, C } { provide { Call } { assert check(FLOATS, true)? == "" } } }
+
+test "integer instructions match the CPU" { provide { std.Unsafe, C } { provide { Call } { assert check(WHOLES, false)? == "" } } }
+priv fn all_ones(v: bool) -> u32 { if v { 0xFFFF_FFFF } else { 0 } }

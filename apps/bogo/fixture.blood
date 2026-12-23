@@ -1,0 +1,100 @@
+/// Builds the programs in tests/fixtures with clang and lld and puts them in Switch containers.
+namespace bogo
+
+priv const COMPILE_FLAGS: [str; 10] = [
+    "--target=aarch64-none-elf", "-ffreestanding", "-fPIC", "-O2", "-fvisibility=hidden",
+    "-fasynchronous-unwind-tables", "-Wall", "-Wextra", "-Werror", "-c"
+]
+
+/// The two modules use different hash tables and relocation formats, so that both are tested.
+priv const LINK_MAIN: [str; 1] = ["--hash-style=gnu"]
+priv const LINK_SDK: [str; 2] = ["--hash-style=sysv", "--pack-dyn-relocs=relr"]
+
+/// Invented, like everything else in the fixtures.
+priv const FIXTURE_NPDM: formats.Npdm = formats.Npdm { title_id: 0x0100_B060_0000_1000, stack_size: 0x10_0000, priority: 44, core: 0, address_space: .Bits39 }
+
+@derive(Copy, Eq)
+priv enum Container { Nso, PlainNso, Nro }
+
+pub fn build_fixture(name: str, source: str, out: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let container: Container = match name {
+        "program" => .Nso
+        "program-plain" => .PlainNso
+        "nro" => .Nro
+        _ => fail Failure { message: "unknown fixture '$name': use program, program-plain or nro" }
+    }
+    let main = link_fixture("main", source, LINK_MAIN)?
+    let sdk = link_fixture("sdk", source, LINK_SDK)?
+    std.sys.Fs.make_dir_all(out)?
+    let ending = if container is .Nro { ".nro" } else { "" }
+    std.sys.Fs.write(std.path.join(out, "main$ending"), contain(main, container)?)?
+    std.sys.Fs.write(std.path.join(out, "sdk$ending"), contain(sdk, container)?)?
+    if container != .Nro { std.sys.Fs.write(std.path.join(out, "main.npdm"), formats.write_npdm(FIXTURE_NPDM))? }
+}
+
+priv fn contain(p: formats.Program, c: Container) -> Vec<u8> fails { Failure } {
+    try {
+        match c {
+            .Nso => formats.write_nso(p, true)?
+            .PlainNso => formats.write_nso(p, false)?
+            .Nro => formats.write_nro(p)?
+        }
+    } catch { e => fail Failure { message: "$e" } }
+}
+
+priv fn link_fixture(name: str, source: str, extra: [str]) -> formats.Program needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("bogo-fixture")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let clang = find_clang()?
+    let start = temp.join("start.o")?
+    let object = temp.join("$name.o")?
+    let elf = temp.join("$name.elf")?
+    compile(clang, std.path.join(source, "start.S"), start)?
+    compile(clang, std.path.join(source, "$name.c"), object)?
+    let args: Vec<str> = ["-shared", "-T", std.path.join(source, "module.ld"), "--eh-frame-hdr", "--build-id=sha1", "--strip-all"]
+    for x in extra { args.push(x.clone()) }
+    for x in [start, object, "-o", elf.clone()] { args.push(x.clone()) }
+    run_tool(linker_beside(clang), args)?
+    formats.read_elf(std.sys.Fs.read(elf)?) catch {
+        formats.Error { problem, .. } => fail Failure { message: "$name: $problem" }
+        _ => ?
+    }
+}
+
+priv fn compile(clang: str, from: str, to: str) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let args: Vec<str> = []
+    for f in COMPILE_FLAGS { args.push(f.clone()) }
+    args.push(from.clone())
+    args.push("-o")
+    args.push(to.clone())
+    run_tool(clang, args)?
+}
+
+priv fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    let _ = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => fail Failure { message: "$program failed:\n${output.stderr}" }
+        _ => ?
+    }
+}
+
+/// `$BOGO_CLANG`, else the newest NDK in the Android SDK, else `clang` from the path.
+priv fn find_clang() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var("BOGO_CLANG") is .Some(path) { return path }
+    let sdk = std.sys.Env.var("ANDROID_HOME") ?? return "clang"
+    let ndks = std.path.join(sdk, "ndk")
+    if !std.sys.Fs.exists(ndks)? { return "clang" }
+    let newest: str = ""
+    for entry in std.sys.Fs.list(ndks)? {
+        if entry.name > newest { newest = entry.name.clone() }
+    }
+    let clang = "$ndks/$newest/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+    if std.sys.Fs.exists(clang)? { clang } else { "clang" }
+}
+
+/// `ld.lld` from the same folder as clang, so that the two match.
+priv fn linker_beside(clang: str) -> str {
+    let dir = std.path.parent(clang) ?? ""
+    if clang.contains("/") { std.path.join(dir, "ld.lld") } else { "ld.lld" }
+}

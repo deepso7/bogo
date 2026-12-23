@@ -1,0 +1,71 @@
+/// Finds what each symbol means, and works out what the relocations write.
+namespace host
+
+/// A Blood function the guest can call by name. `address` is a `@c_fn` that takes the guest's
+/// registers and the address of its `Guest`:
+///
+///     @c_fn("bogo_twice") fn twice(mut ctx: image.Context, guest: u64) { ctx.x[0] = ... }
+///
+/// Values from the guest can be anything. A Blood trap ends the process without a report, so use
+/// wrapping arithmetic on them, and check pointers with `can_read` and `can_write`.
+pub struct Function {
+    pub name: str
+    pub address: u64
+    /// Used even when a loaded module exports the name.
+    pub overrides: bool = false
+}
+
+/// A module and where it goes.
+priv struct Placed { file: Vec<u8>, module: pack.Loadable, base: u64 }
+
+/// What symbols are worth, for each module and then each symbol, and the host function behind each
+/// import, or 0.
+priv struct Bindings { values: Vec<Vec<u64>>, functions: Vec<Vec<u64>> }
+
+/// Looks names up in the order docs/DESIGN.md gives: an overriding host function, a loaded
+/// module's export, any other host function, 0 for a weak symbol. Anything else is an error, except
+/// that in lenient mode a function binds to its stub and fails when it's called.
+priv fn bind(modules: [Placed], functions: [Function], strict: bool) -> Bindings fails { Error } {
+    let exports = find_exports(modules)
+    let provided: Map<str, u64> = Map.new()
+    for i in 0..functions.len() { provided.insert(functions[i].name.clone(), i) }
+    let out = Bindings { values: [], functions: [] }
+    let missing: Vec<str> = []
+    for m in modules {
+        let l = m.module
+        let values: Vec<u64> = [if s.defined && s.name.is_empty() { m.base + s.value } else { exports.lookup(s.name) ?? 0 } for s in l.symbols]
+        let of_imports: Vec<u64> = []
+        for i in l.imports {
+            let s = l.symbols[i.symbol]
+            let exported = exports.contains(s.name)
+            let found: Option<u64> = provided.lookup(s.name)
+            let function: u64 = if found is .Some(n) && (functions[n].overrides || !exported) { functions[n].address } else { 0 }
+            of_imports.push(function)
+            if function != 0 { values[i.symbol] = m.base + i.stub } else if !exported && !s.weak {
+                values[i.symbol] = m.base + i.stub
+                missing.push("${l.name} needs ${s.name}")
+            }
+        }
+        out.values.push(values)
+        out.functions.push(of_imports)
+    }
+    if strict && missing.len() > 0 { fail bad("nothing provides:\n  ${std.text.join(missing, "\n  ")}") }
+    out
+}
+
+/// The first module that exports a name wins.
+priv fn find_exports(modules: [Placed]) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for m in modules {
+        for s in m.module.symbols {
+            if s.defined && !s.name.is_empty() && !out.contains(s.name) { out.insert(s.name.clone(), m.base + s.value) }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn relocated(m: Placed, values: [u64], r: image.Reloc) -> u64 {
+    let from = if r.kind == .Relative { m.base } else { values[r.symbol] }
+    from + r.addend.to_u64()
+}

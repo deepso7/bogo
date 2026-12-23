@@ -1,0 +1,189 @@
+/// Float arithmetic, comparisons and conversions.
+///
+/// Denormal flushing (`Ftz`) is left to the driver, which Vulkan allows to flush or not.
+namespace maxwell
+
+fn Emitter.fadd(mut e: Emitter, i: Instruction) {
+    let a = e.float_a(i)
+    let b = e.float_b(i)
+    let sum = e.float(.FAdd, [a, b])
+    let v = e.saturate(i, sum)
+    e.write_float(i.get(.Dst), v)
+}
+
+/// Whether a product is 0 because a factor is, even if the other is infinite.
+priv fn Emitter.zero_wins(mut e: Emitter, a: spirv.Id, b: spirv.Id) -> spirv.Id {
+    let zero = e.m.f32(0.0)
+    let x = e.truth(.FOrdEqual, [a, zero])
+    let y = e.truth(.FOrdEqual, [b, zero])
+    e.truth(.LogicalOr, [x, y])
+}
+
+fn Emitter.fmul(mut e: Emitter, i: Instruction) fails { Error } {
+    let a = e.float_a(i)
+    let b = e.float_b(i)
+    let v = e.float(.FMul, [a, b])
+    let scale: f32 = match i.get(.Scale) {
+        0 => 1.0
+        1 => 0.5
+        2 => 0.25
+        3 => 0.125
+        4 => 8.0
+        5 => 4.0
+        6 => 2.0
+        _ => { fail e.refuse("unknown FMUL scale") }
+    }
+    if scale != 1.0 {
+        let by = e.m.f32(scale)
+        v = e.float(.FMul, [v, by])
+    }
+    if i.has(.ZeroWins) {
+        let none = e.zero_wins(a, b)
+        let zero = e.m.f32(0.0)
+        v = e.float(.Select, [none, zero, v])
+    }
+    let limited = e.saturate(i, v)
+    e.write_float(i.get(.Dst), limited)
+}
+
+fn Emitter.ffma(mut e: Emitter, i: Instruction) {
+    let a = e.float_a(i)
+    let b = e.float_b(i)
+    let c = e.float_c(i)
+    let v = e.fmath(.Fma, [a, b, c])
+    if i.has(.ZeroWins) {
+        let none = e.zero_wins(a, b)
+        v = e.float(.Select, [none, c, v])
+    }
+    let limited = e.saturate(i, v)
+    e.write_float(i.get(.Dst), limited)
+}
+
+fn Emitter.fmnmx(mut e: Emitter, i: Instruction) {
+    let a = e.float_a(i)
+    let b = e.float_b(i)
+    let low = e.fmath(.NMin, [a, b])
+    let high = e.fmath(.NMax, [a, b])
+    let smaller = e.predicate_c(i)
+    let v = e.float(.Select, [smaller, low, high])
+    e.write_float(i.get(.Dst), v)
+}
+
+/// `Rro` prepares an angle or exponent for `Mufu`. The Vulkan functions take the plain number, so
+/// `Rro` is a copy here.
+fn Emitter.mufu(mut e: Emitter, i: Instruction) fails { Error } {
+    let a = e.float_a(i)
+    let v = match i.get(.Kind) {
+        0 => e.fmath(.Cos, [a])
+        1 => e.fmath(.Sin, [a])
+        2 => e.fmath(.Exp2, [a])
+        3 => e.fmath(.Log2, [a])
+        4 => {
+            let one = e.m.f32(1.0)
+            e.float(.FDiv, [one, a])
+        }
+        5 => e.fmath(.InverseSqrt, [a])
+        8 => e.fmath(.Sqrt, [a])
+        _ => { fail e.refuse("unknown MUFU function") }
+    }
+    let from = i.get(.A)
+    let w = i.get(.Kind) == 4 && from != RZ && e.held[from] is .OverW && !i.has(.NegA) && !i.has(.Saturate)
+    let limited = e.saturate(i, v)
+    e.write_float(i.get(.Dst), limited)
+    if w { e.hold(i.get(.Dst), .W) }
+}
+
+/// Remembers what was just written, if it surely was.
+fn Emitter.hold(mut e: Emitter, r: u32, what: Held) {
+    if r != RZ && e.guard is .None { e.held[r] = what }
+}
+
+priv fn Emitter.compare_floats(mut e: Emitter, how: u32, a: spirv.Id, b: spirv.Id) -> spirv.Id {
+    let code: spirv.Op = match how {
+        0 => { return e.m.bool(false) }
+        1 => .FOrdLessThan
+        2 => .FOrdEqual
+        3 => .FOrdLessThanEqual
+        4 => .FOrdGreaterThan
+        5 => .FOrdNotEqual
+        6 => .FOrdGreaterThanEqual
+        7 | 8 => {
+            let x = e.truth(.IsNan, [a])
+            let y = e.truth(.IsNan, [b])
+            let either = e.truth(.LogicalOr, [x, y])
+            return if how == 8 { either } else { e.truth(.LogicalNot, [either]) }
+        }
+        9 => .FUnordLessThan
+        10 => .FUnordEqual
+        11 => .FUnordLessThanEqual
+        12 => .FUnordGreaterThan
+        13 => .FUnordNotEqual
+        14 => .FUnordGreaterThanEqual
+        _ => { return e.m.bool(true) }
+    }
+    e.truth(code, [a, b])
+}
+
+fn Emitter.fcompare(mut e: Emitter, i: Instruction) fails { Error } {
+    if i.op is .Fcmp {
+        let c = e.float_c(i)
+        let zero = e.m.f32(0.0)
+        let on = e.compare_floats(i.get(.Compare), c, zero)
+        e.pick(i, on)
+        return
+    }
+    let a = e.float_a(i)
+    let b = e.float_b(i)
+    let v = e.compare_floats(i.get(.Compare), a, b)
+    if i.op is .Fset { e.set_register(i, v)? } else { e.set_predicates(i, v)? }
+}
+
+/// Stores the first source if `on`, else the second.
+fn Emitter.pick(mut e: Emitter, i: Instruction, on: spirv.Id) {
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let v = e.uint(.Select, [on, a, b])
+    e.write(i.get(.Dst), v)
+}
+
+fn Emitter.round(mut e: Emitter, how: u32, v: spirv.Id) -> spirv.Id {
+    e.fmath(match how {
+        0 => .RoundEven
+        1 => .Floor
+        2 => .Ceil
+        _ => .Trunc
+    }, [v])
+}
+
+/// Without `Whole` this is a copy, because a 32-bit float always fits in one.
+fn Emitter.f2f(mut e: Emitter, i: Instruction) {
+    let v = e.float_b(i)
+    if i.has(.Whole) { v = e.round(i.get(.Round), v) }
+    let limited = e.saturate(i, v)
+    e.write_float(i.get(.Dst), limited)
+}
+
+/// Numbers that don't fit become the nearest that does, and not-a-number becomes 0. SPIR-V leaves
+/// both undefined, so they're picked by hand.
+fn Emitter.f2i(mut e: Emitter, i: Instruction) {
+    let from = e.float_b(i)
+    let v = e.round(i.get(.Round), from)
+    let signed = i.has(.SignedDst)
+    let low = e.m.f32(if signed { -2147483648.0 } else { 0.0 })
+    let end = e.m.f32(if signed { 2147483648.0 } else { 4294967296.0 })
+    let above_low = e.truth(.FOrdGreaterThan, [v, low])
+    let above = e.truth(.FOrdGreaterThanEqual, [v, end])
+    let nan = e.truth(.IsNan, [v])
+    let inside = if signed {
+        let t = e.m.i32_type()
+        let whole = e.m.op(.ConvertFToS, t, [v])
+        e.uint(.Bitcast, [whole])
+    } else { e.uint(.ConvertFToU, [v]) }
+    let lowest = e.n(if signed { 0x8000_0000 } else { 0 })
+    let highest = e.n(if signed { 0x7FFF_FFFF } else { 0xFFFF_FFFF })
+    let zero = e.n(0)
+    let x = e.uint(.Select, [above_low, inside, lowest])
+    let y = e.uint(.Select, [above, highest, x])
+    let z = e.uint(.Select, [nan, zero, y])
+    e.write(i.get(.Dst), z)
+}

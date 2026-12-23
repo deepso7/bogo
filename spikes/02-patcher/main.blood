@@ -1,0 +1,72 @@
+namespace patcher
+
+pub struct Built {
+    pub so: Vec<u8>
+    pub svcs: u64
+    pub tls_reads: u64
+}
+
+/// The whole compiler slice: container bytes in, shared library bytes out.
+pub fn build(file: [u8], soname: str) -> Built fails { patcher.image.BadImage, patcher.patch.Fault } {
+    let img = patcher.image.parse(file)?
+    let patcher.image.Image { text, entry, skips } = img
+    let code = patcher.patch.rewrite(move text, skips) { end => patcher.elf.slot_address(end) - patcher.elf.PAGE }?
+    Built { so: patcher.elf.write(code.bytes, entry, soname), svcs: code.svcs, tls_reads: code.tls_reads }
+}
+
+/// Code of `len` bytes with one trapping instruction in every `every` words, the rest ordinary.
+pub fn synthetic(len: u64, every: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let plain: [u32; 4] = [0xF940_0261, 0x9100_4294, 0xEB01_001F, 0xB400_0060]
+    for i in 0..len / 4 {
+        let w: u32 = if i % every != 0 { plain[i % 4] } else if i % (every * 4) == 0 { 0xD53B_D068 } else { 0xD400_0001 | ((i % 128).to_u32() << 5) }
+        out.push_u32_le(w)
+    }
+    out.into_vec()
+}
+
+fn bench(mb: u64, every: u64) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, patcher.patch.Fault } {
+    let len = mb * 1_000_000
+    for _ in 0..5 {
+        let text = synthetic(len, every)
+        let t0 = std.sys.Clock.now()
+        let sites = patcher.patch.find_sites(text, [])
+        let t1 = std.sys.Clock.now()
+        let code = patcher.patch.rewrite(move text, []) { end => patcher.elf.slot_address(end) - patcher.elf.PAGE }?
+        let t2 = std.sys.Clock.now()
+        let so = patcher.elf.write(code.bytes, 0, "bench.so")
+        let t3 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("${mb} MB, ${sites.len()} sites: scan ${(t1 - t0) / 1000} us, scan+rewrite ${(t2 - t1) / 1000} us, elf ${(t3 - t2) / 1000} us (${so.len()} bytes)\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    try {
+        if args.len() == 3 && args[0] == "bench" {
+            bench(std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?)?
+            return 0
+        }
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: patcher IN.bin OUT.so | patcher bench MB EVERY")
+            return 2
+        }
+        let b = build(std.sys.Fs.read(args[0])?, "libguest.so")?
+        std.sys.Fs.write(args[1], b.so)?
+        std.sys.Stdio.write_out("rewrote ${b.svcs} svc and ${b.tls_reads} tpidrro_el0 reads\n")?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write $path")
+        patcher.image.BadImage.Truncated => complain("the file ends too early")
+        patcher.image.BadImage.Magic => complain("not a BGO1 file")
+        patcher.image.BadImage.Version { got } => complain("unknown version $got")
+        patcher.image.BadImage.Range { what } => complain("bad range: $what")
+        patcher.patch.Fault.TooFar { at } => complain("offset $at is too far from its veneer")
+        std.Malformed { .. } | std.Overflow { .. } => complain("not a number")
+    }
+}
+
+fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("patcher: $why")
+    1
+}

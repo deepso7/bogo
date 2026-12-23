@@ -1,0 +1,232 @@
+/// The ELF dynamic section: symbols and relocations. Every table must lie in the image, because a
+/// stripped program has nothing else to describe it.
+namespace formats
+
+priv const DT_PLTRELSZ: u64 = 2
+priv const DT_HASH: u64 = 4
+priv const DT_STRTAB: u64 = 5
+priv const DT_SYMTAB: u64 = 6
+priv const DT_RELA: u64 = 7
+priv const DT_RELASZ: u64 = 8
+priv const DT_RELAENT: u64 = 9
+priv const DT_STRSZ: u64 = 10
+priv const DT_SYMENT: u64 = 11
+priv const DT_RELSZ: u64 = 18
+priv const DT_PLTREL: u64 = 20
+priv const DT_JMPREL: u64 = 23
+priv const DT_RELRSZ: u64 = 35
+priv const DT_RELR: u64 = 36
+priv const DT_RELRENT: u64 = 37
+priv const DT_GNU_HASH: u64 = 0x6FFF_FEF5
+priv const DT_ANDROID_REL: u64 = 0x6000_000F
+priv const DT_ANDROID_RELA: u64 = 0x6000_0011
+priv const DT_ANDROID_RELR: u64 = 0x6FFF_E000
+
+priv const DYNAMIC_ENTRY: u64 = 16
+priv const RELA_ENTRY: u64 = 24
+priv const SYMBOL_ENTRY: u64 = 24
+priv const RELR_ENTRY: u64 = 8
+priv const MAX_NAME: u64 = 0x4000
+
+/// From `at` up to and including the entry that ends the section.
+priv fn dynamic_span(b: [u8], at: u64) -> image.Span fails { Error } {
+    if at % 8 != 0 { fail in_image(at, "the dynamic section isn't 8-byte aligned") }
+    loop (next: u64 = at) {
+        if !fits(b, next, DYNAMIC_ENTRY) { fail in_image(at, "the dynamic section has no end inside the image") }
+        if std.bytes.load_u64_le(b, next) == 0 { break image.Span { from: at, to: next + DYNAMIC_ENTRY } }
+        continue(next + DYNAMIC_ENTRY)
+    }
+}
+
+/// Where the value of `tag` is stored.
+priv fn find_tag(b: [u8], d: image.Span, tag: u64) -> Option<u64> {
+    loop (at: u64 = d.from) {
+        if at >= d.to { break .None }
+        if std.bytes.load_u64_le(b, at) == tag { break .Some(at + 8) }
+        continue(at + DYNAMIC_ENTRY)
+    }
+}
+
+/// The table a pair of tags describes, or `.None` when it is absent or empty.
+priv fn table(b: [u8], d: image.Span, what: str, at_tag: u64, size_tag: u64, entry: u64) -> Option<image.Span> fails { Error } {
+    let .Some(size_at) = find_tag(b, d, size_tag) else {
+        if find_tag(b, d, at_tag) is .Some(at) { fail in_image(at, "the $what has an address but no size") }
+        return .None
+    }
+    let size = std.bytes.load_u64_le(b, size_at)
+    if size == 0 { return .None }
+    let .Some(value_at) = find_tag(b, d, at_tag) else { fail in_image(size_at, "the $what has a size but no address") }
+    if size % entry != 0 { fail in_image(size_at, "the $what's size ${hex(size)} isn't a multiple of $entry") }
+    let from = std.bytes.load_u64_le(b, value_at)
+    if !fits(b, from, size) { fail in_image(value_at, "the $what, ${hex(size)} bytes at ${hex(from)}, isn't inside the image") }
+    .Some(image.Span { from, to: from + size })
+}
+
+priv fn expect_tag(b: [u8], d: image.Span, tag: u64, want: u64, what: str) fails { Error } {
+    let .Some(at) = find_tag(b, d, tag) else { return }
+    let got = std.bytes.load_u64_le(b, at)
+    if got != want { fail in_image(at, "$what is $got, not $want") }
+}
+
+priv fn read_symbols(b: [u8], d: image.Span, memory: u64) -> Vec<image.Symbol> fails { Error } {
+    let out: Vec<image.Symbol> = []
+    let .Some(symtab_at) = find_tag(b, d, DT_SYMTAB) else { return out }
+    let symtab = std.bytes.load_u64_le(b, symtab_at)
+    expect_tag(b, d, DT_SYMENT, SYMBOL_ENTRY, "the size of a symbol")?
+    let count = symbol_count(b, d, symtab_at)?
+    if !fits(b, symtab, count * SYMBOL_ENTRY) { fail in_image(symtab_at, "the symbol table, $count symbols at ${hex(symtab)}, isn't inside the image") }
+    let strings = table(b, d, "string table", DT_STRTAB, DT_STRSZ, 1)? ?? image.Span { from: 0, to: 0 }
+    for i in 0..count { out.push(read_symbol(b, symtab + i * SYMBOL_ENTRY, strings, memory)?) }
+    out
+}
+
+/// The dynamic section never states how many symbols there are; the hash tables imply it.
+priv fn symbol_count(b: [u8], d: image.Span, symtab_at: u64) -> u64 fails { Error } {
+    if find_tag(b, d, DT_HASH) is .Some(at) {
+        let hash = std.bytes.load_u64_le(b, at)
+        if !fits(b, hash, 8) { fail in_image(at, "the hash table at ${hex(hash)} isn't inside the image") }
+        return u32_at(b, .Image, hash + 4)?
+    }
+    let .Some(at) = find_tag(b, d, DT_GNU_HASH) else {
+        fail in_image(symtab_at, "there is no hash table, so the number of symbols is unknown")
+    }
+    let hash = std.bytes.load_u64_le(b, at)
+    if !fits(b, hash, 16) { fail in_image(at, "the GNU hash table at ${hex(hash)} isn't inside the image") }
+    gnu_symbol_count(b, hash)?
+}
+
+/// One past the end of the chain that starts last.
+priv fn gnu_symbol_count(b: [u8], hash: u64) -> u64 fails { Error } {
+    let buckets = u32_at(b, .Image, hash)?
+    let first = u32_at(b, .Image, hash + 4)?
+    let bloom_words = u32_at(b, .Image, hash + 8)?
+    let buckets_at = hash + 16 + bloom_words * 8
+    let last: u64 = 0
+    for i in 0..buckets { last = std.num.max(last, u32_at(b, .Image, buckets_at + i * 4)?) }
+    if last == 0 { return first }
+    if last < first { fail in_image(hash + 4, "the GNU hash table starts at symbol $first but has a chain at symbol $last") }
+    let chains_at = buckets_at + buckets * 4
+    while u32_at(b, .Image, chains_at + (last - first) * 4)? & 1 == 0 { last += 1 }
+    last + 1
+}
+
+priv fn read_symbol(b: [u8], at: u64, strings: image.Span, memory: u64) -> image.Symbol fails { Error } {
+    let info = b[at + 4]
+    let binding = info >> 4
+    let kind = info & 0xF
+    let visibility = b[at + 5] & 3
+    let section = std.bytes.load_u16_le(b, at + 6)
+    let value = u64_at(b, .Image, at + 8)?
+    let name = read_name(b, strings, at)?
+    let defined = section != 0
+    if defined && (section == 0xFFF1 || kind == 6) { fail in_image(at, "symbol '$name' is absolute or thread-local, which isn't supported") }
+    if defined && kind == 10 { fail in_image(at, "symbol '$name' is resolved by running code (IFUNC), which isn't supported") }
+    if defined && value > memory { fail in_image(at + 8, "symbol '$name' is at ${hex(value)}, outside the program") }
+    // A local or hidden symbol keeps its place for relocations, but without a name nothing can
+    // import it.
+    let private = defined && (binding == 0 || visibility == 1 || visibility == 2)
+    image.Symbol {
+        name: if private { "" } else { name }
+        value
+        size: u64_at(b, .Image, at + 16)?
+        defined
+        weak: binding == 2
+        is_function: kind == 2
+    }
+}
+
+priv fn read_name(b: [u8], strings: image.Span, symbol: u64) -> str fails { Error } {
+    let offset = u32_at(b, .Image, symbol)?
+    if offset == 0 { return "" }
+    if offset >= strings.to - strings.from { fail in_image(symbol, "the symbol's name is outside the string table") }
+    let from = strings.from + offset
+    let limit = std.num.min(strings.to, from + MAX_NAME)
+    let to = std.bytes.find_byte(b, from, limit, 0)
+    if to >= limit { fail in_image(from, "a symbol name has no end") }
+    std.bytes.to_str(b[from..to]) catch { std.Malformed { .. } => fail in_image(from, "a symbol name isn't UTF-8") }
+}
+
+priv fn read_relocs(b: [u8], d: image.Span, l: Layout, symbols: u64) -> Vec<image.Reloc> fails { Error } {
+    refuse_other_formats(b, d)?
+    let out: Vec<image.Reloc> = []
+    expect_tag(b, d, DT_RELRENT, RELR_ENTRY, "the size of a RELR entry")?
+    if table(b, d, "RELR table", DT_RELR, DT_RELRSZ, RELR_ENTRY)? is .Some(t) { read_relr(b, t, l, mut out)? }
+    expect_tag(b, d, DT_RELAENT, RELA_ENTRY, "the size of a relocation")?
+    if table(b, d, "relocation table", DT_RELA, DT_RELASZ, RELA_ENTRY)? is .Some(t) { read_rela(b, t, l, symbols, mut out)? }
+    expect_tag(b, d, DT_PLTREL, DT_RELA, "the kind of PLT relocations")?
+    if table(b, d, "PLT relocation table", DT_JMPREL, DT_PLTRELSZ, RELA_ENTRY)? is .Some(t) { read_rela(b, t, l, symbols, mut out)? }
+    out
+}
+
+priv fn refuse_other_formats(b: [u8], d: image.Span) fails { Error } {
+    if find_tag(b, d, DT_RELSZ) is .Some(at) && std.bytes.load_u64_le(b, at) != 0 { fail in_image(at, "relocations without addends (REL) aren't supported") }
+    for tag in [DT_ANDROID_REL, DT_ANDROID_RELA, DT_ANDROID_RELR] {
+        if find_tag(b, d, tag) is .Some(at) { fail in_image(at, "Android packed relocations aren't supported") }
+    }
+}
+
+priv fn read_rela(b: [u8], t: image.Span, l: Layout, symbols: u64, mut out: Vec<image.Reloc>) fails { Error } {
+    for i in 0..(t.to - t.from) / RELA_ENTRY {
+        let entry = t.from + i * RELA_ENTRY
+        let info = u64_at(b, .Image, entry + 8)?
+        let number = info & 0xFFFF_FFFF
+        if number == 0 { continue }
+        let kind = reloc_kind(number, entry)?
+        let symbol = info >> 32
+        let relative = kind is .Relative
+        if !relative && (symbol == 0 || symbol >= symbols) { fail in_image(entry + 8, "a relocation names symbol $symbol, but there are $symbols") }
+        let at = u64_at(b, .Image, entry)?
+        check_target(at, entry, l)?
+        out.push(image.Reloc {
+            at
+            kind
+            symbol: if relative { 0 } else { symbol.to_u32() }
+            addend: u64_at(b, .Image, entry + 16)?.to_i64()
+        })
+    }
+}
+
+priv fn reloc_kind(number: u64, entry: u64) -> image.RelocKind fails { Error } {
+    match number {
+        257 => .Abs64
+        1025 => .GlobDat
+        1026 => .JumpSlot
+        1027 => .Relative
+        _ => fail in_image(entry + 8, "relocation type $number isn't supported")
+    }
+}
+
+/// Relocations write 8 bytes of data. One aimed at text would change instructions after they were
+/// checked, so it is refused.
+priv fn check_target(at: u64, entry: u64, l: Layout) fails { Error } {
+    if at < l.text.to { fail in_image(entry, "a relocation writes to ${hex(at)}, inside text") }
+    if at > l.bss.to || l.bss.to - at < 8 { fail in_image(entry, "a relocation writes to ${hex(at)}, outside the program") }
+}
+
+/// RELR packs relative relocations: an even word is an address, and an odd word is a bitmap of
+/// which of the next 63 words also need one. The addends are already in place.
+priv fn read_relr(b: [u8], t: image.Span, l: Layout, mut out: Vec<image.Reloc>) fails { Error } {
+    let next: u64 = 0
+    for i in 0..(t.to - t.from) / RELR_ENTRY {
+        let entry = t.from + i * RELR_ENTRY
+        let word = u64_at(b, .Image, entry)?
+        if word & 1 == 0 {
+            if word < next { fail in_image(entry, "the RELR table goes back to ${hex(word)}") }
+            push_relr(b, word, entry, l, mut out)?
+            next = word + 8
+            continue
+        }
+        if next == 0 { fail in_image(entry, "the RELR table starts with a bitmap") }
+        for bit in 0..63 {
+            if (word >> (bit + 1)) & 1 != 0 { push_relr(b, next + bit * 8, entry, l, mut out)? }
+        }
+        next += 63 * 8
+        if next > MAX_IMAGE { fail in_image(entry, "the RELR table runs past the end of the program") }
+    }
+}
+
+priv fn push_relr(b: [u8], at: u64, entry: u64, l: Layout, mut out: Vec<image.Reloc>) fails { Error } {
+    check_target(at, entry, l)?
+    if !fits(b, at, 8) { fail in_image(entry, "a RELR relocation at ${hex(at)} has no addend in the image") }
+    out.push(image.Reloc { at, kind: .Relative, symbol: 0, addend: std.bytes.load_u64_le(b, at).to_i64() })
+}

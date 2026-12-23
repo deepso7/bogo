@@ -1,0 +1,107 @@
+/// The `bogo` command: look at a Switch program, rewrite it into a pack, check a pack, or build the
+/// synthetic programs the tests use.
+namespace bogo
+
+@derive(cli.Command)
+pub enum Action {
+    @cli.Command(help: "Show a program's modules, system calls and imports")
+    Inspect {
+        @cli.Command(positional: true, help: "An exefs folder, an NSO or an NRO")
+        input: str
+        @cli.Command(help: "Print JSON")
+        json: bool
+    }
+    @cli.Command(help: "Rewrite a program into a pack directory")
+    Pack {
+        @cli.Command(positional: true, help: "An exefs folder, an NSO or an NRO")
+        input: str
+        @cli.Command(short: "o", help: "The pack directory to write")
+        out: str
+        @cli.Command(help: "android or linux-test", default: "android")
+        target: str
+    }
+    @cli.Command(help: "Check every file in a pack")
+    Verify {
+        @cli.Command(positional: true, help: "A pack directory")
+        dir: str
+    }
+    @cli.Command(help: "Run a pack on this machine, which must be arm64")
+    Run {
+        @cli.Command(positional: true, help: "A pack directory")
+        dir: str
+        @cli.Command(help: "The folder the program sees as rom:/", default: "")
+        rom: str
+        @cli.Command(help: "The folder the program sees as save:/", default: "")
+        save: str
+        @cli.Command(help: "A number for the program", default: "0")
+        argument: u64
+        @cli.Command(help: "Keep going when a system call or import isn't implemented")
+        lenient: bool
+    }
+    @cli.Command(help: "Build a synthetic program: program, program-plain or nro")
+    Fixture {
+        @cli.Command(positional: true, help: "Which one")
+        name: str
+        @cli.Command(short: "o", help: "The folder to write")
+        out: str
+        @cli.Command(help: "Where the fixture sources are", default: "tests/fixtures")
+        source: str
+    }
+}
+
+@derive(cli.Command)
+pub struct Bogo { action: Action }
+
+/// A problem to show the user as it is.
+@derive(Eq, Show)
+pub struct Failure { pub message: str }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let line = cli.parse_versioned<Bogo>("bogo", "0.1.0", std.os.args())?
+        if line.action is .Run { dir, rom, save, argument, lenient } {
+            return provide { std.Unsafe, host.C, host.Entry, host.Functions } { provide { host.Call } { run_pack(dir, rom, save, argument, !lenient)? } }
+        }
+        run(line.action)?
+        0
+    } catch {
+        Failure { message } => complain(message)
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        u => cli.report(u)
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bogo: $message")
+    1
+}
+
+pub fn run(action: Action) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    match action {
+        .Inspect { input, json } => {
+            let report = inspect(load(input)?)
+            std.sys.Stdio.write_out(if json { report_json(report) } else { report_text(report) })?
+        }
+        .Pack { input, out, target } => {
+            let count = pack_program(load(input)?, read_target(target)?, out)?
+            std.sys.Stdio.write_out("packed $count modules into $out\n")?
+        }
+        .Verify { dir } => {
+            let count = verify_pack(dir)?
+            std.sys.Stdio.write_out("$dir is good: $count modules\n")?
+        }
+        // Only `main` can hand out raw memory, so it runs packs itself.
+        .Run { .. } => fail Failure { message: "a pack can only be run from main" }
+        .Fixture { name, out, source } => {
+            build_fixture(name, source, out)?
+            std.sys.Stdio.write_out("wrote $out\n")?
+        }
+    }
+}
+
+priv fn read_target(name: str) -> image.Target fails { Failure } {
+    for t in [image.Target.Android, image.Target.LinuxTest] {
+        if pack.target_name(t) == name { return t }
+    }
+    fail Failure { message: "unknown target '$name': use android or linux-test" }
+}

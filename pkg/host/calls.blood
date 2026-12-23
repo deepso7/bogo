@@ -1,0 +1,198 @@
+/// Which system call does what, and where its arguments and results are. Numbers, registers and
+/// results follow switchbrew.org/wiki/SVC. Where that page gives only a call's arguments, as for
+/// locks, condition variables and address waits, the behaviour is this project's own reading of
+/// what programs need; see README.md.
+namespace host
+
+/// Runs system call `number` for thread `me`. The caller holds the host's lock and does what the
+/// answer says.
+pub fn run_call(mut k: Kernel, mut ctx: image.Context, me: u64, number: u32, now: u64) -> u64 needs { Native } {
+    let x = ctx.x
+    let w0 = x[0].to_u32()
+    let w1 = x[1].to_u32()
+    let w2 = x[2].to_u32()
+    let w3 = x[3].to_u32()
+    k.threads[me].waited_count = 0
+    let next: u64 = DONE
+    let result: u32 = SUCCESS
+    match number {
+        0x01 => {
+            result = k.set_heap_size(x[1])
+            if result == SUCCESS { ctx.x[1] = k.regions.heap.from }
+        }
+        0x02 => result = k.set_memory_permission(x[0], x[1], w2)
+        0x03 => result = k.set_memory_attribute(x[0], x[1], w2, w3)
+        0x04 => result = k.map_memory(x[0], x[1], x[2])
+        0x05 => result = k.unmap_memory(x[0], x[1], x[2])
+        0x06 => {
+            result = k.query_memory(x[0], x[2])
+            if result == SUCCESS { ctx.x[1] = 0 }
+        }
+        0x07 => return EXIT_PROCESS
+        0x08 => match k.create_thread(x[1], x[2], x[3], x[4].to_i32(), x[5].to_i32()) {
+            .Ok(made) => ctx.x[1] = made.1.to_u64()
+            .Err(e) => result = e
+        }
+        0x09 => if k.thread(w0, me) is .Some(i) {
+            result = k.start_thread(i)
+            if result == SUCCESS { next = outcome(START_THREAD, i) }
+        } else { result = INVALID_HANDLE }
+        0x0A => return EXIT_THREAD
+        0x0C => if k.thread(w1, me) is .Some(i) { ctx.x[1] = k.threads[i].priority.to_u32().to_u64() } else { result = INVALID_HANDLE }
+        0x0D => result = k.set_priority(me, w0, w1.to_i32())
+        0x0E => if k.thread(w2, me) is .Some(i) {
+            ctx.x[1] = k.threads[i].core.to_u32().to_u64()
+            ctx.x[2] = k.threads[i].affinity
+        } else { result = INVALID_HANDLE }
+        0x0F => result = k.set_core_mask(me, w0, w1.to_i32(), x[2])
+        0x10 => {
+            // The host's own core numbers mean nothing to a program that expects four.
+            ctx.x[0] = std.num.max(k.threads[me].core, 0).to_u64()
+            return DONE
+        }
+        0x11 => result = k.signal_event(w0)
+        0x12 => result = k.clear_event(w0)
+        0x16 => result = k.close(w0)
+        0x17 => result = k.reset_signal(w0)
+        0x18 => return k.wait_result(mut ctx, me, k.wait_synchronization(me, x[1], w2, now, x[3].to_i64()))
+        0x19 => result = k.cancel_synchronization(me, w0)
+        0x1A => return k.wait_result(mut ctx, me, k.arbitrate_lock(me, w0, x[1], w2))
+        0x1B => result = k.arbitrate_unlock(x[0])
+        0x1C => return k.wait_result(mut ctx, me, k.wait_key(me, x[0], x[1], w2, now, x[3].to_i64()))
+        0x1D => k.signal_key(x[0], w1.to_i32())
+        0x25 => if k.thread(w1, me) is .Some(i) { ctx.x[1] = k.threads[i].id } else { result = INVALID_HANDLE }
+        // Bit 31 of the reason only tells a debugger something.
+        0x26 => if w0 >> 31 == 0 { return BREAK }
+        0x29 => match k.info(w1, w2, x[3], now) {
+            .Ok(value) => ctx.x[1] = value
+            .Err(.Known) => return outcome(UNKNOWN_INFO, w1.to_u64())
+            .Err(.Result(e)) => result = e
+        }
+        0x34 => return k.wait_result(mut ctx, me, k.wait_for_address(me, x[0], w1, w2.to_i32(), now, x[3].to_i64()))
+        0x35 => result = k.signal_to_address(x[0], w1, w2.to_i32(), w3.to_i32())
+        0x45 => match k.create_event() {
+            .Ok(made) => {
+                ctx.x[1] = made.0.to_u64()
+                ctx.x[2] = made.1.to_u64()
+            }
+            .Err(e) => result = e
+        }
+        _ => return UNKNOWN
+    }
+    ctx.x[0] = result.to_u64()
+    next
+}
+
+/// Fills in the registers of a finished wait. `next` is what the wait answered.
+pub fn Kernel.wait_result(k: Kernel, mut ctx: image.Context, me: u64, next: u64) -> u64 {
+    if next != DONE { return next }
+    let t = k.threads[me]
+    ctx.x[0] = t.result.to_u64()
+    if t.result == SUCCESS && t.waited_count > 0 { ctx.x[1] = t.signaled_index.to_u64() }
+    DONE
+}
+
+pub fn Kernel.set_priority(mut k: Kernel, me: u64, handle: u32, priority: i32) -> u32 {
+    if priority < 0 || priority > LOWEST_PRIORITY { return INVALID_PRIORITY }
+    let i = k.thread(handle, me) ?? return INVALID_HANDLE
+    k.threads[i].priority = priority
+    SUCCESS
+}
+
+/// Core -1 names no preferred core, -2 the process's default, and -3 keeps the one it had.
+pub fn Kernel.set_core_mask(mut k: Kernel, me: u64, handle: u32, core: i32, mask: u64) -> u32 {
+    let i = k.thread(handle, me) ?? return INVALID_HANDLE
+    if core == -2 {
+        k.threads[i].core = k.default_core
+        k.threads[i].affinity = 1u64 << k.default_core.to_u64()
+        return SUCCESS
+    }
+    if mask >> CORES.to_u64() != 0 { return INVALID_CORE }
+    if mask == 0 { return INVALID_COMBINATION }
+    let on = if core == -3 { k.threads[i].core } else { core }
+    if on < -1 || on >= CORES { return INVALID_CORE }
+    if on >= 0 && mask >> on.to_u64() & 1 == 0 { return INVALID_COMBINATION }
+    k.threads[i].core = on
+    k.threads[i].affinity = mask
+    SUCCESS
+}
+
+@derive(Copy)
+priv enum InfoError {
+    /// The type exists, but there is no answer for it here.
+    Known
+    Result(u32)
+}
+
+/// The first type switchbrew.org doesn't list. Programs ask for new types to find out how new the
+/// system is, so the kernel's own answer matters here.
+priv const INFO_TYPES: u32 = 39
+
+pub fn Kernel.info(k: Kernel, what: u32, handle: u32, detail: u64, now: u64) -> Result<u64, InfoError> needs { Native } {
+    if what >= INFO_TYPES { return .Err(.Result(INVALID_ENUM)) }
+    let of_process = what != 8 && what != 11
+    if of_process && handle != CURRENT_PROCESS || !of_process && handle != 0 { return .Err(.Result(INVALID_HANDLE)) }
+    if what == 11 {
+        if detail > 3 { return .Err(.Result(INVALID_COMBINATION)) }
+        let random: [u8; 8] = [0; 8]
+        let _ = C.getrandom(mut random, 0)
+        return .Ok(std.bytes.load_u64_le(random, 0))
+    }
+    if detail != 0 { return .Err(.Result(INVALID_COMBINATION)) }
+    let r = k.regions
+    .Ok(match what {
+        0 => (1u64 << CORES.to_u64()) - 1
+        1 => std.u64.MAX
+        2 => r.alias.from
+        3 => r.alias.to - r.alias.from
+        4 => r.heap.from
+        5 => r.heap.to - r.heap.from
+        6 | 21 => k.memory_limit
+        7 | 22 => k.used_memory()
+        // No debugger.
+        8 => 0
+        12 => r.alias.from
+        13 => r.thread_local.to - r.alias.from
+        14 => r.stack.from
+        15 => r.stack.to - r.stack.from
+        // No memory is set aside for the system.
+        16 | 17 => 0
+        18 => k.program_id
+        20 => r.thread_local.from
+        // It is an application.
+        23 => 1
+        _ => return .Err(.Known)
+    })
+}
+
+@c_fn("bogo_kernel_step")
+priv fn step(mut k: Kernel, mut ctx: image.Context, me: u32, number: u32, now: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { Call } { run_call(mut k, mut ctx, me.to_u64(), number, now) } }
+}
+
+/// Called when thread `me` stops blocking. Answers `DONE`, or `BLOCK` if it woke for nothing.
+pub fn resume_call(mut k: Kernel, mut ctx: image.Context, me: u64, timed_out: bool, until: u64) -> u64 needs { Native } {
+    if k.threads[me].wait != WAIT_NOTHING {
+        if !timed_out { return outcome(BLOCK, until) }
+        k.wake(me, TIMED_OUT)
+    }
+    k.wait_result(mut ctx, me, DONE)
+}
+
+@c_fn("bogo_kernel_resume")
+priv fn resume(mut k: Kernel, mut ctx: image.Context, me: u32, timed_out: u32, until: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { Call } { resume_call(mut k, mut ctx, me.to_u64(), timed_out != 0, until) } }
+}
+
+/// Thread `me` has left the guest. Answers how many are still running.
+@c_fn("bogo_kernel_finish")
+priv fn finish(mut k: Kernel, me: u64, _unused: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { Call } { k.end_thread(me) } }
+    k.running.to_u64()
+}
+
+/// Whether the guest may use `size` bytes at `at`. The permission is in the top byte of `size`.
+@c_fn("bogo_kernel_allows")
+priv fn allows(k: Kernel, at: u64, size: u64) -> u64 {
+    if k.memory.allows(at, size & 0xFF_FFFF_FFFF_FFFF, (size >> 56).to_u32()) { 1 } else { 0 }
+}

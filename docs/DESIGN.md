@@ -1,0 +1,110 @@
+# bogo design
+
+Turns a user's own Switch 1 program into code that runs directly on Android arm64. The code is already ARM64, so this is static rewriting plus a replacement for the system around it. Written in Blood 0.0.19 (pinned).
+
+Background and evidence: `docs/research/01` to `04`. Working prototypes: `spikes/` (reference only; do not import from it).
+
+## Rules
+
+1. Blood only. C or assembly needs a test showing Blood can't do it, and an entry under "Exceptions" below. Test programs in `tests/fixtures/` may be C or assembly, because they stand in for games.
+2. No code translated or copied from Peanuts Native, including its tables, comments and per-game data. Write from public format documentation, the Arm manual, and the research reports' description of the problem.
+3. No game data, keys, or anything extracted from a game, anywhere in this folder. No instructions for getting them.
+4. Fail closed. Anything the tool can't prove safe is an error naming the offset. An unknown system call or import stops the program in strict mode, which is the default.
+5. Same input, same output bytes. No timestamps, paths or usernames in packs.
+6. `image`, `formats`, `a64`, `rewrite` and `pack` are pure: bytes in, value or error out, no `ffi`. Raw pointers belong only in `host`.
+7. Input files are untrusted: check every range before using it.
+
+## Packages
+
+| Package | Job |
+|---|---|
+| `pkg/image` | The shared types and constants below |
+| `pkg/formats` | NSO, NRO, NPDM and dynamic-section readers; NSO/NRO writers for fixtures |
+| `pkg/a64` | Decode and encode the AArch64 instructions we need |
+| `pkg/rewrite` | Find sites, generate stubs and the gate, verify the result |
+| `pkg/pack` | The `.bmod` file and the pack directory |
+| `pkg/spirv` | SPIR-V module writer |
+| `pkg/maxwell` | Maxwell shader decoder and translator to SPIR-V |
+| `pkg/host` | Loader, threads, system calls, named host functions |
+| `apps/bogo` | The command line tool |
+
+## Module image
+
+`image.Module` is a program as it looks in memory at base 0, before relocation, without its BSS. All offsets are from that base. Rewriting never moves or resizes the original bytes.
+
+Generated code goes at `code_off`, the first 16 KB boundary at or after the end of the BSS. If that puts a branch out of reach (128 MB), the rewriter reports an error for now.
+
+Segments are 4 KB aligned, but Android pages can be 16 KB. If text and writable data share a 16 KB page, `pack` refuses the module.
+
+## Thread block
+
+Guest code must not touch the real `x18` or `tpidr_el0`. Each guest thread has a block, and a pointer to it lives at `[tpidr_el0 + slot]`, where `slot` depends on the target: `0x10` on Android (Bionic's application slot), `0x8` on glibc Linux, which is only used for tests under qemu.
+
+| Offset | Constant | Contents |
+|---|---|---|
+| `0x00` | `BLOCK_MAGIC` | Magic value, checked by the host |
+| `0x08` | `BLOCK_TPIDRRO` | What the guest sees in `tpidrro_el0` |
+| `0x10` | `BLOCK_TPIDR` | What the guest sees in `tpidr_el0` |
+| `0x18` | `BLOCK_X18` | What the guest sees in `x18` |
+| `0x20` | `BLOCK_DISPATCH` | Address of the host's dispatch function |
+| `0x28` | `BLOCK_USER` | Passed to dispatch as its third argument |
+| `0x30` | `BLOCK_HOST_SP` | Host stack pointer the gate switches to, 16-byte aligned |
+| `0x40` | `BLOCK_SCRATCH` | 64 bytes for the gate's own use |
+
+## The gate
+
+System calls, counter reads and imported functions all enter the host the same way. The gate saves the registers into an `image.Context` on the **host** stack, then calls, with the C ABI:
+
+```
+dispatch(ctx: *Context, code: u32, user: u64)
+```
+
+`code` is `kind << 24 | value`:
+
+| Kind | Meaning | Value |
+|---|---|---|
+| 0 | `svc #n` | `n` |
+| 1 | Call to an imported function | Index into `Rewritten.imports` |
+| 2 | Read of `cntpct_el0` or `cntvct_el0` | Destination register, 0 to 31 |
+
+When dispatch returns, the gate reloads every register from the context, so the host can change any of them. `sp` is reloaded too. After a system call or counter read, the guest continues at the next instruction; after an import, at the caller's `x30`.
+
+Import indices are per module, so the index alone doesn't say which module called. For an import, `ctx.pc` is therefore the run-time address of the import stub, which the host maps to a module by its code range. For the other kinds, `ctx.pc` is where the guest continues. The gate never reads `ctx.pc` back, so the host can't redirect the guest by changing it. After an import it can change `ctx.x[30]`; to stop the guest it uses `leave`.
+
+Rules for generated code:
+
+- Every register and flag the original instruction doesn't write is preserved, including `x16`, `x17`, `x30`, NZCV, FPCR and FPSR.
+- Stubs may write at most 32 bytes below the guest's `sp` (`SPILL_BYTES`) and nothing else on the guest stack. Host signal handlers therefore always use an alternate stack.
+- No generated code touches memory between a load-exclusive and its store-exclusive, except inside the block's own loop if the whole sequence was copied. If that can't be proven, the module is refused, whether or not it has unwind data.
+- A host function that calls back into the guest first saves its current stack pointer in `BLOCK_HOST_SP`, and restores the old value afterwards.
+
+Two limits follow from this:
+
+- `blr x18` loses the guest's `x17`. The call standard allows it.
+- Guest data in the 32 bytes below `sp` may be lost at any rewritten instruction.
+
+## Entering and leaving the guest
+
+`rewrite.enter_guest_code(target)` returns position-independent code that the host installs once:
+
+- Offset 0 is `enter(block, ctx) -> u64`. It loads the guest's registers from `ctx`, continues at `ctx.pc` and returns the guest's `x0`. It starts the guest with `x17 = ctx.pc`, so it can start functions and threads but not resume an arbitrary interrupted context.
+- The host sets `ctx.x[30]` to the routine's address + `ENTER_RETURN`, which brings the guest's return back to the host.
+- The routine's address + `ENTER_LEAVE` is `leave(block, result)`, which ends the current `enter` from inside dispatch. It drops the host frames in between without running their cleanup, so the host must hold nothing that needs releasing.
+
+## Imports
+
+Every named undefined symbol gets an import stub in the generated code. The loader binds a symbol in this order: a host override, an export of a loaded module, a host function (through the import stub), zero if the symbol is weak, otherwise an error naming it.
+
+## Milestones
+
+| | Result | Proof |
+|---|---|---|
+| 1 | `bogo inspect` and `bogo pack` on NSO files we built | Tests plus `llvm-objdump` |
+| 2 | Two-module program (`main` calling our own `sdk`) runs under qemu and in the Android emulator | It checks its own registers, threads, memory and files |
+| 3 | A window, input and audio in an app with no Java | Emulator, then a phone |
+| 4 | A Maxwell shader we encoded ourselves draws a correct triangle | Pixels read back |
+| 5 | A program you dumped yourself, run only on your machine | Strict-mode report of what is missing |
+
+## Exceptions
+
+None yet.

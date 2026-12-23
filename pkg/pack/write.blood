@@ -1,0 +1,152 @@
+/// Writes a `.bmod`. The same module always gives the same bytes.
+namespace pack
+
+/// `r` must be the result of rewriting `m`. Callers read the result back before using it, which is
+/// what checks that the two fit together.
+pub fn write(m: image.Module, r: image.Rewritten) -> Vec<u8>
+    requires r.bytes.len() == m.bytes.len()
+    requires m.build_id.len() == 32
+{
+    let strings: Vec<u8> = []
+    let name_at = add_string(mut strings, m.name)
+    let relocs = reloc_section(m.relocs)
+    let symbols = symbol_section(m.symbols, mut strings)
+    let imports = import_section(r.imports)
+    let sites = site_section(r.sites)
+
+    let out = Vec.zeroed_u8(HEADER_SIZE + KNOWN * SECTION_ENTRY)
+    put_header(mut out, m, r)
+    out.put_u32_le(AT_NAME, name_at)
+    out.put_u32_le(AT_NAME + 4, m.name.len().to_u32())
+    put_section(mut out, RELOCS, relocs)
+    put_section(mut out, SYMBOLS, symbols)
+    put_section(mut out, STRINGS, strings)
+    put_section(mut out, IMPORTS, imports)
+    put_section(mut out, SITES, sites)
+    put_section(mut out, IMAGE, r.bytes)
+    put_section(mut out, CODE, r.code)
+    out.put_u64_le(AT_FILE_SIZE, out.len())
+    out
+}
+
+priv fn put_header(mut out: Vec<u8>, m: image.Module, r: image.Rewritten) {
+    out.put_u32_le(0, MAGIC)
+    out.put_u32_le(4, VERSION)
+    std.bytes.set_byte(mut out, AT_TARGET, target_number(r.target))
+    std.bytes.set_byte(mut out, AT_KIND, kind_number(m.kind))
+    out.put_u32_le(AT_SECTIONS, KNOWN.to_u32())
+    out.put_u64_le(AT_CODE_OFF, r.code_off)
+    put_span(mut out, AT_TEXT, m.text)
+    put_span(mut out, AT_RO, m.ro)
+    put_span(mut out, AT_DATA, m.data)
+    put_span(mut out, AT_BSS, m.bss)
+    put_span(mut out, AT_DYNAMIC, m.dynamic ?? image.Span { from: 0, to: 0 })
+    out.copy_from_slice(AT_BUILD_ID, m.build_id, 0, 32)
+}
+
+priv fn put_span(mut out: Vec<u8>, at: u64, s: image.Span) {
+    out.put_u64_le(at, s.from)
+    out.put_u64_le(at + 8, s.to)
+}
+
+/// Sections are written in the order of their numbers, which are also their places in the table.
+priv fn put_section(mut out: Vec<u8>, kind: u32, bytes: [u8]) {
+    let at = image.align_up(out.len(), alignment(kind))
+    let entry = HEADER_SIZE + (kind.to_u64() - 1) * SECTION_ENTRY
+    out.put_u32_le(entry, kind)
+    out.put_u32_le(entry + 4, REQUIRED)
+    out.put_u64_le(entry + 8, at)
+    out.put_u64_le(entry + 16, bytes.len())
+    out.resize_u8(at + bytes.len(), 0)
+    out.copy_from_slice(at, bytes, 0, bytes.len())
+}
+
+priv fn add_string(mut strings: Vec<u8>, s: str) -> u32 {
+    let at = strings.len().to_u32()
+    strings.push_str(s)
+    at
+}
+
+priv fn reloc_section(relocs: [image.Reloc]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in relocs {
+        out.push_u64_le(r.at)
+        out.push_u64_le(r.addend.to_u64())
+        out.push_u32_le(r.symbol)
+        out.push_u32_le(reloc_number(r.kind))
+    }
+    out
+}
+
+priv fn symbol_section(symbols: [image.Symbol], mut strings: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in symbols {
+        out.push_u64_le(s.value)
+        out.push_u64_le(s.size)
+        out.push_u32_le(add_string(mut strings, s.name))
+        out.push_u32_le(s.name.len().to_u32())
+        let flags: u32 = 0
+        if s.defined { flags |= SYMBOL_DEFINED }
+        if s.weak { flags |= SYMBOL_WEAK }
+        if s.is_function { flags |= SYMBOL_FUNCTION }
+        out.push_u32_le(flags)
+        out.push_u32_le(0)
+    }
+    out
+}
+
+priv fn import_section(imports: [image.Import]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in imports {
+        out.push_u64_le(i.stub)
+        out.push_u32_le(i.symbol)
+        out.push_u32_le(0)
+    }
+    out
+}
+
+priv fn site_section(sites: [image.Site]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in sites {
+        out.push_u64_le(s.at)
+        out.push_u64_le(s.stub)
+        out.push_u32_le(site_number(s.kind))
+        out.push_u32_le(0)
+    }
+    out
+}
+
+priv fn target_number(t: image.Target) -> u8 {
+    match t {
+        .Android => 0
+        .LinuxTest => 1
+    }
+}
+
+priv fn kind_number(k: image.Kind) -> u8 {
+    match k {
+        .Nso => 0
+        .Nro => 1
+    }
+}
+
+priv fn reloc_number(k: image.RelocKind) -> u32 {
+    match k {
+        .Relative => 0
+        .Abs64 => 1
+        .GlobDat => 2
+        .JumpSlot => 3
+    }
+}
+
+priv fn site_number(k: image.SiteKind) -> u32 {
+    match k {
+        .Svc => 0
+        .ReadTpidrro => 1
+        .ReadTpidr => 2
+        .WriteTpidr => 3
+        .Counter => 4
+        .X18 => 5
+        .Exclusive => 6
+    }
+}

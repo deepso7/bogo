@@ -1,0 +1,253 @@
+/// Reads a `.bmod`, checking everything a loader relies on.
+namespace pack
+
+/// A module ready to be placed in memory. Copy `image` to the base and `code` to `base + code_off`,
+/// leave the BSS zero, apply `relocs`, then protect the pages.
+pub struct Loadable {
+    pub name: str
+    pub kind: image.Kind
+    pub target: image.Target
+    /// 32 bytes.
+    pub build_id: Vec<u8>
+    /// Where the rewritten image is in the file. It covers memory from 0 to `data.to`.
+    pub image: image.Span
+    /// Where the generated code is in the file.
+    pub code: image.Span
+    /// Where the generated code goes in memory. Always on a 16 KB boundary after the BSS.
+    pub code_off: u64
+    pub text: image.Span
+    pub ro: image.Span
+    pub data: image.Span
+    pub bss: image.Span
+    /// The ELF dynamic section, for the module's own start and stop functions.
+    pub dynamic: Option<image.Span>
+    pub relocs: Vec<image.Reloc>
+    pub symbols: Vec<image.Symbol>
+    /// In the order the gate numbers them.
+    pub imports: Vec<image.Import>
+    pub sites: Vec<image.Site>
+}
+
+/// Bytes of address space the module needs, in whole 16 KB pages.
+pub fn Loadable.memory_size(l: Loadable) -> u64 { image.align_up(l.code_off + (l.code.to - l.code.from), image.HOST_PAGE) }
+
+/// The largest address accepted, generated code included.
+priv const MAX_MEMORY: u64 = 0x8000_0000
+
+pub fn read(file: [u8]) -> Loadable fails { Error } {
+    if file.len() < HEADER_SIZE || word(file, 0) != MAGIC { fail bad("not a .bmod file") }
+    if word(file, 4) != VERSION { fail bad("this is .bmod version ${word(file, 4)}, but only version $VERSION is supported") }
+    if long(file, AT_FILE_SIZE) != file.len() { fail bad("the header says the file has ${long(file, AT_FILE_SIZE)} bytes, but it has ${file.len()}") }
+    if word(file, AT_TARGET) >> 16 != 0 || long(file, AT_RESERVED) != 0 { fail bad("reserved header fields aren't zero") }
+    let sections = read_sections(file)?
+    let strings = section(sections, STRINGS)
+    let l = Loadable {
+        name: read_string(file, strings, AT_NAME, "the module's name")?
+        kind: read_kind(file[AT_KIND])?
+        target: read_target(file[AT_TARGET])?
+        build_id: std.slice.to_vec(file[AT_BUILD_ID..AT_BUILD_ID + 32])
+        image: section(sections, IMAGE)
+        code: section(sections, CODE)
+        code_off: long(file, AT_CODE_OFF)
+        text: span(file, AT_TEXT)
+        ro: span(file, AT_RO)
+        data: span(file, AT_DATA)
+        bss: span(file, AT_BSS)
+        dynamic: if long(file, AT_DYNAMIC + 8) == 0 { .None } else { .Some(span(file, AT_DYNAMIC)) }
+        relocs: []
+        symbols: []
+        imports: []
+        sites: []
+    }
+    check_layout(l)?
+    l.symbols = read_symbols(file, section(sections, SYMBOLS), strings, l.bss.to)?
+    l.relocs = read_relocs(file, section(sections, RELOCS), l)?
+    l.imports = read_imports(file, section(sections, IMPORTS), l)?
+    l.sites = read_sites(file, section(sections, SITES), l)?
+    l
+}
+
+/// Every section starts at the first aligned offset after the one before it, with zeros between, so
+/// there is only one way to write a module and nowhere to hide other data.
+priv fn read_sections(file: [u8]) -> Vec<image.Span> fails { Error } {
+    let count = word(file, AT_SECTIONS).to_u64()
+    let end = HEADER_SIZE + count * SECTION_ENTRY
+    if count < KNOWN || end > file.len() { fail bad("the section table has $count entries, which can't be right") }
+    let out: Vec<image.Span> = []
+    let last: u32 = 0
+    for i in 0..count {
+        let entry = HEADER_SIZE + i * SECTION_ENTRY
+        let kind = word(file, entry)
+        let flags = word(file, entry + 4)
+        if i < KNOWN && kind.to_u64() != i + 1 { fail bad("section $i has kind $kind, expected ${i + 1}") }
+        if kind <= last { fail bad("section $i is out of order") }
+        if i >= KNOWN && flags & REQUIRED != 0 { fail bad("the file needs section kind $kind, which this version doesn't know") }
+        last = kind
+        let from = long(file, entry + 8)
+        let size = long(file, entry + 16)
+        if from != image.align_up(end, alignment(kind)) || from > file.len() || size > file.len() - from {
+            fail bad("section $i, $size bytes at ${hex(from)}, isn't where it should be")
+        }
+        if !is_zero(file[end..from]) { fail bad("the padding before section $i isn't zero") }
+        end = from + size
+        out.push(image.Span { from, to: end })
+    }
+    if end != file.len() { fail bad("there are ${file.len() - end} bytes after the last section") }
+    out
+}
+
+priv fn check_layout(l: Loadable) fails { Error } {
+    if l.name.len() == 0 { fail bad("the module has no name") }
+    let ends = [("text", l.text), ("read-only data", l.ro), ("writable data", l.data), ("BSS", l.bss)]
+    let last: u64 = 0
+    for (what, s) in ends {
+        if s.from < last || s.to < s.from || s.to > MAX_MEMORY { fail bad("the $what segment, ${hex(s.from)} to ${hex(s.to)}, is out of order or out of range") }
+        last = s.to
+    }
+    if l.text.from != 0 || l.text.to == 0 { fail bad("text doesn't start at the module's base") }
+    if l.ro.from % image.GUEST_PAGE != 0 || l.data.from % image.GUEST_PAGE != 0 { fail bad("a segment isn't page aligned") }
+    if l.bss.from != l.data.to { fail bad("the BSS doesn't follow writable data") }
+    if l.image.to - l.image.from != l.data.to { fail bad("the image section doesn't end where writable data does") }
+    if l.code_off != image.align_up(l.bss.to, image.HOST_PAGE) { fail bad("generated code goes at ${hex(l.code_off)}, not at the first 16 KB boundary after the BSS") }
+    if (l.code.to - l.code.from) % 4 != 0 { fail bad("generated code isn't a whole number of instructions") }
+    if l.code_off + (l.code.to - l.code.from) > MAX_MEMORY { fail bad("generated code is out of range") }
+    if l.dynamic is .Some(d) && (d.from >= d.to || d.to > l.data.to || d.from % 8 != 0) { fail bad("the dynamic section isn't inside the image") }
+    check_pages(l.text, l.data, l.bss)?
+}
+
+priv fn read_symbols(file: [u8], s: image.Span, strings: image.Span, memory: u64) -> Vec<image.Symbol> fails { Error } {
+    let out: Vec<image.Symbol> = []
+    for i in 0..entries(s, SYMBOL_ENTRY, "symbol")? {
+        let at = s.from + i * SYMBOL_ENTRY
+        let flags = word(file, at + 24)
+        if flags & ~(SYMBOL_DEFINED | SYMBOL_WEAK | SYMBOL_FUNCTION) != 0 || word(file, at + 28) != 0 { fail bad("symbol $i has unknown flags") }
+        let defined = flags & SYMBOL_DEFINED != 0
+        let value = long(file, at)
+        if defined && value > memory { fail bad("symbol $i is at ${hex(value)}, outside the module") }
+        out.push(image.Symbol {
+            name: read_string(file, strings, at + 16, "a symbol's name")?
+            value
+            size: long(file, at + 8)
+            defined
+            weak: flags & SYMBOL_WEAK != 0
+            is_function: flags & SYMBOL_FUNCTION != 0
+        })
+    }
+    out
+}
+
+priv fn read_relocs(file: [u8], s: image.Span, l: Loadable) -> Vec<image.Reloc> fails { Error } {
+    let out: Vec<image.Reloc> = []
+    for i in 0..entries(s, RELOC_ENTRY, "relocation")? {
+        let entry = s.from + i * RELOC_ENTRY
+        let at = long(file, entry)
+        let symbol = word(file, entry + 16)
+        let kind = read_reloc_kind(word(file, entry + 20))?
+        if at < l.text.to || at > l.bss.to || l.bss.to - at < 8 { fail bad("relocation $i writes to ${hex(at)}, which isn't data") }
+        let named = kind != image.RelocKind.Relative
+        if named && (symbol == 0 || symbol >= l.symbols.len()) || !named && symbol != 0 { fail bad("relocation $i names symbol $symbol") }
+        out.push(image.Reloc { at, kind, symbol, addend: long(file, entry + 8).to_i64() })
+    }
+    out
+}
+
+priv fn read_imports(file: [u8], s: image.Span, l: Loadable) -> Vec<image.Import> fails { Error } {
+    let out: Vec<image.Import> = []
+    for i in 0..entries(s, IMPORT_ENTRY, "import")? {
+        let at = s.from + i * IMPORT_ENTRY
+        let symbol = word(file, at + 8)
+        if symbol == 0 || symbol >= l.symbols.len() || word(file, at + 12) != 0 { fail bad("import $i names symbol $symbol") }
+        if l.symbols[symbol].defined { fail bad("import $i names '${l.symbols[symbol].name}', which the module defines itself") }
+        out.push(image.Import { symbol, stub: read_stub(file, at, l)? })
+    }
+    out
+}
+
+priv fn read_sites(file: [u8], s: image.Span, l: Loadable) -> Vec<image.Site> fails { Error } {
+    let out: Vec<image.Site> = []
+    let next: u64 = 0
+    for i in 0..entries(s, SITE_ENTRY, "site")? {
+        let entry = s.from + i * SITE_ENTRY
+        let at = long(file, entry)
+        if at < next || at % 4 != 0 || at > l.text.to || l.text.to - at < 4 { fail bad("site $i, at ${hex(at)}, is out of order or outside text") }
+        if word(file, entry + 20) != 0 { fail bad("site $i has a reserved field that isn't zero") }
+        next = at + 4
+        out.push(image.Site { at, stub: read_stub(file, entry + 8, l)?, kind: read_site_kind(word(file, entry + 16))? })
+    }
+    out
+}
+
+/// An address inside the generated code.
+priv fn read_stub(file: [u8], at: u64, l: Loadable) -> u64 fails { Error } {
+    let stub = long(file, at)
+    if stub < l.code_off || stub - l.code_off >= l.code.to - l.code.from || stub % 4 != 0 { fail bad("a stub is at ${hex(stub)}, outside the generated code") }
+    stub
+}
+
+priv fn read_string(file: [u8], strings: image.Span, field: u64, what: str) -> str fails { Error } {
+    let at = word(file, field).to_u64()
+    let size = word(file, field + 4).to_u64()
+    let all = strings.to - strings.from
+    if at > all || size > all - at { fail bad("$what is outside the string section") }
+    std.bytes.to_str(file[strings.from + at..strings.from + at + size]) catch { std.Malformed { .. } => fail bad("$what isn't UTF-8") }
+}
+
+priv fn read_target(n: u8) -> image.Target fails { Error } {
+    match n {
+        0 => .Android
+        1 => .LinuxTest
+        _ => fail bad("unknown target $n")
+    }
+}
+
+priv fn read_kind(n: u8) -> image.Kind fails { Error } {
+    match n {
+        0 => .Nso
+        1 => .Nro
+        _ => fail bad("unknown module kind $n")
+    }
+}
+
+priv fn read_reloc_kind(n: u32) -> image.RelocKind fails { Error } {
+    match n {
+        0 => .Relative
+        1 => .Abs64
+        2 => .GlobDat
+        3 => .JumpSlot
+        _ => fail bad("unknown relocation kind $n")
+    }
+}
+
+priv fn read_site_kind(n: u32) -> image.SiteKind fails { Error } {
+    match n {
+        0 => .Svc
+        1 => .ReadTpidrro
+        2 => .ReadTpidr
+        3 => .WriteTpidr
+        4 => .Counter
+        5 => .X18
+        6 => .Exclusive
+        _ => fail bad("unknown site kind $n")
+    }
+}
+
+priv fn entries(s: image.Span, size: u64, what: str) -> u64 fails { Error } {
+    if (s.to - s.from) % size != 0 { fail bad("the $what section isn't a whole number of entries") }
+    (s.to - s.from) / size
+}
+
+priv fn section(sections: [image.Span], kind: u32) -> image.Span { sections[kind.to_u64() - 1] }
+
+priv fn span(file: [u8], at: u64) -> image.Span { image.Span { from: long(file, at), to: long(file, at + 8) } }
+
+priv fn is_zero(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+/// Reads at an offset already known to be inside the file.
+priv fn word(file: [u8], at: u64) -> u32 { std.bytes.load_u32_le(file, at) }
+
+priv fn long(file: [u8], at: u64) -> u64 { std.bytes.load_u64_le(file, at) }
+
+priv fn bad(problem: str) -> Error { Error { problem: problem.clone() } }

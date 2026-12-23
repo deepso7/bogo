@@ -1,0 +1,59 @@
+/// The parts of `main.npdm` a program needs to start.
+namespace formats
+
+@derive(Copy, Eq, Show)
+pub enum AddressSpace { Bits32, Bits36, Bits32NoReserved, Bits39 }
+
+@derive(Copy, Eq, Show)
+pub struct Npdm {
+    pub title_id: u64
+    pub stack_size: u32
+    pub priority: u8
+    pub core: u8
+    pub address_space: AddressSpace
+}
+
+priv const META_SIZE: u64 = 0x80
+priv const META_FLAGS: u64 = 0x0C
+priv const META_PRIORITY: u64 = 0x0E
+priv const META_CORE: u64 = 0x0F
+priv const META_STACK: u64 = 0x1C
+priv const META_ACI: u64 = 0x70
+priv const ACI_SIZE: u64 = 0x40
+priv const ACI_TITLE: u64 = 0x10
+
+pub fn read_npdm(file: [u8]) -> Npdm fails { Error } {
+    if !has_magic(file, 0, b"META") { fail in_file(0, "not an NPDM: the META magic is missing") }
+    if file.len() < META_SIZE { fail in_file(file.len(), "the file ends inside the NPDM header") }
+    let flags = file[META_FLAGS]
+    if flags & 1 == 0 { fail in_file(META_FLAGS, "this is a 32-bit program, which isn't supported") }
+    let priority = file[META_PRIORITY]
+    if priority > 0x3F { fail in_file(META_PRIORITY, "main thread priority $priority is above 63") }
+    let stack_size = u32_at(file, .File, META_STACK)?
+    if stack_size == 0 || stack_size % image.GUEST_PAGE != 0 { fail in_file(META_STACK, "main thread stack size ${hex(stack_size)} isn't a whole number of pages") }
+    Npdm {
+        title_id: read_title_id(file)?
+        stack_size: stack_size.to_u32()
+        priority
+        core: file[META_CORE]
+        address_space: address_space(flags >> 1 & 7)?
+    }
+}
+
+priv fn read_title_id(file: [u8]) -> u64 fails { Error } {
+    let at = u32_at(file, .File, META_ACI)?
+    let size = u32_at(file, .File, META_ACI + 4)?
+    if size < ACI_SIZE || !fits(file, at, size) { fail in_file(META_ACI, "the access control section, ${hex(size)} bytes at ${hex(at)}, isn't inside the file") }
+    if !has_magic(file, at, b"ACI0") { fail in_file(at, "the ACI0 magic is missing") }
+    u64_at(file, .File, at + ACI_TITLE)?
+}
+
+priv fn address_space(number: u8) -> AddressSpace fails { Error } {
+    match number {
+        0 => .Bits32
+        1 => .Bits36
+        2 => .Bits32NoReserved
+        3 => .Bits39
+        _ => fail in_file(META_FLAGS, "address space type $number isn't a Switch 1 one")
+    }
+}

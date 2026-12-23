@@ -1,0 +1,43 @@
+/// The NRO container: the file starts with the memory image, and its header sits inside text.
+namespace formats
+
+priv const NRO_HEADER: u64 = 0x80
+priv const NRO_SIZE: u64 = 0x18
+priv const NRO_FLAGS: u64 = 0x1C
+priv const NRO_SEGMENTS: u64 = 0x20
+priv const NRO_BSS_SIZE: u64 = 0x38
+priv const NRO_BUILD_ID: u64 = 0x40
+
+priv const NRO_ALIGNED_HEADER: u64 = 1
+priv const NRO_COMPRESSED: u64 = 2
+
+/// Anything after the image, such as homebrew's icon and assets, is ignored.
+pub fn read_nro(name: str, file: [u8]) -> image.Module fails { Error } {
+    if !has_magic(file, 0x10, b"NRO0") { fail in_file(0x10, "not an NRO: the NRO0 magic is missing") }
+    if file.len() < NRO_HEADER { fail in_file(file.len(), "the file ends inside the NRO header") }
+    check_nro_flags(u32_at(file, .File, NRO_FLAGS)?)?
+    let data = nro_segment(file, 2)?
+    let bss = image.Span { from: data.to, to: data.to + u32_at(file, .File, NRO_BSS_SIZE)? }
+    let layout = Layout { text: nro_segment(file, 0)?, ro: nro_segment(file, 1)?, data, bss }
+    check_layout(layout, [NRO_SEGMENTS, NRO_SEGMENTS + 8, NRO_SEGMENTS + 16])?
+    if layout.ro.from != layout.text.to { fail in_file(NRO_SEGMENTS + 8, "read-only data doesn't start where text ends") }
+    if data.from != layout.ro.to { fail in_file(NRO_SEGMENTS + 16, "writable data doesn't start where read-only data ends") }
+    let size = u32_at(file, .File, NRO_SIZE)?
+    if size != data.to { fail in_file(NRO_SIZE, "the image size ${hex(size)} isn't where the last segment ends, ${hex(data.to)}") }
+    if size > file.len() { fail in_file(NRO_SIZE, "the image is ${hex(size)} bytes, but the file has only ${hex(file.len())}") }
+    describe(name, .Nro, file[NRO_BUILD_ID..NRO_BUILD_ID + 32], std.slice.to_vec(file[..size]), layout)?
+}
+
+priv fn check_nro_flags(flags: u64) fails { Error } {
+    if flags & NRO_COMPRESSED != 0 { fail in_file(NRO_FLAGS, "compressed NRO files (flag bit 1) aren't supported") }
+    let unknown = flags & ~NRO_ALIGNED_HEADER
+    if unknown != 0 { fail in_file(NRO_FLAGS, "unknown NRO flags ${hex(unknown)}") }
+}
+
+priv fn nro_segment(file: [u8], index: u64) -> image.Span fails { Error } {
+    let at = NRO_SEGMENTS + index * 8
+    let from = u32_at(file, .File, at)?
+    let size = u32_at(file, .File, at + 4)?
+    if size % image.GUEST_PAGE != 0 { fail in_file(at + 4, "a segment's size, ${hex(size)}, isn't a whole number of pages") }
+    image.Span { from, to: from + size }
+}

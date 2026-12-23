@@ -1,0 +1,249 @@
+/// Turns a graph into nested ifs and loops, which is all SPIR-V accepts.
+///
+/// Every step is correct by itself: a jump becomes a fall-through, a `Next`, a `Leave`, or a copy of
+/// the code it goes to. Choosing good merge points only keeps the copies rare. If there would be too
+/// many, or a jump goes to an outer loop, `structure` gives up and the caller uses a dispatch loop.
+namespace maxwell
+
+pub enum Step {
+    Run { block: u32 }
+    If { on: Predicate, yes: Vec<Step>, no: Vec<Step> }
+    Loop { body: Vec<Step> }
+    /// Start the innermost loop's next round.
+    Next
+    /// Leave the innermost loop.
+    Leave
+    Exit
+}
+
+/// Raised inside `structure` only.
+@derive(Copy)
+priv struct Unstructured {}
+
+/// What surrounds the code being written.
+@derive(Copy)
+priv struct Around {
+    /// The innermost loop's first block, and the block after that loop.
+    header: Option<u32>
+    exit: Option<u32>
+    /// The block that runs when this code falls through.
+    follow: Option<u32>
+    depth: u32
+}
+
+priv const MAX_DEPTH: u32 = 100
+
+priv const OUTSIDE: Around = Around { header: .None, exit: .None, follow: .None, depth: 0 }
+
+priv struct Structurer {
+    graph: view Graph
+    /// Each block's place in reverse postorder.
+    order: Vec<u32>
+    header: Vec<bool>
+    /// Headers of the loops being written, outermost first.
+    active: Vec<u32>
+    /// Instructions that may still be written.
+    budget: u64
+}
+
+pub fn structure(g: Graph) -> Option<Vec<Step>> {
+    let size: u64 = 0
+    for b in g.blocks { size += b.code.len() + 1 }
+    let s = Structurer { graph: g, order: [], header: [], active: [], budget: size * 2 + 64 }
+    s.number()
+    let out: Vec<Step> = []
+    try { s.sequence(0, false, OUTSIDE, mut out)? } catch {
+        Unstructured {} => { return .None }
+    }
+    .Some(out)
+}
+
+priv fn successors(e: End) -> Vec<u32> {
+    match e {
+        .Exit => []
+        .Jump(to) => [to]
+        .Branch { yes, no, .. } => [yes, no]
+    }
+}
+
+/// Fills in `order` and `header` with a depth-first walk.
+fn Structurer.number(mut s: Structurer) {
+    let n = s.graph.blocks.len()
+    s.order = [0 for _ in 0..n]
+    s.header = [false for _ in 0..n]
+    let entered = [false for _ in 0..n]
+    let finished = [false for _ in 0..n]
+    let left = n.to_u32()
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let at = stack[stack.len() - 1].to_u64()
+        if entered[at] {
+            stack.truncate(stack.len() - 1)
+            if !finished[at] {
+                finished[at] = true
+                left -= 1
+                s.order[at] = left
+            }
+            continue
+        }
+        entered[at] = true
+        for to in successors(s.graph.blocks[at].end) {
+            let t = to.to_u64()
+            if !entered[t] { stack.push(to) } else if !finished[t] { s.header[t] = true }
+        }
+    }
+}
+
+/// Which blocks can be reached from `from` without leaving the innermost loop, starting its next
+/// round, or going past `follow`.
+priv fn Structurer.reach(s: Structurer, from: u32, around: Around) -> Vec<bool> {
+    let seen = [false for _ in 0..s.graph.blocks.len()]
+    let todo: Vec<u32> = [from]
+    while (try todo.pop()).ok() is .Some(b) {
+        if around.header == .Some(b) || around.exit == .Some(b) || seen[b] { continue }
+        seen[b] = true
+        if around.follow == .Some(b) { continue }
+        for to in successors(s.graph.blocks[b].end) { todo.push(to) }
+    }
+    seen
+}
+
+/// Where the two sides of a branch meet again.
+priv fn Structurer.merge(s: Structurer, yes: u32, no: u32, around: Around) -> Option<u32> {
+    let a = s.reach(yes, around)
+    let b = s.reach(no, around)
+    let best: Option<u32> = .None
+    for i in 0..a.len() {
+        if a[i] && b[i] && (best is .None || s.order[i] < s.order[best ?? 0]) { best = .Some(i.to_u32()) }
+    }
+    if best is .Some(_) { return best }
+    // The sides never meet. If one of them ends for good, the other can follow the `if`.
+    let falls = around.follow ?? 0
+    let a_falls = around.follow is .Some(_) && a[falls]
+    let b_falls = around.follow is .Some(_) && b[falls]
+    if !a_falls && b[no] { return .Some(no) }
+    if !b_falls && a[yes] { return .Some(yes) }
+    .None
+}
+
+/// The blocks of the loop at `header`: those that can get back to it.
+priv fn Structurer.members(s: Structurer, header: u32) -> Vec<bool> {
+    let forward = s.reach(header, OUTSIDE)
+    let inside = [false for _ in 0..forward.len()]
+    inside[header] = true
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..inside.len() {
+            if inside[i] || !forward[i] { continue }
+            for to in successors(s.graph.blocks[i].end) {
+                if inside[to] {
+                    inside[i] = true
+                    grew = true
+                }
+            }
+        }
+    }
+    inside
+}
+
+/// The best block to put after the loop at `header`.
+priv fn Structurer.loop_exit(s: Structurer, header: u32, around: Around) -> Option<u32> {
+    let inside = s.members(header)
+    let ways: Vec<u32> = []
+    for i in 0..inside.len() {
+        if !inside[i] { continue }
+        for to in successors(s.graph.blocks[i].end) { if !inside[to] && !ways.contains(to) { ways.push(to) } }
+    }
+    // Inside the inner loop there is no other way to say "next round of the outer one".
+    if around.header is .Some(h) && ways.contains(h) { return .Some(h) }
+    if s.busiest(ways, inside, around) is .Some(b) { return .Some(b) }
+    if ways.is_empty() { .None } else { .Some(ways[0]) }
+}
+
+/// The block that most of `ways` lead to, and of those the one with the most code behind it.
+priv fn Structurer.busiest(s: Structurer, ways: Vec<u32>, inside: Vec<bool>, around: Around) -> Option<u32> {
+    let hits: Vec<u32> = [0 for _ in 0..inside.len()]
+    for w in ways {
+        let r = s.reach(w, around)
+        for i in 0..r.len() { if r[i] && !inside[i] { hits[i] += 1 } }
+    }
+    let best: Option<u32> = .None
+    let best_hits: u32 = 0
+    let best_behind: u64 = 0
+    for i in 0..hits.len() {
+        if hits[i] == 0 || hits[i] < best_hits { continue }
+        let behind = s.reach(i.to_u32(), around).filter({ x => x }).len()
+        if hits[i] > best_hits || behind > best_behind {
+            best = .Some(i.to_u32())
+            best_hits = hits[i]
+            best_behind = behind
+        }
+    }
+    best
+}
+
+/// Writes the code from block `from` to wherever it ends or falls through. `entering` says that
+/// `from` is the header of the loop just started, which must run now and not count as its next round.
+priv fn Structurer.sequence(mut s: Structurer, from: u32, entering: bool, around: Around, mut out: Vec<Step>) fails { Unstructured } {
+    if around.depth > MAX_DEPTH { fail Unstructured {} }
+    let at = from
+    let first = entering
+    loop {
+        if !first {
+            if around.follow == .Some(at) { return }
+            if around.header == .Some(at) {
+                out.push(.Next)
+                return
+            }
+            if around.exit == .Some(at) {
+                out.push(.Leave)
+                return
+            }
+            if s.active.contains(at) { fail Unstructured {} }
+            if s.header[at] {
+                let exit = s.loop_exit(at, around)
+                out.push(.Loop(s.loop_body(at, exit, around.depth + 1)?))
+                let .Some(next) = exit else { return }
+                at = next
+                continue
+            }
+        }
+        first = false
+        s.run(at, mut out)?
+        match s.graph.blocks[at].end {
+            .Exit => {
+                out.push(.Exit)
+                return
+            }
+            .Jump(to) => { at = to }
+            .Branch { on, yes, no } => {
+                let meet = s.merge(yes, no, around)
+                let inner = Around { depth: around.depth + 1, ..around }
+                if meet is .Some(_) { inner.follow = meet }
+                let a: Vec<Step> = []
+                let b: Vec<Step> = []
+                s.sequence(yes, false, inner, mut a)?
+                s.sequence(no, false, inner, mut b)?
+                out.push(.If { on, yes: a, no: b })
+                let .Some(next) = meet else { return }
+                at = next
+            }
+        }
+    }
+}
+
+priv fn Structurer.loop_body(mut s: Structurer, header: u32, exit: Option<u32>, depth: u32) -> Vec<Step> fails { Unstructured } {
+    s.active.push(header)
+    let body: Vec<Step> = []
+    s.sequence(header, true, Around { header: .Some(header), exit, follow: .None, depth }, mut body)?
+    s.active.truncate(s.active.len() - 1)
+    body
+}
+
+priv fn Structurer.run(mut s: Structurer, block: u32, mut out: Vec<Step>) fails { Unstructured } {
+    let cost = s.graph.blocks[block].code.len() + 1
+    if cost > s.budget { fail Unstructured {} }
+    s.budget -= cost
+    out.push(.Run(block))
+}

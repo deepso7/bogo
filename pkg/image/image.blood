@@ -1,0 +1,142 @@
+/// Shared module types, the thread block layout and the gate's calling contract.
+namespace image
+
+/// Bytes `[from, to)` from the module's base.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Nso, Nro }
+
+/// Where the rewritten code will run. They differ in where the thread block pointer lives.
+@derive(Copy, Eq, Show)
+pub enum Target { Android, LinuxTest }
+
+/// Offset from `tpidr_el0` of the pointer to the thread block.
+pub fn block_slot(t: Target) -> u32 {
+    match t {
+        .Android => 0x10
+        .LinuxTest => 0x8
+    }
+}
+
+/// A program as it looks in memory at base 0, before relocation and without its BSS.
+pub struct Module {
+    pub name: str
+    pub kind: Kind
+    /// 32 bytes.
+    pub build_id: Vec<u8>
+    pub bytes: Vec<u8>
+    pub text: Span
+    pub ro: Span
+    pub data: Span
+    pub bss: Span
+    /// Parts of `text` known to be data, in order and not overlapping.
+    pub text_data: Vec<Span>
+    /// Function ranges from unwind data, in order; empty when there is none.
+    pub functions: Vec<Span>
+    pub dynamic: Option<Span>
+    pub relocs: Vec<Reloc>
+    pub symbols: Vec<Symbol>
+}
+
+@derive(Copy, Eq, Show)
+pub enum RelocKind { Relative, Abs64, GlobDat, JumpSlot }
+
+@derive(Copy, Eq, Show)
+pub struct Reloc {
+    pub at: u64
+    pub kind: RelocKind
+    /// Index into `Module.symbols`; 0 for `Relative`.
+    pub symbol: u32
+    pub addend: i64
+}
+
+@derive(Eq, Show)
+pub struct Symbol {
+    pub name: str
+    pub value: u64
+    pub size: u64
+    pub defined: bool
+    pub weak: bool
+    pub is_function: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum SiteKind { Svc, ReadTpidrro, ReadTpidr, WriteTpidr, Counter, X18, Exclusive }
+
+/// One rewritten place in the original code. `stub` is an offset from the module's base.
+@derive(Copy, Eq, Show)
+pub struct Site { pub at: u64, pub stub: u64, pub kind: SiteKind }
+
+/// An undefined function and the address of its generated stub.
+@derive(Copy, Eq, Show)
+pub struct Import { pub symbol: u32, pub stub: u64 }
+
+pub struct Rewritten {
+    pub target: Target
+    /// Same length as `Module.bytes`; only words listed in `sites` differ.
+    pub bytes: Vec<u8>
+    pub code: Vec<u8>
+    pub code_off: u64
+    pub sites: Vec<Site>
+    pub imports: Vec<Import>
+}
+
+pub const GUEST_PAGE: u64 = 0x1000
+pub const HOST_PAGE: u64 = 0x4000
+/// How far below its stack pointer a guest's memory may be written by generated code.
+pub const SPILL_BYTES: u32 = 32
+
+pub const BLOCK_MAGIC: u32 = 0x00
+pub const BLOCK_TPIDRRO: u32 = 0x08
+pub const BLOCK_TPIDR: u32 = 0x10
+pub const BLOCK_X18: u32 = 0x18
+pub const BLOCK_DISPATCH: u32 = 0x20
+pub const BLOCK_USER: u32 = 0x28
+pub const BLOCK_HOST_SP: u32 = 0x30
+pub const BLOCK_SCRATCH: u32 = 0x40
+pub const BLOCK_SIZE: u32 = 0x100
+/// `bogothrd` in memory.
+pub const MAGIC: u64 = 0x6472_6874_6F67_6F62
+
+pub const CODE_SVC: u32 = 0
+pub const CODE_IMPORT: u32 = 1
+pub const CODE_COUNTER: u32 = 2
+
+pub fn code_of(kind: u32, value: u32) -> u32
+    requires kind < 256
+    requires value < 0x100_0000
+{
+    (kind << 24) | value
+}
+
+/// What the gate saves and reloads. `x[18]` is the guest's own x18, from the thread block.
+@repr(C) @derive(Copy)
+pub struct Context {
+    pub x: [u64; 31]
+    pub sp: u64
+    /// Where the guest continues after a system call or counter read. For an import, the address of
+    /// its stub, which tells the host which module called.
+    pub pc: u64
+    pub nzcv: u64
+    pub fpcr: u64
+    pub fpsr: u64
+    /// q0 to q31, low half first.
+    pub q: [u64; 64]
+}
+
+pub const CTX_X: u32 = 0
+pub const CTX_SP: u32 = 248
+pub const CTX_PC: u32 = 256
+pub const CTX_NZCV: u32 = 264
+pub const CTX_FPCR: u32 = 272
+pub const CTX_FPSR: u32 = 280
+pub const CTX_Q: u32 = 288
+pub const CTX_SIZE: u32 = 800
+
+/// Rounds up. `to` is a power of two.
+pub fn align_up(v: u64, to: u64) -> u64 requires to > 0 && v <= std.u64.MAX - (to - 1) { (v + to - 1) / to * to }
+
+/// Where generated code starts: the first host page at or after the end of the BSS.
+pub fn code_offset(m: Module) -> u64 { align_up(std.num.max(m.bss.to, m.data.to), HOST_PAGE) }

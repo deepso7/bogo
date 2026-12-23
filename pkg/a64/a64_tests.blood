@@ -1,0 +1,116 @@
+/// Expected words come from clang and the masks from the Arm manual, not from this package.
+namespace a64.tests
+
+/// The registers a decoded word uses as `x`, as in `Row.wide`.
+fn wide_mask(i: a64.Insn) -> u32 {
+    let m: u32 = 0
+    for k in 0..i.used {
+        let u = i.slots[k]
+        if u.wide && u.reg < 31 && u.at != a64.IMPLIED { m |= 1u32 << u.reg }
+    }
+    m
+}
+
+test "every form reads and writes the registers the manual says, whichever field names x18" {
+    for r in ROWS {
+        let i = a64.decode(r.word)
+        let got = (r.word, i.reads(), i.writes(), wide_mask(i))
+        assert got == (r.word, r.reads, r.writes, r.wide)
+    }
+}
+
+test "each use points at the bits that hold its register" {
+    let renames: u64 = 0
+    for r in ROWS {
+        let i = a64.decode(r.word)
+        for k in 0..i.used {
+            let u = i.slots[k]
+            assert u.at == a64.IMPLIED || a64.field(r.word, u.at.to_u32()) == u.reg
+        }
+        if (r.reads | r.writes) & 0x4_0000 != 0 && !i.names(20) {
+            let renamed = a64.decode(a64.rename(r.word, 18, 20))
+            assert !renamed.names(18) && renamed.names(20) && renamed.op == i.op
+            renames += 1
+        }
+    }
+    assert renames > 200
+}
+
+test "the cheap test never misses a register the decoder finds" {
+    let s: u32 = 0x1234_5678
+    for _ in 0..400_000 {
+        s ^= s << 13
+        s ^= s >> 17
+        s ^= s << 5
+        if a64.decode(s).names(18) { assert a64.may_name(s, 18) }
+    }
+    // casp x18, x19, x2, x3, [x0]; casp x2, x3, x18, x19, [x0]; ld64b x14, [x0]
+    for w in [0x4832_7C02u32, 0x4822_7C12, 0xF83F_D00E] { assert a64.decode(w).names(18) && a64.may_name(w, 18) }
+}
+
+test "groups cover every register of the pair or block" {
+    let casp = a64.decode(0x4832_7C02)
+    assert casp.reads() == 0b1100_0000_0000_0000_1101 && casp.writes() == 0b1100_0000_0000_0000_0000
+    assert a64.decode(0xF83F_D00E).writes() == 0x003F_C000
+}
+
+test "control flow, exclusives and special registers are told apart" {
+    let cases: [(u32, a64.Op); 29] = [
+        (0x1400_0002, .Jump(8)), (0x17FF_FFFF, .Jump(-4)), (0x9400_0002, .Call(8)),
+        (0x5400_0040, .Branch(8)), (0xB4FF_FFF2, .Branch(-4)), (0x3618_0052, .Branch(8)),
+        (0xD61F_0240, .JumpRegister), (0xD63F_0240, .CallRegister), (0xD65F_03C0, .Return),
+        (0xD69F_03E0, .Return), (0xD65F_0BFF, .Return),
+        (0xD400_04E1, .Svc(0x27)), (0xD41F_FFE1, .Svc(0xFFFF)), (0xD400_0002, .Trap), (0xD420_0000, .Trap),
+        (0xD53B_D060, .Mrs(a64.TPIDRRO_EL0)), (0xD53B_D040, .Mrs(a64.TPIDR_EL0)), (0xD51B_D040, .Msr(a64.TPIDR_EL0)),
+        (0xD53B_E020, .Mrs(a64.CNTPCT_EL0)), (0xD53B_E040, .Mrs(a64.CNTVCT_EL0)),
+        (0x1000_0012, .Adr(0)), (0xF0FF_FFE0, .Adrp(-4096)), (0x5800_0092, .LoadLiteral(16)),
+        (0xC85F_7C00, .LoadExclusive), (0xC802_7C00, .StoreExclusive), (0xD503_3F5F, .ClearExclusive),
+        (0xC8DF_FC00, .Plain), (0x0000_0000, .Unknown), (0x0420_0000, .Unknown),
+    ]
+    for (w, op) in cases { assert (w, a64.decode(w).op) == (w, op) }
+}
+
+test "memory says whether an access can land below its base" {
+    let cases: [(u32, a64.Memory); 11] = [
+        (0xF940_07E0, .AtBase), (0xA940_07E0, .AtBase), (0xA97F_07E0, .Anywhere), (0xF81F_0FE0, .Anywhere),
+        (0xF840_87E0, .Anywhere), (0xF85F_83E0, .Anywhere), (0xF861_6BE0, .Anywhere), (0xC85F_7FE0, .AtBase),
+        (0x4C40_7BE0, .AtBase), (0x4CDF_7BE0, .Anywhere), (0x8B01_0000, .None),
+    ]
+    for (w, m) in cases { assert (w, a64.decode(w).memory) == (w, m) }
+}
+
+test "invalid neighbours of valid words are unknown" {
+    // A 32-bit shift by 32 or more, a bad logical immediate, reserved branch bits, an odd `casp`.
+    for w in [0x0B12_8020u32, 0x9240_FC00, 0x127F_7C20, 0xD61F_0241, 0xD400_0004, 0x4821_7C02, 0x1BC0_0000] {
+        assert (w, a64.decode(w).op) == (w, .Unknown)
+    }
+}
+
+test "encoders match clang" {
+    assert a64.b(-0x800_0000)? == 0x1600_0000 && a64.b(0x7FF_FFFC)? == 0x15FF_FFFF
+    assert a64.bl(4096)? == 0x9400_0400
+    assert a64.stp(16, 17, a64.SP, -16) == 0xA93F_47F0 && a64.ldp(16, 17, a64.SP, -16) == 0xA97F_47F0
+    assert a64.stp_d(8, 9, a64.SP, 16) == 0x6D01_27E8 && a64.ldp_d(8, 9, a64.SP, 16) == 0x6D41_27E8
+    assert a64.stp_q(30, 31, a64.SP, 752) == 0xAD17_FFFE && a64.ldp_q(30, 31, a64.SP, 752) == 0xAD57_FFFE
+    assert a64.str_x(30, a64.SP, 256) == 0xF900_83FE && a64.ldr_x(2, a64.SP, 792) == 0xF941_8FE2
+    assert a64.stur_x(16, a64.SP, -8) == 0xF81F_83F0 && a64.ldur_x(16, a64.SP, -8) == 0xF85F_83F0
+    assert a64.add_i(2, a64.SP, 800) == 0x910C_83E2 && a64.sub_i(a64.SP, 30, 816) == 0xD10C_C3DF
+    assert a64.movz_w(16, 0xFFFF) == 0x529F_FFF0 && a64.movk_w16(16, 1) == 0x72A0_0030
+    assert a64.mov(3, 17) == 0xAA11_03E3 && a64.mov_w(1, 16) == 0x2A10_03E1 && a64.mov_sp(a64.SP, 16) == 0x9100_021F
+    assert a64.mrs(2, a64.NZCV) == 0xD53B_4202 && a64.msr(a64.NZCV, 2) == 0xD51B_4202
+    assert a64.mrs(3, a64.FPCR) == 0xD53B_4403 && a64.msr(a64.FPSR, 4) == 0xD51B_4424
+    assert a64.blr(17) == 0xD63F_0220 && a64.br(17) == 0xD61F_0220 && a64.brk(1) == 0xD420_0020
+    assert a64.adrp(0, 0x1FFC, 0x3000)? == 0xD000_0000 && a64.adrp(0, 0x3000, 0x2FFF)? == 0xF0FF_FFE0
+}
+
+fn refused(delta: i64) -> bool { try { a64.b(delta)?; false } catch { a64.OutOfRange { delta: d } => d == delta } }
+
+test "a distance that doesn't fit is refused, not wrapped" {
+    assert refused(0x800_0000) && refused(-0x800_0004) && refused(2)
+    assert a64.decode(a64.retarget(0xB400_0052, -8)?).op == .Branch(-8)
+    assert a64.decode(a64.retarget(0x3618_0052, 0x7FFC)?).op == .Branch(0x7FFC)
+    let far = try { a64.retarget(0x3618_0052, 0x8000)?; false } catch { a64.OutOfRange { .. } => true }
+    assert far
+    let far = try { a64.retarget(0xB400_0052, 0x10_0000)?; false } catch { a64.OutOfRange { .. } => true }
+    assert far
+}

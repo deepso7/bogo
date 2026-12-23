@@ -1,0 +1,199 @@
+/// Files for the guest: a folder it can only read and a folder for its saved data. Names are
+/// `rom:/a/b` and `save:/a/b`. Nothing outside the two folders can be reached.
+namespace host
+
+priv const MAX_FILES: u64 = 64
+priv const MAX_PATH: u64 = 1024
+
+/// `descriptor` is -1 when the place is free. `generation` tells old handles from new ones.
+@repr(C) @derive(Copy)
+priv struct OpenFile { descriptor: i32, writable: u32, generation: u32 }
+
+/// Folder descriptors are -1 when there is no such folder.
+@repr(C) @derive(Copy)
+priv struct Files { rom: i32, save: i32, arm: u32, open: [OpenFile; 64] }
+
+@derive(Copy, Eq, Show)
+pub enum Folder { Rom, Save }
+
+@derive(Eq, Show)
+pub struct FileName { pub folder: Folder, pub parts: Vec<str> }
+
+/// Refuses anything that isn't a plain path below one of the folders.
+pub fn parse_name(name: [u8]) -> Option<FileName> {
+    if name.len() > MAX_PATH { return .None }
+    let text = std.bytes.to_str(name) ?? return .None
+    for b in name { if b < ' ' || b == '\\' { return .None } }
+    let folder: Folder = if text.starts_with("rom:/") { .Rom } else if text.starts_with("save:/") { .Save } else { return .None }
+    let parts: Vec<str> = []
+    let path = text.split(":/")
+    if path.len() != 2 { return .None }
+    for p in path[1].split("/") {
+        if p.is_empty() || p == "." || p == ".." { return .None }
+        parts.push(p.clone())
+    }
+    .Some(FileName { folder, parts })
+}
+
+priv const O_WRONLY_CREATE: i32 = 0x241
+priv const O_CLOEXEC: i32 = 0x8_0000
+priv const AT_CWD: i32 = -100
+
+/// Flags that differ between machines: (only a folder, not through a link).
+priv fn path_flags(arm: bool) -> (i32, i32) { if arm { (0x4000, 0x8000) } else { (0x1_0000, 0x2_0000) } }
+
+priv fn open_folder(path: str, arm: bool) -> i32 needs { C } fails { Error } {
+    if path.is_empty() { return -1 }
+    let fd = open_at(AT_CWD, path, path_flags(arm).0)
+    if fd < 0 { fail bad("can't open the folder $path") }
+    fd
+}
+
+priv fn open_at(dir: i32, name: str, flags: i32) -> i32 needs { C } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(name) ?? return -1
+        C.openat(dir, path, flags | O_CLOEXEC, 0x180)
+    }
+}
+
+/// Opens one part at a time and never follows a link, so a link in a folder can't lead out of it.
+priv fn open_below(root: i32, parts: [str], flags: i32, arm: bool) -> i32 needs { C } {
+    let (only_folder, no_link) = path_flags(arm)
+    let dir = root
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        let next = open_at(dir, parts[i], no_link | if last { flags } else { only_folder })
+        if dir != root { let _ = C.close(dir) }
+        if next < 0 { return -1 }
+        dir = next
+    }
+    dir
+}
+
+/// A descriptor for reading, or for writing a file made empty, or -1.
+priv fn open_named(f: Files, name: FileName, writable: bool) -> i32 needs { C } {
+    let root = if name.folder == .Rom { f.rom } else { f.save }
+    if root < 0 || writable && name.folder == .Rom { return -1 }
+    let fd = open_below(root, name.parts, if writable { O_WRONLY_CREATE } else { 0 }, f.arm != 0)
+    // Reading a folder fails even for no bytes.
+    if fd >= 0 && !writable && C.pread(fd, 0, 0, 0) < 0 {
+        let _ = C.close(fd)
+        return -1
+    }
+    fd
+}
+
+/// What the guest gets when a file operation fails.
+priv const FILE_ERROR: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv const FILE_ADD: u64 = 0
+priv const FILE_SIZE: u64 = 1
+priv const FILE_READ: u64 = 2
+priv const FILE_WRITE: u64 = 3
+priv const FILE_CLOSE: u64 = 4
+
+/// Hands out a handle for `descriptor`, which it takes over.
+priv fn Files.add(mut f: Files, descriptor: i32, writable: bool) -> u64 needs { C } {
+    for i in 0..MAX_FILES {
+        if f.open[i].descriptor >= 0 { continue }
+        let generation = f.open[i].generation % 0x7FFF + 1
+        f.open[i] = OpenFile { descriptor, writable: if writable { 1 } else { 0 }, generation }
+        return generation.to_u64() << 16 | i
+    }
+    let _ = C.close(descriptor)
+    FILE_ERROR
+}
+
+priv fn Files.find(f: Files, handle: u64) -> Option<u64> {
+    let i = handle & 0xFFFF
+    if i >= MAX_FILES || f.open[i].descriptor < 0 || f.open[i].generation != handle >> 16 { .None } else { .Some(i) }
+}
+
+/// One operation. The arguments are in the guest's registers and any buffer has been checked. The
+/// caller holds the lock on `files`, so a file can't be closed while another thread reads it.
+@c_fn("bogo_file_step")
+priv fn file_step(mut files: Files, mut ctx: image.Context, operation: u64) -> u64 {
+    provide { C } {
+        let x = ctx.x
+        if operation == FILE_ADD {
+            ctx.x[0] = files.add(x[0].to_i32(), x[1] != 0)
+            return 0
+        }
+        let i = files.find(x[0]) ?? {
+            ctx.x[0] = FILE_ERROR
+            return 0
+        }
+        let file = files.open[i]
+        let offset = x[1].to_i64()
+        ctx.x[0] = match operation {
+            FILE_SIZE => C.lseek(file.descriptor, 0, 2).to_u64()
+            FILE_READ => if file.writable == 0 { C.pread(file.descriptor, x[2], x[3], offset).to_u64() } else { FILE_ERROR }
+            FILE_WRITE => if file.writable != 0 { C.pwrite(file.descriptor, x[2], x[3], offset).to_u64() } else { FILE_ERROR }
+            _ => {
+                files.open[i].descriptor = -1
+                C.close(file.descriptor).to_i64().to_u64()
+            }
+        }
+        0
+    }
+}
+
+priv fn with_files(h: Host, mut ctx: image.Context, operation: u64) needs { Native } {
+    let _ = C.mutex_lock(h.files_lock)
+    let place = h.files + FILES_SCRATCH
+    at<image.Context>(place).write(ctx)
+    let _ = Call.call(h.file_step, h.files, place, operation)
+    ctx.x[0] = at<u64>(place).read()
+    let _ = C.mutex_unlock(h.files_lock)
+}
+
+/// The registers of the operation in progress, after `Files` in the same memory.
+priv const FILES_SCRATCH: u64 = 0x1000
+
+// The guest's functions.
+
+/// `bogo_file_open(name, size, writable) -> handle`, or -1.
+@c_fn("bogo_file_open")
+priv fn file_open(mut ctx: image.Context, guest: u64) {
+    provide { C, std.Unsafe } { provide { Call } {
+        let h = host_of(guest)
+        let writable = ctx.x[2] != 0
+        let (name, size) = (ctx.x[0], ctx.x[1])
+        ctx.x[0] = FILE_ERROR
+        if size > MAX_PATH || !can_read(guest, name, size) { return }
+        let parsed = parse_name(read_bytes(name, size)) ?? return
+        let descriptor = open_named(at<Files>(h.files).read(), parsed, writable)
+        if descriptor < 0 { return }
+        ctx.x[0] = descriptor.to_u64()
+        ctx.x[1] = if writable { 1 } else { 0 }
+        with_files(h, mut ctx, FILE_ADD)
+    } }
+}
+
+/// `bogo_file_size(handle) -> bytes`, or -1.
+@c_fn("bogo_file_size")
+priv fn file_size(mut ctx: image.Context, guest: u64) {
+    provide { C, std.Unsafe } { provide { Call } { with_files(host_of(guest), mut ctx, FILE_SIZE) } }
+}
+
+/// `bogo_file_read(handle, offset, buffer, size) -> bytes read`, or -1.
+@c_fn("bogo_file_read")
+priv fn file_read(mut ctx: image.Context, guest: u64) {
+    provide { C, std.Unsafe } { provide { Call } {
+        if can_write(guest, ctx.x[2], ctx.x[3]) { with_files(host_of(guest), mut ctx, FILE_READ) } else { ctx.x[0] = FILE_ERROR }
+    } }
+}
+
+/// `bogo_file_write(handle, offset, buffer, size) -> bytes written`, or -1.
+@c_fn("bogo_file_write")
+priv fn file_write(mut ctx: image.Context, guest: u64) {
+    provide { C, std.Unsafe } { provide { Call } {
+        if can_read(guest, ctx.x[2], ctx.x[3]) { with_files(host_of(guest), mut ctx, FILE_WRITE) } else { ctx.x[0] = FILE_ERROR }
+    } }
+}
+
+/// `bogo_file_close(handle) -> 0`, or -1.
+@c_fn("bogo_file_close")
+priv fn file_close(mut ctx: image.Context, guest: u64) {
+    provide { C, std.Unsafe } { provide { Call } { with_files(host_of(guest), mut ctx, FILE_CLOSE) } }
+}

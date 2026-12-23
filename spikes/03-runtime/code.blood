@@ -1,0 +1,69 @@
+/// The machine code a host needs and Blood cannot express, as bytes.
+namespace runtime.code
+
+fn words(ws: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for w in ws { b.push_u32_le(w) }
+    b
+}
+
+/// `(a, b) -> a + b`
+pub fn add(arm: bool) -> Vec<u8> {
+    if arm { words([0x8B01_0000, patcher.a64.RET]).into_vec() } else { b"\x48\x8D\x04\x37\xC3" }
+}
+
+/// `(address) -> the word there`, whose first instruction is the one that faults.
+pub fn peek(arm: bool) -> Vec<u8> {
+    if arm { words([0xF940_0000, patcher.a64.RET]).into_vec() } else { b"\x48\x8B\x07\xC3" }
+}
+
+/// `() -> this thread's thread pointer`
+pub fn thread_pointer(arm: bool) -> Vec<u8> {
+    if arm { words([0xD53B_D040, patcher.a64.RET]).into_vec() } else { b"\x64\x48\x8B\x04\x25\x00\x00\x00\x00\xC3" }
+}
+
+/// `(address, n) -> old`, an atomic add with acquire and release ordering (LSE on arm64).
+pub fn fetch_add(arm: bool) -> Vec<u8> {
+    if arm { words([0xF8E1_0000, patcher.a64.RET]).into_vec() } else { b"\xF0\x48\x0F\xC1\x37\x48\x89\xF0\xC3" }
+}
+
+/// Calls `target` with the caller's first three arguments, `user` as the fourth and the stack
+/// pointer as the fifth: how a callback that C gives no context gets one, since Blood has no mutable globals.
+pub fn bind(arm: bool, target: u64, user: u64) -> Vec<u8> {
+    if arm {
+        // ldr x3, .+16; ldr x16, .+20; mov x4, sp; br x16
+        let b = words([0x5800_0083, 0x5800_00B0, patcher.a64.add_i(4, patcher.a64.SP, 0), patcher.a64.br(16)])
+        b.push_u64_le(user)
+        b.push_u64_le(target)
+        return b.into_vec()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x48\xB9")
+    b.push_u64_le(user)
+    b.push_bytes(b"\x48\xB8")
+    b.push_u64_le(target)
+    b.push_bytes(b"\x49\x89\xE0\xFF\xE0")
+    b.into_vec()
+}
+
+/// `(save_sp_here, new_sp)`: saves the callee-saved registers and moves to another stack.
+pub fn switch(arm: bool) -> Vec<u8> {
+    if !arm { return b"\x55\x53\x41\x54\x41\x55\x41\x56\x41\x57\x48\x89\x27\x48\x89\xF4\x41\x5F\x41\x5E\x41\x5D\x41\x5C\x5B\x5D\xC3" }
+    let sp = patcher.a64.SP
+    let b = words([patcher.a64.sub_i(sp, sp, 160)])
+    for i in 0..6 { b.push_u32_le(patcher.a64.stp(19 + i.to_u32() * 2, 20 + i.to_u32() * 2, sp, i.to_i32() * 16)) }
+    for i in 0..4 { b.push_u32_le(patcher.a64.stp_d(8 + i.to_u32() * 2, 9 + i.to_u32() * 2, sp, 96 + i.to_i32() * 16)) }
+    b.push_u32_le(patcher.a64.add_i(9, sp, 0))
+    b.push_u32_le(patcher.a64.str_x(9, 0, 0))
+    b.push_u32_le(patcher.a64.add_i(sp, 1, 0))
+    for i in 0..6 { b.push_u32_le(patcher.a64.ldp(19 + i.to_u32() * 2, 20 + i.to_u32() * 2, sp, i.to_i32() * 16)) }
+    for i in 0..4 { b.push_u32_le(patcher.a64.ldp_d(8 + i.to_u32() * 2, 9 + i.to_u32() * 2, sp, 96 + i.to_i32() * 16)) }
+    b.push_u32_le(patcher.a64.add_i(sp, sp, 160))
+    b.push_u32_le(patcher.a64.RET)
+    b.into_vec()
+}
+
+/// Where a new stack starts: calls the saved x19 (r13) with x20 (r12), and must not return.
+pub fn fiber_start(arm: bool) -> Vec<u8> {
+    if arm { words([0xAA14_03E0, patcher.a64.blr(19), 0xD420_0000]).into_vec() } else { b"\x4C\x89\xE7\x41\xFF\xD5\x0F\x0B" }
+}

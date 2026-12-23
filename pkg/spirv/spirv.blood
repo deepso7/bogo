@@ -1,0 +1,247 @@
+/// Writes a SPIR-V 1.6 shader module with one entry point, `main`.
+///
+/// Types and constants are written once however often they're asked for. Instructions go into the
+/// current block, and the `begin_*`/`end_*` pairs keep control flow structured.
+namespace spirv
+
+/// The result of a SPIR-V instruction.
+@derive(Copy, Eq, Hash, Show)
+pub struct Id { pub n: u32 }
+
+pub struct Module {
+    priv next: u32
+    priv capabilities: Vec<Capability>
+    priv extended: Option<Id>
+    priv modes: Vec<Mode>
+    priv decorations: Vec<u32>
+    /// Types, constants and global variables, in the order they were first needed.
+    priv declarations: Vec<u32>
+    priv interned: Map<Vec<u32>, Id>
+    priv interface: Vec<Id>
+    /// SPIR-V wants every local variable at the start of the function.
+    priv locals: Vec<u32>
+    priv body: Vec<u32>
+    /// Whether the current block still needs its last instruction.
+    priv open: bool
+}
+
+const MAGIC: u32 = 0x0723_0203
+const VERSION_1_6: u32 = 0x0001_0600
+/// `main` as two literal words.
+priv const MAIN: [u32; 2] = [0x6E69_616D, 0]
+
+pub fn Module.new() -> Module {
+    let m = Module {
+        next: 1, capabilities: [.Shader], extended: .None, modes: [], decorations: [], declarations: []
+        interned: Map.new(), interface: [], locals: [], body: [], open: true
+    }
+    m
+}
+
+pub fn Module.id(mut m: Module) -> Id {
+    let id = Id { n: m.next }
+    m.next += 1
+    id
+}
+
+pub fn Module.capability(mut m: Module, c: Capability) {
+    if !m.capabilities.contains(c) { m.capabilities.push(c) }
+}
+
+pub fn Module.mode(mut m: Module, mode: Mode) {
+    if !m.modes.contains(mode) { m.modes.push(mode) }
+}
+
+/// Whether code can be added: false after a branch, return or unreachable merge.
+pub fn Module.is_open(m: Module) -> bool { m.open }
+
+fn put(mut out: Vec<u32>, code: u32, operands: [u32]) {
+    out.push(((operands.len().to_u32() + 1) << 16) | code)
+    for w in operands { out.push(w) }
+}
+
+/// Writes a declaration unless the same one exists. `typed` puts the first operand before the result.
+priv fn Module.intern(mut m: Module, code: Op, typed: bool, operands: [u32]) -> Id {
+    let key: Vec<u32> = [code.code()]
+    for w in operands { key.push(w) }
+    if m.interned.lookup(key) is .Some(id) { return id }
+    let id = m.id()
+    let words: Vec<u32> = []
+    if !typed { words.push(id.n) }
+    for i in 0..operands.len() {
+        words.push(operands[i])
+        if typed && i == 0 { words.push(id.n) }
+    }
+    put(mut m.declarations, code.code(), words)
+    m.interned.insert(move key, id)
+    id
+}
+
+pub fn Module.void_type(mut m: Module) -> Id { m.intern(.TypeVoid, false, []) }
+pub fn Module.bool_type(mut m: Module) -> Id { m.intern(.TypeBool, false, []) }
+pub fn Module.u32_type(mut m: Module) -> Id { m.intern(.TypeInt, false, [32, 0]) }
+pub fn Module.i32_type(mut m: Module) -> Id { m.intern(.TypeInt, false, [32, 1]) }
+pub fn Module.f32_type(mut m: Module) -> Id { m.intern(.TypeFloat, false, [32]) }
+pub fn Module.vector_type(mut m: Module, part: Id, count: u32) -> Id { m.intern(.TypeVector, false, [part.n, count]) }
+pub fn Module.pointer_type(mut m: Module, storage: Storage, to: Id) -> Id {
+    m.intern(.TypePointer, false, [storage.code(), to.n])
+}
+
+/// A sampled 2D float texture together with its sampler.
+pub fn Module.sampled_2d_type(mut m: Module) -> Id {
+    let f = m.f32_type()
+    let image = m.intern(.TypeImage, false, [f.n, 1, 0, 0, 0, 1, 0])
+    m.intern(.TypeSampledImage, false, [image.n])
+}
+
+/// A uniform block holding one array of `count` four-word vectors, laid out without gaps.
+pub fn Module.words_block_type(mut m: Module, count: u32) -> Id {
+    let u = m.u32_type()
+    let row = m.vector_type(u, 4)
+    let n = m.u32(count)
+    let known = m.next
+    let array = m.intern(.TypeArray, false, [row.n, n.n])
+    let block = m.intern(.TypeStruct, false, [array.n])
+    if block.n >= known {
+        m.decorate(array, .ArrayStride, .Some(16))
+        m.decorate(block, .Block)
+        put(mut m.decorations, Op.MemberDecorate.code(), [block.n, 0, Decoration.Offset.code(), 0])
+    }
+    block
+}
+
+pub fn Module.u32(mut m: Module, v: u32) -> Id {
+    let t = m.u32_type()
+    m.intern(.Constant, true, [t.n, v])
+}
+
+pub fn Module.i32(mut m: Module, v: i32) -> Id {
+    let t = m.i32_type()
+    m.intern(.Constant, true, [t.n, v.to_u32()])
+}
+
+pub fn Module.f32(mut m: Module, v: f32) -> Id {
+    let t = m.f32_type()
+    m.intern(.Constant, true, [t.n, v.to_bits()])
+}
+
+pub fn Module.bool(mut m: Module, v: bool) -> Id {
+    let t = m.bool_type()
+    m.intern(if v { .ConstantTrue } else { .ConstantFalse }, true, [t.n])
+}
+
+/// A global variable, listed in the entry point's interface.
+pub fn Module.global(mut m: Module, storage: Storage, of: Id) -> Id {
+    let p = m.pointer_type(storage, of)
+    let id = m.id()
+    put(mut m.declarations, Op.Variable.code(), [p.n, id.n, storage.code()])
+    m.interface.push(id)
+    id
+}
+
+/// A variable of `main` holding `first`, a constant of type `of`. It can be asked for at any point.
+pub fn Module.local(mut m: Module, of: Id, first: Id) -> Id {
+    let p = m.pointer_type(.Function, of)
+    let id = m.id()
+    put(mut m.locals, Op.Variable.code(), [p.n, id.n, Storage.Function.code(), first.n])
+    id
+}
+
+pub fn Module.decorate(mut m: Module, id: Id, d: Decoration, value: Option<u32> = .None) {
+    let words: Vec<u32> = [id.n, d.code()]
+    if value is .Some(v) { words.push(v) }
+    put(mut m.decorations, Op.Decorate.code(), words)
+}
+
+/// Adds an instruction with a result to the current block.
+pub fn Module.op(mut m: Module, code: Op, result: Id, operands: [Id]) -> Id
+    requires m.open
+{
+    let id = m.id()
+    let words: Vec<u32> = [result.n, id.n]
+    for o in operands { words.push(o.n) }
+    put(mut m.body, code.code(), words)
+    id
+}
+
+/// Adds an instruction without a result to the current block.
+pub fn Module.act(mut m: Module, code: Op, operands: [Id])
+    requires m.open
+{
+    let words: Vec<u32> = [o.n for o in operands]
+    put(mut m.body, code.code(), words)
+}
+
+/// Calls a function of the `GLSL.std.450` instruction set.
+pub fn Module.math(mut m: Module, f: Math, result: Id, operands: [Id]) -> Id
+    requires m.open
+{
+    let set = m.extended ?? m.id()
+    m.extended = .Some(set)
+    let id = m.id()
+    let words: Vec<u32> = [result.n, id.n, set.n, f.code()]
+    for o in operands { words.push(o.n) }
+    put(mut m.body, Op.ExtInst.code(), words)
+    id
+}
+
+/// Reads part `index` of a vector.
+pub fn Module.extract(mut m: Module, result: Id, vector: Id, index: u32) -> Id
+    requires m.open
+{
+    let id = m.id()
+    put(mut m.body, Op.CompositeExtract.code(), [result.n, id.n, vector.n, index])
+    id
+}
+
+/// Samples with a level of detail the driver works out, moved by `bias`. Fragment shaders only.
+pub fn Module.sample(mut m: Module, result: Id, texture: Id, at: Id, bias: Option<Id> = .None) -> Id
+    requires m.open
+{
+    let id = m.id()
+    let words: Vec<u32> = [result.n, id.n, texture.n, at.n]
+    if bias is .Some(b) {
+        words.push(1)
+        words.push(b.n)
+    }
+    put(mut m.body, Op.ImageSampleImplicitLod.code(), words)
+    id
+}
+
+/// Samples at the given level of detail.
+pub fn Module.sample_level(mut m: Module, result: Id, texture: Id, at: Id, level: Id) -> Id
+    requires m.open
+{
+    let id = m.id()
+    put(mut m.body, Op.ImageSampleExplicitLod.code(), [result.n, id.n, texture.n, at.n, 2, level.n])
+    id
+}
+
+/// The finished module, ready for `vkCreateShaderModule`.
+pub fn Module.finish(move m: Module, stage: Stage) -> Vec<u32> {
+    m.end_block(.Unreachable, [])
+    let void = m.void_type()
+    let signature = m.intern(.TypeFunction, false, [void.n])
+    let main = m.id()
+    let first = m.id()
+
+    let out: Vec<u32> = [MAGIC, VERSION_1_6, 0, m.next, 0]
+    for c in m.capabilities { put(mut out, Op.Capability.code(), [c.code()]) }
+    if m.extended is .Some(set) {
+        // "GLSL.std.450"
+        put(mut out, Op.ExtInstImport.code(), [set.n, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0])
+    }
+    put(mut out, Op.MemoryModel.code(), [0, 1])
+    let entry: Vec<u32> = [stage.code(), main.n, MAIN[0], MAIN[1]]
+    for id in m.interface { entry.push(id.n) }
+    put(mut out, Op.EntryPoint.code(), entry)
+    for mode in m.modes { put(mut out, Op.ExecutionMode.code(), [main.n, mode.code()]) }
+    out.append_copy(m.decorations)
+    out.append_copy(m.declarations)
+    put(mut out, Op.Function.code(), [void.n, main.n, 0, signature.n])
+    put(mut out, Op.Label.code(), [first.n])
+    out.append_copy(m.locals)
+    out.append_copy(m.body)
+    put(mut out, Op.FunctionEnd.code(), [])
+    out
+}

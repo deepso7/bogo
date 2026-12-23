@@ -1,0 +1,112 @@
+/// Expected words come from `clang --target=aarch64-linux-gnu`, not from this encoder.
+namespace patcher.tests
+
+test "encoders match clang" {
+    let sp = patcher.a64.SP
+    assert patcher.a64.b(0x800_0000, 0)? == 0x1600_0000
+    assert patcher.a64.b(0, 0x7FF_FFFC)? == 0x15FF_FFFF
+    assert patcher.a64.bl(0, 4096)? == 0x9400_0400
+    assert patcher.a64.ldr_lit(17, 0, 0xF_FFFC)? == 0x587F_FFF1
+    assert patcher.a64.ldr_lit(17, 0x10_0000, 0)? == 0x5880_0011
+    assert patcher.a64.stp_pre(16, 30, sp, -16) == 0xA9BF_7BF0
+    assert patcher.a64.ldp_post(16, 30, sp, 16) == 0xA8C1_7BF0
+    assert patcher.a64.stp(28, 29, sp, 224) == 0xA90E_77FC
+    assert patcher.a64.ldp(28, 29, sp, 224) == 0xA94E_77FC
+    assert patcher.a64.stp_q(30, 31, sp, 752) == 0xAD17_FFFE
+    assert patcher.a64.ldp_q(30, 31, sp, 752) == 0xAD57_FFFE
+    assert patcher.a64.str_x(30, sp, 256) == 0xF900_83FE
+    assert patcher.a64.ldr_x(2, sp, 792) == 0xF941_8FE2
+    assert patcher.a64.add_i(2, sp, 800) == 0x910C_83E2
+    assert patcher.a64.sub_i(sp, sp, 784) == 0xD10C_43FF
+    assert patcher.a64.movz_w(16, 0xFFFF) == 0x529F_FFF0
+    assert patcher.a64.movk_w16(16, 1) == 0x72A0_0030
+    assert patcher.a64.mov_w(1, 16) == 0x2A10_03E1
+    assert patcher.a64.mrs_nzcv(2) == 0xD53B_4202
+    assert patcher.a64.msr_nzcv(2) == 0xD51B_4202
+    assert patcher.a64.blr(17) == 0xD63F_0220
+}
+
+test "decoders accept every form and nothing near it" {
+    assert patcher.a64.is_svc(0xD400_0001) && patcher.a64.svc_imm(0xD400_04E1) == 0x27
+    assert patcher.a64.svc_imm(0xD41F_FFE1) == 0xFFFF
+    assert !patcher.a64.is_svc(0xD400_0002) && !patcher.a64.is_svc(0xD420_0000)
+    for r in 0..32 { assert patcher.a64.is_mrs_tpidrro(0xD53B_D060 | r.to_u32()) }
+    assert !patcher.a64.is_mrs_tpidrro(0xD53B_D040) && !patcher.a64.is_mrs_tpidrro(0xD51B_D060)
+}
+
+test "a branch past 128 MiB is refused, not wrapped" {
+    let far = try { patcher.a64.b(0, 0x800_0000)?; false } catch { patcher.a64.OutOfRange { delta } => delta == 0x800_0000 }
+    assert far
+    assert patcher.a64.branch_target(patcher.a64.b(0x1000, 0x20)?, 0x1000) == .Some(0x20)
+}
+
+fn code_of(words: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    b.into_vec()
+}
+
+test "each site branches to a veneer that returns after it" {
+    let text = code_of([patcher.a64.NOP, 0xD400_04E1, 0xD400_0021, 0xD53B_D07E, patcher.a64.RET])
+    let skips = [patcher.image.Skip { from: 8, to: 12 }]
+    let c = patcher.patch.rewrite(move text, skips) { end => end }?
+    assert c.svcs == 1 && c.tls_reads == 1
+    assert std.bytes.load_u32_le(c.bytes, 0) == patcher.a64.NOP
+    assert std.bytes.load_u32_le(c.bytes, 8) == 0xD400_0021
+    let v: u64 = 20
+    for (at, arg, kind) in [(4u64, 0x27u32, 0u32), (12, 30, 1)] {
+        assert patcher.a64.branch_target(std.bytes.load_u32_le(c.bytes, at), at) == .Some(v)
+        assert std.bytes.load_u32_le(c.bytes, v + 4) == patcher.a64.movz_w(16, arg)
+        assert std.bytes.load_u32_le(c.bytes, v + 8) == patcher.a64.movk_w16(16, kind)
+        assert patcher.a64.branch_target(std.bytes.load_u32_le(c.bytes, v + 12), v + 12) == .Some(c.common)
+        assert patcher.a64.branch_target(std.bytes.load_u32_le(c.bytes, v + 20), v + 20) == .Some(at + 4)
+        v += patcher.patch.VENEER_WORDS * 4
+    }
+    assert v == c.common
+}
+
+fn refusal(file: [u8]) -> str {
+    try { let _ = patcher.image.parse(file)?; "accepted" } catch {
+        patcher.image.BadImage.Truncated => "truncated"
+        patcher.image.BadImage.Magic => "magic"
+        patcher.image.BadImage.Version { .. } => "version"
+        patcher.image.BadImage.Range { what } => what
+    }
+}
+
+fn header(words: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BGO1")
+    for w in words { b.push_u32_le(w) }
+    b.push_u32_le(patcher.a64.RET)
+    b.into_vec()
+}
+
+test "a malformed container is refused, never trapped on" {
+    assert refusal(b"BGO1") == "truncated"
+    assert refusal(header([1, 32, 4, 0, 32, 0, 0])) == "accepted"
+    assert refusal(header([2, 32, 4, 0, 32, 0, 0])) == "version"
+    assert refusal(header([1, 32, 8, 0, 32, 0, 0])) == "text"
+    assert refusal(header([1, 0xFFFF_FFFF, 0xFFFF_FFFC, 0, 32, 0, 0])) == "text"
+    assert refusal(header([1, 32, 4, 4, 32, 0, 0])) == "entry"
+    assert refusal(header([1, 32, 4, 0, 32, 0xFFFF_FFFF, 0])) == "skips"
+}
+
+test "the shared library has 16 KB pages and no writable code" {
+    let so = patcher.elf.write(code_of([patcher.a64.RET]), 0, "x.so")
+    assert so.view_of().starts_with(b"\x7FELF") && std.bytes.load_u16_le(so, 18) == 183
+    for i in 0..3 {
+        let ph = 64 + i * 56
+        assert std.bytes.load_u32_le(so, ph) == 1 && std.bytes.load_u64_le(so, ph + 48) == 0x4000
+        assert std.bytes.load_u32_le(so, ph + 4) & 3 != 3
+    }
+}
+
+test "a dense synthetic buffer is rewritten completely" {
+    let text = patcher.synthetic(40_000, 10)
+    let n = patcher.patch.find_sites(text, []).len()
+    assert n == 1000
+    let c = patcher.patch.rewrite(move text, []) { end => end }?
+    assert patcher.patch.find_sites(c.bytes, []).len() == 0
+    assert c.svcs + c.tls_reads == n
+}

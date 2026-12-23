@@ -1,0 +1,297 @@
+/// What the Switch's kernel would remember about the program: memory, threads, events and handles.
+///
+/// There is one `Kernel`, in raw memory. A thread changes it only inside `bogo_kernel_*`, which it
+/// calls holding the host's lock, so those functions can take it as an ordinary `mut` value.
+namespace host
+
+pub const MAX_THREADS: u64 = 256
+pub const MAX_EVENTS: u64 = 1024
+pub const MAX_HANDLES: u64 = 4096
+pub const MAX_WAIT: u64 = 64
+
+pub const CURRENT_THREAD: u32 = 0xFFFF_8000
+pub const CURRENT_PROCESS: u32 = 0xFFFF_8001
+
+pub const CORES: i32 = 4
+pub const LOWEST_PRIORITY: i32 = 63
+
+// These are numbers, not enums, because Blood checks every enum inside a `Kernel` each time the
+// `Kernel` goes to a C function. That cost 30 microseconds a system call.
+
+/// What a handle leads to.
+pub const KIND_NOTHING: u32 = 0
+pub const KIND_THREAD: u32 = 1
+pub const KIND_WRITER: u32 = 2
+pub const KIND_READER: u32 = 3
+
+/// How far a thread has come.
+pub const UNUSED: u32 = 0
+pub const CREATED: u32 = 1
+pub const RUNNING: u32 = 2
+pub const EXITED: u32 = 3
+
+/// What a blocked thread waits for: any of `waited`, the lock word at `address`, the condition
+/// variable at `key`, or a signal to `address`.
+pub const WAIT_NOTHING: u32 = 0
+pub const WAIT_HANDLES: u32 = 1
+pub const WAIT_LOCK: u32 = 2
+pub const WAIT_KEY: u32 = 3
+pub const WAIT_ADDRESS: u32 = 4
+
+/// `generation` makes a new handle in the same slot differ from old ones.
+@repr(C) @derive(Copy)
+pub struct Handle { pub kind: u32, pub index: u32, pub generation: u32 }
+
+/// Free when nothing refers to it.
+@repr(C) @derive(Copy)
+pub struct Event { pub references: u32, pub signaled: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Thread {
+    pub stage: u32
+    pub wait: u32
+    /// Open handles, and waits by other threads.
+    pub references: u32
+    pub handle: u32
+    pub priority: i32
+    pub core: i32
+    pub affinity: u64
+    pub id: u64
+    pub entry: u64
+    pub argument: u64
+    pub stack_top: u64
+    /// CancelSynchronization came while the thread wasn't waiting.
+    pub cancelled: u32
+    /// Of the last wait.
+    pub result: u32
+    pub signaled_index: u32
+    pub waited_count: u32
+    /// Threads of equal priority are woken in this order.
+    pub order: u64
+    pub address: u64
+    pub key: u64
+    pub tag: u32
+    pub unused: u32
+    pub waited: [u32; 64]
+}
+
+@repr(C) @derive(Copy)
+pub struct Area { pub from: u64, pub to: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Regions { pub alias: Area, pub heap: Area, pub stack: Area, pub thread_local: Area }
+
+@repr(C) @derive(Copy)
+pub struct Kernel {
+    pub memory: MemoryMap
+    pub regions: Regions
+    pub heap_size: u64
+    pub memory_limit: u64
+    pub program_id: u64
+    pub page: u64
+    pub default_core: i32
+    /// Threads that have started and not exited.
+    pub running: u32
+    pub next_thread_id: u64
+    pub next_order: u64
+    pub next_handle: u64
+    pub threads: [Thread; 256]
+    pub events: [Event; 1024]
+    pub handles: [Handle; 4096]
+    routines: Routines
+    /// One condition variable for each thread, `CONDITION_SIZE` apart.
+    conditions: u64
+    /// Address of the `Host`.
+    host: u64
+}
+
+priv const CONDITION_SIZE: u64 = 64
+
+pub fn Kernel.new() -> Kernel {
+    let nowhere = Area { from: 0, to: 0 }
+    Kernel {
+        memory: MemoryMap { count: 0, blocks: [Block { from: 0, to: 0, state: STATE_FREE, permission: 0, attribute: 0 }; 4096] }
+        regions: Regions { alias: nowhere, heap: nowhere, stack: nowhere, thread_local: nowhere }
+        heap_size: 0, memory_limit: 0, program_id: 0, page: image.HOST_PAGE, default_core: 0
+        running: 0, next_thread_id: 1, next_order: 0, next_handle: 0
+        threads: [NO_THREAD; 256]
+        events: [Event { references: 0, signaled: 0 }; 1024]
+        handles: [Handle { kind: KIND_NOTHING, index: 0, generation: 0 }; 4096]
+        routines: Routines { enter: 0, enter_return: 0, leave: 0, thread_pointer: 0, load: 0, store: 0, swap: 0 }
+        conditions: 0, host: 0
+    }
+}
+
+/// Rounds down. `to` is a power of two.
+priv fn align_down(v: u64, to: u64) -> u64 { v / to * to }
+
+// Handles
+
+priv const HANDLE_SLOT_BITS: u32 = 15
+/// Keeps bit 30 of every handle clear: lock words use it as a flag.
+priv const GENERATIONS: u32 = 0x8000
+
+/// `.None` when the table is full.
+pub fn Kernel.open(mut k: Kernel, kind: u32, index: u64) -> Option<u32> {
+    for i in 0..MAX_HANDLES {
+        let slot = (k.next_handle + i) % MAX_HANDLES
+        if k.handles[slot].kind != KIND_NOTHING { continue }
+        k.next_handle = slot + 1
+        let generation = k.handles[slot].generation % (GENERATIONS - 1) + 1
+        k.handles[slot] = Handle { kind, index: index.to_u32(), generation }
+        k.retain(kind, index)
+        return .Some(generation << HANDLE_SLOT_BITS | (slot.to_u32() + 1))
+    }
+    .None
+}
+
+pub fn Kernel.slot_of(k: Kernel, handle: u32) -> Option<u64> {
+    let number = (handle & ((1u32 << HANDLE_SLOT_BITS) - 1)).to_u64()
+    if number == 0 || number > MAX_HANDLES { return .None }
+    let h = k.handles[number - 1]
+    if h.kind == KIND_NOTHING || h.generation != handle >> HANDLE_SLOT_BITS { return .None }
+    .Some(number - 1)
+}
+
+pub fn Kernel.close(mut k: Kernel, handle: u32) -> u32 {
+    let slot = k.slot_of(handle) ?? return INVALID_HANDLE
+    let h = k.handles[slot]
+    k.handles[slot].kind = KIND_NOTHING
+    k.release(h.kind, h.index.to_u64())
+    SUCCESS
+}
+
+pub fn Kernel.retain(mut k: Kernel, kind: u32, index: u64) {
+    match kind {
+        KIND_NOTHING => {}
+        KIND_THREAD => k.threads[index].references += 1
+        _ => k.events[index].references += 1
+    }
+}
+
+pub fn Kernel.release(mut k: Kernel, kind: u32, index: u64) {
+    match kind {
+        KIND_NOTHING => {}
+        KIND_THREAD => {
+            k.threads[index].references -= 1
+            k.reclaim_thread(index)
+        }
+        _ => k.events[index].references -= 1
+    }
+}
+
+/// The thread a handle names, the caller's own pseudo-handle included.
+pub fn Kernel.thread(k: Kernel, handle: u32, me: u64) -> Option<u64> {
+    if handle == CURRENT_THREAD { return .Some(me) }
+    let h = k.handles[k.slot_of(handle)?]
+    if h.kind == KIND_THREAD { .Some(h.index.to_u64()) } else { .None }
+}
+
+// Threads
+
+/// A new thread and its handle.
+pub fn Kernel.create_thread(mut k: Kernel, entry: u64, argument: u64, stack_top: u64, priority: i32, core: i32) -> Result<(u64, u32), u32> needs { Native } {
+    let on = if core == -2 { k.default_core } else { core }
+    if on < 0 || on >= CORES { return .Err(INVALID_CORE) }
+    if priority < 0 || priority > LOWEST_PRIORITY { return .Err(INVALID_PRIORITY) }
+    let free: u64 = MAX_THREADS
+    for i in 0..MAX_THREADS {
+        if k.threads[i].stage == UNUSED {
+            free = i
+            break
+        }
+    }
+    if free == MAX_THREADS { return .Err(LIMIT_REACHED) }
+    if !k.map_thread_local(free) { return .Err(OUT_OF_RESOURCE) }
+    k.threads[free] = Thread { entry, argument, stack_top, priority, core: on, affinity: 1u64 << on.to_u64(), id: k.next_thread_id, stage: CREATED, ..NO_THREAD }
+    let handle = k.open(KIND_THREAD, free) ?? return .Err(OUT_OF_RESOURCE)
+    k.next_thread_id += 1
+    k.threads[free].handle = handle
+    .Ok((free, handle))
+}
+
+priv const NO_THREAD: Thread = Thread {
+    stage: UNUSED, wait: WAIT_NOTHING, references: 0, handle: 0, priority: 0, core: 0, affinity: 0, id: 0, entry: 0, argument: 0,
+    stack_top: 0, cancelled: 0, result: 0, signaled_index: 0, waited_count: 0, order: 0, address: 0, key: 0, tag: 0, unused: 0, waited: [0; 64]
+}
+
+pub fn Kernel.start_thread(mut k: Kernel, i: u64) -> u32 needs { Native } {
+    if k.threads[i].stage != CREATED { return INVALID_STATE }
+    prepare_guest(k, i)
+    k.threads[i].stage = RUNNING
+    k.running += 1
+    SUCCESS
+}
+
+pub fn Kernel.end_thread(mut k: Kernel, i: u64) needs { Native } {
+    k.threads[i].stage = EXITED
+    k.running -= 1
+    k.wake_waiters(KIND_THREAD, i)
+    k.reclaim_thread(i)
+}
+
+/// Frees a thread that nothing refers to and that isn't running.
+pub fn Kernel.reclaim_thread(mut k: Kernel, i: u64) {
+    if k.threads[i].references == 0 && k.threads[i].stage != RUNNING { k.threads[i].stage = UNUSED }
+}
+
+priv const THREAD_LOCAL_SIZE: u64 = 0x200
+/// The first place in each page stays free, as on a Switch.
+priv const THREAD_LOCALS_PER_PAGE: u64 = 7
+/// Where a thread finds its own handle, on recent systems.
+priv const THREAD_LOCAL_HANDLE: u64 = 0x110
+
+/// Where thread `i`'s thread-local region is.
+pub fn Kernel.thread_local(k: Kernel, i: u64) -> u64 {
+    k.regions.thread_local.from + i / THREAD_LOCALS_PER_PAGE * image.GUEST_PAGE + (i % THREAD_LOCALS_PER_PAGE + 1) * THREAD_LOCAL_SIZE
+}
+
+pub fn Kernel.map_thread_local(mut k: Kernel, i: u64) -> bool needs { Native } {
+    let page = align_down(k.thread_local(i), image.GUEST_PAGE)
+    if !k.memory.is_free(page, page + image.GUEST_PAGE) { return true }
+    k.map(Block { from: page, to: page + image.GUEST_PAGE, state: STATE_THREAD_LOCAL, permission: READ_WRITE, attribute: 0 }) == SUCCESS
+}
+
+// Events
+
+/// The handles of a new event's writing and reading ends.
+pub fn Kernel.create_event(mut k: Kernel) -> Result<(u32, u32), u32> {
+    for i in 0..MAX_EVENTS {
+        if k.events[i].references != 0 { continue }
+        k.events[i].signaled = 0
+        let writer = k.open(KIND_WRITER, i) ?? return .Err(OUT_OF_RESOURCE)
+        let reader = k.open(KIND_READER, i) ?? {
+            let _ = k.close(writer)
+            return .Err(OUT_OF_RESOURCE)
+        }
+        return .Ok((writer, reader))
+    }
+    .Err(LIMIT_REACHED)
+}
+
+/// The event a handle names. The handle must be of `kind`, or either end for `KIND_NOTHING`.
+pub fn Kernel.event(k: Kernel, handle: u32, kind: u32) -> Option<u64> {
+    let h = k.handles[k.slot_of(handle)?]
+    let is_event = h.kind == KIND_WRITER || h.kind == KIND_READER
+    if is_event && (kind == KIND_NOTHING || kind == h.kind) { .Some(h.index.to_u64()) } else { .None }
+}
+
+pub fn Kernel.signal_event(mut k: Kernel, handle: u32) -> u32 needs { Native } {
+    let i = k.event(handle, KIND_WRITER) ?? return INVALID_HANDLE
+    k.events[i].signaled = 1
+    k.wake_waiters(KIND_READER, i)
+    SUCCESS
+}
+
+pub fn Kernel.clear_event(mut k: Kernel, handle: u32) -> u32 {
+    let i = k.event(handle, KIND_NOTHING) ?? return INVALID_HANDLE
+    k.events[i].signaled = 0
+    SUCCESS
+}
+
+pub fn Kernel.reset_signal(mut k: Kernel, handle: u32) -> u32 {
+    let i = k.event(handle, KIND_READER) ?? return INVALID_HANDLE
+    if k.events[i].signaled == 0 { return INVALID_STATE }
+    k.events[i].signaled = 0
+    SUCCESS
+}

@@ -1,0 +1,117 @@
+/// Function ranges from `.eh_frame_hdr`, the sorted index a linker writes over the unwind data.
+/// See the Linux Standard Base, "Exception Frames", for the encodings.
+namespace formats
+
+priv const DW_OMIT: u8 = 0xFF
+/// A 4-byte unsigned count.
+priv const DW_UDATA4: u8 = 0x03
+/// Signed 4 bytes, from the field itself.
+priv const DW_PCREL_SDATA4: u8 = 0x1B
+/// Signed 4 bytes, from the start of the index.
+priv const DW_DATAREL_SDATA4: u8 = 0x3B
+
+/// Empty when the module has no index or the index has no table.
+priv fn read_functions(b: [u8], index: image.Span, text: image.Span) -> Vec<image.Span> fails { Error } {
+    let out: Vec<image.Span> = []
+    if index.from == index.to { return out }
+    if index.to - index.from < 8 { fail in_image(index.from, "the unwind index is too short") }
+    if b[index.from] != 1 { fail in_image(index.from, "unwind index version ${b[index.from]} isn't supported") }
+    if b[index.from + 2] == DW_OMIT || b[index.from + 3] == DW_OMIT { return out }
+    if b[index.from + 1] != DW_PCREL_SDATA4 || b[index.from + 2] != DW_UDATA4 || b[index.from + 3] != DW_DATAREL_SDATA4 {
+        fail in_image(index.from, "the unwind index uses an encoding that isn't supported")
+    }
+    if index.to - index.from < 12 { fail in_image(index.from, "the unwind index is too short") }
+    let count = u32_at(b, .Image, index.from + 8)?
+    let entries = index.from + 12
+    if count > (index.to - entries) / 8 { fail in_image(index.from + 8, "the unwind index says it has $count entries, more than fit") }
+    let last: u64 = 0
+    for i in 0..count {
+        let entry = entries + i * 8
+        let f = indexed_function(b, index.from, entry)?
+        if f.from == f.to { continue }
+        if f.from < last || f.to > text.to { fail in_image(entry, "the function at ${hex(f.from)} to ${hex(f.to)} is out of order or outside text") }
+        last = f.to
+        out.push(f)
+    }
+    out
+}
+
+priv fn indexed_function(b: [u8], index: u64, entry: u64) -> image.Span fails { Error } {
+    let from = target(index, u32_at(b, .Image, entry)?, entry)?
+    let record = target(index, u32_at(b, .Image, entry + 4)?, entry + 4)?
+    let f = described_function(b, record)?
+    if f.from != from { fail in_image(entry, "the unwind index says ${hex(from)}, but its record says ${hex(f.from)}") }
+    f
+}
+
+/// The range a frame description entry covers.
+priv fn described_function(b: [u8], record: u64) -> image.Span fails { Error } {
+    let length = u32_at(b, .Image, record)?
+    if length < 12 || length >= 0xFFFF_FFF0 { fail in_image(record, "an unwind record has the unsupported length ${hex(length)}") }
+    let back = u32_at(b, .Image, record + 4)?
+    if back == 0 || back > record + 4 { fail in_image(record + 4, "an unwind record has no parent") }
+    check_pointer_encoding(b, record + 4 - back)?
+    let from = target(record + 8, u32_at(b, .Image, record + 8)?, record + 8)?
+    image.Span { from, to: from + u32_at(b, .Image, record + 12)? }
+}
+
+/// The parent record says how addresses are written. Only the form compilers use for
+/// position-independent AArch64 code is accepted.
+priv fn check_pointer_encoding(b: [u8], parent: u64) fails { Error } {
+    let length = u32_at(b, .Image, parent)?
+    if u32_at(b, .Image, parent + 4)? != 0 || length >= 0xFFFF_FFF0 || !fits(b, parent, length + 4) {
+        fail in_image(parent, "an unwind record's parent isn't valid")
+    }
+    let record = b[..parent + 4 + length]
+    let at = parent + 8
+    let version = byte_at(record, mut at)?
+    if version != 1 && version != 3 { fail in_image(parent + 8, "unwind record version $version isn't supported") }
+    let letters = at
+    while byte_at(record, mut at)? != 0 {}
+    let end = at - 1
+    if letters == end || record[letters] != 'z' { fail in_image(parent, "an unwind record doesn't say how addresses are encoded") }
+    skip_leb128(record, mut at)?
+    skip_leb128(record, mut at)?
+    if version == 1 { at += 1 } else { skip_leb128(record, mut at)? }
+    skip_leb128(record, mut at)?
+    for i in letters + 1..end {
+        match record[i] {
+            'R' => {
+                let encoding = byte_at(record, mut at)?
+                if encoding != DW_PCREL_SDATA4 { fail in_image(at - 1, "unwind address encoding ${hex(encoding.to_u64())} isn't supported") }
+                return
+            }
+            'L' => { let _ = byte_at(record, mut at)? }
+            'P' => skip_personality(record, mut at)?
+            'S' | 'B' | 'G' => {}
+            _ => fail in_image(i, "an unwind record uses an unknown extension")
+        }
+    }
+    fail in_image(parent, "an unwind record doesn't say how addresses are encoded")
+}
+
+priv fn skip_personality(record: [u8], mut at: u64) fails { Error } {
+    let encoding = byte_at(record, mut at)?
+    let size: u64 = match encoding & 0x0F {
+        0x00 | 0x04 | 0x0C => 8
+        0x02 | 0x0A => 2
+        0x03 | 0x0B => 4
+        _ => fail in_image(at - 1, "unwind address encoding ${hex(encoding.to_u64())} isn't supported")
+    }
+    at += size
+}
+
+priv fn skip_leb128(record: [u8], mut at: u64) fails { Error } {
+    while byte_at(record, mut at)? & 0x80 != 0 {}
+}
+
+priv fn byte_at(b: [u8], mut at: u64) -> u8 fails { Error } {
+    if at >= b.len() { fail in_image(at, "an unwind record ends too early") }
+    let v = b[at]
+    at += 1
+    v
+}
+
+priv fn target(from: u64, offset: u64, field: u64) -> u64 fails { Error } {
+    relative(from, offset) ?? fail in_image(field, "an unwind address is before the module's base")
+}

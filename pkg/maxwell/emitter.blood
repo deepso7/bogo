@@ -1,0 +1,374 @@
+/// The state of a translation. Registers and predicates are local variables; the Vulkan driver turns
+/// them into values itself.
+namespace maxwell
+
+/// What we know a register holds. Compilers read perspective-correct inputs by multiplying with
+/// `1 / a[0x7c]`; knowing that lets us use the driver's value without a rounding error.
+@derive(Copy, Eq)
+enum Held { Unknown, OverW, W }
+
+@derive(Copy)
+struct Input { location: u32, id: spirv.Id, kind: Interpolation, centroid: bool }
+
+/// A vertex output: the byte offset of its attribute row, and a local variable for each part.
+@derive(Copy)
+struct Row4 { at: u32, id: spirv.Id, parts: [spirv.Id; 4] }
+
+@derive(Copy)
+struct Sampler { texture: Texture, id: spirv.Id }
+
+struct Emitter {
+    m: spirv.Module
+    header: Header
+    options: Options
+    registers: Vec<Option<spirv.Id>>
+    predicates: Vec<Option<spirv.Id>>
+    held: Vec<Held>
+    /// The current instruction: where it is, and its guard if it has one.
+    at: u32
+    guard: Option<spirv.Id>
+    banks: Vec<Bank>
+    bank_ids: Vec<spirv.Id>
+    samplers: Vec<Sampler>
+    inputs: Vec<Input>
+    /// Inputs that aren't generic, by `BuiltIn` code.
+    builtins: Map<u32, spirv.Id>
+    rows: Vec<Row4>
+    point_size: Option<(spirv.Id, spirv.Id)>
+    /// By colour target.
+    colors: Vec<Option<spirv.Id>>
+    depth: Option<spirv.Id>
+}
+
+const POINT_SIZE: u32 = 0x6C
+const POSITION: u32 = 0x70
+const GENERIC: u32 = 0x80
+const GENERIC_END: u32 = 0x280
+const MAX_BANK_BYTES: u32 = 0x1_0000
+
+fn Emitter.new(move header: Header, g: Graph, options: Options) -> Emitter fails { Error } {
+    let e = Emitter {
+        m: spirv.Module.new(), header, options: options.clone(), at: 0, guard: .None
+        registers: [.None for _ in 0..RZ], predicates: [.None for _ in 0..PT], held: [.Unknown for _ in 0..RZ]
+        banks: find_banks(g, options.first_binding), bank_ids: [], samplers: [], inputs: [], builtins: Map.new()
+        rows: [], point_size: .None, colors: [], depth: .None
+    }
+    for k in 0..e.banks.len() {
+        let bank = e.banks[k]
+        let block = e.m.words_block_type((bank.bytes + 15) / 16)
+        let id = e.m.global(.Uniform, block)
+        e.bind(id, bank.binding)
+        e.bank_ids.push(id)
+    }
+    if e.header.stage is .Fragment { e.open_targets()? } else { e.open_rows(g)? }
+    e
+}
+
+/// The constant buffers used anywhere, by index.
+priv fn find_banks(g: Graph, first: u32) -> Vec<Bank> {
+    let bytes: Vec<u32> = [0 for _ in 0..32]
+    for b in g.blocks {
+        for i in b.code {
+            let size: u32 = if i.op is .Ldc {
+                if i.get(.A) != RZ { MAX_BANK_BYTES } else { std.num.min(i.get(.BankByte) + 8, MAX_BANK_BYTES) }
+            } else if i.source is .Bank | .BankThird { i.get(.BankWord) * 4 + 4 } else { 0 }
+            let index = i.get(.Bank)
+            bytes[index] = std.num.max(bytes[index], size)
+        }
+    }
+    let out: Vec<Bank> = []
+    for k in 0..32 {
+        if bytes[k] > 0 { out.push(Bank { index: k.to_u32(), binding: first + out.len().to_u32(), bytes: bytes[k] }) }
+    }
+    out
+}
+
+fn Emitter.bind(mut e: Emitter, id: spirv.Id, binding: u32) {
+    e.m.decorate(id, .DescriptorSet, .Some(e.options.set))
+    e.m.decorate(id, .Binding, .Some(binding))
+}
+
+fn Emitter.refuse(e: Emitter, why: str) -> Error { Error { at: e.at + HEADER_BYTES, why: why.clone() } }
+
+fn Emitter.finish(move e: Emitter, stage: spirv.Stage) -> Shader {
+    let inputs = [i.location for i in e.inputs]
+    inputs.sort()
+    let outputs = [(r.at - GENERIC) / 16 for r in e.rows if r.at >= GENERIC]
+    for k in 0..e.colors.len() { if e.colors[k] is .Some(_) { outputs.push(k.to_u32()) } }
+    let textures = [s.texture for s in e.samplers]
+    Shader { words: e.m.finish(stage), stage, banks: e.banks, textures, inputs, outputs }
+}
+
+// Values.
+
+fn Emitter.n(mut e: Emitter, v: u32) -> spirv.Id { e.m.u32(v) }
+
+fn Emitter.uint(mut e: Emitter, code: spirv.Op, of: [spirv.Id]) -> spirv.Id {
+    let t = e.m.u32_type()
+    e.m.op(code, t, of)
+}
+
+fn Emitter.truth(mut e: Emitter, code: spirv.Op, of: [spirv.Id]) -> spirv.Id {
+    let t = e.m.bool_type()
+    e.m.op(code, t, of)
+}
+
+/// The driver may not merge or reorder this operation, because Maxwell didn't.
+fn Emitter.float(mut e: Emitter, code: spirv.Op, of: [spirv.Id]) -> spirv.Id {
+    let t = e.m.f32_type()
+    let id = e.m.op(code, t, of)
+    if code is .FAdd | .FMul | .FDiv { e.m.decorate(id, .NoContraction) }
+    id
+}
+
+fn Emitter.fmath(mut e: Emitter, f: spirv.Math, of: [spirv.Id]) -> spirv.Id {
+    let t = e.m.f32_type()
+    e.m.math(f, t, of)
+}
+
+fn Emitter.umath(mut e: Emitter, f: spirv.Math, of: [spirv.Id]) -> spirv.Id {
+    let t = e.m.u32_type()
+    e.m.math(f, t, of)
+}
+
+fn Emitter.choose(mut e: Emitter, on: spirv.Id, yes: u32, no: u32) -> spirv.Id {
+    let a = e.n(yes)
+    let b = e.n(no)
+    e.uint(.Select, [on, a, b])
+}
+
+// Registers.
+
+/// Register `base + k` of an instruction that uses several in a row.
+fn Emitter.nth(e: Emitter, base: u32, k: u32) -> u32 fails { Error } {
+    if base == RZ { return RZ }
+    if base + k >= RZ { fail e.refuse("uses registers past the last one") }
+    base + k
+}
+
+fn Emitter.slot(mut e: Emitter, r: u32) -> spirv.Id {
+    if e.registers[r] is .Some(id) { return id }
+    let t = e.m.u32_type()
+    let zero = e.n(0)
+    let id = e.m.local(t, zero)
+    e.registers[r] = .Some(id)
+    id
+}
+
+fn Emitter.read(mut e: Emitter, r: u32) -> spirv.Id {
+    if r == RZ { return e.n(0) }
+    let p = e.slot(r)
+    e.uint(.Load, [p])
+}
+
+/// Sets a register, unless the instruction's guard says it doesn't run.
+fn Emitter.write(mut e: Emitter, r: u32, v: spirv.Id) {
+    if r == RZ { return }
+    let p = e.slot(r)
+    e.held[r] = .Unknown
+    let new = v
+    if e.guard is .Some(g) {
+        let old = e.uint(.Load, [p])
+        new = e.uint(.Select, [g, v, old])
+    }
+    e.m.act(.Store, [p, new])
+}
+
+fn Emitter.write_float(mut e: Emitter, r: u32, v: spirv.Id) {
+    let bits = e.uint(.Bitcast, [v])
+    e.write(r, bits)
+}
+
+priv fn Emitter.flag(mut e: Emitter, p: u32) -> spirv.Id {
+    if e.predicates[p] is .Some(id) { return id }
+    let t = e.m.bool_type()
+    let no = e.m.bool(false)
+    let id = e.m.local(t, no)
+    e.predicates[p] = .Some(id)
+    id
+}
+
+fn Emitter.predicate(mut e: Emitter, p: Predicate) -> spirv.Id {
+    if p.index == PT { return e.m.bool(!p.inverted) }
+    let from = e.flag(p.index)
+    let v = e.truth(.Load, [from])
+    if p.inverted { e.truth(.LogicalNot, [v]) } else { v }
+}
+
+fn Emitter.write_predicate(mut e: Emitter, p: u32, v: spirv.Id) {
+    if p == PT { return }
+    let to = e.flag(p)
+    let new = v
+    if e.guard is .Some(g) {
+        let old = e.truth(.Load, [to])
+        new = e.truth(.Select, [g, v, old])
+    }
+    e.m.act(.Store, [to, new])
+}
+
+// Sources.
+
+fn Emitter.value(mut e: Emitter, from: Operand) -> spirv.Id {
+    match from {
+        .Register(r) => e.read(r)
+        .Constant(v) => e.n(v)
+        .Bank { bank, byte } => {
+            let row = e.n(byte / 16)
+            let part = e.n(byte / 4 % 4)
+            e.bank_word(bank, row, part)
+        }
+    }
+}
+
+fn Emitter.bank_word(mut e: Emitter, bank: u32, row: spirv.Id, part: spirv.Id) -> spirv.Id {
+    let which: u64 = 0
+    for k in 0..e.banks.len() { if e.banks[k].index == bank { which = k } }
+    let word = e.m.u32_type()
+    let p = e.m.pointer_type(.Uniform, word)
+    let zero = e.n(0)
+    let at = e.m.op(.AccessChain, p, [e.bank_ids[which], zero, row, part])
+    e.uint(.Load, [at])
+}
+
+/// Applies absolute value, then negation.
+priv fn Emitter.signs(mut e: Emitter, bits: spirv.Id, absolute: bool, negative: bool) -> spirv.Id {
+    let v = e.float(.Bitcast, [bits])
+    if absolute { v = e.fmath(.FAbs, [v]) }
+    if negative { v = e.float(.FNegate, [v]) }
+    v
+}
+
+fn Emitter.float_a(mut e: Emitter, i: Instruction) -> spirv.Id {
+    let v = e.read(i.get(.A))
+    e.signs(v, i.has(.AbsA), i.has(.NegA))
+}
+
+fn Emitter.float_b(mut e: Emitter, i: Instruction) -> spirv.Id {
+    let v = e.value(i.b())
+    e.signs(v, i.has(.AbsB), i.has(.NegB))
+}
+
+fn Emitter.float_c(mut e: Emitter, i: Instruction) -> spirv.Id {
+    let v = e.value(i.c())
+    e.signs(v, false, i.has(.NegC))
+}
+
+/// Limits a result to 0..1 if the instruction asks. Not-a-number becomes 0.
+fn Emitter.saturate(mut e: Emitter, i: Instruction, v: spirv.Id) -> spirv.Id {
+    if !i.has(.Saturate) { return v }
+    let zero = e.m.f32(0.0)
+    let one = e.m.f32(1.0)
+    let low = e.fmath(.NMax, [v, zero])
+    e.fmath(.NMin, [low, one])
+}
+
+/// Joins two truths the way a `Logic` field says.
+fn Emitter.join(mut e: Emitter, how: u32, a: spirv.Id, b: spirv.Id) -> spirv.Id fails { Error } {
+    match how {
+        0 => e.truth(.LogicalAnd, [a, b])
+        1 => e.truth(.LogicalOr, [a, b])
+        2 => e.truth(.LogicalNotEqual, [a, b])
+        _ => { fail e.refuse("unknown logic operation") }
+    }
+}
+
+fn Emitter.predicate_c(mut e: Emitter, i: Instruction) -> spirv.Id {
+    e.predicate(Predicate { index: i.get(.PredC), inverted: i.has(.PredCNot) })
+}
+
+/// Joins `v` with the third predicate and stores the result as all ones, or 1.0.
+fn Emitter.set_register(mut e: Emitter, i: Instruction, v: spirv.Id) fails { Error } {
+    let c = e.predicate_c(i)
+    let all = e.join(i.get(.Logic), v, c)?
+    let out = e.choose(all, if i.has(.BoolFloat) { 0x3F80_0000 } else { 0xFFFF_FFFF }, 0)
+    e.write(i.get(.Dst), out)
+}
+
+/// Joins `v` and its opposite with the third predicate, for the two destinations.
+fn Emitter.set_predicates(mut e: Emitter, i: Instruction, v: spirv.Id) fails { Error } {
+    let c = e.predicate_c(i)
+    let p = e.join(i.get(.Logic), v, c)?
+    let opposite = e.truth(.LogicalNot, [v])
+    let q = e.join(i.get(.Logic), opposite, c)?
+    e.write_predicate(i.get(.P), p)
+    e.write_predicate(i.get(.Q), q)
+}
+
+// Instructions.
+
+fn Emitter.block(mut e: Emitter, b: Block) fails { Error } {
+    for h in mut e.held { h = .Unknown }
+    for i in b.code { e.instruction(i)? }
+}
+
+fn Emitter.instruction(mut e: Emitter, i: Instruction) fails { Error } {
+    e.at = i.at
+    let on = i.guard()
+    e.guard = if on.always() { .None } else { .Some(e.predicate(on)) }
+    match i.op {
+        .Mov => {
+            let v = e.value(i.b())
+            e.write(i.get(.Dst), v)
+        }
+        .Sel => {
+            let on = e.predicate_c(i)
+            let a = e.read(i.get(.A))
+            let b = e.value(i.b())
+            let v = e.uint(.Select, [on, a, b])
+            e.write(i.get(.Dst), v)
+        }
+        .Fadd => { e.fadd(i) }
+        .Fmul => { e.fmul(i)? }
+        .Ffma => { e.ffma(i) }
+        .Fmnmx => { e.fmnmx(i) }
+        .Fset | .Fsetp | .Fcmp => { e.fcompare(i)? }
+        .Rro => {
+            let v = e.float_b(i)
+            e.write_float(i.get(.Dst), v)
+        }
+        .Mufu => { e.mufu(i)? }
+        .F2f => { e.f2f(i) }
+        .F2i => { e.f2i(i) }
+        .I2f => { e.i2f(i)? }
+        .I2i => { e.i2i(i)? }
+        .Iadd | .Iscadd => { e.iadd(i) }
+        .Iadd3 => { e.iadd3(i) }
+        .Imul => {
+            let a = e.read(i.get(.A))
+            let b = e.value(i.b())
+            let v = e.uint(.IMul, [a, b])
+            e.write(i.get(.Dst), v)
+        }
+        .Imnmx => { e.imnmx(i) }
+        .Iset | .Isetp | .Icmp => { e.icompare(i)? }
+        .Xmad => { e.xmad(i)? }
+        .Shl | .Shr => { e.shift(i) }
+        .Bfe => { e.bfe(i) }
+        .Bfi => { e.bfi(i) }
+        .Prmt => { e.prmt(i)? }
+        .Lop => { e.lop(i) }
+        .Lop3 => { e.lop3(i) }
+        .Pset | .Psetp => { e.pset(i)? }
+        .Ald => { e.ald(i)? }
+        .Ast => { e.ast(i)? }
+        .Ipa => { e.ipa(i)? }
+        .Ldc => { e.ldc(i)? }
+        .Tex => { e.tex(i)? }
+        .Texs => { e.texs(i)? }
+        .Kil => { e.kil() }
+        .Nop | .Depbar => {}
+        .Exit | .Bra | .Ssy | .Sync | .Pbk | .Brk | .Pcnt | .Cont => { fail e.refuse("a jump inside a block") }
+    }
+}
+
+priv fn Emitter.kil(mut e: Emitter) {
+    e.m.capability(.DemoteToHelperInvocation)
+    let .Some(on) = e.guard else {
+        e.m.act(.DemoteToHelperInvocation, [])
+        return
+    }
+    let branch = e.m.begin_if(on)
+    e.m.act(.DemoteToHelperInvocation, [])
+    e.m.begin_else(mut branch)
+    e.m.end_if(move branch)
+}

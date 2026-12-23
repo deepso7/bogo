@@ -1,0 +1,429 @@
+/// Draws with a software Vulkan driver (lavapipe) and reads the pixels back, only for tests.
+/// Structs are laid out by hand. Nothing is freed; the test process ends soon after.
+namespace maxwell
+
+extern service C {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, over: i32) -> i32 = "setenv"
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+
+extern service Call {
+    @indirect fn sym(f: u64, instance: u64, name: std.ffi.CStr) -> u64
+    @indirect fn i2(f: u64, a: u64, b: u64) -> i32
+    @indirect fn i3(f: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn i4(f: u64, a: u64, b: u64, c: u64, d: u64) -> i32
+    @indirect fn i5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32
+    @indirect fn i6(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> i32
+    @indirect fn v1(f: u64, a: u64)
+    @indirect fn v2(f: u64, a: u64, b: u64)
+    @indirect fn v3(f: u64, a: u64, b: u64, c: u64)
+    @indirect fn v4(f: u64, a: u64, b: u64, c: u64, d: u64)
+    @indirect fn v5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64)
+    @indirect fn v6(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64)
+    @indirect fn v8(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64)
+    @indirect fn v10(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64, j: u64, k: u64)
+}
+
+const SIDE: u32 = 64
+const TEXTURE_SIDE: u32 = 16
+
+/// What to draw: three vertices over a `SIDE` by `SIDE` target of 32-bit parts.
+struct Scene {
+    vertex: Shader
+    fragment: Shader
+    /// Contents of the constant buffers, by index in the machine code; the same for both shaders.
+    banks: Vec<(u32, Vec<u32>)> = []
+    /// The texels every texture has, RGBA bytes.
+    texels: Vec<u8> = []
+    /// Eight numbers for each vertex: attributes 0 and 1.
+    vertices: Vec<f32> = []
+    /// Whether the target holds whole numbers instead of floats.
+    whole: bool = false
+    first_instance: u32 = 0
+}
+
+priv fn p32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+priv fn p64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+priv fn g32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read() }
+priv fn g64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+/// A zeroed struct that starts with its type number.
+priv fn made(size: u64, kind: u32) -> u64 needs { std.Unsafe, C } {
+    let p = C.calloc(1, size)
+    p32(p, kind)
+    p
+}
+
+priv struct VkFail { at: str, code: i32 }
+
+priv fn ok(r: i32, at: str) fails { VkFail } { if r != 0 { fail VkFail { at: at.clone(), code: r } } }
+
+@derive(Copy)
+struct Gpu { get: u64, instance: u64, device: u64, queue: u64, pool: u64, memory: u64 }
+
+priv fn Gpu.f(g: Gpu, name: std.ffi.CStr) -> u64 needs { Call } { Call.sym(g.get, g.instance, name) }
+
+priv fn Gpu.open() -> Gpu needs { std.Unsafe, C, Call } fails { VkFail } {
+    let _ = C.setenv(c"VK_DRIVER_FILES", c"/usr/share/vulkan/icd.d/lvp_icd.json", 0)
+    let lib = C.dlopen(c"libvulkan.so.1", 2)
+    if lib == 0 { fail VkFail { at: "these tests need libvulkan.so.1 and lavapipe", code: 0 } }
+    let get = C.dlsym(lib, c"vkGetInstanceProcAddr")
+    let out = C.calloc(2, 8)
+    let app = made(48, 0)
+    p32(app + 44, 0x0040_3000)
+    let info = made(64, 1)
+    p64(info + 24, app)
+    ok(Call.i3(Call.sym(get, 0, c"vkCreateInstance"), info, 0, out), "vkCreateInstance")?
+    let g = Gpu { get, instance: g64(out), device: 0, queue: 0, pool: 0, memory: C.calloc(1, 1024) }
+    let count = C.calloc(1, 8)
+    p32(count, 1)
+    let _ = Call.i3(g.f(c"vkEnumeratePhysicalDevices"), g.instance, count, out)
+    let physical = g64(out)
+    if physical == 0 { fail VkFail { at: "no Vulkan device", code: 0 } }
+    Call.v2(g.f(c"vkGetPhysicalDeviceMemoryProperties"), physical, g.memory)
+
+    let priority = C.calloc(1, 4)
+    p32(priority, 0x3F80_0000)
+    let queue = made(40, 2)
+    p32(queue + 24, 1)
+    p64(queue + 32, priority)
+    let v13 = made(80, 53)
+    p32(v13 + 36, 1) // shaderDemoteToHelperInvocation
+    p32(v13 + 64, 1) // dynamicRendering
+    let v11 = made(64, 49)
+    p64(v11 + 8, v13)
+    p32(v11 + 60, 1) // shaderDrawParameters
+    let device = made(72, 3)
+    p64(device + 8, v11)
+    p32(device + 20, 1)
+    p64(device + 24, queue)
+    ok(Call.i4(g.f(c"vkCreateDevice"), physical, device, 0, out), "vkCreateDevice")?
+    g.device = g64(out)
+    Call.v4(g.f(c"vkGetDeviceQueue"), g.device, 0, 0, out)
+    g.queue = g64(out)
+    ok(Call.i4(g.f(c"vkCreateCommandPool"), g.device, made(24, 39), 0, out), "vkCreateCommandPool")?
+    g.pool = g64(out)
+    g
+}
+
+/// Calls `vkCreate...(device, info, null, &handle)`.
+priv fn Gpu.create(g: Gpu, name: std.ffi.CStr, info: u64) -> u64 needs { std.Unsafe, C, Call } fails { VkFail } {
+    let out = C.calloc(1, 8)
+    ok(Call.i4(g.f(name), g.device, info, 0, out), "creating a Vulkan object")?
+    g64(out)
+}
+
+priv fn Gpu.allocate(g: Gpu, needs_at: u64, want: u32) -> u64 needs { std.Unsafe, C, Call } fails { VkFail } {
+    for k in 0..g32(g.memory).to_u64() {
+        let usable = (g32(needs_at + 16) >> k.to_u32()) & 1 == 1
+        if usable && g32(g.memory + 4 + k * 8) & want == want {
+            let info = made(32, 5)
+            p64(info + 16, g64(needs_at))
+            p32(info + 24, k.to_u32())
+            return g.create(c"vkAllocateMemory", info)?
+        }
+    }
+    fail VkFail { at: "no memory type fits", code: 0 }
+}
+
+/// A buffer and the address where its memory is mapped.
+priv fn Gpu.buffer(g: Gpu, size: u64, usage: u32) -> (u64, u64) needs { std.Unsafe, C, Call } fails { VkFail } {
+    let info = made(56, 12)
+    p64(info + 24, size)
+    p32(info + 32, usage)
+    let b = g.create(c"vkCreateBuffer", info)?
+    let needs_at = C.calloc(1, 24)
+    Call.v3(g.f(c"vkGetBufferMemoryRequirements"), g.device, b, needs_at)
+    let memory = g.allocate(needs_at, 6)?
+    ok(Call.i4(g.f(c"vkBindBufferMemory"), g.device, b, memory, 0), "vkBindBufferMemory")?
+    let out = C.calloc(1, 8)
+    ok(Call.i6(g.f(c"vkMapMemory"), g.device, memory, 0, size, 0, out), "vkMapMemory")?
+    (b, g64(out))
+}
+
+/// An image and its view.
+priv fn Gpu.image(g: Gpu, side: u32, format: u32, usage: u32) -> (u64, u64) needs { std.Unsafe, C, Call } fails { VkFail } {
+    let info = made(88, 14)
+    let fields: [u32; 8] = [1, format, side, side, 1, 1, 1, 1]
+    for k in 0..fields.len() { p32(info + 20 + k * 4, fields[k]) }
+    p32(info + 56, usage)
+    let image = g.create(c"vkCreateImage", info)?
+    let needs_at = C.calloc(1, 24)
+    Call.v3(g.f(c"vkGetImageMemoryRequirements"), g.device, image, needs_at)
+    let memory = g.allocate(needs_at, 1)?
+    ok(Call.i4(g.f(c"vkBindImageMemory"), g.device, image, memory, 0), "vkBindImageMemory")?
+    let view_info = made(80, 15)
+    p64(view_info + 24, image)
+    p32(view_info + 32, 1)
+    p32(view_info + 36, format)
+    p32(view_info + 56, 1)
+    p32(view_info + 64, 1)
+    p32(view_info + 72, 1)
+    (image, g.create(c"vkCreateImageView", view_info)?)
+}
+
+/// Waits for everything before it, and changes an image's layout.
+priv fn Gpu.barrier(g: Gpu, commands: u64, image: u64, old: u32, new: u32) needs { std.Unsafe, C, Call } {
+    let b = made(72, 45)
+    p32(b + 16, 0x1_FFFF)
+    p32(b + 20, 0x1_FFFF)
+    p32(b + 24, old)
+    p32(b + 28, new)
+    p32(b + 32, 0xFFFF_FFFF)
+    p32(b + 36, 0xFFFF_FFFF)
+    p64(b + 40, image)
+    p32(b + 48, 1)
+    p32(b + 56, 1)
+    p32(b + 64, 1)
+    Call.v10(g.f(c"vkCmdPipelineBarrier"), commands, 0x1_0000, 0x1_0000, 0, 0, 0, 0, 0, 1, b)
+}
+
+priv fn copy_region(side: u32) -> u64 needs { std.Unsafe, C } {
+    let r = C.calloc(1, 56)
+    p32(r + 16, 1)
+    p32(r + 28, 1)
+    p32(r + 44, side)
+    p32(r + 48, side)
+    p32(r + 52, 1)
+    r
+}
+
+/// Descriptors being collected for one set.
+@derive(Copy)
+priv struct Set0 { layouts: u64, writes: u64, count: u32 }
+
+const MAX_RESOURCES: u64 = 16
+
+priv fn Set0.add(mut s: Set0, binding: u32, kind: u32, image: u64, buffer: u64) needs { std.Unsafe } {
+    let n = s.count.to_u64()
+    assert n < MAX_RESOURCES
+    let l = s.layouts + n * 24
+    p32(l, binding)
+    p32(l + 4, kind)
+    p32(l + 8, 1)
+    p32(l + 12, 0x11)
+    let w = s.writes + n * 64
+    p32(w, 35)
+    p32(w + 24, binding)
+    p32(w + 32, 1)
+    p32(w + 36, kind)
+    p64(w + 40, image)
+    p64(w + 48, buffer)
+    s.count += 1
+}
+
+/// Makes the set, and returns its layout and itself.
+priv fn Set0.finish(s: Set0, g: Gpu) -> (u64, u64) needs { std.Unsafe, C, Call } fails { VkFail } {
+    let layout_info = made(32, 32)
+    p32(layout_info + 20, s.count)
+    p64(layout_info + 24, s.layouts)
+    let layout = g.create(c"vkCreateDescriptorSetLayout", layout_info)?
+    let sizes = C.calloc(2, 8)
+    p32(sizes, 6)
+    p32(sizes + 4, 16)
+    p32(sizes + 8, 1)
+    p32(sizes + 12, 16)
+    let pool_info = made(40, 33)
+    p32(pool_info + 20, 1)
+    p32(pool_info + 24, 2)
+    p64(pool_info + 32, sizes)
+    let layouts = C.calloc(1, 8)
+    p64(layouts, layout)
+    let info = made(40, 34)
+    p64(info + 16, g.create(c"vkCreateDescriptorPool", pool_info)?)
+    p32(info + 24, 1)
+    p64(info + 32, layouts)
+    let out = C.calloc(1, 8)
+    ok(Call.i3(g.f(c"vkAllocateDescriptorSets"), g.device, info, out), "vkAllocateDescriptorSets")?
+    for n in 0..s.count.to_u64() { p64(s.writes + n * 64 + 16, g64(out)) }
+    Call.v4(g.f(c"vkUpdateDescriptorSets"), g.device, s.count.to_u64(), s.writes, 0)
+    (layout, g64(out))
+}
+
+priv fn module_info(words: [u32]) -> u64 needs { std.Unsafe, C } {
+    let code = C.calloc(words.len(), 4)
+    for w in 0..words.len() { p32(code + w * 4, words[w]) }
+    let info = made(40, 16)
+    p64(info + 24, words.len() * 4)
+    p64(info + 32, code)
+    info
+}
+
+priv fn Gpu.pipeline(g: Gpu, s: Scene, layout: u64, format: u32) -> u64 needs { std.Unsafe, C, Call } fails { VkFail } {
+    let name = C.calloc(1, 8)
+    p32(name, 0x6E69_616D)
+    let stages = C.calloc(2, 48)
+    for k in 0..2 {
+        let info = if k == 0 { module_info(s.vertex.words) } else { module_info(s.fragment.words) }
+        let at = stages + k * 48
+        p32(at, 18)
+        p32(at + 20, if k == 0 { 1 } else { 16 })
+        p64(at + 24, g.create(c"vkCreateShaderModule", info)?)
+        p64(at + 32, name)
+    }
+    let input = made(48, 19)
+    if s.vertices.len() > 0 {
+        let binding = C.calloc(1, 12)
+        p32(binding + 4, 32)
+        let attributes = C.calloc(2, 16)
+        p32(attributes + 8, 109)
+        p32(attributes + 16, 1)
+        p32(attributes + 24, 109)
+        p32(attributes + 28, 16)
+        p32(input + 20, 1)
+        p64(input + 24, binding)
+        p32(input + 32, 2)
+        p64(input + 40, attributes)
+    }
+    let assembly = made(32, 20)
+    p32(assembly + 20, 3)
+    let side = SIDE.to_f32().to_bits()
+    let viewport = C.calloc(1, 24)
+    p32(viewport + 8, side)
+    p32(viewport + 12, side)
+    p32(viewport + 20, 0x3F80_0000)
+    let scissor = C.calloc(1, 16)
+    p32(scissor + 8, SIDE)
+    p32(scissor + 12, SIDE)
+    let viewports = made(48, 22)
+    p32(viewports + 20, 1)
+    p64(viewports + 24, viewport)
+    p32(viewports + 32, 1)
+    p64(viewports + 40, scissor)
+    let raster = made(64, 23)
+    p32(raster + 56, 0x3F80_0000)
+    let samples = made(48, 24)
+    p32(samples + 20, 1)
+    let attachment = C.calloc(1, 32)
+    p32(attachment + 28, 15)
+    let blend = made(56, 26)
+    p32(blend + 28, 1)
+    p64(blend + 32, attachment)
+    let formats = C.calloc(1, 4)
+    p32(formats, format)
+    let rendering = made(40, 1_000_044_002)
+    p32(rendering + 20, 1)
+    p64(rendering + 24, formats)
+    let info = made(144, 28)
+    p64(info + 8, rendering)
+    p32(info + 20, 2)
+    let parts = [stages, input, assembly, 0, viewports, raster, samples, 0, blend, 0, layout]
+    for k in 0..parts.len() { p64(info + 24 + k * 8, parts[k]) }
+    let out = C.calloc(1, 8)
+    ok(Call.i6(g.f(c"vkCreateGraphicsPipelines"), g.device, 0, 1, info, 0, out), "vkCreateGraphicsPipelines")?
+    g64(out)
+}
+
+/// The descriptors for everything both shaders use.
+priv fn Gpu.resources(g: Gpu, s: Scene, texture: u64) -> (u64, u64) needs { std.Unsafe, C, Call } fails { VkFail } {
+    let set0 = Set0 { layouts: C.calloc(MAX_RESOURCES, 24), writes: C.calloc(MAX_RESOURCES, 64), count: 0 }
+    let sampler = g.create(c"vkCreateSampler", made(80, 31))?
+    for bank in s.banks {
+        let (buffer, at) = g.buffer(0x1_0000, 0x10)?
+        for k in 0..bank.1.len() { p32(at + k * 4, bank.1[k]) }
+        let info = C.calloc(1, 24)
+        p64(info, buffer)
+        p64(info + 16, 0x1_0000)
+        for b in s.vertex.banks { if b.index == bank.0 { set0.add(b.binding, 6, 0, info) } }
+        for b in s.fragment.banks { if b.index == bank.0 { set0.add(b.binding, 6, 0, info) } }
+    }
+    for t in s.fragment.textures {
+        let info = C.calloc(1, 24)
+        p64(info, sampler)
+        p64(info + 8, texture)
+        p32(info + 16, 1)
+        set0.add(t.binding, 1, info, 0)
+    }
+    assert set0.count.to_u64() == s.vertex.banks.len() + s.fragment.banks.len() + s.fragment.textures.len()
+    set0.finish(g)?
+}
+
+/// Four 32-bit parts for each pixel, row by row. Pixels nothing was drawn on are 0.
+priv fn Gpu.render(g: Gpu, s: Scene) -> Vec<u32> needs { std.Unsafe, C, Call } fails { VkFail } {
+    let format: u32 = if s.whole { 107 } else { 109 }
+    let (target, target_view) = g.image(SIDE, format, 0x11)?
+    let (texture, texture_view) = g.image(TEXTURE_SIDE, 37, 6)?
+    let (texels, texels_at) = g.buffer(4096, 1)?
+    for k in 0..s.texels.len() / 4 {
+        let v: u32 = 0
+        for b in 0..4 { v |= s.texels[k * 4 + b].to_u32() << (b.to_u32() * 8) }
+        p32(texels_at + k * 4, v)
+    }
+    let size = SIDE.to_u64() * SIDE.to_u64() * 16
+    let (result, result_at) = g.buffer(size, 2)?
+    let (vertices, vertices_at) = g.buffer(4096, 0x80)?
+    for k in 0..s.vertices.len() { p32(vertices_at + k * 4, s.vertices[k].to_bits()) }
+
+    let (set_layout, set_) = g.resources(s, texture_view)?
+    let sets = C.calloc(2, 8)
+    p64(sets, set_layout)
+    p64(sets + 8, set_)
+    let layout_info = made(48, 30)
+    p32(layout_info + 20, 1)
+    p64(layout_info + 24, sets)
+    let layout = g.create(c"vkCreatePipelineLayout", layout_info)?
+    let pipeline = g.pipeline(s, layout, format)?
+
+    let info = made(32, 40)
+    p64(info + 16, g.pool)
+    p32(info + 28, 1)
+    let commands_at = C.calloc(1, 8)
+    ok(Call.i3(g.f(c"vkAllocateCommandBuffers"), g.device, info, commands_at), "vkAllocateCommandBuffers")?
+    let cb = g64(commands_at)
+    ok(Call.i2(g.f(c"vkBeginCommandBuffer"), cb, made(32, 42)), "vkBeginCommandBuffer")?
+    g.barrier(cb, texture, 0, 1)
+    Call.v6(g.f(c"vkCmdCopyBufferToImage"), cb, texels, texture, 1, 1, copy_region(TEXTURE_SIDE))
+    g.barrier(cb, texture, 1, 1)
+    g.barrier(cb, target, 0, 1)
+    let color = made(72, 1_000_044_001)
+    p64(color + 16, target_view)
+    p32(color + 24, 1)
+    p32(color + 44, 1)
+    let rendering = made(72, 1_000_044_000)
+    p32(rendering + 28, SIDE)
+    p32(rendering + 32, SIDE)
+    p32(rendering + 36, 1)
+    p32(rendering + 44, 1)
+    p64(rendering + 48, color)
+    Call.v2(g.f(c"vkCmdBeginRendering"), cb, rendering)
+    Call.v3(g.f(c"vkCmdBindPipeline"), cb, 0, pipeline)
+    Call.v8(g.f(c"vkCmdBindDescriptorSets"), cb, 0, layout, 0, 1, sets + 8, 0, 0)
+    let vertex_buffers = C.calloc(2, 8)
+    p64(vertex_buffers, vertices)
+    Call.v5(g.f(c"vkCmdBindVertexBuffers"), cb, 0, 1, vertex_buffers, vertex_buffers + 8)
+    Call.v5(g.f(c"vkCmdDraw"), cb, 3, 1, 0, s.first_instance.to_u64())
+    Call.v1(g.f(c"vkCmdEndRendering"), cb)
+    g.barrier(cb, target, 1, 1)
+    Call.v6(g.f(c"vkCmdCopyImageToBuffer"), cb, target, 1, result, 1, copy_region(SIDE))
+    let end = g.f(c"vkEndCommandBuffer")
+    ok(Call.i2(end, cb, 0), "vkEndCommandBuffer")?
+    let submit = made(72, 4)
+    p32(submit + 40, 1)
+    p64(submit + 48, commands_at)
+    ok(Call.i4(g.f(c"vkQueueSubmit"), g.queue, 1, submit, 0), "vkQueueSubmit")?
+    ok(Call.i2(g.f(c"vkQueueWaitIdle"), g.queue, 0), "vkQueueWaitIdle")?
+    [g32(result_at + k * 4) for k in 0..size / 4]
+}
+
+/// Draws scenes one after another. Fails the test if Vulkan does.
+fn draw(scenes: [Scene]) -> Vec<Vec<u32>> needs { std.Unsafe, C, Call } {
+    let out: Vec<Vec<u32>> = []
+    try {
+        let g = Gpu.open()?
+        for s in scenes { out.push(g.render(s)?) }
+    } catch {
+        VkFail { at, code } => { assert "$at $code" == "" }
+    }
+    out
+}
+
+/// Translates a pair of programs, with the fragment shader's bindings after the vertex shader's.
+fn pair(vertex: [u8], fragment: [u8], colors: Number = .Float, flow: Flow = .Structured) -> Scene fails { Error } {
+    Scene {
+        vertex: convert(vertex, Options {}, flow)?
+        fragment: convert(fragment, Options { first_binding: 8, colors: [colors] }, flow)?
+        whole: colors is .Uint
+    }
+}

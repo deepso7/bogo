@@ -1,0 +1,118 @@
+/// Writes the patched code as an AArch64 shared library that `dlopen` accepts, with 16 KB pages
+/// and no writable code. Exports `bogo_entry` (the guest's entry) and `bogo_slot` (two
+/// words the host fills in: its handler's address and a pointer the handler gets back).
+namespace patcher.elf
+
+pub const PAGE: u64 = 0x4000
+const STRTAB: str = "\0bogo_entry\0bogo_slot\0"
+const SHSTR: str = "\0.dynsym\0.hash\0.dynstr\0.text\0.data\0.dynamic\0.shstrtab\0"
+
+pub fn align(v: u64, to: u64) -> u64 { (v + to - 1) / to * to }
+
+/// The address of `bogo_slot` when the code is `code_len` bytes long.
+pub fn slot_address(code_len: u64) -> u64 { align(PAGE + code_len, PAGE) }
+
+pub fn write(code: [u8], entry: u64, soname: str) -> Vec<u8> {
+    let strtab = "$STRTAB$soname\0"
+    let dynsym: u64 = 64 + 5 * 56
+    let hash = dynsym + 3 * 24
+    let dynstr = hash + 7 * 4
+    let head_end = dynstr + strtab.len()
+    let data = slot_address(code.len())
+    let dynamic = data + 16
+    let data_end = dynamic + 8 * 16
+    let shstr = data_end
+    let shdrs = align(shstr + SHSTR.len(), 8)
+
+    let o = std.bytes.Bytes.with_capacity(shdrs + 8 * 64)
+    o.push_bytes(b"\x7FELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    o.push_u16_le(3)
+    o.push_u16_le(183)
+    o.push_u32_le(1)
+    o.push_u64_le(0)
+    o.push_u64_le(64)
+    o.push_u64_le(shdrs)
+    o.push_u32_le(0)
+    for v in [64u16, 56, 5, 64, 8, 7] { o.push_u16_le(v) }
+
+    phdr(mut o, 1, 4, 0, head_end, PAGE)
+    phdr(mut o, 1, 5, PAGE, code.len(), PAGE)
+    phdr(mut o, 1, 6, data, data_end - data, PAGE)
+    phdr(mut o, 2, 6, dynamic, data_end - dynamic, 8)
+    phdr(mut o, 0x6474_E551, 6, 0, 0, 16)
+
+    assert o.len() == dynsym
+    sym(mut o, 0, 0, 0, 0, 0)
+    sym(mut o, 1, 0x12, 4, PAGE + entry, 0)
+    sym(mut o, 12, 0x11, 5, data, 16)
+    for v in [1u32, 3, 1, 0, 2, 0, 0] { o.push_u32_le(v) }
+    o.push_str(strtab)
+
+    o.resize(PAGE, 0)
+    o.push_bytes(code)
+    o.resize(data + 16, 0)
+    dyn(mut o, 14, STRTAB.len())
+    dyn(mut o, 4, hash)
+    dyn(mut o, 5, dynstr)
+    dyn(mut o, 6, dynsym)
+    dyn(mut o, 10, strtab.len())
+    dyn(mut o, 11, 24)
+    dyn(mut o, 30, 8)
+    dyn(mut o, 0, 0)
+    o.push_str(SHSTR)
+    o.resize(shdrs, 0)
+
+    shdr(mut o, Section { name: 0, kind: 0, flags: 0, at: 0, size: 0 })
+    shdr(mut o, Section { name: 1, kind: 11, flags: 2, at: dynsym, size: 72, link: 3, info: 1, entry: 24 })
+    shdr(mut o, Section { name: 9, kind: 5, flags: 2, at: hash, size: 28, link: 1, entry: 4 })
+    shdr(mut o, Section { name: 15, kind: 3, flags: 2, at: dynstr, size: strtab.len() })
+    shdr(mut o, Section { name: 23, kind: 1, flags: 6, at: PAGE, size: code.len() })
+    shdr(mut o, Section { name: 29, kind: 1, flags: 3, at: data, size: 16 })
+    shdr(mut o, Section { name: 35, kind: 6, flags: 3, at: dynamic, size: 128, link: 3, entry: 16 })
+    shdr(mut o, Section { name: 44, kind: 3, flags: 0, at: shstr, size: SHSTR.len() })
+    o.into_vec()
+}
+
+struct Section {
+    name: u32
+    kind: u32
+    flags: u64
+    at: u64
+    size: u64
+    link: u32 = 0
+    info: u32 = 0
+    entry: u64 = 0
+}
+
+priv fn phdr(mut o: std.bytes.Bytes, kind: u32, flags: u32, at: u64, size: u64, page: u64) {
+    o.push_u32_le(kind)
+    o.push_u32_le(flags)
+    for v in [at, at, at, size, size, page] { o.push_u64_le(v) }
+}
+
+priv fn sym(mut o: std.bytes.Bytes, name: u32, info: u8, section: u16, value: u64, size: u64) {
+    o.push_u32_le(name)
+    o.push_byte(info)
+    o.push_byte(0)
+    o.push_u16_le(section)
+    o.push_u64_le(value)
+    o.push_u64_le(size)
+}
+
+priv fn dyn(mut o: std.bytes.Bytes, tag: u64, v: u64) {
+    o.push_u64_le(tag)
+    o.push_u64_le(v)
+}
+
+priv fn shdr(mut o: std.bytes.Bytes, s: Section) {
+    o.push_u32_le(s.name)
+    o.push_u32_le(s.kind)
+    o.push_u64_le(s.flags)
+    o.push_u64_le(if s.flags & 2 != 0 { s.at } else { 0 })
+    o.push_u64_le(s.at)
+    o.push_u64_le(s.size)
+    o.push_u32_le(s.link)
+    o.push_u32_le(s.info)
+    o.push_u64_le(if s.kind == 1 { 16 } else { 8 })
+    o.push_u64_le(s.entry)
+}

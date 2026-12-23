@@ -1,0 +1,50 @@
+/// The app. Android calls `ANativeActivity_onCreate` in this library; a thread then runs the pack in
+/// the app's external files folder and writes to the log under the tag `bogo`.
+namespace android
+
+shareable extern service System {
+    fn pthread_create(mut id: u64, attributes: u64, entry: std.ffi.CFn<fn(u64) -> u64>, argument: u64) -> i32 = "pthread_create"
+    fn strdup(text: u64) -> u64 = "strdup"
+    fn exit_now(code: i32) = "_exit"
+    @c_symbol("bogo_app_thread") fn app_thread() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+/// Where `ANativeActivity` holds `externalDataPath`, from android/native_activity.h.
+priv const EXTERNAL_DATA_PATH: u64 = 40
+
+@export("ANativeActivity_onCreate")
+pub fn on_create(activity: u64, _saved: u64, _size: u64) {
+    provide { System, std.Unsafe } {
+        let path = System.strdup(std.ffi.Ptr.from_raw<u64>(activity + EXTERNAL_DATA_PATH).read())
+        let id: u64 = 0
+        let _ = System.pthread_create(mut id, 0, System.app_thread(), path)
+    }
+}
+
+/// `path` is the C text naming the folder that holds `pack`, and maybe `rom`, `save` and a file
+/// called `argument`.
+@export("bogo_app_thread")
+pub fn app_thread(path: u64) -> u64 {
+    provide { System, std.Unsafe, host.C, host.Entry, host.Functions } { provide { host.Call } {
+        provide { std.sys.Host } { run_folder(read_text(path)) }
+        System.exit_now(0)
+    } }
+    0
+}
+
+priv fn read_text(at: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    while p.read_at(out.len()) != 0 { out.push_byte(p.read_at(out.len())) }
+    out.to_str() ?? ""
+}
+
+priv fn run_folder(folder: str) needs { host.Native, host.Entry, host.Functions, std.sys.Fs } {
+    let options = host.Options { functions: host.test_functions(), android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save") }
+    let argument = std.sys.Fs.read_text("$folder/argument") ?? "0"
+    options.argument = std.num.parse_u64(argument.trim()) ?? 0
+    let line = try { "result: returned ${host.run("$folder/pack", options)?}" } catch { host.Error { problem } => "bogo: $problem" }
+    host.android_log(line)
+}
+
+priv fn if_present(folder: str) -> str needs { std.sys.Fs } { if std.sys.Fs.exists(folder) ?? false { folder.clone() } else { "" } }

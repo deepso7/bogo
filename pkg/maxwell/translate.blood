@@ -1,0 +1,138 @@
+/// Translates one Maxwell shader to SPIR-V for Vulkan 1.3.
+///
+/// The machine code doesn't say everything. The caller knows the rest from the game's NVN calls and
+/// gives it in `Options`. These also need the caller, but outside the shader:
+/// - Alpha test and logic operations are pipeline state on Maxwell.
+/// - A texture handle is a word offset into the driver's constant buffer. Only the caller knows which
+///   texture is behind it, and whether it has the 2D float type this translator assumes.
+/// - Window origin and Y direction. The shader's `FragCoord` and `Position` pass through unchanged.
+/// - Every generic input of a fragment shader needs an output from the vertex shader. Compare
+///   `inputs` and `outputs`.
+/// - The constant buffers must be bound with 0 past their end (`robustBufferAccess2`) if the game
+///   reads there.
+namespace maxwell
+
+/// How a shader sees the numbers in a vertex buffer or colour target.
+@derive(Copy, Eq, Show)
+pub enum Number { Float, Int, Uint }
+
+pub struct Options {
+    /// The descriptor set for all resources, and the binding of the first one.
+    pub set: u32 = 0
+    pub first_binding: u32 = 0
+    /// By vertex attribute location; `Float` when missing.
+    pub attributes: Vec<Number> = []
+    /// By colour target; `Float` when missing.
+    pub colors: Vec<Number> = []
+    /// Whether clip space depth goes from -1 to 1, as in OpenGL, and must become 0 to 1.
+    pub signed_depth: bool = false
+}
+
+/// A constant buffer to bind as a uniform buffer.
+@derive(Copy, Eq, Show)
+pub struct Bank {
+    /// Its number in the machine code, such as 1 for `c1[0x10]`.
+    pub index: u32
+    pub binding: u32
+    /// How much the shader can read. 64 KB if it computes offsets.
+    pub bytes: u32
+}
+
+/// A texture to bind as a combined image sampler.
+@derive(Copy, Eq, Show)
+pub struct Texture { pub handle: u32, pub binding: u32 }
+
+pub struct Shader {
+    /// The SPIR-V module. Its entry point is `main`.
+    pub words: Vec<u32>
+    pub stage: spirv.Stage
+    pub banks: Vec<Bank>
+    pub textures: Vec<Texture>
+    /// Locations read: vertex attributes, or generic varyings.
+    pub inputs: Vec<u32>
+    /// Locations written: generic varyings, or colour targets.
+    pub outputs: Vec<u32>
+}
+
+/// `program` starts with the shader program header. Bytes after the shader's last instruction are
+/// ignored. The device needs the features `shaderDemoteToHelperInvocation`, and
+/// `shaderDrawParameters` if a vertex shader reads the instance number.
+pub fn translate(program: [u8], options: Options) -> Shader fails { Error } { convert(program, options, .Structured)? }
+
+/// How to write control flow. `Dispatched` skips the structurer, so that tests can compare the two.
+@derive(Copy, Eq)
+enum Flow { Structured, Dispatched }
+
+priv fn convert(program: [u8], options: Options, flow: Flow) -> Shader fails { Error } {
+    let header = Header.read(program)?
+    let graph = Graph.read(program[HEADER_BYTES.to_u64()..])?
+    let stage = header.stage
+    let e = Emitter.new(move header, graph, options)?
+    let steps = if flow is .Dispatched { Option<Vec<Step>>.None } else { structure(graph) }
+    match steps {
+        .Some(list) => {
+            let around: Vec<spirv.Loop> = []
+            e.steps(graph, list, mut around)?
+        }
+        .None => { e.dispatch(graph)? }
+    }
+    e.finish(stage)
+}
+
+priv fn Emitter.steps(mut e: Emitter, g: Graph, list: [Step], mut around: Vec<spirv.Loop>) fails { Error } {
+    for step in list {
+        match step {
+            .Run(block) => { e.block(g.blocks[block])? }
+            .If { on, yes, no } => {
+                let condition = e.predicate(on)
+                let branch = e.m.begin_if(condition)
+                e.steps(g, yes, mut around)?
+                e.m.begin_else(mut branch)
+                e.steps(g, no, mut around)?
+                e.m.end_if(move branch)
+            }
+            .Loop(body) => {
+                around.push(e.m.begin_loop())
+                e.steps(g, body, mut around)?
+                let .Ok(l) = (try around.pop()) else { return }
+                e.m.end_loop(move l)
+            }
+            .Next => { e.m.continue_loop(around[around.len() - 1]) }
+            .Leave => {
+                let last = around.len() - 1
+                e.m.break_loop(mut around[last])
+            }
+            .Exit => { e.exit() }
+        }
+    }
+}
+
+/// Runs any graph at all: a loop around a switch on the number of the next block.
+priv fn Emitter.dispatch(mut e: Emitter, g: Graph) fails { Error } {
+    let word = e.m.u32_type()
+    let zero = e.n(0)
+    let next = e.m.local(word, zero)
+    let l = e.m.begin_loop()
+    let now = e.m.op(.Load, word, [next])
+    let s = e.m.begin_switch(now, g.blocks.len().to_u32())
+    for k in 0..g.blocks.len() {
+        e.m.begin_case(s, k.to_u32())
+        e.block(g.blocks[k])?
+        match g.blocks[k].end {
+            .Exit => { e.exit() }
+            .Jump(to) => {
+                let t = e.n(to)
+                e.m.act(.Store, [next, t])
+            }
+            .Branch { on, yes, no } => {
+                let condition = e.predicate(on)
+                let a = e.n(yes)
+                let b = e.n(no)
+                let t = e.uint(.Select, [condition, a, b])
+                e.m.act(.Store, [next, t])
+            }
+        }
+    }
+    e.m.end_switch(move s)
+    e.m.end_loop(move l)
+}

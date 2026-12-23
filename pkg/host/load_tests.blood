@@ -1,0 +1,95 @@
+/// Binding, relocation, naming places, and the names of files.
+namespace host
+
+priv fn symbol(name: str, value: u64) -> image.Symbol { image.Symbol { name: name.clone(), value, size: 0, defined: value != 0, weak: false, is_function: true } }
+
+/// A module at `base` with the given symbols. Those without a value are imports, with stubs from
+/// 0x5000 on.
+priv fn module(name: str, base: u64, move symbols: Vec<image.Symbol>) -> Placed {
+    let nothing = image.Span { from: 0, to: 0 }
+    let imports: Vec<image.Import> = []
+    for i in 0..symbols.len() { if !symbols[i].defined { imports.push(image.Import { symbol: i.to_u32(), stub: 0x5000 + imports.len() * 16 }) } }
+    let l = pack.Loadable {
+        name: name.clone(), kind: .Nso, target: .LinuxTest, build_id: [], image: nothing, code: image.Span { from: 0, to: 0x100 }, code_off: 0x5000
+        text: image.Span { from: 0, to: 0x1000 }, ro: nothing, data: image.Span { from: 0x2000, to: 0x3000 }, bss: image.Span { from: 0x3000, to: 0x3800 }
+        dynamic: .None, relocs: [], symbols, imports, sites: []
+    }
+    Placed { file: [], module: l, base }
+}
+
+priv fn problem_of(modules: [Placed], functions: [Function]) -> str {
+    try {
+        let _ = bind(modules, functions, true)?
+        "no problem"
+    } catch { Error { problem } => problem }
+}
+
+test "names are looked up in the documented order" {
+    let modules = [
+        module("main", 0x10_0000, [symbol("f", 0), symbol("g", 0), symbol("h", 0), symbol("maybe", 0), symbol("", 0x40)])
+        module("sdk", 0x20_0000, [symbol("f", 0x100), symbol("g", 0x200), symbol("maybe", 0)])
+        module("late", 0x30_0000, [symbol("f", 0x300)])
+    ]
+    modules[0].module.symbols[3].weak = true
+    modules[1].module.symbols[2].weak = true
+    let functions = [Function { name: "f", address: 7 }, Function { name: "g", address: 8, overrides: true }, Function { name: "h", address: 9 }]
+    let b = bind(modules, functions, true)?
+    // An export beats an ordinary host function, and the first module to export a name wins.
+    assert b.values[0][0] == 0x20_0100 && b.functions[0][0] == 0
+    // An overriding function beats an export. Host functions are reached through the stub.
+    assert b.values[0][1] == 0x10_5010 && b.functions[0][1] == 8
+    assert b.values[0][2] == 0x10_5020 && b.functions[0][2] == 9
+    assert b.values[0][3] == 0 && b.functions[0][3] == 0
+    // A nameless symbol belongs to its own module.
+    assert b.values[0][4] == 0x10_0040
+    assert b.values[2][0] == 0x20_0100
+}
+
+test "every missing name is reported with its module" {
+    let modules = [module("main", 0x10_0000, [symbol("a", 0), symbol("b", 0)]), module("sdk", 0x20_0000, [symbol("a", 0)])]
+    assert problem_of(modules, [Function { name: "b", address: 1 }]) == "nothing provides:\n  main needs a\n  sdk needs a"
+    let b = bind(modules, [], false)?
+    assert b.values[1][0] == 0x20_5000 && b.functions[1][0] == 0
+}
+
+test "relocations add to the right base and wrap" {
+    let m = module("main", 0x10_0000, [])
+    assert relocated(m, [], image.Reloc { at: 0, kind: .Relative, symbol: 0, addend: 0x20 }) == 0x10_0020
+    assert relocated(m, [0x500], image.Reloc { at: 0, kind: .Abs64, symbol: 0, addend: -0x10 }) == 0x4F0
+    assert relocated(m, [0], image.Reloc { at: 0, kind: .GlobDat, symbol: 0, addend: -1 }) == std.u64.MAX
+}
+
+test "an address is traced back to the original code" {
+    provide { std.Unsafe, C, Entry } {
+        let base: u64 = 0x10_0000
+        let m = module("main", base, [symbol("puts", 0), symbol("gets", 0)])
+        // Not in the order of their stubs, which is how a module may list them.
+        m.module.sites = [image.Site { at: 0x40, kind: .Svc, stub: 0x5080 }, image.Site { at: 0x80, kind: .Counter, stub: 0x5060 }]
+        let h = new_host(Kernel.new(), Options { functions: [] })?
+        h.modules = record_modules([m], [[0, 0]])?
+        h.module_count = 1
+        assert describe(h, base + 0x123) == "main+0x123 (original code)"
+        assert describe(h, base + 0x3400) == "main+0x3400 (data)"
+        assert describe(h, base + 0x4000) == "main+0x4000 (padding)"
+        assert describe(h, base + 0x5004) == "main+0x5004 (generated code: the call to puts)"
+        assert describe(h, base + 0x5014) == "main+0x5014 (generated code: the call to gets)"
+        assert describe(h, base + 0x5064) == "main+0x5064 (generated code for main+0x80)"
+        assert describe(h, base + 0x50F0) == "main+0x50f0 (generated code for main+0x40)"
+        assert describe(h, 0x10) == "0x10 (in no module)" && describe(h, base + 0x5100) == "0x105100 (in no module)"
+    }
+}
+
+test "file names stay inside their folder" {
+    let name = parse_name(b"rom:/a/b c.txt") ?? { fail bad("refused") }
+    assert name.folder == .Rom && name.parts == ["a", "b c.txt"]
+    assert parse_name(b"save:/x") is .Some(s) && s.folder == .Save
+    for text in ["", "rom:", "rom:/", "rom:a", "rom:/a/", "rom://a", "rom:/..", "rom:/a/../b", "rom:/.", "/a", "sd:/a", "rom:/a:/b", "xrom:/a", "rom:/a\\b", "rom:/a\u{0}"] {
+        assert parse_name(std.bytes.of_str(text)) is .None
+    }
+    assert parse_name([0x72, 0x6F, 0x6D, 0x3A, 0x2F, 0xFF]) is .None
+    assert parse_name(Vec.filled(MAX_PATH + 1, 0x61u8)) is .None
+}
+
+test "numbers in messages" {
+    assert hex(0) == "0x0" && hex(0x1F) == "0x1f" && hex(std.u64.MAX) == "0xffffffffffffffff"
+}

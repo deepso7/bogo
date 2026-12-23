@@ -1,0 +1,107 @@
+/// Loaded modules, for calls to imports and for messages that name a place in the program.
+namespace host
+
+/// All addresses are absolute.
+@repr(C) @derive(Copy)
+priv struct Module {
+    base: u64
+    text_to: u64
+    /// End of the BSS.
+    memory_to: u64
+    code_from: u64
+    code_to: u64
+    name: Text
+    /// Address of an array of `SitePlace`, ordered by stub.
+    sites: u64
+    site_count: u64
+    /// Address of an array of `ImportPlace`, in the gate's order.
+    imports: u64
+    import_count: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct Text { at: u64, size: u64 }
+
+@repr(C) @derive(Copy)
+priv struct SitePlace { stub: u64, site: u64 }
+
+/// `function` is the host function to call, or 0.
+@repr(C) @derive(Copy)
+priv struct ImportPlace { stub: u64, function: u64, name: Text }
+
+priv fn Text.read(t: Text) -> str needs { C } { std.text.from_utf8_lossy(read_bytes(t.at, t.size)) }
+
+priv fn call_import(h: Host, guest: u64, ctx: u64, index: u64) needs { Native } {
+    let c = at<u64>(ctx)
+    let stub = c.read_at((image.CTX_PC / 8).to_u64())
+    let m = module_at(h, stub) ?? {
+        end_run(h, EXIT_STOPPED, "result: stopped: an import was called from ${hex(stub)}, which is in no module")
+        return
+    }
+    if index >= m.import_count {
+        end_run(h, EXIT_STOPPED, "result: stopped: ${describe(h, stub)} calls import $index, which doesn't exist")
+        return
+    }
+    let i = at<ImportPlace>(m.imports).read_at(index)
+    if i.function != 0 { let _ = Call.call(i.function, ctx, guest, 0) } else {
+        refuse(h, ctx, "${i.name.read()} was called at ${describe(h, std.u64.wrapping_sub(c.read_at(30), 4))}, but nothing provides it")
+    }
+}
+
+priv fn module_at(h: Host, address: u64) -> Option<Module> needs { std.Unsafe } {
+    for i in 0..h.module_count {
+        let m = at<Module>(h.modules).read_at(i)
+        if address >= m.base && address < m.code_to { return .Some(m) }
+    }
+    .None
+}
+
+/// Where an address is, in words. Generated code is traced back to the instruction it stands for.
+priv fn describe(h: Host, address: u64) -> str needs { C, std.Unsafe } {
+    if address >= h.routines.enter && address < h.routines.enter + image.HOST_PAGE { return "${hex(address)} (where the host calls the program)" }
+    let m = module_at(h, address) ?? return describe_host(address)
+    let place = "${m.name.read()}+${hex(address - m.base)}"
+    if address < m.text_to { return "$place (original code)" }
+    if address < m.memory_to { return "$place (data)" }
+    if address < m.code_from { return "$place (padding)" }
+    let site = last_site(m, address)
+    if last_import(m, address) is .Some(i) && (site is .None || site is .Some(s) && s.stub < i.stub) {
+        return "$place (generated code: the call to ${i.name.read()})"
+    }
+    let s = site ?? return "$place (generated code: the gate)"
+    "$place (generated code for ${m.name.read()}+${hex(s.site - m.base)})"
+}
+
+/// The last import whose stub isn't after `address`.
+priv fn last_import(m: Module, address: u64) -> Option<ImportPlace> needs { std.Unsafe } {
+    let found: Option<ImportPlace> = .None
+    for i in 0..m.import_count {
+        let p = at<ImportPlace>(m.imports).read_at(i)
+        if p.stub <= address { found = .Some(p) }
+    }
+    found
+}
+
+priv fn last_site(m: Module, address: u64) -> Option<SitePlace> needs { std.Unsafe } {
+    let low: u64 = 0
+    let high = m.site_count
+    while low < high {
+        let middle = (low + high) / 2
+        if at<SitePlace>(m.sites).read_at(middle).stub <= address { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { .None } else { .Some(at<SitePlace>(m.sites).read_at(low - 1)) }
+}
+
+priv fn describe_host(address: u64) -> str needs { C, std.Unsafe } {
+    let info: [u64; 4] = [0; 4]
+    if C.dladdr(address, mut info) == 0 || info[0] == 0 { return "${hex(address)} (in no module)" }
+    let path = read_c_text(info[0])
+    "${std.path.file_name_in(std.path.host_flavor(), path) ?? path}+${hex(address - info[1])} (host code)"
+}
+
+priv fn read_c_text(address: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    let p = at<u8>(address)
+    while p.read_at(out.len()) != 0 && out.len() < 4096 { out.push_byte(p.read_at(out.len())) }
+    std.text.from_utf8_lossy(out)
+}

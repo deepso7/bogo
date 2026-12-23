@@ -1,0 +1,58 @@
+/// Finds and reads the modules of a program.
+namespace bogo
+
+pub struct Program {
+    /// Absent for a single file.
+    pub npdm: Option<formats.Npdm>
+    /// In the order the system loads them.
+    pub modules: Vec<Source>
+}
+
+pub struct Source {
+    pub module: image.Module
+    /// SHA-256 of the file it came from, in hexadecimal.
+    pub sha256: str
+}
+
+/// Everything an exefs may contain, in load order.
+priv const MODULE_NAMES: [str; 13] = [
+    "rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4", "subsdk5", "subsdk6",
+    "subsdk7", "subsdk8", "subsdk9", "sdk"
+]
+
+pub fn load(input: str) -> Program needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if std.sys.Fs.stat(input)?.kind is .Dir { return load_folder(input)? }
+    let name = module_name(input)?
+    Program { npdm: .None, modules: [load_module(input, name)?] }
+}
+
+priv fn load_folder(dir: str) -> Program needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if !std.sys.Fs.exists(std.path.join(dir, "main"))? {
+        fail Failure { message: "$dir has no file named 'main'; give the folder that holds main, sdk and main.npdm" }
+    }
+    let npdm_path = std.path.join(dir, "main.npdm")
+    if !std.sys.Fs.exists(npdm_path)? { fail Failure { message: "$dir has no main.npdm" } }
+    let npdm_file = std.sys.Fs.read(npdm_path)?
+    let npdm = formats.read_npdm(npdm_file) catch { e => fail Failure { message: "$npdm_path: $e" } }
+    let modules: Vec<Source> = []
+    for name in MODULE_NAMES {
+        let path = std.path.join(dir, name)
+        if std.sys.Fs.exists(path)? { modules.push(load_module(path, name)?) }
+    }
+    Program { npdm: .Some(npdm), modules }
+}
+
+priv fn load_module(path: str, name: str) -> Source needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    let module = formats.read(name, file) catch { e => fail Failure { message: "$path: $e" } }
+    Source { module, sha256: std.enc.hex_32(std.crypto.sha256(file)) }
+}
+
+/// The file's name without an `.nso` or `.nro` ending.
+priv fn module_name(path: str) -> str fails { Failure } {
+    let file = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+    let short = file.ends_with(".nso") || file.ends_with(".nro")
+    let name = if short { file[..file.len() - 4].clone() } else { file.clone() }
+    if !pack.is_module_name(name) { fail Failure { message: "$path: '$name' can't be a module name; use letters, digits, '-', '_' and '.'" } }
+    name
+}

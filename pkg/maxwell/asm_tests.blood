@@ -1,0 +1,97 @@
+/// A small assembler, only for tests. It fills in the rows of `table`.
+namespace maxwell
+
+@derive(Copy)
+struct Fill { field: Field, value: u32 }
+
+fn set(field: Field, value: u32 = 1) -> Fill { Fill { field, value } }
+
+priv fn put_field(word: u64, slots: [Slot], s: Fill) -> u64 {
+    let out = word
+    let found = false
+    for slot in slots {
+        // The long `Ffma` has its destination twice.
+        if slot.field != s.field { continue }
+        assert s.value.to_u64() < 1u64 << slot.width
+        out = (out & ~slot.mask()) | (s.value.to_u64() << slot.at)
+        found = true
+    }
+    assert found
+    out
+}
+
+/// One instruction. Its guard is "always" unless set.
+fn encode(op: Op, source: Source, fields: [Fill]) -> u64 {
+    for r in table() {
+        if r.op == op && r.source == source {
+            let word = r.code
+            if r.slots.contains(GUARD[0]) { word = put_field(word, r.slots, set(.Guard, PT)) }
+            for f in fields { word = put_field(word, r.slots, f) }
+            return word
+        }
+    }
+    assert false
+    0
+}
+
+/// `op dst, a, b` with registers, and any other fields.
+fn alu(op: Op, dst: u32, a: u32, b: u32, more: [Fill]) -> u64 {
+    let all: Vec<Fill> = [set(.Dst, dst), set(.A, a), set(.B, b)]
+    for m in more { all.push(m) }
+    encode(op, .Register, all)
+}
+
+fn mov_imm(dst: u32, v: u32) -> u64 { encode(.Mov, .Word, [set(.Dst, dst), set(.Word, v)]) }
+
+/// Where instruction `k` of a program is; every fourth word is for scheduling.
+fn place(k: u64) -> u32 { (k / 3 * 32 + 8 + k % 3 * 8).to_u32() }
+
+/// A jump that is instruction `from` and goes to instruction `to`.
+fn jump(op: Op, from: u64, to: u64, more: [Fill]) -> u64 {
+    let distance = place(to).to_i64() - place(from).to_i64() - 8
+    let all: Vec<Fill> = [set(.Jump, (distance & 0xFF_FFFF).to_u32())]
+    for m in more { all.push(m) }
+    encode(op, .Register, all)
+}
+
+/// A program: header, then the code with empty scheduling words.
+fn assemble(header: [u32], code: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for k in 0..20 { out.push_u32_le(if k < header.len() { header[k] } else { 0 }) }
+    for k in 0..code.len() {
+        if k % 3 == 0 { out.push_u64_le(0) }
+        out.push_u64_le(code[k])
+    }
+    out.into_vec()
+}
+
+const VERTEX_HEADER: u32 = 0x0002_0461
+
+/// A fragment shader header for one colour target. `inputs` has two bits for each part of the first
+/// four locations: 1 for flat, 2 for perspective, 3 for screen-linear.
+fn fragment_header(inputs: u32, extra: u32 = 0) -> Vec<u32> {
+    let h: Vec<u32> = [0 for _ in 0..20]
+    h[0] = 0x0002_5462
+    h[6] = inputs
+    h[18] = 0xF
+    h[19] = extra
+    h
+}
+
+/// Draws one triangle over the whole target: position from the vertex number.
+fn whole_screen() -> Vec<u8> {
+    assemble([VERTEX_HEADER], [
+        encode(.Ald, .Register, [set(.Dst, 0), set(.Attribute, 0x2FC)])
+        encode(.Lop, .Int, [set(.Dst, 1), set(.A, 0), set(.Imm, 1), set(.P, PT)])
+        encode(.Shr, .Int, [set(.Dst, 2), set(.A, 0), set(.Imm, 1)])
+        encode(.I2f, .Register, [set(.Dst, 1), set(.B, 1), set(.Size, 2)])
+        encode(.I2f, .Register, [set(.Dst, 2), set(.B, 2), set(.Size, 2)])
+        mov_imm(7, 0xBF80_0000)
+        encode(.Ffma, .Float, [set(.Dst, 4), set(.A, 1), set(.Imm, 0x40800), set(.C, 7)])
+        encode(.Ffma, .Float, [set(.Dst, 5), set(.A, 2), set(.Imm, 0x40800), set(.C, 7)])
+        mov_imm(6, 0)
+        mov_imm(7, 0x3F80_0000)
+        encode(.Ast, .Register, [set(.Dst, 4), set(.Attribute, 0x70), set(.Count, 3)])
+        encode(.Exit, .Register, [])
+    ])
+}

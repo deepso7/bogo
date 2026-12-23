@@ -1,0 +1,88 @@
+/// Machine code the host needs and Blood can't express. It is made here rather than in an assembly
+/// file. The three memory operations also exist for x86-64, where the unit tests run.
+namespace host
+
+/// Where the installed pieces are.
+@repr(C) @derive(Copy)
+priv struct Routines {
+    enter: u64
+    enter_return: u64
+    leave: u64
+    /// `() -> tpidr_el0`
+    thread_pointer: u64
+    /// `(at) -> u32`, acquire
+    load: u64
+    /// `(at, value)`, release
+    store: u64
+    /// `(at, expected, new) -> what was there`, acquire and release
+    swap: u64
+}
+
+priv const LOAD_ARM64: [u32; 2] = [0x88DF_FC00, 0xD65F_03C0]
+priv const STORE_ARM64: [u32; 2] = [0x889F_FC01, 0xD65F_03C0]
+/// A load-exclusive loop, because older phones lack the single-instruction form.
+priv const SWAP_ARM64: [u32; 7] = [0x885F_FC08, 0x6B01_011F, 0x5400_0061, 0x8809_FC02, 0x35FF_FF89, 0x2A08_03E0, 0xD65F_03C0]
+/// `mrs x0, tpidr_el0; ret`
+priv const THREAD_POINTER_ARM64: [u32; 2] = [0xD53B_D040, 0xD65F_03C0]
+
+priv struct CodePage { bytes: std.bytes.Bytes }
+
+/// Adds a routine and answers its offset.
+priv fn add_words(mut p: CodePage, words: [u32]) -> u64 {
+    let at = align_routine(mut p)
+    for w in words { p.bytes.push_u32_le(w) }
+    at
+}
+
+priv fn add_bytes(mut p: CodePage, code: [u8]) -> u64 {
+    let at = align_routine(mut p)
+    p.bytes.push_bytes(code)
+    at
+}
+
+priv fn align_routine(mut p: CodePage) -> u64 {
+    while p.bytes.len() % 16 != 0 { p.bytes.push_byte(0) }
+    p.bytes.len()
+}
+
+/// Maps `p` for running. The page is never writable and executable at once.
+priv fn install(p: CodePage) -> u64 needs { C } fails { Error } {
+    let size = image.align_up(p.bytes.len(), image.HOST_PAGE)
+    let at = allocate(size)?
+    let _ = C.copy_in(at, p.bytes)
+    if C.mprotect(at, size, PROT_R | PROT_X) != 0 { fail bad("the system doesn't allow generated code") }
+    C.clear_cache(at, at + p.bytes.len())
+    at
+}
+
+priv fn install_routines(arm: bool, target: image.Target) -> Routines needs { C } fails { Error } {
+    let p = CodePage { bytes: std.bytes.Bytes.new() }
+    let r = Routines { enter: 0, enter_return: rewrite.ENTER_RETURN, leave: rewrite.ENTER_LEAVE, thread_pointer: 0, load: 0, store: 0, swap: 0 }
+    if arm {
+        r.enter = add_bytes(mut p, rewrite.enter_guest_code(target))
+        r.thread_pointer = add_words(mut p, THREAD_POINTER_ARM64)
+        r.load = add_words(mut p, LOAD_ARM64)
+        r.store = add_words(mut p, STORE_ARM64)
+        r.swap = add_words(mut p, SWAP_ARM64)
+    } else {
+        r.load = add_bytes(mut p, b"\x8B\x07\xC3")
+        r.store = add_bytes(mut p, b"\x89\xF0\x87\x07\xC3")
+        r.swap = add_bytes(mut p, b"\x89\xF0\xF0\x0F\xB1\x17\xC3")
+    }
+    let at = install(p)?
+    Routines {
+        enter: at + r.enter, enter_return: at + r.enter + r.enter_return, leave: at + r.enter + r.leave,
+        thread_pointer: at + r.thread_pointer, load: at + r.load, store: at + r.store, swap: at + r.swap,
+    }
+}
+
+/// Calls `handler` with a signal handler's three arguments and `record` as the fourth, since Blood
+/// has no global variables for a handler to look in.
+priv fn install_signal_entry(handler: u64, record: u64) -> u64 needs { C } fails { Error } {
+    let p = CodePage { bytes: std.bytes.Bytes.new() }
+    // ldr x3, record; ldr x16, handler; br x16; nop
+    let _ = add_words(mut p, [0x5800_0083, 0x5800_00B0, 0xD61F_0200, 0xD503_201F])
+    p.bytes.push_u64_le(record)
+    p.bytes.push_u64_le(handler)
+    install(p)?
+}

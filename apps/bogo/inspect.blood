@@ -1,0 +1,186 @@
+/// Describes a program without changing or writing anything.
+namespace bogo
+
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub program: Option<pack.ProgramInfo>
+    pub modules: Vec<ModuleReport>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModuleReport {
+    pub name: str
+    pub kind: str
+    pub build_id: str
+    pub text: Range
+    pub read_only: Range
+    pub data: Range
+    pub bss: Range
+    pub functions: u64
+    pub relocations: u64
+    pub exports: u64
+    pub system_calls: Vec<SystemCall>
+    pub x18_instructions: u64
+    pub imports: Vec<ImportReport>
+    /// Why the module can't be packed, when that is already certain.
+    pub problem: Option<str>
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Range { pub offset: u64, pub size: u64 }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct SystemCall { pub number: u32, pub sites: u64 }
+
+@derive(std.Json, Eq, Show)
+pub struct ImportReport {
+    pub name: str
+    pub weak: bool
+    /// The first module that exports it. Without one, the host has to.
+    pub provided_by: Option<str>
+}
+
+pub fn inspect(p: Program) -> Report {
+    let exports = export_table(p)
+    let modules: Vec<ModuleReport> = []
+    for s in p.modules { modules.push(inspect_module(s.module, exports)) }
+    Report { program: describe_npdm(p.npdm), modules }
+}
+
+priv fn inspect_module(m: image.Module, exports: Map<str, str>) -> ModuleReport {
+    let calls: Map<u32, u64> = Map.new()
+    let x18: u64 = 0
+    for_each_instruction(m) { word =>
+        if word & 0xFFE0_001F == 0xD400_0001 {
+            let number = word >> 5 & 0xFFFF
+            calls.insert(number, (calls.lookup(number) ?? 0) + 1)
+        }
+        if uses_x18(word) { x18 += 1 }
+    }
+    let system_calls: Vec<SystemCall> = []
+    for number in calls.keys_view() { system_calls.push(SystemCall { number, sites: calls.lookup(number) ?? 0 }) }
+    system_calls.sort_by { a, b => a.number.cmp(b.number) }
+    ModuleReport {
+        name: m.name.clone()
+        kind: if m.kind is .Nso { "NSO" } else { "NRO" }
+        build_id: std.enc.hex_str(m.build_id)
+        text: range(m.text)
+        read_only: range(m.ro)
+        data: range(m.data)
+        bss: range(m.bss)
+        functions: m.functions.len()
+        relocations: m.relocs.len()
+        exports: count_exports(m)
+        system_calls
+        x18_instructions: x18
+        imports: list_imports(m, exports)
+        problem: page_problem(m)
+    }
+}
+
+/// Calls `f` with every word of text that isn't known to be data.
+priv fn for_each_instruction(m: image.Module, f: u32 -> ()) {
+    let next: u64 = 0
+    let at: u64 = 0
+    while m.text.to - at >= 4 {
+        while next < m.text_data.len() && m.text_data[next].to <= at { next += 1 }
+        let is_data = next < m.text_data.len() && m.text_data[next].from <= at
+        if !is_data { f(std.bytes.load_u32_le(m.bytes, at)) }
+        at += 4
+    }
+}
+
+/// Which module provides each exported name; the first in load order wins.
+priv fn export_table(p: Program) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for s in p.modules {
+        for symbol in s.module.symbols {
+            if is_export(symbol) && !out.contains(symbol.name) { out.insert(symbol.name.clone(), s.module.name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn is_export(s: image.Symbol) -> bool { s.defined && s.name.len() > 0 }
+
+priv fn count_exports(m: image.Module) -> u64 {
+    let n: u64 = 0
+    for s in m.symbols { if is_export(s) { n += 1 } }
+    n
+}
+
+priv fn list_imports(m: image.Module, exports: Map<str, str>) -> Vec<ImportReport> {
+    let out: Vec<ImportReport> = []
+    for s in m.symbols {
+        if s.defined || s.name.len() == 0 { continue }
+        out.push(ImportReport { name: s.name.clone(), weak: s.weak, provided_by: exports.lookup(s.name) })
+    }
+    out
+}
+
+priv fn page_problem(m: image.Module) -> Option<str> {
+    try {
+        pack.check_pages(m.text, m.data, m.bss)?
+        .None
+    } catch { e => .Some(e.problem.clone()) }
+}
+
+priv fn range(s: image.Span) -> Range { Range { offset: s.from, size: s.to - s.from } }
+
+priv fn program_info(n: formats.Npdm) -> pack.ProgramInfo {
+    let id = std.bytes.Bytes.new()
+    id.push_hex(n.title_id, 16, .Lower)
+    pack.ProgramInfo {
+        title_id: id.to_str() ?? ""
+        main_thread_stack_size: n.stack_size
+        main_thread_priority: n.priority
+        main_thread_core: n.core
+        address_space: match n.address_space {
+            .Bits32 => "32-bit"
+            .Bits32NoReserved => "32-bit-no-reserved"
+            .Bits36 => "36-bit"
+            .Bits39 => "39-bit"
+        }
+    }
+}
+
+pub fn report_json(r: Report) -> str {
+    let text = std.json.format_pretty(std.json.encode(r)) catch { std.json.Bad { .. } => std.json.encode(r) }
+    "$text\n"
+}
+
+pub fn report_text(r: Report) -> str {
+    let out: str = ""
+    if r.program is .Some(p) {
+        out.push("title ${p.title_id}, ${p.address_space} address space\n")
+        out.push("main thread: ${formats.hex(p.main_thread_stack_size.to_u64())} bytes of stack, priority ${p.main_thread_priority}, core ${p.main_thread_core}\n")
+    }
+    for m in r.modules { push_module(mut out, m) }
+    out
+}
+
+priv fn push_module(mut out: str, m: ModuleReport) {
+    out.push("\n${m.name} (${m.kind})\n  build ID   ${m.build_id}\n")
+    for (what, s) in [("text      ", m.text), ("read-only ", m.read_only), ("data      ", m.data), ("BSS       ", m.bss)] {
+        out.push("  $what ${formats.hex(s.offset)}, ${s.size} bytes\n")
+    }
+    out.push("  contents   ${m.functions} functions with unwind data, ${m.relocations} relocations, ${m.exports} exports\n")
+    out.push("  x18        ${m.x18_instructions} instructions\n")
+    out.push("  svc       ")
+    if m.system_calls.len() == 0 { out.push(" none") }
+    for c in m.system_calls { out.push(" ${formats.hex(c.number.to_u64())} (${c.sites}x)") }
+    out.push("\n")
+    push_imports(mut out, m.imports)
+    if m.problem is .Some(p) { out.push("  problem    $p\n") }
+}
+
+priv fn push_imports(mut out: str, imports: Vec<ImportReport>) {
+    if imports.len() == 0 { return }
+    out.push("  imports    ${imports.len()}\n")
+    for i in imports {
+        let from = if i.provided_by is .Some(name) { "from $name" } else if i.weak { "optional, not provided" } else { "needs the host" }
+        out.push("    ${i.name}: $from\n")
+    }
+}
+
+priv fn describe_npdm(npdm: Option<formats.Npdm>) -> Option<pack.ProgramInfo> { if npdm is .Some(n) { .Some(program_info(n)) } else { .None } }

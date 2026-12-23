@@ -1,0 +1,245 @@
+/// A small program is laid out by hand here, so expected values don't come from the code under test.
+namespace formats
+
+priv const RO: u64 = 0x1000
+priv const DATA: u64 = 0x6000
+priv const NAMES: u64 = 0x1000
+priv const SYMBOLS: u64 = 0x1040
+priv const HASH: u64 = 0x10C0
+priv const RELA: u64 = 0x1100
+priv const PLT: u64 = 0x1160
+priv const RELR: u64 = 0x1180
+priv const UNWIND: u64 = 0x11A0
+priv const CIE: u64 = 0x1200
+priv const DYNAMIC: u64 = 0x6100
+
+/// `delta` as the file stores it.
+priv fn off(to: u64, from: u64) -> u32 { (to.to_i64() - from.to_i64()).to_u32() }
+
+priv fn put_words(mut b: Vec<u8>, at: u64, words: [u32]) {
+    for i in 0..words.len() { b.put_u32_le(at + i * 4, words[i]) }
+}
+
+priv fn put_longs(mut b: Vec<u8>, at: u64, longs: [u64]) {
+    for i in 0..longs.len() { b.put_u64_le(at + i * 8, longs[i]) }
+}
+
+priv fn put_symbol(mut b: Vec<u8>, index: u64, name: u32, info: u64, section: u64, value: u64) {
+    let at = SYMBOLS + index * 24
+    b.put_u32_le(at, name)
+    b.put_u32_le(at + 4, (section << 16 | info).to_u32())
+    put_longs(mut b, at + 8, [value, 8])
+}
+
+/// The memory image: a branch over the header, two functions, five symbols and seven relocations.
+priv fn sample_image() -> Vec<u8> {
+    let b = Vec.zeroed_u8(DATA + 0x208)
+    put_words(mut b, 0, [0x1400_0028, 0x80])
+    let h: u64 = 0x80
+    put_words(mut b, h, [0x3044_4F4D, off(DYNAMIC, h), off(DATA + 0x208, h), off(DATA + 0x308, h), off(UNWIND, h), off(UNWIND + 28, h), off(DATA + 0x208, h)])
+    b.copy_from_slice(NAMES, b"\x00start\x00import\x00maybe\x00secret\x00", 0, 27)
+    put_symbol(mut b, 1, 1, 0x12, 1, 0xA0)
+    put_symbol(mut b, 2, 7, 0x10, 0, 0)
+    put_symbol(mut b, 3, 14, 0x20, 0, 0)
+    put_symbol(mut b, 4, 20, 0x01, 3, DATA + 8)
+    put_words(mut b, HASH, [1, 5, 1, 0, 0, 0, 0, 0])
+    put_longs(mut b, RELA, [DATA, 1027, 0xA0, DATA + 8, 2 << 32 | 257, 4, DATA + 16, 3 << 32 | 1025, 0, 0, 0, 0])
+    put_longs(mut b, PLT, [DATA + 24, 2 << 32 | 1026, 0])
+    // Addresses DATA + 0x40, then 0x48 and 0x58 through the bitmap.
+    put_longs(mut b, RELR, [DATA + 0x40, 1 << 1 | 1 << 3 | 1])
+    put_longs(mut b, DATA + 0x40, [0xA0, 0xB0, 0, 0xC0])
+    put_unwind(mut b)
+    put_longs(mut b, DYNAMIC, [
+        5, NAMES, 10, 27, 6, SYMBOLS, 11, 24, 4, HASH, 7, RELA, 8, 96, 9, 24, 23, PLT, 2, 24, 20, 7,
+        36, RELR, 35, 16, 0, 0
+    ])
+    b
+}
+
+/// Functions at 0xA0 to 0xB0 and 0xB0 to 0xC0.
+priv fn put_unwind(mut b: Vec<u8>) {
+    put_words(mut b, CIE, [16, 0])
+    b.copy_from_slice(CIE + 8, b"\x01zR\x00\x04\x78\x1e\x01\x1b", 0, 9)
+    put_words(mut b, UNWIND, [0x3B03_1B01, off(CIE, UNWIND + 4), 2])
+    for i in 0..2 {
+        let record = CIE + 20 + i * 20
+        let function = 0xA0 + i * 0x10
+        put_words(mut b, record, [16, off(record + 4, CIE), off(function, record + 8), 0x10])
+        put_words(mut b, UNWIND + 12 + i * 8, [off(function, UNWIND), off(record, UNWIND)])
+    }
+}
+
+priv fn sample() -> Program {
+    let b = sample_image()
+    let id: Vec<u8> = []
+    for i in 0..32 { id.push(i.to_u8()) }
+    Program {
+        text: b.slice(0, 0x200)
+        ro: b.slice(RO, RO + 0x300)
+        ro_at: RO
+        data: b.slice(DATA, DATA + 0x208)
+        data_at: DATA
+        bss_size: 0x100
+        build_id: id
+    }
+}
+
+priv fn problem_with(file: [u8]) -> str {
+    try {
+        let _ = read("bad", file)?
+        "accepted"
+    } catch { e => "$e" }
+}
+
+priv fn patched(file: [u8], at: u64, word: u32) -> Vec<u8> {
+    let out = std.slice.to_vec(file)
+    out.put_u32_le(at, word)
+    out
+}
+
+/// An uncompressed NSO without hashes, so that damage reaches the readers behind them.
+priv fn unhashed() -> Vec<u8> {
+    let file = write_nso(sample(), false) ?? []
+    file.put_u32_le(0x0C, 0)
+    file
+}
+
+/// The file offset of an image offset in `unhashed()`.
+priv fn file_offset(at: u64) -> u64 {
+    if at < RO { return 0x101 + at }
+    if at < DATA { return 0x101 + 0x200 + at - RO }
+    0x101 + 0x500 + at - DATA
+}
+
+priv fn check_sample(m: image.Module) {
+    assert m.text == image.Span { from: 0, to: 0x200 } || m.kind is .Nro
+    assert m.build_id.len() == 32 && m.build_id[31] == 31
+    assert m.dynamic == .Some(image.Span { from: DYNAMIC, to: DYNAMIC + 14 * 16 })
+    assert m.functions == [image.Span { from: 0xA0, to: 0xB0 }, image.Span { from: 0xB0, to: 0xC0 }]
+    assert m.symbols.len() == 5
+    assert m.symbols[1] == image.Symbol { name: "start", value: 0xA0, size: 8, defined: true, weak: false, is_function: true }
+    assert m.symbols[2] == image.Symbol { name: "import", value: 0, size: 8, defined: false, weak: false, is_function: false }
+    assert m.symbols[3].name == "maybe" && m.symbols[3].weak && !m.symbols[3].defined
+    assert m.symbols[4].name == "" && m.symbols[4].defined && m.symbols[4].value == DATA + 8
+    assert m.relocs == [
+        image.Reloc { at: DATA + 0x40, kind: .Relative, symbol: 0, addend: 0xA0 }
+        image.Reloc { at: DATA + 0x48, kind: .Relative, symbol: 0, addend: 0xB0 }
+        image.Reloc { at: DATA + 0x58, kind: .Relative, symbol: 0, addend: 0xC0 }
+        image.Reloc { at: DATA, kind: .Relative, symbol: 0, addend: 0xA0 }
+        image.Reloc { at: DATA + 8, kind: .Abs64, symbol: 2, addend: 4 }
+        image.Reloc { at: DATA + 16, kind: .GlobDat, symbol: 3, addend: 0 }
+        image.Reloc { at: DATA + 24, kind: .JumpSlot, symbol: 2, addend: 0 }
+    ]
+}
+
+test "an NSO reads back as the image it was made from, compressed or not" {
+    for compress in [true, false] {
+        let m = read("main", write_nso(sample(), compress)?)?
+        check_sample(m)
+        assert m.kind == .Nso && m.name == "main"
+        assert m.ro == image.Span { from: RO, to: RO + 0x300 }
+        assert m.data == image.Span { from: DATA, to: DATA + 0x208 }
+        assert m.bss == image.Span { from: DATA + 0x208, to: DATA + 0x308 }
+        assert m.bytes == sample_image()
+        assert m.text_data == [image.Span { from: 4, to: 8 }, image.Span { from: 0x80, to: 0x9C }]
+    }
+}
+
+test "an NRO keeps its header in text, marked as data" {
+    let file = write_nro(sample())?
+    let m = read("plugin", file)?
+    check_sample(m)
+    assert m.kind == .Nro
+    assert m.text == image.Span { from: 0, to: RO }
+    assert m.data == image.Span { from: DATA, to: DATA + 0x1000 }
+    assert m.bytes.view_of()[0x10..0x14].eq(b"NRO0")
+    assert m.text_data == [image.Span { from: 4, to: 0x9C }]
+    append(mut file, b"ASET and more")
+    assert read("plugin", file)?.bytes.len() == m.bytes.len()
+}
+
+test "a version word marks the header words of newer modules" {
+    let p = sample()
+    put_words(mut p.text, 0, [1, 0x80, 0x9C])
+    let m = read("main", write_nso(p, false)?)?
+    assert m.text_data == [image.Span { from: 0, to: 12 }, image.Span { from: 0x80, to: 0xA8 }]
+}
+
+test "GNU hash tables give the same symbols" {
+    let file = unhashed()
+    // Two buckets and one bloom word; the chain that starts last is at symbol 3 and ends at 4.
+    let table = file_offset(RO + 0x280)
+    put_words(mut file, table, [2, 1, 1, 0, 0, 0, 1, 3, 0, 1, 0, 1])
+    let tag = file_offset(DYNAMIC + 4 * 16)
+    put_longs(mut file, tag, [0x6FFF_FEF5, RO + 0x280])
+    check_sample(read("main", file)?)
+}
+
+test "refusals name the problem and the offset" {
+    let nso = unhashed()
+    assert problem_with(b"NSO") == "not an NSO or NRO: neither magic is present (at file offset 0x0)"
+    assert problem_with(nso.view_of()[..0x80]) == "the file ends inside the NSO header (at file offset 0x80)"
+    assert problem_with(patched(nso, 0x0C, 0x80)) == "the segments use Nintendo's zstd variant (ZBIC, flag bit 7), which isn't supported (at file offset 0xc)"
+    assert problem_with(patched(nso, 0x0C, 0x300)) == "unknown NSO flags 0x300 (at file offset 0xc)"
+    assert problem_with(patched(nso, 0x10, 0xFFFF_FFFF)).contains("past the end of the file (at file offset 0x10)")
+    assert problem_with(patched(nso, 0x14, 0x1000)).contains("not at the module's base (at file offset 0x14)")
+    assert problem_with(patched(nso, 0x24, 0x1004)).contains("isn't page aligned (at file offset 0x24)")
+    assert problem_with(patched(nso, 0x28, 0x6000)).contains("overlaps the segment before it")
+    assert problem_with(patched(nso, 0x34, 0xFFFF_F000)).contains("too far from the segment before it")
+    assert problem_with(patched(nso, 0x3C, 0xFFFF_FFFF)).contains("more than 0x40000000")
+    let nro = write_nro(sample())?
+    assert problem_with(patched(nro, 0x1C, 2)) == "compressed NRO files (flag bit 1) aren't supported (at file offset 0x1c)"
+    assert problem_with(patched(nro, 0x1C, 4)) == "unknown NRO flags 0x4 (at file offset 0x1c)"
+    assert problem_with(patched(nro, 0x18, 0x1000)).contains("isn't where the last segment ends")
+    assert problem_with(nro.view_of()[..nro.len() - 1]).contains("but the file has only")
+    assert problem_with(patched(nro, 0x24, 0x1010)).contains("isn't a whole number of pages")
+}
+
+test "damage to a hashed or compressed segment is caught" {
+    let plain = write_nso(sample(), false)?
+    assert problem_with(patched(plain, 0x201, 1)) == "text doesn't match its SHA-256, so the file is damaged (at file offset 0xa0)"
+    let packed = write_nso(sample(), true)?
+    assert problem_with(patched(packed, 0x18, 0x1F0)).contains("text isn't a valid LZ4 block")
+    assert problem_with(patched(packed, 0x18, 0x208)).contains("text unpacks to 0x200 bytes, but the header says 0x208")
+    assert problem_with(patched(packed, 0x60, 1)).contains("text can't be 0x200 bytes: only 0x1 are stored")
+}
+
+test "relocations that can't be honoured are refused" {
+    let nso = unhashed()
+    let first = file_offset(RELA)
+    assert problem_with(patched(nso, first + 8, 1032)) == "relocation type 1032 isn't supported (at image offset 0x1108)"
+    assert problem_with(patched(nso, first, 0x100)) == "a relocation writes to 0x100, inside text (at image offset 0x1100)"
+    assert problem_with(patched(nso, first, 0x6304)).contains("outside the program")
+    assert problem_with(patched(nso, first + 36, 5)) == "a relocation names symbol 5, but there are 5 (at image offset 0x1120)"
+    assert problem_with(patched(nso, file_offset(DYNAMIC + 0x70), 18)).contains("(REL) aren't supported")
+    assert problem_with(patched(nso, file_offset(RELR), 0x6041)) == "the RELR table starts with a bitmap (at image offset 0x1180)"
+}
+
+test "symbols that can't be honoured are refused" {
+    let nso = unhashed()
+    let first = file_offset(SYMBOLS + 24)
+    assert problem_with(patched(nso, first + 4, 0xFFF1_0012)).contains("'start' is absolute or thread-local")
+    assert problem_with(patched(nso, first + 4, 0x0001_001A)).contains("'start' is resolved by running code")
+    assert problem_with(patched(nso, first + 8, 0x10_0000)).contains("outside the program")
+    assert problem_with(patched(nso, first, 27)).contains("outside the string table")
+    assert problem_with(patched(nso, file_offset(DYNAMIC + 0x40), 0x99)).contains("the number of symbols is unknown")
+}
+
+test "NPDM fields survive a round trip, and bad ones are refused" {
+    let n = Npdm { title_id: 0x0100_0000_0000_B060, stack_size: 0x10_0000, priority: 44, core: 2, address_space: .Bits39 }
+    let file = write_npdm(n)
+    assert read_npdm(file)? == n
+    assert npdm_problem(patched(file, 0x0C, 0x0000_0006)).contains("32-bit program")
+    assert npdm_problem(patched(file, 0x0C, 0x0000_0009)).contains("address space type 4")
+    assert npdm_problem(patched(file, 0x0C, 0x0040_0007)).contains("priority 64 is above 63")
+    assert npdm_problem(patched(file, 0x1C, 0x801)).contains("stack size 0x801")
+    assert npdm_problem(patched(file, 0x70, 0xFFFF_FFF0)).contains("isn't inside the file")
+    for size in 0..file.len() { assert npdm_problem(file.view_of()[..size]) != "accepted" }
+}
+
+priv fn npdm_problem(file: [u8]) -> str {
+    try {
+        let _ = read_npdm(file)?
+        "accepted"
+    } catch { e => "$e" }
+}

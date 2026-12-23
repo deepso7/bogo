@@ -1,0 +1,62 @@
+namespace droid
+
+fn say(text: std.ffi.CStr) needs { Android } { let _ = Android.log(4, c"bogo", text) }
+
+/// Every step's answer, packed so that C or Java can check it: 0 is full success.
+fn vulkan(mut name: [u8]) -> i32 needs { Vk, Android, Ptrs, std.Unsafe } {
+    let lib = Android.dlopen(c"libvulkan.so", 2)
+    if lib == 0 { return 1 }
+    let fp = Android.dlsym(lib, c"vkEnumerateInstanceVersion")
+    let version: u32 = 0
+    if fp == 0 || Ptrs.version(fp, mut version) != 0 || version < 0x40_1000 { return 2 }
+    // Blood cannot take the address of its own value, so a record that another record points to
+    // has to live in C memory.
+    let app = std.ffi.MutPtr.from_raw<AppInfo>(Android.malloc(std.mem.size_of<AppInfo>()))
+    app.write(AppInfo { name: c"bogo", api: 0x40_1000 })
+    let instance: u64 = 0
+    let made = Vk.create(InstanceInfo { app: app.raw() }, 0, mut instance)
+    Android.free(app.raw())
+    if made != 0 { return 3 }
+    let n: u32 = 0
+    if Vk.device_count(instance, mut n, 0) != 0 || n == 0 { return 4 }
+    let ids: [u64; 8] = [0; 8]
+    if n > 8 { n = 8 }
+    let _ = Vk.devices(instance, mut n, mut ids)
+    let linked = blank()
+    let looked_up = blank()
+    Vk.props(ids[0], mut linked)
+    let get = Vk.proc(instance, c"vkGetPhysicalDeviceProperties")
+    if get == 0 { return 5 }
+    Ptrs.props(get, ids[0], mut looked_up)
+    Vk.destroy(instance, 0)
+    if linked.name != looked_up.name { return 6 }
+    for i in 0..name.len() { if i < 255 { name[i] = linked.name[i] } }
+    0
+}
+
+fn blank() -> DeviceProps { DeviceProps { api: 0, driver: 0, vendor: 0, device: 0, kind: 0, name: [0; 256], rest: [0; 80] } }
+
+@export("JNI_OnLoad")
+pub fn on_load(vm: u64, _reserved: u64) -> i32 {
+    provide { Android } { say(c"JNI_OnLoad in Blood") }
+    if vm == 0 { 0 } else { 0x0001_0006 }
+}
+
+@export("ANativeActivity_onCreate")
+pub fn on_create(activity: u64, _saved: u64, _len: u64) {
+    provide { Android } {
+        say(c"ANativeActivity_onCreate in Blood")
+        let c = Android.config_new()
+        if c != 0 && activity != 0 { Android.config_delete(c) }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.Unsafe, Vk, Android } { provide { Ptrs } {
+        let name: [u8; 64] = [0; 64]
+        let r = vulkan(mut name)
+        say(c"main in Blood")
+        std.sys.Stdio.write_out("vulkan step $r, device ${std.text.from_utf8_lossy(name[..std.bytes.find_byte(name, 0, 64, 0)])}\n")?
+        r.to_u8()
+    } }
+}

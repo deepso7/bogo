@@ -1,0 +1,435 @@
+/// Checks a rewritten module by reading it back, without the generator's own records of what it
+/// meant to write. It compares each stub with the instruction it replaces, step by step.
+namespace rewrite
+
+/// The output breaks a rule at offset `at` from the module's base.
+pub struct Unsound { pub at: u64, pub what: str }
+
+/// Longest stretch followed after a load-exclusive, in instructions.
+priv const WINDOW: u64 = 128
+
+pub fn verify(m: image.Module, r: image.Rewritten) fails { Unsound } {
+    let code = code_spans(m) catch { Fault.Range { what } => fail Unsound { at: 0, what }, _ => fail Unsound { at: 0, what: "text" } }
+    if r.bytes.len() != m.bytes.len() { fail Unsound { at: 0, what: "the module changed size" } }
+    if r.code_off != image.code_offset(m) || r.code.len() % 4 != 0 { fail Unsound { at: r.code_off, what: "generated code is misplaced" } }
+    check_changes(m, r, code)?
+    check_text(r, code)?
+    check_generated(r)?
+    let gate = r.code_off
+    for s in r.sites { check_site(m, r, s, gate)? }
+    check_imports(m, r, gate)?
+    check_windows(r, code)?
+}
+
+/// The word at `at` in the rewritten module, generated code included.
+priv fn new_word(r: image.Rewritten, at: u64) -> u32 fails { Unsound } {
+    if at % 4 == 0 && at + 4 <= r.bytes.len() { return word_at(r.bytes, at) }
+    if at % 4 == 0 && at >= r.code_off && at + 4 <= r.code_off + r.code.len() { return word_at(r.code, at - r.code_off) }
+    fail Unsound { at, what: "control leaves the module" }
+}
+
+priv fn target_of(at: u64, delta: i64) -> u64 fails { Unsound } {
+    let to = at.to_i64() + delta
+    if to < 0 { fail Unsound { at, what: "a branch leaves the module" } }
+    to.to_u64()
+}
+
+/// The words that differ are exactly the listed sites, and each is a `b` to its stub.
+priv fn check_changes(m: image.Module, r: image.Rewritten, code: [image.Span]) fails { Unsound } {
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < m.bytes.len() {
+        let same = at + 8 <= m.bytes.len() && std.bytes.load_u64_le(m.bytes, at) == std.bytes.load_u64_le(r.bytes, at)
+        if same {
+            at += 8
+            continue
+        }
+        for word_start in [at, at + 4] {
+            if equal_word(m.bytes, r.bytes, word_start) { continue }
+            if next == r.sites.len() || r.sites[next].at != word_start { fail Unsound { at: word_start, what: "a word outside the site list changed" } }
+            next += 1
+        }
+        at += 8
+    }
+    if next != r.sites.len() { fail Unsound { at: r.sites[next].at, what: "a listed site did not change" } }
+    for s in r.sites {
+        if !is_code(code, s.at) { fail Unsound { at: s.at, what: "a site is not in code" } }
+        if s.stub < r.code_off { fail Unsound { at: s.at, what: "a stub is not in generated code" } }
+        let .Jump(d) = a64.decode(word_at(r.bytes, s.at)).op else { fail Unsound { at: s.at, what: "a site is not a branch" } }
+        if target_of(s.at, d)? != s.stub { fail Unsound { at: s.at, what: "a site misses its stub" } }
+    }
+}
+
+priv fn equal_word(a: [u8], b: [u8], at: u64) -> bool {
+    for i in at..std.num.max(at, std.num.min(at + 4, a.len())) { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Nothing Android can't run is left in the text.
+priv fn check_text(r: image.Rewritten, code: [image.Span]) fails { Unsound } {
+    for s in code {
+        let at = s.from
+        while at < s.to {
+            if forbidden(a64.decode(word_at(r.bytes, at))) { fail Unsound { at, what: "an instruction that needed a stub is left" } }
+            at += 4
+        }
+    }
+}
+
+priv fn forbidden(i: a64.Insn) -> bool {
+    match i.op {
+        .Svc(_) => true
+        .Mrs(reg) if reg == a64.TPIDRRO_EL0 || reg == a64.TPIDR_EL0 || reg == a64.CNTPCT_EL0 || reg == a64.CNTVCT_EL0 => true
+        .Msr(a64.TPIDR_EL0) => true
+        _ => i.names(18)
+    }
+}
+
+/// Generated code may read the real thread pointer, and nothing else of the kind.
+priv fn check_generated(r: image.Rewritten) fails { Unsound } {
+    let at: u64 = 0
+    while at < r.code.len() {
+        let i = a64.decode(word_at(r.code, at))
+        if i.op == .Unknown || (forbidden(i) && i.op != .Mrs(a64.TPIDR_EL0)) || i.names(18) { fail Unsound { at: r.code_off + at, what: "generated code holds a forbidden instruction" } }
+        at += 4
+    }
+}
+
+priv fn check_site(m: image.Module, r: image.Rewritten, s: image.Site, gate: u64) fails { Unsound } {
+    let w = word_at(m.bytes, s.at)
+    let i = a64.decode(w)
+    match (s.kind, i.op) {
+        (.Svc, .Svc(n)) => check_host_call(r, s.stub, image.code_of(image.CODE_SVC, n), .Some(s.at + 4), gate)?
+        (.Counter, .Mrs(_)) => check_host_call(r, s.stub, image.code_of(image.CODE_COUNTER, a64.field(w, 0)), .Some(s.at + 4), gate)?
+        (.ReadTpidrro, .Mrs(a64.TPIDRRO_EL0)) => follow(m, r, s)?
+        (.ReadTpidr, .Mrs(a64.TPIDR_EL0)) | (.WriteTpidr, .Msr(a64.TPIDR_EL0)) | (.Exclusive, .LoadExclusive) => follow(m, r, s)?
+        (.X18, _) if i.names(18) => follow(m, r, s)?
+        // Reached only by a jump this tool could not see, so it must stop.
+        (.Exclusive, _) => if new_word(r, s.stub)? != a64.brk(TRAP) { fail Unsound { at: s.at, what: "the middle of a copied sequence is not a trap" } }
+        _ => fail Unsound { at: s.at, what: "a site's kind does not match its instruction" }
+    }
+}
+
+/// A stub that passes `code` to the gate and leaves for `next`, or returns when there is none.
+priv fn check_host_call(r: image.Rewritten, stub: u64, code: u32, next: Option<u64>, gate: u64) fails { Unsound } {
+    let enter = [0xA93F_47F0u32, 0xF81E_83FE, a64.movz_w(16, code & 0xFFFF), a64.movk_w16(16, code >> 16)]
+    expect_words(r, stub, enter)?
+    let at = stub + 16
+    if built_address(r, at, 17)? != .Some(next ?? stub) { fail Unsound { at, what: "a host call reports the wrong place" } }
+    at += 8
+    let .Call(d) = a64.decode(new_word(r, at)?).op else { fail Unsound { at, what: "a host call misses the gate" } }
+    if target_of(at, d)? != gate { fail Unsound { at, what: "a host call misses the gate" } }
+    let load_block = a64.ldr_x(30, 30, image.block_slot(r.target))
+    expect_words(r, at + 4, [a64.mrs(30, a64.TPIDR_EL0), load_block, a64.ldp(17, 30, 30, image.BLOCK_SCRATCH.to_i32())])?
+    at += 16
+    let .Some(to) = next else { return expect_words(r, at, [a64.RET])? }
+    let .Jump(d) = a64.decode(new_word(r, at)?).op else { fail Unsound { at, what: "a host call returns to the wrong place" } }
+    if target_of(at, d)? != to { fail Unsound { at, what: "a host call returns to the wrong place" } }
+}
+
+priv fn expect_words(r: image.Rewritten, at: u64, words: [u32]) fails { Unsound } {
+    for i in 0..words.len() {
+        if new_word(r, at + i * 4)? != words[i] { fail Unsound { at: at + i * 4, what: "a host call stub is damaged" } }
+    }
+}
+
+/// The address that an `adrp` and `add` at `at` leave in `reg`.
+priv fn built_address(r: image.Rewritten, at: u64, reg: u32) -> Option<u64> fails { Unsound } {
+    let w = new_word(r, at)?
+    let add = new_word(r, at + 4)?
+    let .Adrp(d) = a64.decode(w).op else { return .None }
+    if a64.field(w, 0) != reg || (add & 0xFFC0_03FF) != a64.add_i(reg, reg, 0) { return .None }
+    .Some(target_of(at / 4096 * 4096, d)? + ((add >> 10) & 0xFFF).to_u64())
+}
+
+/// What a register or slot holds while a stub runs: 0 to 30 are the guest's own registers.
+priv const THREAD_POINTER: u8 = 40
+priv const BLOCK: u8 = 41
+priv const GUEST_TPIDRRO: u8 = 42
+priv const GUEST_TPIDR: u8 = 43
+priv const ZERO: u8 = 44
+priv const OTHER: u8 = 45
+
+@derive(Copy, Eq)
+priv struct Holds {
+    regs: [u8; 32]
+    /// The 32 bytes below `sp`, lowest first.
+    stack: [u8; 4]
+    scratch: [u8; 2]
+    /// The block's `x18` slot is up to date.
+    x18_stored: bool
+}
+
+/// A point in the original code, the point in the stub that corresponds to it, and the state there.
+@derive(Copy, Eq)
+priv struct Step { old: u64, new: u64, ran: bool, holds: Holds }
+
+/// Walks the original code and its stub side by side, over every path. Each instruction the stub
+/// runs must be the original one on the same values, or a move of values it knows. Wherever the
+/// stub leaves, the original must have got to as well, with every guest register back in place.
+priv fn follow(m: image.Module, r: image.Rewritten, s: image.Site) fails { Unsound } {
+    let start = Holds { regs: [OTHER; 32], stack: [OTHER; 4], scratch: [OTHER; 2], x18_stored: true }
+    for n in 0..31u8 { if n != 18 { start.regs[n] = n } }
+    start.regs[31] = ZERO
+    let steps: Vec<Step> = [Step { old: s.at, new: s.stub, ran: false, holds: start }]
+    let i: u64 = 0
+    while i < steps.len() {
+        let t = steps[i]
+        i += 1
+        if t.new < r.code_off {
+            if !t.ran || !reaches(m.bytes, t.old, t.new) { fail Unsound { at: s.at, what: "a stub leaves for the wrong place" } }
+            if t.holds.regs != start.regs || !t.holds.x18_stored { fail Unsound { at: s.at, what: "a stub leaves with a guest register changed" } }
+            continue
+        }
+        if i > 4096 { fail Unsound { at: s.at, what: "a stub is too long to follow" } }
+        for n in advance(m, r, t)? { if !steps.contains(n) { steps.push(n) } }
+    }
+}
+
+/// Whether the original gets from `at` to `to` over plain jumps alone.
+priv fn reaches(bytes: [u8], at: u64, to: u64) -> bool {
+    let n = at
+    for _ in 0..8 {
+        if n == to { return true }
+        if n + 4 > bytes.len() { return false }
+        let .Jump(d) = a64.decode(word_at(bytes, n)).op else { return false }
+        n = (n.to_i64() + d).to_u64()
+    }
+    false
+}
+
+/// The original position with plain jumps already taken.
+priv fn settled(bytes: [u8], at: u64) -> u64 fails { Unsound } {
+    let n = at
+    for _ in 0..8 {
+        if n + 4 > bytes.len() { return n }
+        let .Jump(d) = a64.decode(word_at(bytes, n)).op else { return n }
+        n = target_of(n, d)?
+    }
+    n
+}
+
+priv fn advance(m: image.Module, r: image.Rewritten, t: Step) -> Vec<Step> fails { Unsound } {
+    let now = new_word(r, t.new)?
+    let old = settled(m.bytes, t.old)?
+    let was: u32 = if old + 4 <= m.bytes.len() { word_at(m.bytes, old) } else { 0 }
+    let op = a64.decode(was).op
+    // A read into the zero register has no effect to look for.
+    if !t.ran && a64.field(was, 0) == 31 && op is .Mrs(a64.TPIDRRO_EL0 | a64.TPIDR_EL0) { return [Step { old: old + 4, ran: true, ..t }] }
+    if a64.decode(now).op is .Jump(d) { return [Step { new: target_of(t.new, d)?, ..t }] }
+    if op == .CallRegister && a64.decode(now).op == .JumpRegister {
+        check_call(r, t, now, old + 4)?
+        return []
+    }
+    let holds = t.holds
+    let size = same_effect(r, was, old, now, t.new, mut holds)?
+    if size > 0 {
+        let on = Step { old: old + 4, new: t.new + size, ran: true, holds }
+        let (.Branch(from_old), .Branch(from_new)) = (op, a64.decode(now).op) else { return [on] }
+        return [on, Step { old: target_of(old, from_old)?, new: target_of(t.new, from_new)?, ran: true, holds }]
+    }
+    if !shuffle(mut holds, now, r.target) { fail Unsound { at: t.new, what: "a stub holds an unexpected instruction" } }
+    [Step { new: t.new + 4, holds, ..t }]
+}
+
+/// `blr x18` becomes a jump through x17, with `x30` holding the original return address.
+priv fn check_call(r: image.Rewritten, t: Step, now: u32, back: u64) fails { Unsound } {
+    if now != a64.br(17) || t.holds.regs[17] != 18 { fail Unsound { at: t.new, what: "a call stub jumps through the wrong register" } }
+    if built_address(r, t.new - 8, 30)? != .Some(back) { fail Unsound { at: t.new, what: "a call stub returns to the wrong place" } }
+    for n in 0..31u8 {
+        if n != 17 && n != 18 && n != 30 && t.holds.regs[n] != n { fail Unsound { at: t.new, what: "a call stub changes a register" } }
+    }
+}
+
+/// How many bytes at `new` do what the word `was` did at `old`; 0 when they don't.
+priv fn same_effect(r: image.Rewritten, was: u32, old: u64, now: u32, new: u64, mut h: Holds) -> u64 fails { Unsound } {
+    let d = a64.field(now, 0)
+    let size: u64 = match a64.decode(was).op {
+        .Adr(delta) => if built_address(r, new, d)? == .Some(target_of(old, delta)?) { 8 } else { 0 }
+        .Adrp(delta) => {
+            let .Adrp(there) = a64.decode(now).op else { return 0 }
+            if target_of(old / 4096 * 4096, delta)? == target_of(new / 4096 * 4096, there)? { 4 } else { 0 }
+        }
+        .LoadLiteral(delta) => {
+            if built_address(r, new, d)? != .Some(target_of(old, delta)?) { return 0 }
+            let kinds: [u32; 3] = [0xB940_0000, 0xF940_0000, 0xB980_0000]
+            if was >> 30 < 3 && new_word(r, new + 8)? == kinds[was >> 30] | d << 5 | d { 12 } else { 0 }
+        }
+        .Mrs(a64.TPIDRRO_EL0) => if takes(h, now, GUEST_TPIDRRO, image.BLOCK_TPIDRRO) { 4 } else { 0 }
+        .Mrs(a64.TPIDR_EL0) => if takes(h, now, GUEST_TPIDR, image.BLOCK_TPIDR) { 4 } else { 0 }
+        .Msr(a64.TPIDR_EL0) => {
+            let from = a64.field(was, 0)
+            let into_slot = (now & 0xFFFF_FC00) == a64.str_x(0, 0, image.BLOCK_TPIDR) && h.regs[a64.field(now, 5)] == BLOCK
+            return if into_slot && h.regs[d] == (if from == 31 { ZERO } else { from.to_u8() }) { 4 } else { 0 }
+        }
+        _ => return if renamed_only(was, now, mut h) { 4 } else { 0 }
+    }
+    if size == 0 || (a64.field(was, 0) != 18 && a64.field(was, 0) != d) { return 0 }
+    h.wrote(a64.field(was, 0), d)
+    size
+}
+
+/// Whether `now` puts the guest thread pointer called `value` in a register: from the block, or
+/// from where an earlier load left it.
+priv fn takes(h: Holds, now: u32, value: u8, slot: u32) -> bool {
+    let from_slot = (now & 0xFFFF_FC00) == a64.ldr_x(0, 0, slot) && h.regs[a64.field(now, 5)] == BLOCK
+    from_slot || ((now & 0xFFE0_FFE0) == a64.mov(0, 0) && h.regs[a64.field(now, 16)] == value)
+}
+
+/// The guest's register `n` has a new value, held in `r`. Every other copy is out of date.
+priv fn Holds.wrote(mut h: Holds, n: u32, r: u32) {
+    for k in 0..31u64 { if h.regs[k] == n { h.regs[k] = OTHER } }
+    for k in 0..4u64 { if h.stack[k] == n { h.stack[k] = OTHER } }
+    for k in 0..2u64 { if h.scratch[k] == n { h.scratch[k] = OTHER } }
+    if r < 31 { h.regs[r] = n.to_u8() }
+    if n == 18 { h.x18_stored = false }
+}
+
+/// Whether the words differ only in branch distance and in which register is `x18`, and every
+/// register `now` reads holds what `was` expects there.
+priv fn renamed_only(was: u32, now: u32, mut h: Holds) -> bool {
+    let i = a64.decode(was)
+    let free: u32 = if !(i.op is .Branch(_)) { 0 } else if (was & 0x7E00_0000) == 0x3600_0000 { 0x0007_FFE0 } else { 0x00FF_FFE0 }
+    for k in 0..i.used { if i.slots[k].reg == 18 && i.slots[k].at != a64.IMPLIED { free |= 31u32 << i.slots[k].at } }
+    if i.op == .Unknown || (was ^ now) & ~free != 0 { return false }
+    for k in 0..i.used {
+        let u = i.slots[k]
+        if u.reads && u.reg < 31 && h.regs[now_named(now, u)] != u.reg { return false }
+    }
+    // The access itself may land on spilled registers.
+    if i.names(31) && ((i.writes() >> 31) & 1 == 1 || i.memory == .Anywhere) { h.stack = [OTHER; 4] }
+    for k in 0..i.used {
+        let u = i.slots[k]
+        if u.writes && u.reg < 31 { h.wrote(u.reg.to_u32(), now_named(now, u)) }
+    }
+    true
+}
+
+priv fn now_named(now: u32, u: a64.Use) -> u32 { if u.at == a64.IMPLIED { u.reg.to_u32() } else { a64.field(now, u.at.to_u32()) } }
+
+/// Applies an instruction that only moves known values between registers, the spill area and the
+/// block. Answers false for anything else, including a store further below `sp` than allowed.
+priv fn shuffle(mut h: Holds, w: u32, target: image.Target) -> bool {
+    let t = a64.field(w, 0)
+    let base = a64.field(w, 5)
+    let load = (w >> 22) & 1 == 1
+    if t == 31 { return false }
+    if (w & 0xFFFF_FFE0) == a64.mrs(0, a64.TPIDR_EL0) {
+        h.regs[t] = THREAD_POINTER
+        return true
+    }
+    // The address a call returns to, checked at the jump.
+    if t == 30 && (a64.decode(w).op is .Adrp(_) || (w & 0xFFC0_03FF) == a64.add_i(30, 30, 0)) {
+        h.regs[30] = OTHER
+        return true
+    }
+    if (w & 0xFF80_0000) == 0xF900_0000 { return h.move_one(t, base, ((w >> 10) & 0xFFF).to_i32() * 8, load, target) }
+    if (w & 0xFFA0_0C00) == 0xF800_0000 { return h.move_one(t, base, (w << 11).to_i32() >> 23, load, target) }
+    if (w & 0xFF80_0000) == 0xA900_0000 {
+        let second = a64.field(w, 10)
+        let offset = ((w << 10).to_i32() >> 25) * 8
+        // Both addresses use the base as it was, which the first load may replace.
+        let before = h
+        if second == 31 || !h.move_one(t, base, offset, load, target) { return false }
+        let after = before
+        if !after.move_one(second, base, offset + 8, load, target) { return false }
+        if load { h.regs[second] = after.regs[second] } else { return h.move_one(second, base, offset + 8, load, target) }
+        return true
+    }
+    false
+}
+
+priv fn Holds.move_one(mut h: Holds, r: u32, base: u32, offset: i32, load: bool, target: image.Target) -> bool {
+    if base == SP {
+        if offset % 8 != 0 || offset < -(image.SPILL_BYTES.to_i32()) || offset > -8 { return false }
+        let k = ((offset + 32) / 8).to_u64()
+        if load { h.regs[r] = h.stack[k] } else { h.stack[k] = h.regs[r] }
+        return true
+    }
+    if offset < 0 { return false }
+    let at = offset.to_u32()
+    if h.regs[base] == THREAD_POINTER && load && at == image.block_slot(target) {
+        h.regs[r] = BLOCK
+        return true
+    }
+    if h.regs[base] != BLOCK { return false }
+    if at == image.BLOCK_X18 {
+        if !load && h.regs[r] != 18 { return false }
+        if load { h.regs[r] = if h.x18_stored { 18 } else { OTHER } } else { h.x18_stored = true }
+        return true
+    }
+    if at == image.BLOCK_SCRATCH || at == image.BLOCK_SCRATCH + 8 {
+        let k = (at - image.BLOCK_SCRATCH) / 8
+        if load { h.regs[r] = h.scratch[k] } else { h.scratch[k] = h.regs[r] }
+        return true
+    }
+    if !load || (at != image.BLOCK_TPIDRRO && at != image.BLOCK_TPIDR) { return false }
+    h.regs[r] = if at == image.BLOCK_TPIDRRO { GUEST_TPIDRRO } else { GUEST_TPIDR }
+    true
+}
+
+priv fn check_imports(m: image.Module, r: image.Rewritten, gate: u64) fails { Unsound } {
+    let next: u64 = 0
+    for n in 0..m.symbols.len() {
+        if m.symbols[n].defined || m.symbols[n].name.is_empty() { continue }
+        if next == r.imports.len() || r.imports[next].symbol != n { fail Unsound { at: 0, what: "an undefined symbol has no stub" } }
+        check_host_call(r, r.imports[next].stub, image.code_of(image.CODE_IMPORT, next.to_u32()), .None, gate)?
+        next += 1
+    }
+    if next != r.imports.len() { fail Unsound { at: 0, what: "an import has no symbol" } }
+}
+
+/// No generated code between a load-exclusive and a store-exclusive touches memory.
+priv fn check_windows(r: image.Rewritten, code: [image.Span]) fails { Unsound } {
+    for s in code {
+        let at = s.from
+        while at < s.to {
+            if (word_at(r.bytes, at) & 0x3FC0_0000) == 0x0840_0000 { check_window(r, at)? }
+            at += 4
+        }
+    }
+    let at: u64 = 0
+    while at < r.code.len() {
+        if a64.decode(word_at(r.code, at)).op == .LoadExclusive { check_window(r, r.code_off + at)? }
+        at += 4
+    }
+}
+
+priv fn check_window(r: image.Rewritten, load: u64) fails { Unsound } {
+    if a64.decode(new_word(r, load)?).op != .LoadExclusive { return }
+    // Each instruction reached with the reservation held, and which one led to it.
+    let nodes: Vec<u64> = [load]
+    let edges: Vec<(u64, u64)> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    while i < nodes.len() && nodes.len() < WINDOW {
+        let at = nodes[i]
+        let after: Vec<u64> = match a64.decode(new_word(r, at) catch { Unsound { .. } => 0 }).op {
+            .StoreExclusive => {
+                ends.push(i)
+                []
+            }
+            .LoadExclusive if i > 0 => []
+            .ClearExclusive | .Svc(_) | .Trap | .Unknown | .Return | .JumpRegister | .CallRegister | .Call(_) => []
+            .Jump(d) => [target_of(at, d)?]
+            .Branch(d) => [at + 4, target_of(at, d)?]
+            _ => [at + 4]
+        }
+        for to in after {
+            let k = nodes.find_index({ n => n == to }) ?? nodes.len()
+            if k == nodes.len() { nodes.push(to) }
+            edges.push((i, k))
+        }
+        i += 1
+    }
+    // Back from each store: everything found this way lies inside a sequence.
+    let j: u64 = 0
+    while j < ends.len() {
+        for (from, to) in edges { if to == ends[j] && !ends.contains(from) { ends.push(from) } }
+        let at = nodes[ends[j]]
+        let insn = a64.decode(new_word(r, at)?)
+        let exclusive = insn.op is .LoadExclusive | .StoreExclusive
+        if at >= r.code_off && insn.memory != .None && !exclusive { fail Unsound { at, what: "generated code touches memory in an exclusive sequence" } }
+        j += 1
+    }
+}

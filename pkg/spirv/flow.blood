@@ -1,0 +1,112 @@
+namespace spirv
+
+/// An `if` being written. Like a loop, it moves, so it can only be ended once.
+pub struct If { priv other: Id, priv merge: Id, priv merged: bool }
+
+/// A loop being written. It repeats until `break_loop` or `ret`.
+pub struct Loop { priv header: Id, priv next: Id, priv merge: Id, priv left: bool }
+
+/// A `switch` being written, with cases `0..n`.
+pub struct Switch { priv cases: Vec<Id>, priv merge: Id, priv left: bool }
+
+/// Ends the current block, if it's still open.
+pub fn Module.end_block(mut m: Module, code: Op, operands: [u32]) {
+    if m.open { put(mut m.body, code.code(), operands) }
+    m.open = false
+}
+
+priv fn Module.begin_block(mut m: Module, label: Id) {
+    put(mut m.body, Op.Label.code(), [label.n])
+    m.open = true
+}
+
+/// Starts the block where branches meet again. Nothing runs after it if none of them got here.
+priv fn Module.begin_merge(mut m: Module, label: Id, reached: bool) {
+    m.begin_block(label)
+    if !reached { m.end_block(.Unreachable, []) }
+}
+
+pub fn Module.ret(mut m: Module) { m.end_block(.Return, []) }
+
+pub fn Module.begin_if(mut m: Module, condition: Id) -> If
+    requires m.open
+{
+    let then = m.id()
+    let other = m.id()
+    let merge = m.id()
+    put(mut m.body, Op.SelectionMerge.code(), [merge.n, 0])
+    m.end_block(.BranchConditional, [condition.n, then.n, other.n])
+    m.begin_block(then)
+    If { other, merge, merged: false }
+}
+
+pub fn Module.begin_else(mut m: Module, mut branch: If) {
+    if m.open { branch.merged = true }
+    m.end_block(.Branch, [branch.merge.n])
+    m.begin_block(branch.other)
+}
+
+/// Ends an `if`. `begin_else` must have been called.
+pub fn Module.end_if(mut m: Module, move branch: If) {
+    let reached = branch.merged || m.open
+    m.end_block(.Branch, [branch.merge.n])
+    m.begin_merge(branch.merge, reached)
+}
+
+pub fn Module.begin_loop(mut m: Module) -> Loop
+    requires m.open
+{
+    let header = m.id()
+    let body = m.id()
+    let next = m.id()
+    let merge = m.id()
+    m.end_block(.Branch, [header.n])
+    m.begin_block(header)
+    put(mut m.body, Op.LoopMerge.code(), [merge.n, next.n, 0])
+    m.end_block(.Branch, [body.n])
+    m.begin_block(body)
+    Loop { header, next, merge, left: false }
+}
+
+/// Leaves the loop. Only valid for the innermost one.
+pub fn Module.break_loop(mut m: Module, mut l: Loop) {
+    if m.open { l.left = true }
+    m.end_block(.Branch, [l.merge.n])
+}
+
+/// Goes on with the loop's next round. Only valid for the innermost one.
+pub fn Module.continue_loop(mut m: Module, l: Loop) { m.end_block(.Branch, [l.next.n]) }
+
+pub fn Module.end_loop(mut m: Module, move l: Loop) {
+    m.continue_loop(l)
+    m.begin_block(l.next)
+    m.end_block(.Branch, [l.header.n])
+    m.begin_merge(l.merge, l.left)
+}
+
+/// Any selector outside `0..count` skips the switch.
+pub fn Module.begin_switch(mut m: Module, selector: Id, count: u32) -> Switch
+    requires m.open
+{
+    let merge = m.id()
+    let cases = [m.id() for _ in 0..count]
+    put(mut m.body, Op.SelectionMerge.code(), [merge.n, 0])
+    let words: Vec<u32> = [selector.n, merge.n]
+    for i in 0..count {
+        words.push(i)
+        words.push(cases[i].n)
+    }
+    m.end_block(.Switch, words)
+    Switch { cases, merge, left: true }
+}
+
+/// Starts case `i`, ending the one before it. Cases must be started in order.
+pub fn Module.begin_case(mut m: Module, s: Switch, i: u32) {
+    m.end_block(.Branch, [s.merge.n])
+    m.begin_block(s.cases[i])
+}
+
+pub fn Module.end_switch(mut m: Module, move s: Switch) {
+    m.end_block(.Branch, [s.merge.n])
+    m.begin_merge(s.merge, s.left)
+}

@@ -1,0 +1,157 @@
+/// Compares the decoder with `llvm-objdump` over many words. Run by `run.sh`; not part of the tool.
+namespace oracle
+
+/// A xorshift generator, so that a run can be repeated.
+@overflow(wrap)
+priv fn next(mut s: u64) -> u32 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    ((s * 0x2545_F491_4F6C_DD1D) >> 32).to_u32()
+}
+
+/// Random words from every encoding group that has general registers. Four in five have `x18`
+/// forced into one of the register fields. The result is assembly source.
+priv fn sample(count: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count * 17)
+    out.push_str(".text\n")
+    let groups: [u32; 9] = [4, 5, 6, 8, 10, 12, 13, 14, 15]
+    let s = seed
+    for i in 0..count {
+        let w = (next(mut s) & 0xE1FF_FFFF) | (groups[i % 9] << 25)
+        // The system group is sparse, so half of its words get a valid top byte.
+        if i % 18 == 4 { w = (w & 0x00FF_FFFF) | 0xD500_0000 }
+        let which = next(mut s) % 5
+        if which > 0 {
+            let at = [0u32, 0, 5, 10, 16][which]
+            w = (w & ~(31u32 << at)) | (18u32 << at)
+        }
+        out.push_str(".inst 0x")
+        out.push_hex(w.to_u64(), 8, .Lower)
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+/// The registers in a line of assembly: bits 0 to 31 for `x` and `sp`, 32 to 63 for `w`.
+priv fn named(text: str) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        while i < text.len() && is_word(text.byte(i)) { i += 1 }
+        if i == start {
+            i += 1
+            continue
+        }
+        let word: view str = text[start..i]
+        if word == "sp" || word == "wsp" { out |= 1u64 << 31 }
+        let first = word.byte(0)
+        if (first == 'x' || first == 'w') && word.len() > 1 {
+            let n = std.num.parse_u64(word[1..]) ?? 99
+            if n < 31 { out |= 1u64 << (if first == 'x' { n } else { n + 32 }) }
+        }
+    }
+    out
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn decoded(i: a64.Insn) -> u64 {
+    let out: u64 = 0
+    for k in 0..i.used {
+        let u = i.slots[k]
+        if u.at == a64.IMPLIED { continue }
+        if u.reg == 31 {
+            if u.sp { out |= 1u64 << 31 }
+            continue
+        }
+        // Only the first register of a 64-byte access is printed.
+        let shown: u8 = if u.count == 8 { 1 } else { u.count }
+        for r in u.reg..u.reg + shown {
+            if r < 31 { out |= 1u64 << (r + (if u.wide { 0u8 } else { 32 })) }
+        }
+    }
+    out
+}
+
+/// Aliases that print a 64-bit source as `w`.
+priv fn alias(name: str) -> bool {
+    name == "sxtb" || name == "sxth" || name == "sxtw" || name == "uxtb" || name == "uxth" || name == "uxtw"
+}
+
+priv fn either_width(m: u64) -> u64 { (m | (m >> 32)) & 0xFFFF_FFFF }
+
+@derive(Copy)
+priv struct Tally { seen: u64, agree: u64, wrong: u64, refused_only_here: u64, accepted_only_here: u64 }
+
+/// Reads `llvm-objdump` output and checks each line. In `base` mode every word llvm knows
+/// must be known here; with extensions on, every word known here must be known to llvm.
+priv fn compare(listing: str, base: bool) -> Tally needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let t = Tally { seen: 0, agree: 0, wrong: 0, refused_only_here: 0, accepted_only_here: 0 }
+    for line in listing.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 2 { continue }
+        let head = parts[0].trim().split(" ")
+        if head.len() < 2 || head[1].len() != 8 { continue }
+        let w = hex(head[1])?
+        let i = a64.decode(w)
+        t.seen += 1
+        let theirs_unknown = parts[1].contains("unknown") || parts[1] == "udf"
+        if theirs_unknown || i.op == .Unknown {
+            if theirs_unknown && i.op == .Unknown { t.agree += 1 } else if theirs_unknown {
+                if (i.reads() | i.writes()) != 0 {
+                    t.accepted_only_here += 1
+                    if !base && t.accepted_only_here <= 40 { std.sys.Stdio.write_out("only we accept: $line\n")? }
+                }
+            } else {
+                t.refused_only_here += 1
+                if base && t.refused_only_here <= 40 { std.sys.Stdio.write_out("only llvm accepts: $line\n")? }
+            }
+            continue
+        }
+        let text = if parts.len() > 2 { parts[2].split("//")[0].split("<")[0].clone() } else { "" }
+        let theirs = named(text)
+        let ours = decoded(i)
+        // `ic iallu` and some `tlbi` forms are printed without the register their word still has.
+        let unprinted = theirs == 0 && (parts[1] == "ic" || parts[1] == "tlbi")
+        let same = if unprinted { true } else if alias(parts[1]) { either_width(theirs) == either_width(ours) } else { theirs == ours }
+        if same { t.agree += 1 } else {
+            t.wrong += 1
+            if t.wrong <= 40 { std.sys.Stdio.write_out("registers differ: $line\n")? }
+        }
+    }
+    t
+}
+
+priv fn hex(s: str) -> u32 fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s)?
+    std.bytes.load_u32_be(b, 0)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    try {
+        if args.len() == 4 && args[0] == "sample" {
+            std.sys.Fs.write(args[1], sample(std.num.parse_u64(args[2])?, std.num.parse_u64(args[3])?))?
+            return 0
+        }
+        if args.len() != 3 || args[0] != "compare" {
+            std.sys.Stdio.eprintln("usage: oracle sample OUT COUNT SEED | oracle compare LISTING base|extensions")
+            return 2
+        }
+        let base = args[2] == "base"
+        let t = compare(std.sys.Fs.read_text(args[1])?, base)?
+        std.sys.Stdio.write_out("${t.seen} words: ${t.agree} agree, ${t.wrong} name other registers, ${t.refused_only_here} known only to llvm, ${t.accepted_only_here} known only here\n")?
+        if t.wrong > 0 || t.seen == 0 || (if base { t.refused_only_here > 0 } else { t.accepted_only_here > 0 }) { 1 } else { 0 }
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write $path")
+        std.Malformed { .. } | std.Overflow { .. } => complain("malformed input")
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("oracle: $why")
+    1
+}

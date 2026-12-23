@@ -1,0 +1,100 @@
+/// The functions that outside code calls.
+namespace runtime
+
+/// What the veneers save; the same layout as `patcher.patch.CTX_*`.
+@repr(C) @derive(Copy)
+struct Context {
+    x: [u64; 31]
+    nzcv: u64
+    ret: u64
+    sp: u64
+    q: [u64; 64]
+}
+
+@repr(C) @derive(Copy)
+struct Host { tls_key: u64, calls: u64, tls_reads: u64, checksum: u64 }
+
+/// Every rewritten instruction in the guest arrives here.
+@c_fn("bogo_on_trap")
+fn on_trap(mut ctx: Context, code: u32, mut host: Host) {
+    if code >> 16 == patcher.patch.KIND_TLS {
+        host.tls_reads += 1
+        let v = provide { C } { C.getspecific(host.tls_key.to_u32()) }
+        let r = (code & 31).to_u64()
+        if r < 31 { ctx.x[r] = v }
+        return
+    }
+    host.calls += 1
+    host.checksum += (code & 0xFFFF).to_u64()
+    if code == 0x27 { let _ = provide { C } { C.write(1, ctx.x[0], ctx.x[1]) } }
+    if code == 1 { ctx.x[0] = ctx.x[0] + ctx.x[1] * ctx.x[1] }
+}
+
+@repr(C) @derive(Copy)
+struct SigInfo { signo: i32, errno: i32, code: i32, pad: i32, addr: u64 }
+
+/// `ucontext_t` as words, up to the last one used. The kernel puts `siginfo_t` right after its own,
+/// shorter, x86-64 struct, so a longer one overlaps it and Blood's entry check traps.
+@repr(C) @derive(Copy)
+struct ArmState { w: [u64; 56] }
+
+@repr(C) @derive(Copy)
+struct X64State { w: [u64; 22] }
+
+@repr(C) @derive(Copy)
+struct FaultLog { seen: u64, addr: u64, pc: u64, stack: u64 }
+
+/// Skips the faulting instruction and answers 77 in its place.
+@c_fn("bogo_on_fault_arm", signal_safe: true)
+fn on_fault_arm(sig: i32, info: SigInfo, mut uc: ArmState, mut log: FaultLog, sp: u64) {
+    log = FaultLog { seen: log.seen + 1, addr: info.addr, pc: uc.w[55], stack: sp }
+    uc.w[23] = 77
+    uc.w[55] += 4
+}
+
+@c_fn("bogo_on_fault_x64", signal_safe: true)
+fn on_fault_x64(sig: i32, info: SigInfo, mut uc: X64State, mut log: FaultLog, sp: u64) {
+    log = FaultLog { seen: log.seen + 1, addr: info.addr, pc: uc.w[21], stack: sp }
+    uc.w[18] = 77
+    uc.w[21] += 3
+}
+
+@c_fn("bogo_twice")
+fn twice(a: u64, _b: u64, _c: u64, user: u64) -> u64 { a * 2 + user }
+
+/// Words at `arg`: the shared counter, the `fetch_add` code, the key, and this thread's results.
+@c_fn("bogo_thread")
+fn thread(arg: u64) -> u64 {
+    provide { std.Unsafe, C } { provide { Call } {
+        let p = std.ffi.MutPtr.from_raw<u64>(arg)
+        let key = p.read_at(2).to_u32()
+        let before = C.getspecific(key)
+        let _ = C.setspecific(key, arg)
+        let xs: Vec<u64> = []
+        for i in 0..100_000 {
+            let _ = Call.call(p.read_at(1), p.read_at(0), 1)
+            if i % 1000 == 0 { xs.push(i) }
+        }
+        p.write_at(3, C.getspecific(key))
+        before + xs.len()
+    } }
+}
+
+/// Words at `arg`: the switch code, this stack's saved sp, the main stack's saved sp, a counter.
+@c_fn("bogo_fiber")
+fn fiber(arg: u64) {
+    provide { std.Unsafe } { provide { Call } {
+        let p = std.ffi.MutPtr.from_raw<u64>(arg)
+        let kept: Vec<u64> = []
+        while true {
+            kept.push(p.read_at(3))
+            p.write_at(3, p.read_at(3) + kept.len())
+            let _ = Call.call(p.read_at(0), arg + 8, p.read_at(2))
+        }
+    } }
+}
+
+@repr(C) @derive(Copy)
+struct Cell { v: u64 }
+
+fn by_value(a: Cell, b: Cell) -> i32 { if a.v < b.v { -1 } else if a.v > b.v { 1 } else { 0 } }

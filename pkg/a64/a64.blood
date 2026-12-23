@@ -1,0 +1,680 @@
+/// A typed view of one AArch64 instruction word: what it does to control flow, whether it touches
+/// memory, and every general register it names.
+///
+/// Covers Armv8.0-A completely, plus CRC32, LSE atomics, pointer authentication, memory tagging,
+/// MOPS, LS64 and the few other later additions that take general registers. SVE, SME and anything
+/// not recognised decode to `Op.Unknown`. A Switch 1 core (Armv8.0-A with CRC32 and crypto) has no
+/// SVE or SME, so an unknown word in its code can only be data or a deliberate fault.
+namespace a64
+
+pub const SP: u32 = 31
+pub const ZR: u32 = 31
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Unknown
+    /// Runs and continues at the next word. `memory` and `uses` say the rest.
+    Plain
+    Svc(u32)
+    /// `brk`, `hlt`, `hvc`, `smc`, `dcps`: never continues in ordinary code.
+    Trap
+    /// The system register, as the 15 bits `o0:op1:CRn:CRm:op2`.
+    Mrs(u32)
+    Msr(u32)
+    /// Branches carry the distance in bytes from the instruction itself.
+    Jump(i64)
+    Call(i64)
+    /// `b.cond`, `cbz`, `cbnz`, `tbz`, `tbnz`.
+    Branch(i64)
+    JumpRegister
+    CallRegister
+    /// `ret`, and the authenticated and exception forms.
+    Return
+    Adr(i64)
+    /// Distance in bytes from the 4 KB page of the instruction to the target page.
+    Adrp(i64)
+    LoadLiteral(i64)
+    LoadExclusive
+    StoreExclusive
+    ClearExclusive
+}
+
+@derive(Copy, Eq, Show)
+pub enum Memory {
+    None
+    /// At or above the base register, which keeps its value.
+    AtBase
+    /// Below the base, at a register offset, or with the base updated.
+    Anywhere
+}
+
+/// Where a register number sits when no bits name it, as with `x30` in `bl`.
+pub const IMPLIED: u8 = 32
+
+/// One register operand. `at` is the lowest bit of its five-bit field.
+@derive(Copy, Eq, Show)
+pub struct Use {
+    pub at: u8
+    pub reg: u8
+    /// Consecutive registers from `reg` that the one field names.
+    pub count: u8
+    pub reads: bool
+    pub writes: bool
+    /// Used as `x`; otherwise as `w`.
+    pub wide: bool
+    /// Number 31 means `sp` here, not the zero register.
+    pub sp: bool
+}
+
+priv const NO_USE: Use = Use { at: 0, reg: 0, count: 0, reads: false, writes: false, wide: false, sp: false }
+
+@derive(Copy, Eq, Show)
+pub struct Insn {
+    pub op: Op
+    pub memory: Memory
+    pub slots: [Use; 4]
+    pub used: u8
+}
+
+/// Registers read, one bit each. Bit 31 is `sp`; the zero register never appears.
+pub fn Insn.reads(i: Insn) -> u32 { i.mask() { u => u.reads } }
+pub fn Insn.writes(i: Insn) -> u32 { i.mask() { u => u.writes } }
+
+@inline
+priv fn Insn.mask(i: Insn, want: Use -> bool) -> u32 {
+    let m: u32 = 0
+    for k in 0..i.used {
+        let u = i.slots[k]
+        if !want(u) { continue }
+        for r in u.reg..u.reg + u.count {
+            if r < 31 || (r == 31 && u.sp) { m |= 1u32 << r }
+        }
+    }
+    m
+}
+
+@inline pub fn field(w: u32, at: u32) -> u32 { (w >> at) & 31 }
+@inline priv fn bit(w: u32, at: u32) -> bool { (w >> at) & 1 == 1 }
+@inline priv fn bits(w: u32, at: u32, n: u32) -> u32 { (w >> at) & ((1u32 << n) - 1) }
+
+/// Sign-extends the low `n` bits.
+@inline priv fn signed(v: u32, n: u32) -> i64 {
+    let up: u32 = 32 - n
+    ((v << up).to_i32() >> up.to_i32()).to_i64()
+}
+
+priv fn blank(op: Op) -> Insn { Insn { op, memory: .None, slots: [NO_USE; 4], used: 0 } }
+priv fn unknown() -> Insn { blank(.Unknown) }
+priv fn plain() -> Insn { blank(.Plain) }
+
+priv fn Insn.add(i: Insn, u: Use) -> Insn {
+    let out = i
+    out.slots[i.used] = u
+    out.used += 1
+    out
+}
+
+/// Operands in which 31 is the zero register.
+priv fn Insn.reading(i: Insn, w: u32, at: u32, wide: bool) -> Insn {
+    i.add(Use { at: at.to_u8(), reg: field(w, at).to_u8(), count: 1, reads: true, writes: false, wide, sp: false })
+}
+priv fn Insn.writing(i: Insn, w: u32, at: u32, wide: bool) -> Insn {
+    i.add(Use { at: at.to_u8(), reg: field(w, at).to_u8(), count: 1, reads: false, writes: true, wide, sp: false })
+}
+priv fn Insn.updating(i: Insn, w: u32, at: u32, wide: bool) -> Insn {
+    i.add(Use { at: at.to_u8(), reg: field(w, at).to_u8(), count: 1, reads: true, writes: true, wide, sp: false })
+}
+/// `count` registers from the one named.
+priv fn Insn.group(i: Insn, w: u32, at: u32, count: u8, reads: bool, writes: bool, wide: bool) -> Insn {
+    i.add(Use { at: at.to_u8(), reg: field(w, at).to_u8(), count, reads, writes, wide, sp: false })
+}
+/// Operands in which 31 is `sp`.
+priv fn Insn.reading_sp(i: Insn, w: u32, at: u32, wide: bool) -> Insn {
+    i.add(Use { at: at.to_u8(), reg: field(w, at).to_u8(), count: 1, reads: true, writes: false, wide, sp: true })
+}
+priv fn Insn.writing_sp(i: Insn, w: u32, at: u32, wide: bool) -> Insn {
+    i.add(Use { at: at.to_u8(), reg: field(w, at).to_u8(), count: 1, reads: false, writes: true, wide, sp: true })
+}
+priv fn Insn.implied(i: Insn, reg: u8, reads: bool, writes: bool) -> Insn {
+    i.add(Use { at: IMPLIED, reg, count: 1, reads, writes, wide: true, sp: reg == SP })
+}
+
+/// The base register at bits 5 to 9.
+priv fn Insn.based(i: Insn, w: u32, memory: Memory, updated: bool) -> Insn {
+    let out = i
+    out.memory = memory
+    out.add(Use { at: 5, reg: field(w, 5).to_u8(), count: 1, reads: true, writes: updated, wide: true, sp: true })
+}
+
+pub fn decode(w: u32) -> Insn {
+    match bits(w, 25, 4) {
+        8 | 9 => immediate(w)
+        10 | 11 => system(w)
+        4 | 6 | 12 | 14 => load_store(w)
+        5 | 13 => register(w)
+        7 | 15 => vector(w)
+        _ => unknown()
+    }
+}
+
+/// True when some five-bit register field holds `reg`, or a register pair could reach it. A cheap
+/// test to run before `decode`; it has false positives but no false negatives.
+@inline
+pub fn may_name(w: u32, reg: u32) -> bool {
+    field(w, 0) == reg || field(w, 5) == reg || field(w, 16) == reg || field(w, 10) == reg || may_group(w, reg)
+}
+
+/// System pairs, `casp` and the 64-byte loads and stores name registers their fields don't show.
+@inline
+priv fn may_group(w: u32, reg: u32) -> bool {
+    let top = w & 0xBFA0_7C00
+    let grouped = top == 0x0820_7C00 || (w & 0xFFE0_0C00) == 0xF820_0000 || (w & 0xFF40_0000) == 0xD540_0000
+    grouped && decode(w).names(reg)
+}
+
+pub fn Insn.names(i: Insn, reg: u32) -> bool { ((i.reads() | i.writes()) >> reg) & 1 == 1 }
+
+/// Data processing with an immediate.
+priv fn immediate(w: u32) -> Insn {
+    let sf = bit(w, 31)
+    match bits(w, 23, 3) {
+        0 | 1 => {
+            let imm = signed((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+            blank(if sf { Op.Adrp(imm * 4096) } else { Op.Adr(imm) }).writing(w, 0, true)
+        }
+        2 => {
+            let i = plain().reading_sp(w, 5, sf)
+            if bit(w, 29) { i.writing(w, 0, sf) } else { i.writing_sp(w, 0, sf) }
+        }
+        3 => tag_or_minmax(w)
+        4 => {
+            if !mask_exists(sf, bits(w, 22, 1), bits(w, 10, 6)) { return unknown() }
+            let i = plain().reading(w, 5, sf)
+            if bits(w, 29, 2) == 3 { i.writing(w, 0, sf) } else { i.writing_sp(w, 0, sf) }
+        }
+        5 => {
+            if !sf && bit(w, 22) { return unknown() }
+            match bits(w, 29, 2) {
+                1 => unknown()
+                3 => plain().updating(w, 0, sf)
+                _ => plain().writing(w, 0, sf)
+            }
+        }
+        6 => {
+            if bit(w, 22) != sf || (!sf && (bit(w, 21) || bit(w, 15))) { return unknown() }
+            match bits(w, 29, 2) {
+                3 => unknown()
+                1 => plain().reading(w, 5, sf).updating(w, 0, sf)
+                _ => plain().reading(w, 5, sf).writing(w, 0, sf)
+            }
+        }
+        _ => {
+            if bits(w, 29, 2) != 0 || bit(w, 21) || bit(w, 22) != sf || (!sf && bit(w, 15)) { return unknown() }
+            plain().reading(w, 5, sf).reading(w, 16, sf).writing(w, 0, sf)
+        }
+    }
+}
+
+/// `addg`, `subg`, and the immediate minimum and maximum.
+priv fn tag_or_minmax(w: u32) -> Insn {
+    let sf = bit(w, 31)
+    if (w & 0xBFC0_C000) == 0x9180_0000 { return plain().reading_sp(w, 5, true).writing_sp(w, 0, true) }
+    if (w & 0x7FF0_0000) == 0x11C0_0000 { return plain().reading(w, 5, sf).writing(w, 0, sf) }
+    unknown()
+}
+
+/// Whether `N:imms` describes a logical immediate. A run of all ones doesn't.
+priv fn mask_exists(sf: bool, n: u32, imms: u32) -> bool {
+    if !sf && n == 1 { return false }
+    if n == 1 { return imms != 63 }
+    for size in [32u32, 16, 8, 4, 2] {
+        // The element size is marked by the first zero from the top of `imms`.
+        if imms & size == 0 { return imms & (size - 1) != size - 1 }
+    }
+    false
+}
+
+/// Branches, exceptions and system instructions.
+priv fn system(w: u32) -> Insn {
+    match bits(w, 24, 8) {
+        0x14 | 0x15 | 0x16 | 0x17 => blank(.Jump(signed(w, 26) * 4))
+        0x94 | 0x95 | 0x96 | 0x97 => blank(.Call(signed(w, 26) * 4)).implied(30, false, true)
+        0x34 | 0x35 | 0xB4 | 0xB5 => blank(.Branch(signed(w >> 5, 19) * 4)).reading(w, 0, bit(w, 31))
+        0x36 | 0x37 | 0xB6 | 0xB7 => blank(.Branch(signed(w >> 5, 14) * 4)).reading(w, 0, bit(w, 31))
+        0x54 => blank(.Branch(signed(w >> 5, 19) * 4))
+        0xD4 => exception(w)
+        0xD5 => system_register(w)
+        0xD6 | 0xD7 => branch_register(w)
+        _ => unknown()
+    }
+}
+
+priv fn exception(w: u32) -> Insn {
+    match w & 0xFFE0_001F {
+        0xD400_0001 => blank(.Svc(bits(w, 5, 16)))
+        0xD400_0002 | 0xD400_0003 | 0xD420_0000 | 0xD440_0000 => blank(.Trap)
+        0xD4A0_0001 | 0xD4A0_0002 | 0xD4A0_0003 => blank(.Trap)
+        _ => unknown()
+    }
+}
+
+priv fn system_register(w: u32) -> Insn {
+    match bits(w, 20, 4) {
+        0 => barrier_or_hint(w)
+        1 => blank(.Msr(bits(w, 5, 15))).reading(w, 0, true)
+        // `sysl`, and the transactional memory instructions.
+        2 => plain().writing(w, 0, true)
+        3 => blank(.Mrs(bits(w, 5, 15))).writing(w, 0, true)
+        4 => {
+            if !bit(w, 19) || odd_pair(w) { return unknown() }
+            let i = pair_of(w, true, false)
+            i.memory = .Anywhere
+            i
+        }
+        5 if !odd_pair(w) => {
+            let i = pair_of(w, true, false)
+            i.op = .Msr(bits(w, 5, 15))
+            i
+        }
+        7 if !odd_pair(w) => {
+            let i = pair_of(w, false, true)
+            i.op = .Mrs(bits(w, 5, 15))
+            i
+        }
+        _ => unknown()
+    }
+}
+
+priv fn odd_pair(w: u32) -> bool { bit(w, 0) && field(w, 0) != 31 }
+
+/// The 128-bit system instructions, which name an even register and the next one.
+priv fn pair_of(w: u32, reads: bool, writes: bool) -> Insn { plain().group(w, 0, 2, reads, writes, true) }
+
+priv fn barrier_or_hint(w: u32) -> Insn {
+    if bit(w, 19) {
+        let i = plain().reading(w, 0, true)
+        // `dc zva` writes memory, and nothing here tells it from the other cache operations.
+        i.memory = .Anywhere
+        return i
+    }
+    if (w & 0xFFFF_FFC0) == 0xD503_1000 { return plain().reading(w, 0, true) }
+    if (w & 0xFFFF_F01F) == 0xD503_201F { return hint(bits(w, 5, 7)) }
+    if (w & 0xFFFF_F01F) == 0xD503_301F {
+        return match bits(w, 5, 3) {
+            2 => blank(.ClearExclusive)
+            1 | 4 | 5 | 6 | 7 => plain()
+            _ => unknown()
+        }
+    }
+    // The rest is `msr` to a processor state field, which has 31 here, or unallocated.
+    plain().reading(w, 0, true)
+}
+
+/// Hints run as `nop` on cores that lack them. Pointer authentication ones use fixed registers.
+priv fn hint(n: u32) -> Insn {
+    match n {
+        7 => plain().implied(30, true, true)
+        8 | 10 | 12 | 14 => plain().implied(17, true, true).implied(16, true, false)
+        24 | 26 | 28 | 30 => plain().implied(30, true, true)
+        25 | 27 | 29 | 31 => plain().implied(30, true, true).implied(31, true, false)
+        40 => plain().implied(16, true, true)
+        _ => plain()
+    }
+}
+
+priv fn branch_register(w: u32) -> Insn {
+    let kind = bits(w, 21, 4)
+    if bits(w, 16, 5) != 31 { return unknown() }
+    let signed_form = (bits(w, 10, 6) & 0x3E) == 2
+    if bits(w, 10, 6) == 0 {
+        if field(w, 0) != 0 { return unknown() }
+        return match kind {
+            0 => blank(.JumpRegister).reading(w, 5, true)
+            1 => blank(.CallRegister).reading(w, 5, true).implied(30, false, true)
+            2 => blank(.Return).reading(w, 5, true)
+            4 | 5 => if field(w, 5) == 31 { blank(.Return) } else { unknown() }
+            _ => unknown()
+        }
+    }
+    if !signed_form { return unknown() }
+    match kind {
+        0 | 1 => {
+            if field(w, 0) != 31 { return unknown() }
+            if kind == 0 { blank(.JumpRegister).reading(w, 5, true) } else { blank(.CallRegister).reading(w, 5, true).implied(30, false, true) }
+        }
+        2 | 4 => {
+            if field(w, 0) != 31 || field(w, 5) != 31 { return unknown() }
+            blank(.Return).implied(30, true, false).implied(31, true, false)
+        }
+        8 => blank(.JumpRegister).reading(w, 5, true).reading_sp(w, 0, true)
+        9 => blank(.CallRegister).reading(w, 5, true).reading_sp(w, 0, true).implied(30, false, true)
+        _ => unknown()
+    }
+}
+
+/// Data processing on registers.
+priv fn register(w: u32) -> Insn {
+    let sf = bit(w, 31)
+    match bits(w, 24, 5) {
+        0x0A => {
+            if !sf && bit(w, 15) { return unknown() }
+            three(w, sf)
+        }
+        0x0B => {
+            if bit(w, 21) { return extended(w) }
+            if bits(w, 22, 2) == 3 || (!sf && bit(w, 15)) { return unknown() }
+            three(w, sf)
+        }
+        0x1A => match bits(w, 21, 3) {
+            0 => carry_or_flags(w)
+            2 => {
+                if !bit(w, 29) || bit(w, 10) || bit(w, 4) { return unknown() }
+                let i = plain().reading(w, 5, sf)
+                if bit(w, 11) { i } else { i.reading(w, 16, sf) }
+            }
+            4 => if bit(w, 29) || bit(w, 11) { unknown() } else { three(w, sf) }
+            6 => if bit(w, 30) { one_source(w) } else { two_source(w) }
+            _ => unknown()
+        }
+        0x1B => multiply(w)
+        _ => unknown()
+    }
+}
+
+/// `rd, rn, rm`, all alike.
+priv fn three(w: u32, wide: bool) -> Insn { plain().reading(w, 5, wide).reading(w, 16, wide).writing(w, 0, wide) }
+
+priv fn extended(w: u32) -> Insn {
+    if bits(w, 22, 2) != 0 || bits(w, 10, 3) > 4 { return unknown() }
+    let sf = bit(w, 31)
+    let i = plain().reading_sp(w, 5, sf).reading(w, 16, sf && bits(w, 13, 2) == 3)
+    if bit(w, 29) { i.writing(w, 0, sf) } else { i.writing_sp(w, 0, sf) }
+}
+
+priv fn carry_or_flags(w: u32) -> Insn {
+    if bits(w, 10, 6) == 0 { return three(w, bit(w, 31)) }
+    if (w & 0xFFE0_7C10) == 0xBA00_0400 { return plain().reading(w, 5, true) }
+    if (w & 0xFFFF_BC1F) == 0x3A00_080D { return plain().reading(w, 5, false) }
+    unknown()
+}
+
+priv fn two_source(w: u32) -> Insn {
+    let sf = bit(w, 31)
+    let kind = bits(w, 10, 6)
+    if bit(w, 29) {
+        if !sf || kind != 0 { return unknown() }
+        return plain().reading_sp(w, 5, true).reading_sp(w, 16, true).writing(w, 0, true)
+    }
+    match kind {
+        2 | 3 | 8 | 9 | 10 | 11 | 24 | 25 | 26 | 27 => three(w, sf)
+        16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 => {
+            if sf != (kind & 3 == 3) { return unknown() }
+            plain().reading(w, 5, false).reading(w, 16, sf).writing(w, 0, false)
+        }
+        _ if !sf => unknown()
+        0 => plain().reading_sp(w, 5, true).reading_sp(w, 16, true).writing(w, 0, true)
+        4 => plain().reading_sp(w, 5, true).reading(w, 16, true).writing_sp(w, 0, true)
+        5 => plain().reading_sp(w, 5, true).reading(w, 16, true).writing(w, 0, true)
+        12 => plain().reading(w, 5, true).reading_sp(w, 16, true).writing(w, 0, true)
+        _ => unknown()
+    }
+}
+
+priv fn one_source(w: u32) -> Insn {
+    let sf = bit(w, 31)
+    let kind = bits(w, 10, 6)
+    if bit(w, 29) { return unknown() }
+    if bits(w, 16, 5) == 0 {
+        if kind > 8 || (kind == 3 && !sf) { return unknown() }
+        return plain().reading(w, 5, sf).writing(w, 0, sf)
+    }
+    if bits(w, 16, 5) != 1 || !sf || kind > 17 { return unknown() }
+    if kind < 8 { return plain().reading_sp(w, 5, true).updating(w, 0, true) }
+    if field(w, 5) == 31 { plain().updating(w, 0, true) } else { unknown() }
+}
+
+priv fn multiply(w: u32) -> Insn {
+    let sf = bit(w, 31)
+    if bits(w, 29, 2) != 0 { return unknown() }
+    match bits(w, 21, 3) {
+        0 => three(w, sf).reading(w, 10, sf)
+        1 | 5 => if sf { plain().reading(w, 5, false).reading(w, 16, false).writing(w, 0, true).reading(w, 10, true) } else { unknown() }
+        // The high multiplies have no addend; the field is ignored.
+        2 | 6 => if sf && !bit(w, 15) { three(w, true) } else { unknown() }
+        _ => unknown()
+    }
+}
+
+/// Floating point and SIMD. Only words that name a general register are told apart; the rest are
+/// `Plain` with no uses, whether or not they are valid.
+priv fn vector(w: u32) -> Insn {
+    let sf = bit(w, 31)
+    if (w & 0x7F20_FC00) == 0x1E20_0000 { return convert(w, bits(w, 19, 2), bits(w, 16, 3)) }
+    if (w & 0x7F20_0000) == 0x1E00_0000 {
+        if bits(w, 22, 2) == 2 || (!sf && !bit(w, 15)) { return unknown() }
+        return match bits(w, 16, 5) {
+            2 | 3 => plain().reading(w, 5, sf)
+            24 | 25 => plain().writing(w, 0, sf)
+            _ => unknown()
+        }
+    }
+    if (w & 0xBFE0_8400) == 0x0E00_0400 { return lane(w) }
+    plain()
+}
+
+priv fn convert(w: u32, mode: u32, kind: u32) -> Insn {
+    let sf = bit(w, 31)
+    let size = bits(w, 22, 2)
+    let from_general = plain().reading(w, 5, sf)
+    let to_general = plain().writing(w, 0, sf)
+    if kind >= 6 {
+        if mode == 3 { return if kind == 6 && !sf && size == 1 { to_general } else { unknown() } }
+        let matching = size == 3 || (sf && size == 1) || (!sf && size == 0)
+        let upper = mode == 1 && sf && size == 2
+        if !(upper || (mode == 0 && matching)) { return unknown() }
+        return if kind == 6 { to_general } else { from_general }
+    }
+    if size == 2 { return unknown() }
+    match kind {
+        0 | 1 => to_general
+        2 | 3 if mode == 0 => from_general
+        4 | 5 if mode == 0 => to_general
+        _ => unknown()
+    }
+}
+
+/// `dup`, `ins`, `smov` and `umov`, which move between a vector lane and a general register.
+priv fn lane(w: u32) -> Insn {
+    let q = bit(w, 30)
+    let which = bits(w, 16, 5)
+    // The lowest set bit gives the lane size.
+    let size: u32 = if which & 1 == 1 { 0 } else if which & 2 == 2 { 1 } else if which & 4 == 4 { 2 } else if which & 8 == 8 { 3 } else { 4 }
+    match bits(w, 11, 4) {
+        1 if size < 3 || (size == 3 && q) => plain().reading(w, 5, size == 3)
+        3 if size < 4 && q => plain().reading(w, 5, size == 3)
+        5 if size < 2 || (size == 2 && q) => plain().writing(w, 0, q)
+        7 if (size < 3 && !q) || (size == 3 && q) => plain().writing(w, 0, q)
+        1 | 3 | 5 | 7 => unknown()
+        _ => plain()
+    }
+}
+
+priv fn load_store(w: u32) -> Insn {
+    match bits(w, 24, 6) {
+        0x08 => exclusive(w)
+        0x0C => vector_structures(w)
+        0x0D => vector_lanes(w)
+        0x18 | 0x1C => literal(w)
+        0x19 | 0x1D => unscaled_ordered(w)
+        0x28 | 0x29 | 0x2C | 0x2D => pair(w)
+        0x38 | 0x3C => single(w)
+        0x39 | 0x3D => transfer(w, .AtBase, false)
+        _ => unknown()
+    }
+}
+
+/// Exclusive, ordered, and compare-and-swap accesses.
+priv fn exclusive(w: u32) -> Insn {
+    let size = bits(w, 30, 2)
+    let wide = size == 3
+    let load = bit(w, 22)
+    let base = blank(if load { Op.LoadExclusive } else { Op.StoreExclusive }).based(w, .AtBase, false)
+    match bits(w, 21, 1) | (bits(w, 23, 1) << 1) {
+        0 => if load { base.writing(w, 0, wide) } else { base.reading(w, 0, wide).writing(w, 16, false) }
+        1 if size >= 2 => {
+            if load { base.writing(w, 0, wide).writing(w, 10, wide) } else { base.reading(w, 0, wide).reading(w, 10, wide).writing(w, 16, false) }
+        }
+        1 => {
+            if field(w, 10) != 31 || bit(w, 0) || bit(w, 16) { return unknown() }
+            plain().based(w, .AtBase, false).group(w, 0, 2, true, false, size == 1).group(w, 16, 2, true, true, size == 1)
+        }
+        2 => {
+            let i = plain().based(w, .AtBase, false)
+            if load { i.writing(w, 0, wide) } else { i.reading(w, 0, wide) }
+        }
+        _ => {
+            if field(w, 10) != 31 { return unknown() }
+            plain().based(w, .AtBase, false).reading(w, 0, wide).updating(w, 16, wide)
+        }
+    }
+}
+
+/// `ld1` to `ld4` and `st1` to `st4` on whole registers.
+priv fn vector_structures(w: u32) -> Insn {
+    if bit(w, 31) || bit(w, 21) { return unknown() }
+    let one_register = match bits(w, 12, 4) {
+        2 | 6 | 7 | 10 => true
+        0 | 4 | 8 => false
+        _ => return unknown()
+    }
+    if !one_register && bits(w, 10, 2) == 3 && !bit(w, 30) { return unknown() }
+    vector_base(w)
+}
+
+/// The same on one lane, or one element to all lanes.
+priv fn vector_lanes(w: u32) -> Insn {
+    if bit(w, 31) { return unknown() }
+    let size = bits(w, 10, 2)
+    let s = bit(w, 12)
+    let valid = match bits(w, 14, 2) {
+        0 => true
+        1 => size & 1 == 0
+        2 => size == 0 || (size == 1 && !s)
+        _ => bit(w, 22) && !s
+    }
+    if valid { vector_base(w) } else { unknown() }
+}
+
+priv fn vector_base(w: u32) -> Insn {
+    let updated = bit(w, 23)
+    if !updated { return if field(w, 16) == 0 { plain().based(w, .AtBase, false) } else { unknown() } }
+    let i = plain().based(w, .Anywhere, true)
+    if field(w, 16) == 31 { i } else { i.reading(w, 16, true) }
+}
+
+priv fn literal(w: u32) -> Insn {
+    let size = bits(w, 30, 2)
+    let i = blank(.LoadLiteral(signed(w >> 5, 19) * 4))
+    i.memory = .Anywhere
+    if bit(w, 26) { return if size == 3 { unknown() } else { i } }
+    if size == 3 { i } else { i.writing(w, 0, size != 0) }
+}
+
+/// `ldapur` and `stlur`, tag memory, and the memory copy and set instructions.
+priv fn unscaled_ordered(w: u32) -> Insn {
+    if (w & 0x3B20_0C00) == 0x1900_0400 { return copy_or_set(w) }
+    if (w & 0xFF20_0000) == 0xD920_0000 { return tag_memory(w) }
+    if (w & 0x3F20_0C00) == 0x1900_0000 {
+        if bits(w, 30, 2) == 3 && bit(w, 23) { return unknown() }
+        return transfer(w, .Anywhere, false)
+    }
+    unknown()
+}
+
+priv fn copy_or_set(w: u32) -> Insn {
+    if bits(w, 30, 2) != 0 { return unknown() }
+    let set = bits(w, 22, 2) == 3
+    if set && bits(w, 14, 2) == 3 { return unknown() }
+    let (d, n, s) = (field(w, 0), field(w, 5), field(w, 16))
+    if d == n || d == s || n == s || d == 31 || n == 31 || (s == 31 && !set) { return unknown() }
+    let i = plain().updating(w, 0, true).updating(w, 5, true)
+    i.memory = .Anywhere
+    if set { i.reading(w, 16, true) } else { i.updating(w, 16, true) }
+}
+
+priv fn tag_memory(w: u32) -> Insn {
+    let kind = bits(w, 22, 2)
+    let mode = bits(w, 10, 2)
+    if mode != 0 { return plain().based(w, .Anywhere, mode != 2).reading_sp(w, 0, true) }
+    let i = plain().based(w, .Anywhere, false)
+    if kind == 1 { return i.updating(w, 0, true) }
+    if bits(w, 12, 9) != 0 { return unknown() }
+    if kind == 3 { i.writing(w, 0, true) } else { i.reading(w, 0, true) }
+}
+
+priv fn pair(w: u32) -> Insn {
+    let kind = bits(w, 30, 2)
+    let mode = bits(w, 23, 2)
+    let load = bit(w, 22)
+    let updated = mode & 1 == 1
+    let memory: Memory = if updated || bit(w, 21) { .Anywhere } else { .AtBase }
+    let i = plain().based(w, memory, updated)
+    if kind == 3 { return unknown() }
+    if bit(w, 26) { return i }
+    if kind == 1 && mode == 0 { return unknown() }
+    if kind == 1 && !load { return i.reading(w, 0, true).reading(w, 10, true) }
+    let wide = kind != 0
+    if load { i.writing(w, 0, wide).writing(w, 10, wide) } else { i.reading(w, 0, wide).reading(w, 10, wide) }
+}
+
+/// One register, with an unscaled, updating, unprivileged or register offset; and the atomics.
+priv fn single(w: u32) -> Insn {
+    let mode = bits(w, 10, 2)
+    let prefetch = bits(w, 30, 2) == 3 && bit(w, 23) && !bit(w, 26)
+    if !bit(w, 21) {
+        if prefetch && mode != 0 { return unknown() }
+        if mode == 2 && bit(w, 26) { return unknown() }
+        return transfer(w, .Anywhere, mode & 1 == 1)
+    }
+    if mode == 2 {
+        if !bit(w, 14) { return unknown() }
+        let i = transfer(w, .Anywhere, false)
+        let range_prefetch = prefetch && bits(w, 3, 2) == 3
+        return if i.op == .Unknown { i } else { i.reading(w, 16, bit(w, 13) || range_prefetch) }
+    }
+    if bit(w, 26) { return unknown() }
+    if mode == 0 { return atomic(w) }
+    // Loads that authenticate their base.
+    if bits(w, 30, 2) != 3 { return unknown() }
+    plain().based(w, .Anywhere, bit(w, 11)).writing(w, 0, true)
+}
+
+/// The register moved by a plain load or store, from its size and direction bits.
+priv fn transfer(w: u32, memory: Memory, updated: bool) -> Insn {
+    let size = bits(w, 30, 2)
+    let i = plain().based(w, memory, updated)
+    if bit(w, 26) { return if bit(w, 23) && size != 0 { unknown() } else { i } }
+    match bits(w, 22, 2) {
+        0 => i.reading(w, 0, size == 3)
+        1 => i.writing(w, 0, size == 3)
+        2 => if size == 3 { i } else { i.writing(w, 0, true) }
+        _ => if size >= 2 { unknown() } else { i.writing(w, 0, false) }
+    }
+}
+
+priv fn atomic(w: u32) -> Insn {
+    let size = bits(w, 30, 2)
+    let wide = size == 3
+    let kind = bits(w, 12, 4)
+    let i = plain().based(w, .AtBase, false)
+    if kind <= 8 { return i.reading(w, 16, wide).writing(w, 0, wide) }
+    let ordered = bits(w, 22, 2)
+    if kind == 12 && ordered == 2 && field(w, 16) == 31 { return i.writing(w, 0, wide) }
+    if !wide || ordered != 0 || field(w, 0) > 22 || bit(w, 0) { return unknown() }
+    match kind {
+        9 if field(w, 16) == 31 => i.group(w, 0, 8, true, false, true)
+        10 | 11 => i.group(w, 0, 8, true, false, true).writing(w, 16, true)
+        13 if field(w, 16) == 31 => i.group(w, 0, 8, false, true, true)
+        _ => unknown()
+    }
+}

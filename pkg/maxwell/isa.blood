@@ -1,0 +1,338 @@
+/// The Maxwell instructions we know, as one table that both the decoder and the test assembler use.
+///
+/// A row lists every field of an instruction. All other bits must equal `code`, so an encoding we
+/// don't know in full never passes for one we do.
+///
+/// Every row was compared bit by bit with envydis, a separate disassembler, and most also with what
+/// Mesa's two compilers write. No compiler output had these, so for them envydis is the only witness
+/// (for the immediate form of `Lop3`, whose third register it doesn't print, Mesa's source is):
+/// - All forms of `Fcmp`, `Iadd3`, `Lop3`, `Pset` and `Depbar`.
+/// - `Bank` of `Sel`, `Rro`, `Imul`, `Bfe`, `Bfi` and `I2f`, and `BankThird` of `Icmp`.
+/// - `Int` of `Mov`, `Iscadd`, `I2f` and `I2i`, and `Float` of `Rro`, `F2f` and `F2i`.
+namespace maxwell
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Op {
+    Mov, Sel
+    Fadd, Fmul, Ffma, Fmnmx, Fset, Fsetp, Fcmp, Rro, Mufu
+    Iadd, Iadd3, Imul, Iscadd, Imnmx, Iset, Isetp, Icmp, Xmad, Shl, Shr, Lop, Lop3, Bfe, Bfi, Prmt
+    F2f, F2i, I2f, I2i
+    Pset, Psetp
+    Ald, Ast, Ipa, Ldc, Tex, Texs
+    Kil, Exit, Bra, Ssy, Sync, Pbk, Brk, Pcnt, Cont
+    Nop, Depbar
+}
+
+/// Where the second source comes from. In `BankThird` form the third source is the constant buffer
+/// and the second is the register that is normally third.
+@derive(Copy, Eq, Show)
+pub enum Source { Register, Bank, Float, Int, Word, Half, BankThird }
+
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Guard, GuardNot
+    Dst, DstHigh, A, B, C
+    /// The low 19 bits and the sign of a 20-bit immediate.
+    Imm, ImmSign
+    Word, Half
+    /// A constant buffer and a word offset in it.
+    Bank, BankWord
+    /// A byte offset for `Ldc`.
+    BankByte
+    NegA, NegB, NegC, AbsA, AbsB, NotA, NotB
+    Ftz, ZeroWins, Saturate, Round, Whole
+    /// A power of two that a product is multiplied by.
+    Scale
+    /// What the operation is, for instructions that are several in one.
+    Kind
+    Compare, Logic, BoolFloat
+    SignedA, SignedB, SignedDst
+    P, Q, PredA, PredANot, PredB, PredBNot, PredC, PredCNot, LogicAb
+    /// How `Lop` and `Lop3` set their predicate from the result.
+    Test
+    Table, Shift, Wrap
+    HighA, HighB, Merge, Carry
+    Size, Byte
+    Attribute, Count, Where
+    Handle, Mask, Level, Target
+    /// A jump's distance in bytes from the next instruction.
+    Jump
+    /// Doesn't change the result: scheduling, cache or divergence hints.
+    Hint
+}
+
+@derive(Copy, Eq, Show)
+pub struct Slot { pub field: Field, pub at: u32, pub width: u32 }
+
+pub struct Row {
+    pub op: Op
+    pub source: Source
+    pub code: u64
+    pub slots: Vec<Slot>
+}
+
+fn bits(field: Field, at: u32, width: u32) -> Slot { Slot { field, at, width } }
+fn bit(field: Field, at: u32) -> Slot { bits(field, at, 1) }
+
+pub fn Slot.mask(s: Slot) -> u64 { ((1u64 << s.width) - 1) << s.at }
+
+fn add(mut out: Vec<Slot>, more: [Slot]) { for s in more { out.push(s) } }
+
+/// The bits a word must share with `code`.
+pub fn Row.fixed(r: Row) -> u64 {
+    let free: u64 = 0
+    for s in r.slots { free |= s.mask() }
+    ~free
+}
+
+const RZ: u32 = 255
+const PT: u32 = 7
+
+const GUARD: [Slot; 2] = [Slot { field: .Guard, at: 16, width: 3 }, Slot { field: .GuardNot, at: 19, width: 1 }]
+priv const PRED_C: [Slot; 2] = [Slot { field: .PredC, at: 39, width: 3 }, Slot { field: .PredCNot, at: 42, width: 1 }]
+priv const NEG_ABS_B: [Slot; 2] = [Slot { field: .NegB, at: 45, width: 1 }, Slot { field: .AbsB, at: 49, width: 1 }]
+priv const NEG_ABS: [Slot; 4] = [
+    Slot { field: .NegA, at: 48, width: 1 }, Slot { field: .AbsA, at: 46, width: 1 }
+    Slot { field: .NegB, at: 45, width: 1 }, Slot { field: .AbsB, at: 49, width: 1 }
+]
+
+/// The slots that hold the second source.
+priv fn source_slots(source: Source) -> Vec<Slot> {
+    match source {
+        .Register => [bits(.B, 20, 8)]
+        .Bank | .BankThird => [bits(.BankWord, 20, 14), bits(.Bank, 34, 5)]
+        .Float | .Int => [bits(.Imm, 20, 19), bit(.ImmSign, 56)]
+        .Word => [bits(.Word, 20, 32)]
+        .Half => [bits(.Half, 20, 16)]
+    }
+}
+
+struct Table { rows: Vec<Row> }
+
+/// A row whose top 16 bits are `top`, with `low` for fixed bits below them.
+fn Table.row(mut t: Table, op: Op, source: Source, top: u64, slots: [Slot], low: u64 = 0) {
+    let all = source_slots(source)
+    add(mut all, slots)
+    t.rows.push(Row { op, source, code: (top << 48) | low, slots: all })
+}
+
+/// The usual register, constant buffer and immediate forms of one instruction.
+priv fn Table.alu(mut t: Table, op: Op, tops: [u64; 3], number: Source, slots: [Slot], more: [Slot], low: u64 = 0) {
+    let all: Vec<Slot> = []
+    add(mut all, GUARD)
+    add(mut all, slots)
+    add(mut all, more)
+    t.row(op, .Register, tops[0], all, low)
+    t.row(op, .Bank, tops[1], all, low)
+    t.row(op, number, tops[2], all, low)
+}
+
+/// An instruction with no second source in the usual place.
+fn Table.plain(mut t: Table, op: Op, top: u64, slots: [Slot], low: u64 = 0) {
+    let all: Vec<Slot> = []
+    add(mut all, slots)
+    t.rows.push(Row { op, source: .Register, code: (top << 48) | low, slots: all })
+}
+
+priv fn Table.moves(mut t: Table) {
+    let dst = bits(.Dst, 0, 8)
+    let a = bits(.A, 8, 8)
+    // Bits 39 to 42 (12 to 15 in the long form) pick lanes of the quad; we only take all four.
+    t.alu(.Mov, [0x5C98, 0x4C98, 0x3898], .Int, [dst], [], 0xF << 39)
+    t.row(.Mov, .Word, 0x0100, [GUARD[0], GUARD[1], dst], 0xF << 12)
+    t.alu(.Sel, [0x5CA0, 0x4CA0, 0x38A0], .Int, [dst, a], PRED_C)
+}
+
+priv fn Table.floats(mut t: Table) {
+    let g = GUARD[0]
+    let gn = GUARD[1]
+    let dst = bits(.Dst, 0, 8)
+    let a = bits(.A, 8, 8)
+    let c = bits(.C, 39, 8)
+    let ftz = bit(.Ftz, 44)
+    let sat = bit(.Saturate, 50)
+
+    t.alu(.Fadd, [0x5C58, 0x4C58, 0x3858], .Float, [dst, a, ftz, sat], NEG_ABS)
+    t.row(.Fadd, .Word, 0x0800, [
+        g, gn, dst, a, bit(.NegB, 53), bit(.AbsA, 54), bit(.Ftz, 55), bit(.NegA, 56), bit(.AbsB, 57)
+    ])
+    t.alu(.Fmul, [0x5C68, 0x4C68, 0x3868], .Float, [dst, a, ftz, bit(.ZeroWins, 45), sat], [bit(.NegB, 48), bits(.Scale, 41, 3)])
+    t.row(.Fmul, .Word, 0x1E00, [g, gn, dst, a, bit(.Ftz, 53), bit(.ZeroWins, 54), bit(.Saturate, 55)])
+
+    let fma = [bit(.NegB, 48), bit(.NegC, 49), sat, bit(.Ftz, 53), bit(.ZeroWins, 54)]
+    t.alu(.Ffma, [0x5980, 0x4980, 0x3280], .Float, [dst, a, c], fma)
+    t.row(.Ffma, .BankThird, 0x5180, [g, gn, dst, a, c, fma[0], fma[1], fma[2], fma[3], fma[4]])
+    // Here the third source is the destination register.
+    t.row(.Ffma, .Word, 0x0C00, [
+        g, gn, dst, a, bits(.C, 0, 8)
+        bit(.Ftz, 53), bit(.ZeroWins, 54), bit(.Saturate, 55), bit(.NegB, 56), bit(.NegC, 57)
+    ])
+
+    t.alu(.Fmnmx, [0x5C60, 0x4C60, 0x3860], .Float, [dst, a, PRED_C[0], PRED_C[1], ftz], NEG_ABS)
+    t.alu(.Rro, [0x5C90, 0x4C90, 0x3890], .Float, [dst, bit(.Kind, 39)], NEG_ABS_B)
+    t.plain(.Mufu, 0x5080, [g, gn, dst, a, bits(.Kind, 20, 4), bit(.AbsA, 46), bit(.NegA, 48), sat])
+
+    let logic = bits(.Logic, 45, 2)
+    let compare = bits(.Compare, 48, 4)
+    t.alu(.Fset, [0x5800, 0x4800, 0x3000], .Float, [dst, a, compare, logic, PRED_C[0], PRED_C[1]], [
+        bit(.NegA, 43), bit(.AbsB, 44), bit(.BoolFloat, 52), bit(.NegB, 53), bit(.AbsA, 54), bit(.Ftz, 55)
+    ])
+    t.alu(.Fsetp, [0x5BB0, 0x4BB0, 0x36B0], .Float, [bits(.P, 3, 3), bits(.Q, 0, 3), a, compare, logic, PRED_C[0], PRED_C[1]], [
+        bit(.NegB, 6), bit(.AbsA, 7), bit(.NegA, 43), bit(.AbsB, 44), bit(.Ftz, 47)
+    ])
+    t.alu(.Fcmp, [0x5BA0, 0x4BA0, 0x36A0], .Float, [dst, a, c, compare], [bit(.Ftz, 47)])
+    t.row(.Fcmp, .BankThird, 0x53A0, [g, gn, dst, a, c, compare, bit(.Ftz, 47)])
+}
+
+fn Table.integers(mut t: Table) {
+    let g = GUARD[0]
+    let gn = GUARD[1]
+    let dst = bits(.Dst, 0, 8)
+    let a = bits(.A, 8, 8)
+    let c = bits(.C, 39, 8)
+    let signed = bit(.SignedA, 48)
+    let negs = [bit(.NegA, 49), bit(.NegB, 48)]
+
+    t.alu(.Iadd, [0x5C10, 0x4C10, 0x3810], .Int, [dst, a], negs)
+    t.row(.Iadd, .Word, 0x1C00, [g, gn, dst, a, bit(.NegA, 56)])
+    t.alu(.Iadd3, [0x5CC0, 0x4CC0, 0x38C0], .Int, [dst, a, c], [bit(.NegA, 51), bit(.NegB, 50), bit(.NegC, 49)])
+    // Signs don't change the low half of a product, which is the half we take.
+    t.alu(.Imul, [0x5C38, 0x4C38, 0x3838], .Int, [dst, a], [bits(.Hint, 40, 2)])
+    t.row(.Imul, .Word, 0x1F00, [g, gn, dst, a, bits(.Hint, 54, 2)])
+    t.alu(.Iscadd, [0x5C18, 0x4C18, 0x3818], .Int, [dst, a, bits(.Shift, 39, 5)], negs)
+    t.alu(.Imnmx, [0x5C20, 0x4C20, 0x3820], .Int, [dst, a, signed], PRED_C)
+    t.alu(.Shl, [0x5C48, 0x4C48, 0x3848], .Int, [dst, a], [bit(.Wrap, 39)])
+    t.alu(.Shr, [0x5C28, 0x4C28, 0x3828], .Int, [dst, a], [bit(.Wrap, 39), signed])
+    t.alu(.Bfe, [0x5C00, 0x4C00, 0x3800], .Int, [dst, a], [signed])
+    t.alu(.Bfi, [0x5BF0, 0x4BF0, 0x36F0], .Int, [dst, a], [c])
+    t.row(.Bfi, .BankThird, 0x53F0, [g, gn, dst, a, c])
+    t.row(.Prmt, .Register, 0x5BC0, [g, gn, dst, a, c])
+    t.row(.Prmt, .Int, 0x36C0, [g, gn, dst, a, c])
+
+    let compare = bits(.Compare, 49, 3)
+    let logic = bits(.Logic, 45, 2)
+    t.alu(.Iset, [0x5B50, 0x4B50, 0x3650], .Int, [dst, a, signed, compare, logic, bit(.BoolFloat, 44)], PRED_C)
+    t.alu(.Isetp, [0x5B60, 0x4B60, 0x3660], .Int, [bits(.P, 3, 3), bits(.Q, 0, 3), a, signed, compare, logic], PRED_C)
+    t.alu(.Icmp, [0x5B40, 0x4B40, 0x3640], .Int, [dst, a, c, signed], [compare])
+    t.row(.Icmp, .BankThird, 0x5340, [g, gn, dst, a, c, signed, compare])
+}
+
+fn Table.logic(mut t: Table) {
+    let g = GUARD[0]
+    let gn = GUARD[1]
+    let dst = bits(.Dst, 0, 8)
+    let a = bits(.A, 8, 8)
+    let c = bits(.C, 39, 8)
+    let p = bits(.P, 48, 3)
+    t.alu(.Lop, [0x5C40, 0x4C40, 0x3840], .Int, [dst, a, p], [
+        bit(.NotA, 39), bit(.NotB, 40), bits(.Kind, 41, 2), bits(.Test, 44, 2)
+    ])
+    t.row(.Lop, .Word, 0x0400, [g, gn, dst, a, bits(.Kind, 53, 2), bit(.NotA, 55), bit(.NotB, 56)])
+    t.row(.Lop3, .Register, 0x5BE0, [g, gn, dst, a, c, p, bits(.Table, 28, 8), bits(.Test, 36, 2)])
+    t.row(.Lop3, .Bank, 0x0200, [g, gn, dst, a, c, bits(.Table, 48, 8)])
+    t.row(.Lop3, .Int, 0x3C00, [g, gn, dst, a, c, bits(.Table, 48, 8)])
+
+    let preds = [
+        g, gn, bits(.PredA, 12, 3), bit(.PredANot, 15), bits(.PredB, 29, 3), bit(.PredBNot, 32)
+        PRED_C[0], PRED_C[1], bits(.LogicAb, 24, 2), bits(.Logic, 45, 2)
+    ]
+    let to_register: Vec<Slot> = [dst, bit(.BoolFloat, 44)]
+    add(mut to_register, preds)
+    t.plain(.Pset, 0x5088, to_register)
+    let to_predicates: Vec<Slot> = [bits(.P, 3, 3), bits(.Q, 0, 3)]
+    add(mut to_predicates, preds)
+    t.plain(.Psetp, 0x5090, to_predicates)
+}
+
+/// 16-bit multiply and add. The compiler builds 32-bit products out of three of these.
+priv fn Table.products(mut t: Table) {
+    let shared: Vec<Slot> = [
+        GUARD[0], GUARD[1], bits(.Dst, 0, 8), bits(.A, 8, 8), bits(.C, 39, 8)
+        bit(.SignedA, 48), bit(.SignedB, 49), bit(.HighA, 53)
+    ]
+    let short: Vec<Slot> = [bit(.Shift, 36), bit(.Merge, 37), bits(.Carry, 50, 3)]
+    add(mut short, shared)
+    t.row(.Xmad, .Half, 0x3600, short)
+    short.push(bit(.HighB, 35))
+    t.row(.Xmad, .Register, 0x5B00, short)
+    let bank: Vec<Slot> = [bits(.Carry, 50, 2), bit(.HighB, 52)]
+    add(mut bank, shared)
+    t.row(.Xmad, .BankThird, 0x5100, bank)
+    bank.push(bit(.Shift, 55))
+    bank.push(bit(.Merge, 56))
+    t.row(.Xmad, .Bank, 0x4E00, bank)
+}
+
+/// Conversions. Only 32-bit results, and 32-bit floats, are known.
+priv fn Table.conversions(mut t: Table) {
+    let dst = bits(.Dst, 0, 8)
+    let ftz = bit(.Ftz, 44)
+    let round = bits(.Round, 39, 2)
+    let to_32: u64 = 2 << 8
+    let from_f32: u64 = 2 << 10
+    let size = bits(.Size, 10, 2)
+    let byte = bits(.Byte, 41, 2)
+    t.alu(.F2f, [0x5CA8, 0x4CA8, 0x38A8], .Float, [dst, ftz, round, bit(.Whole, 42), bit(.Saturate, 50)], NEG_ABS_B, to_32 | from_f32)
+    t.alu(.F2i, [0x5CB0, 0x4CB0, 0x38B0], .Float, [dst, ftz, round, bit(.SignedDst, 12)], NEG_ABS_B, to_32 | from_f32)
+    t.alu(.I2f, [0x5CB8, 0x4CB8, 0x38B8], .Int, [dst, size, byte, bit(.SignedB, 13)], NEG_ABS_B, to_32)
+    t.alu(.I2i, [0x5CE0, 0x4CE0, 0x38E0], .Int, [dst, size, byte, bit(.SignedDst, 12), bit(.SignedB, 13)], NEG_ABS_B, to_32)
+}
+
+priv fn Table.memory(mut t: Table) {
+    let g = GUARD[0]
+    let gn = GUARD[1]
+    let dst = bits(.Dst, 0, 8)
+    let a = bits(.A, 8, 8)
+    // No indirect address and no other vertex.
+    let direct: u64 = (0xFF << 8) | (0xFF << 39)
+    t.plain(.Ald, 0xEFD8, [g, gn, dst, bits(.Attribute, 20, 10), bits(.Count, 47, 2)], direct)
+    t.plain(.Ast, 0xEFF0, [g, gn, dst, bits(.Attribute, 20, 10), bits(.Count, 47, 2), bit(.Hint, 32)], direct)
+    t.plain(.Ipa, 0xE000, [
+        g, gn, dst, bits(.B, 20, 8), bits(.Attribute, 28, 10), bit(.Saturate, 51), bits(.Where, 52, 2), bits(.Kind, 54, 2)
+    ], direct | (7 << 47))
+    t.plain(.Ldc, 0xEF90, [g, gn, dst, a, bits(.BankByte, 20, 16), bits(.Bank, 36, 5), bits(.Size, 48, 3)])
+
+    let handle = bits(.Handle, 36, 13)
+    // Only two-dimensional textures without array layer, offset or depth comparison.
+    t.plain(.Tex, 0xC038, [
+        g, gn, dst, a, bits(.B, 20, 8), bits(.Mask, 31, 4), bit(.Hint, 35), handle, bit(.Hint, 49), bits(.Level, 55, 2)
+    ], 1 << 29)
+    t.plain(.Texs, 0xD800, [
+        g, gn, dst, a, bits(.B, 20, 8), bits(.DstHigh, 28, 8), handle, bit(.Hint, 49), bits(.Mask, 50, 3), bits(.Target, 53, 4)
+    ])
+}
+
+fn Table.jumps(mut t: Table) {
+    let g = GUARD[0]
+    let gn = GUARD[1]
+    let jump = bits(.Jump, 20, 24)
+    // The condition code test; we only take "always".
+    let always: u64 = 0xF
+    t.plain(.Bra, 0xE240, [g, gn, jump], always)
+    t.plain(.Exit, 0xE300, [g, gn], always)
+    t.plain(.Kil, 0xE330, [g, gn], always)
+    t.plain(.Brk, 0xE340, [g, gn], always)
+    t.plain(.Cont, 0xE350, [g, gn], always)
+    t.plain(.Sync, 0xF0F8, [g, gn], always)
+    // These can't be predicated; compilers leave different values in the unused bits.
+    let unused = [jump, bits(.Hint, 0, 5), bits(.Hint, 16, 4)]
+    t.plain(.Ssy, 0xE290, unused)
+    t.plain(.Pbk, 0xE2A0, unused)
+    t.plain(.Pcnt, 0xE2B0, unused)
+    t.plain(.Nop, 0x50B0, [g, gn, bits(.Hint, 8, 5)])
+    t.plain(.Depbar, 0xF0F0, [g, gn, bits(.Hint, 0, 6), bits(.Hint, 20, 6), bits(.Hint, 26, 3), bit(.Hint, 29)])
+}
+
+/// Every instruction form we know.
+pub fn table() -> Vec<Row> {
+    let t = Table { rows: [] }
+    t.moves()
+    t.floats()
+    t.integers()
+    t.logic()
+    t.products()
+    t.conversions()
+    t.memory()
+    t.jumps()
+    t.rows
+}

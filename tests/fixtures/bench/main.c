@@ -1,0 +1,44 @@
+// Prints what one trip into the host costs.
+#define MEMORY_FUNCTIONS
+#include "calls.h"
+
+#define TRIPS 200000u
+
+static void print_cost(const char *name, u64 nanoseconds) {
+    char out[96];
+    u32 n = 0;
+    u64 tenths = nanoseconds * 10 / TRIPS, digits = 10;
+    while (*name) out[n++] = *name++;
+    while (tenths / digits >= 10) digits *= 10;
+    for (; digits; digits /= 10) {
+        if (digits == 1) out[n++] = '.';
+        out[n++] = (char)('0' + tenths / digits % 10);
+    }
+    for (const char *p = " ns\n"; *p; p++) out[n++] = *p;
+    call_print((u64)out, n, 0, 0);
+}
+
+static NOINLINE u64 plain(u64 a, u64 b) {
+    __asm__ volatile("" : "+r"(a));
+    return a + b;
+}
+
+#define MEASURE(name, body)                                                                        \
+    do {                                                                                           \
+        u64 before = bogo_host_time();                                                             \
+        for (u32 i = 0; i < TRIPS; i++) body;                                                      \
+        print_cost(name, bogo_host_time() - before);                                               \
+    } while (0)
+
+HIDDEN int fixture_entry(void) {
+    u64 r[6] = {0};
+    s32 priority;
+    volatile u64 value;
+    MEASURE("function call inside the program: ", value = plain(i, 1));
+    MEASURE("import call (bogo_host_add): ", value = bogo_host_add(i, 1));
+    MEASURE("svc without the kernel lock (GetSystemTick): ", SVC(0x1e, r));
+    MEASURE("svc with the kernel lock (GetThreadPriority): ", call_get_priority(&priority, CURRENT_THREAD));
+    MEASURE("counter read: ", __asm__ volatile("mrs %0, cntvct_el0" : "=r"(value)));
+    MEASURE("thread pointer read: ", __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(value)));
+    return 0;
+}

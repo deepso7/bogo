@@ -1,0 +1,71 @@
+namespace maxwell
+
+test "a row's fields don't overlap each other or its fixed bits" {
+    for r in table() {
+        let seen: u64 = 0
+        for s in r.slots {
+            // The long `Ffma` really does use its destination as a source.
+            let shared = r.op is .Ffma && s.field is .C && s.at == 0
+            assert shared || seen & s.mask() == 0
+            seen |= s.mask()
+        }
+        assert r.code & seen == 0
+    }
+}
+
+test "no word fits two rows" {
+    let rows = table()
+    for i in 0..rows.len() {
+        for j in 0..i {
+            assert (rows[i].code ^ rows[j].code) & rows[i].fixed() & rows[j].fixed() != 0
+        }
+    }
+}
+
+test "random words are refused or decode without a trap" (seed: u64) {
+    let rng = seed * 2 + 1
+    let d = Decoder.new()
+    let known: u64 = 0
+    for _ in 0..2000 {
+        let code = std.bytes.Bytes.new()
+        code.push_u64_le(0)
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        code.push_u64_le(rng ^ (rng >> 29))
+        if (try d.decode(code, FIRST)) is .Ok(i) {
+            let _ = i.b()
+            let _ = i.c()
+            let _ = i.target()
+            known += 1
+        }
+    }
+    assert known < 200
+}
+
+test "instructions written by Mesa decode as envydis reads them" {
+    let d = Decoder.new()
+    for k in known() {
+        let code = std.bytes.Bytes.new()
+        code.push_u64_le(0)
+        code.push_u64_le(k.word)
+        let i = d.decode(code, FIRST)?
+        assert i.op == k.op && i.source == k.source
+        let found: Vec<u32> = []
+        if i.find(.Dst) is .Some(r) { found.push(r) }
+        if i.find(.A) is .Some(r) { found.push(r) }
+        for o in [i.b(), i.c()] { if o is .Register(r) && r != 0 { found.push(r) } }
+        let wanted = [r for r in k.registers if r != 0]
+        assert [r for r in found if r != 0] == wanted
+        let fields: Vec<Fill> = [set(s.field, i.get(s.field)) for s in i.slots]
+        assert encode(i.op, i.source, fields) == k.word
+    }
+}
+
+test "errors name the place and the word" {
+    let bad = assemble([VERTEX_HEADER], [mov_imm(0, 1), 0x1234_5678_9ABC_DEF0])
+    assert (try translate(bad, Options {})) is .Err(e) && e == Error { at: 0x60, why: "unknown instruction 123456789abcdef0" }
+    let endless = assemble([VERTEX_HEADER], [mov_imm(0, 1)])
+    assert (try translate(endless, Options {})) is .Err(_)
+    let lost = assemble([VERTEX_HEADER], [encode(.Sync, .Register, [])])
+    assert (try translate(lost, Options {})) is .Err(_)
+    assert (try translate(bad[0..40], Options {})) is .Err(_)
+}

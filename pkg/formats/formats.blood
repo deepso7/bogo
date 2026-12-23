@@ -1,0 +1,81 @@
+/// Reads Switch program files into `image.Module`. Input is untrusted: every offset is checked, and
+/// a bad file is an `Error` that says what is wrong and where.
+///
+/// Formats follow the public descriptions at switchbrew.org (NSO0, NRO0, MOD, Rtld, NPDM) and the
+/// ELF specification.
+namespace formats
+
+/// What an error's offset counts from: the start of the file, or the module's base in memory.
+@derive(Copy, Eq, Show)
+pub enum Place { File, Image }
+
+@derive(Eq)
+pub struct Error {
+    pub problem: str
+    pub place: Place
+    pub at: u64
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        let place = match e.place {
+            .File => "file"
+            .Image => "image"
+        }
+        s.push("${e.problem} (at $place offset ${hex(e.at)})")
+    }
+}
+
+/// The largest program accepted, BSS included.
+pub const MAX_IMAGE: u64 = 0x4000_0000
+
+/// Reads an NSO or NRO, told apart by magic. `name` becomes the module's name.
+pub fn read(name: str, file: [u8]) -> image.Module fails { Error } {
+    if has_magic(file, 0, b"NSO0") { return read_nso(name, file)? }
+    if has_magic(file, 0x10, b"NRO0") { return read_nro(name, file)? }
+    fail in_file(0, "not an NSO or NRO: neither magic is present")
+}
+
+/// `0x1f` for 31.
+pub fn hex(v: u64) -> str {
+    let digits = std.bytes.Bytes.new()
+    let width: u64 = 1
+    while width < 16 && v >> (width * 4) != 0 { width += 1 }
+    digits.push_str("0x")
+    digits.push_hex(v, width, .Lower)
+    digits.to_str() ?? ""
+}
+
+priv fn in_file(at: u64, problem: str) -> Error { Error { problem: problem.clone(), place: .File, at } }
+
+priv fn in_image(at: u64, problem: str) -> Error { Error { problem: problem.clone(), place: .Image, at } }
+
+priv fn has_magic(b: [u8], at: u64, magic: [u8]) -> bool {
+    fits(b, at, magic.len()) && b[at..at + magic.len()].eq(magic)
+}
+
+priv fn fits(b: [u8], at: u64, size: u64) -> bool { at <= b.len() && size <= b.len() - at }
+
+/// A checked read, widened so that sums of file fields cannot overflow.
+priv fn u32_at(b: [u8], place: Place, at: u64) -> u64 fails { Error } {
+    if !fits(b, at, 4) { fail Error { problem: "a 4-byte field runs past the end", place, at } }
+    std.bytes.load_u32_le(b, at).to_u64()
+}
+
+priv fn u64_at(b: [u8], place: Place, at: u64) -> u64 fails { Error } {
+    if !fits(b, at, 8) { fail Error { problem: "an 8-byte field runs past the end", place, at } }
+    std.bytes.load_u64_le(b, at)
+}
+
+/// Where a signed 32-bit offset stored in the file leads, or `.None` when that is below zero.
+priv fn relative(from: u64, offset: u64) -> Option<u64> {
+    let back: u64 = 0x1_0000_0000 - (offset & 0xFFFF_FFFF)
+    if offset & 0x8000_0000 == 0 { return .Some(from + (offset & 0xFFFF_FFFF)) }
+    if back > from { .None } else { .Some(from - back) }
+}
+
+priv fn append(mut out: Vec<u8>, bytes: [u8]) {
+    let at = out.len()
+    out.resize_u8(at + bytes.len(), 0)
+    out.copy_from_slice(at, bytes, 0, bytes.len())
+}

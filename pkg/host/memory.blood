@@ -1,0 +1,147 @@
+/// System calls that change or describe guest memory.
+namespace host
+
+priv const HEAP_UNIT: u64 = 0x20_0000
+
+/// Gives the guest `b`, or takes it away if it's free.
+pub fn Kernel.map(mut k: Kernel, b: Block) -> u32 needs { Native } {
+    if !k.memory.set(b) { return OUT_OF_RESOURCE }
+    k.protect(b.from, b.to)
+}
+
+/// Makes the machine's protection match the map for `[from, to)`. Pages with nothing left in them
+/// give their memory back.
+pub fn Kernel.protect(k: Kernel, from: u64, to: u64) -> u32 needs { C } {
+    let at = align_down(from, k.page)
+    let end = image.align_up(to, k.page)
+    while at < end {
+        let run = k.memory.pages_at(at, k.page)
+        let stop = std.num.min(run.to, end)
+        let failed = if run.is_free {
+            C.mmap(at, stop - at, PROT_NONE, MAP_PRIVATE_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED
+        } else { C.mprotect(at, stop - at, run.permission) != 0 }
+        if failed { return OUT_OF_RESOURCE }
+        at = stop
+    }
+    SUCCESS
+}
+
+/// Checks the address and size arguments that most calls share.
+priv fn check_range(address: u64, size: u64) -> u32 {
+    if address % image.GUEST_PAGE != 0 { return INVALID_ADDRESS }
+    if size == 0 || size % image.GUEST_PAGE != 0 { return INVALID_SIZE }
+    if address >= ADDRESS_END || size > ADDRESS_END - address { return INVALID_CURRENT_MEMORY }
+    SUCCESS
+}
+
+pub fn Area.holds(a: Area, from: u64, size: u64) -> bool { from >= a.from && from <= a.to && size <= a.to - from }
+
+/// The heap always starts at the same address.
+pub fn Kernel.set_heap_size(mut k: Kernel, size: u64) -> u32 needs { Native } {
+    let heap = k.regions.heap
+    if size % HEAP_UNIT != 0 || size > 0x1_0000_0000 { return INVALID_SIZE }
+    if size > heap.to - heap.from { return OUT_OF_MEMORY }
+    let old = heap.from + k.heap_size
+    let new = heap.from + size
+    if new > old {
+        if k.used_memory() + (new - old) > k.memory_limit { return LIMIT_REACHED }
+        if !k.memory.is_free(old, new) { return INVALID_CURRENT_MEMORY }
+        let result = k.map(Block { from: old, to: new, state: STATE_NORMAL, permission: READ_WRITE, attribute: 0 })
+        if result != SUCCESS { return result }
+    } else if new < old {
+        if !k.memory.all(new, old, { b => b.state == STATE_NORMAL && b.permission == READ_WRITE && b.attribute == 0 }) { return INVALID_CURRENT_MEMORY }
+        let result = k.map(Block { from: new, to: old, state: STATE_FREE, permission: 0, attribute: 0 })
+        if result != SUCCESS { return result }
+    }
+    k.heap_size = size
+    SUCCESS
+}
+
+/// Code, data, heap and the first thread's stack. Memory that MapMemory shows a second time isn't
+/// counted twice.
+pub fn Kernel.used_memory(k: Kernel) -> u64 {
+    let sum: u64 = 0
+    for i in 0..k.memory.count {
+        let b = k.memory.blocks[i]
+        if b.source == 0 && b.state != STATE_THREAD_LOCAL { sum += b.to - b.from }
+    }
+    sum
+}
+
+pub fn Kernel.set_memory_permission(mut k: Kernel, address: u64, size: u64, permission: u32) -> u32 needs { Native } {
+    let problem = check_range(address, size)
+    if problem != SUCCESS { return problem }
+    if permission != 0 && permission != READ && permission != READ_WRITE { return INVALID_NEW_PERMISSION }
+    let state = k.memory.at(address).state
+    if state & CAN_REPROTECT == 0 || !k.memory.all(address, address + size, { b => b.state == state && b.attribute == 0 }) { return INVALID_CURRENT_MEMORY }
+    k.map(Block { from: address, to: address + size, state, permission, attribute: 0 })
+}
+
+/// Only records the attribute: a program can't make memory uncached on Android.
+pub fn Kernel.set_memory_attribute(mut k: Kernel, address: u64, size: u64, mask: u32, value: u32) -> u32 needs { Native } {
+    let problem = check_range(address, size)
+    if problem != SUCCESS { return problem }
+    let locks = mask & ATTRIBUTE_PERMISSION_LOCKED != 0
+    if mask & ~(ATTRIBUTE_UNCACHED | ATTRIBUTE_PERMISSION_LOCKED) != 0 || value & ~mask != 0 || mask == 0 || locks && value & ATTRIBUTE_PERMISSION_LOCKED == 0 { return INVALID_COMBINATION }
+    if !k.memory.all(address, address + size, { b => b.state & CAN_CHANGE_ATTRIBUTE != 0 && b.attribute & ATTRIBUTE_LOCKED == 0 }) { return INVALID_CURRENT_MEMORY }
+    let at = address
+    while at < address + size {
+        let b = k.memory.at(at)
+        let to = std.num.min(b.to, address + size)
+        if !k.memory.set(Block { from: at, to, attribute: b.attribute & ~mask | value, ..b }) { return OUT_OF_RESOURCE }
+        at = to
+    }
+    SUCCESS
+}
+
+/// Shows `source` again at `address`, inside the stack region. The guest can't use `source` in the
+/// meantime, so a copy that `unmap_memory` copies back behaves the same, at any alignment.
+pub fn Kernel.map_memory(mut k: Kernel, address: u64, source: u64, size: u64) -> u32 needs { Native } {
+    let problem = k.check_mapping(address, source, size)
+    if problem != SUCCESS { return problem }
+    if !k.memory.is_free(address, address + size) { return INVALID_CURRENT_MEMORY }
+    let state = k.memory.at(source).state
+    if state & CAN_ALIAS == 0 || !k.memory.all(source, source + size, { b => b.state == state && b.permission == READ_WRITE && b.attribute == 0 }) { return INVALID_CURRENT_MEMORY }
+    // Room for every block both changes can add.
+    if k.memory.count + 4 > MAX_BLOCKS { return OUT_OF_RESOURCE }
+    let result = k.map(Block { from: address, to: address + size, state: STATE_STACK, permission: READ_WRITE, attribute: 0, source })
+    if result != SUCCESS { return result }
+    let _ = C.copy(address, source, size)
+    k.map(Block { from: source, to: source + size, state, permission: 0, attribute: ATTRIBUTE_LOCKED })
+}
+
+/// Undoes `map_memory` for all or part of a mapping.
+pub fn Kernel.unmap_memory(mut k: Kernel, address: u64, source: u64, size: u64) -> u32 needs { Native } {
+    let problem = k.check_mapping(address, source, size)
+    if problem != SUCCESS { return problem }
+    let mapping = k.memory.at(address)
+    if mapping.source == 0 || mapping.to < address + size || mapping.permission != READ_WRITE { return INVALID_CURRENT_MEMORY }
+    if mapping.source + (address - mapping.from) != source { return INVALID_CURRENT_MEMORY }
+    if k.memory.count + 4 > MAX_BLOCKS { return OUT_OF_RESOURCE }
+    let result = k.map(Block { from: source, to: source + size, state: k.memory.at(source).state, permission: READ_WRITE, attribute: 0 })
+    if result != SUCCESS { return result }
+    let _ = C.copy(source, address, size)
+    k.map(Block { from: address, to: address + size, state: STATE_FREE, permission: 0, attribute: 0 })
+}
+
+pub fn Kernel.check_mapping(k: Kernel, address: u64, source: u64, size: u64) -> u32 {
+    for at in [address, source] {
+        let problem = check_range(at, size)
+        if problem != SUCCESS { return problem }
+    }
+    if !k.regions.stack.holds(address, size) { return INVALID_MEMORY_REGION }
+    SUCCESS
+}
+
+/// Writes the 40 bytes that describe the block around `address`.
+pub fn Kernel.query_memory(k: Kernel, to: u64, address: u64) -> u32 needs { C } {
+    if !k.memory.allows(to, 40, WRITE) { return INVALID_POINTER }
+    let b = k.memory.at(address)
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(b.from)
+    // The range at the end reaches the top of the address space, whose size doesn't fit.
+    out.push_u64_le(if b.state == STATE_INACCESSIBLE { std.u64.MAX - b.from + 1 } else { b.to - b.from })
+    for v in [b.state & 0xFF, b.attribute, b.permission, 0, 0, 0] { out.push_u32_le(v) }
+    let _ = C.copy_in(to, out)
+    SUCCESS
+}

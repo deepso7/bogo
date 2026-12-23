@@ -1,0 +1,187 @@
+/// Programs made by Mesa's nouveau compiler for the Switch's GPU from GLSL written for this test, so
+/// the decoder isn't only checked against our own encoder. The GLSL:
+///
+///     layout(location=0) in vec4 position;
+///     layout(location=1) in vec4 tint;
+///     layout(std140, binding=0) uniform Shared { vec4 scale; ivec4 rounds; };
+///     out vec4 at;
+///     void main() { gl_Position = position; at = tint * scale; }
+///
+///     precision highp float;
+///     in vec4 at;
+///     layout(location=0) out vec4 color;
+///     layout(std140, binding=0) uniform Shared { vec4 scale; ivec4 rounds; };
+///     layout(binding=0) uniform sampler2D image;
+///     void main() {
+///         vec4 c = textureLod(image, at.xy, 0.0);
+///         for (int i = 0; i < rounds.x; i++) {
+///             c = c * scale + 0.25;
+///             if (c.x > 1.5) break;
+///         }
+///         if (c.w < 0.6) discard;
+///         color = c;
+///     }
+namespace maxwell
+
+const MESA_VERTEX: [u32; 40] = [
+    0x00020461, 0x00000000, 0x00000000, 0x00000000, 0x000FF000, 0x00000000, 0x000000FF, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0003F000, 0x00000000, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xFC20070F, 0x001F8401, 0x0907FF00, 0xEFD8FF80
+    0x00070004, 0x4C681004, 0x00170105, 0x4C681004, 0x1C20070F, 0x00078801, 0x0807FF00, 0xEFD9FF80
+    0x0707FF00, 0xEFF1FF80, 0x0807FF04, 0xEFF0FF80, 0x0001FFEF, 0x00000000, 0x0007000F, 0xE3000000
+]
+
+const MESA_FRAGMENT: [u32; 80] = [
+    0x0002D462, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x80000000, 0x0000000A, 0x00000000
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000
+    0x00000000, 0x00000000, 0x0000000F, 0x00000000, 0xE1A0070F, 0x00240801, 0xCFF7FF00, 0xE003FF87
+    0x00470000, 0x50800000, 0x0007FF01, 0xE043FF88, 0xFDC01721, 0x007C0400, 0x4007FF00, 0xE043FF88
+    0x0007F004, 0x01000000, 0x20070100, 0xD8500080, 0xFDA007ED, 0x07FFB43F, 0x07000000, 0xE2A00000
+    0x00470407, 0x4B6D0384, 0x0000000F, 0xE3400000, 0xFC21FFE6, 0x201F8500, 0x0007F005, 0x0103E800
+    0x00070000, 0x49A00284, 0x00170101, 0x49A00284, 0xFC6807E1, 0x001FB400, 0x00270202, 0x49A00284
+    0x00370303, 0x49A00284, 0xC0070007, 0x36B483BF, 0xFC21FFED, 0x001FB43F, 0x0000000F, 0xE3400000
+    0x00170404, 0x38100000, 0xF907000F, 0xE2400FFF, 0xFDA1FFE6, 0x001FB400, 0x99A7F004, 0x0103F199
+    0x00470307, 0x5BB18380, 0x0000000F, 0xE3300000, 0x0001FFEF, 0x00000000, 0x0007000F, 0xE3000000
+]
+
+/// One instruction Mesa's compilers wrote, and its registers in the order envydis prints them.
+struct Known { word: u64, op: Op, source: Source, registers: Vec<u32> }
+
+fn known() -> Vec<Known> {
+    [
+        // bfe $r2 $r13 0x215
+        Known { word: 0x3801000021570D02, op: .Bfe, source: .Int, registers: [2, 13] }
+        // bfi $r9 $r4 0x315 $r1
+        Known { word: 0x36F0008031570409, op: .Bfi, source: .Int, registers: [9, 4, 1] }
+        // bfi $r11 $r2 $r1 $r0
+        Known { word: 0x5BF000000017020B, op: .Bfi, source: .Register, registers: [11, 2, 1, 0] }
+        // f2f ftz f32 f32 round $r2 c1[0x74]
+        Known { word: 0x4CA8140401D70A02, op: .F2f, source: .Bank, registers: [2] }
+        // f2f ftz f32 f32 floor $r1 $r6
+        Known { word: 0x5CA8148000670A01, op: .F2f, source: .Register, registers: [1, 6] }
+        // f2i ftz s32 f32 trunc $r14 c1[0x5c]
+        Known { word: 0x4CB0118401771A0E, op: .F2i, source: .Bank, registers: [14] }
+        // f2i ftz s32 f32 trunc $r4 $r7
+        Known { word: 0x5CB0118000771A04, op: .F2i, source: .Register, registers: [4, 7] }
+        // fadd ftz $r2 $r7 neg c1[0x4c]
+        Known { word: 0x4C58300401370702, op: .Fadd, source: .Bank, registers: [2, 7] }
+        // fadd ftz $r13 $r2 0x3f800000
+        Known { word: 0x3858103F8007020D, op: .Fadd, source: .Float, registers: [13, 2] }
+        // fadd ftz $r0 $r11 $r14
+        Known { word: 0x5C58100000E70B00, op: .Fadd, source: .Register, registers: [0, 11, 14] }
+        // ffma ftz $r5 $r6 $r7 c1[0x4c]
+        Known { word: 0x51A0038401370605, op: .Ffma, source: .BankThird, registers: [5, 6, 7] }
+        // ffma ftz $r20 $r16 0x3e800000 $r9
+        Known { word: 0x32A004BE80071014, op: .Ffma, source: .Float, registers: [20, 16, 9] }
+        // ffma ftz $r20 $r18 $r17 $r13
+        Known { word: 0x59A0068001171214, op: .Ffma, source: .Register, registers: [20, 18, 17, 13] }
+        // fmnmx ftz $r1 $r0 c1[0x74] not 0x1
+        Known { word: 0x4C60178401D70001, op: .Fmnmx, source: .Bank, registers: [1, 0] }
+        // fmnmx ftz $r11 $r10 0xc2c80000 not 0x1
+        Known { word: 0x396017C2C8070A0B, op: .Fmnmx, source: .Float, registers: [11, 10] }
+        // fmnmx ftz $r15 $r14 $r13 not 0x1
+        Known { word: 0x5C60178000D70E0F, op: .Fmnmx, source: .Register, registers: [15, 14, 13] }
+        // fmul ftz $r4 $r0 c1[0x40]
+        Known { word: 0x4C68100401070004, op: .Fmul, source: .Bank, registers: [4, 0] }
+        // fmul ftz $r8 $r4 0x3fc00000
+        Known { word: 0x3868103FC0070408, op: .Fmul, source: .Float, registers: [8, 4] }
+        // fmul ftz $r0 $r6 $r4
+        Known { word: 0x5C68100000470600, op: .Fmul, source: .Register, registers: [0, 6, 4] }
+        // fmul32i ftz $r8 $r1 0x3fcac66b
+        Known { word: 0x1E23FCAC66B70108, op: .Fmul, source: .Word, registers: [8, 1] }
+        // fset eq and ftz $r1 $r2 c1[0x60] $p0
+        Known { word: 0x4882000401870201, op: .Fset, source: .Bank, registers: [1, 2] }
+        // fset le and ftz $r2 $r1 0x3f800000 0x1
+        Known { word: 0x308303BF80070102, op: .Fset, source: .Float, registers: [2, 1] }
+        // fset lt and ftz $r2 $r5 $r6 0x1
+        Known { word: 0x5881038000670502, op: .Fset, source: .Register, registers: [2, 5, 6] }
+        // fsetp eq ftz and $p0 0x1 $r13 c1[0x60] 0x1
+        Known { word: 0x4BB2838401870D07, op: .Fsetp, source: .Bank, registers: [13] }
+        // fsetp le ftz and $p0 0x1 $r13 0x3f800000 0x1
+        Known { word: 0x36B383BF80070D07, op: .Fsetp, source: .Float, registers: [13] }
+        // fsetp neu ftz and $p0 0x1 $r8 $r6 0x1
+        Known { word: 0x5BBD838000670807, op: .Fsetp, source: .Register, registers: [8, 6] }
+        // i2f f32 u32 $r4 $r1
+        Known { word: 0x5CB8000000170A04, op: .I2f, source: .Register, registers: [4, 1] }
+        // i2i s32 s32 $r3 abs c1[0x90]
+        Known { word: 0x4CE2000402473A03, op: .I2i, source: .Bank, registers: [3] }
+        // i2i s32 s32 $r10 abs $r12
+        Known { word: 0x5CE2000000C73A0A, op: .I2i, source: .Register, registers: [10, 12] }
+        // iadd $r8 $r0 c1[0x20]
+        Known { word: 0x4C10000400870008, op: .Iadd, source: .Bank, registers: [8, 0] }
+        // iadd $r9 $r4 0x1
+        Known { word: 0x3810000000170409, op: .Iadd, source: .Int, registers: [9, 4] }
+        // iadd $r8 $r5 $r7
+        Known { word: 0x5C10000000770508, op: .Iadd, source: .Register, registers: [8, 5, 7] }
+        // iadd32i $r1 $r3 0x3fb2da94
+        Known { word: 0x1C03FB2DA9470301, op: .Iadd, source: .Word, registers: [1, 3] }
+        // icmp ne u32 $r13 $r0 c1[0x90] $r12
+        Known { word: 0x4B4A06040247000D, op: .Icmp, source: .Bank, registers: [13, 0, 12] }
+        // icmp ne u32 $r12 $r0 0x1 $r14
+        Known { word: 0x364A07000017000C, op: .Icmp, source: .Int, registers: [12, 0, 14] }
+        // icmp ne u32 $r7 $r8 $r4 $r9
+        Known { word: 0x5B4A048000470807, op: .Icmp, source: .Register, registers: [7, 8, 4, 9] }
+        // imnmx u32 $r14 $r20 c1[0x8] not 0x1
+        Known { word: 0x4C2007840027140E, op: .Imnmx, source: .Bank, registers: [14, 20] }
+        // imnmx $r2 $r23 0x10000 not 0x1
+        Known { word: 0x3821079000071702, op: .Imnmx, source: .Int, registers: [2, 23] }
+        // imnmx $r13 $r1 $r2 0x1
+        Known { word: 0x5C2103800027010D, op: .Imnmx, source: .Register, registers: [13, 1, 2] }
+        // imul u32 u32 $r8 $r4 0x1f
+        Known { word: 0x3838000001F70408, op: .Imul, source: .Int, registers: [8, 4] }
+        // imul u32 u32 $r15 $r1 $r7
+        Known { word: 0x5C3800000077010F, op: .Imul, source: .Register, registers: [15, 1, 7] }
+        // imul32i u32 u32 $r7 $r6 -0x61c8864f
+        Known { word: 0x1F09E3779B170607, op: .Imul, source: .Word, registers: [7, 6] }
+        // iscadd $r8 $r13 neg c1[0x90] 0x2
+        Known { word: 0x4C19010402470D08, op: .Iscadd, source: .Bank, registers: [8, 13] }
+        // iset le u32 and $r1 $r4 c1[0x8] 0x1
+        Known { word: 0x4B56038400270401, op: .Iset, source: .Bank, registers: [1, 4] }
+        // iset le xor $r3 $r13 -0x1 $p0
+        Known { word: 0x3757407FFFF70D03, op: .Iset, source: .Int, registers: [3, 13] }
+        // iset ge u32 and $r15 $r2 $r9 0x1
+        Known { word: 0x5B5C03800097020F, op: .Iset, source: .Register, registers: [15, 2, 9] }
+        // isetp gt u32 and $p0 0x1 $r0 c1[0x0] 0x1
+        Known { word: 0x4B68038400070007, op: .Isetp, source: .Bank, registers: [0] }
+        // isetp gt u32 and $p0 0x1 $r13 0x9 0x1
+        Known { word: 0x3668038000970D07, op: .Isetp, source: .Int, registers: [13] }
+        // isetp eq and $p0 0x1 $r7 $r1 0x1
+        Known { word: 0x5B65038000170707, op: .Isetp, source: .Register, registers: [7, 1] }
+        // $p0 lop and 0x1 $r9 $r2 c1[0xc4]
+        Known { word: 0x4C47000403100209, op: .Lop, source: .Bank, registers: [9, 2] }
+        // lop and 0x1 $r15 $r9 0xf
+        Known { word: 0x3847000000F7090F, op: .Lop, source: .Int, registers: [15, 9] }
+        // lop xor 0x1 $r10 $r6 $r9
+        Known { word: 0x5C4704000097060A, op: .Lop, source: .Register, registers: [10, 6, 9] }
+        // lop32i and $r11 $r8 0xfc00ffff
+        Known { word: 0x040FC00FFFF7080B, op: .Lop, source: .Word, registers: [11, 8] }
+        // mov $r0 c1[0x68] 0xf
+        Known { word: 0x4C98078401A70000, op: .Mov, source: .Bank, registers: [0] }
+        // mov $r13 $r5 0xf
+        Known { word: 0x5C9807800057000D, op: .Mov, source: .Register, registers: [13, 5] }
+        // mov32i $r14 0x10000 0xf
+        Known { word: 0x010000100007F00E, op: .Mov, source: .Word, registers: [14] }
+        // rro sincos $r11 $r6
+        Known { word: 0x5C9000000067000B, op: .Rro, source: .Register, registers: [11, 6] }
+        // sel $r10 $r5 0x1 $p0
+        Known { word: 0x38A000000017050A, op: .Sel, source: .Int, registers: [10, 5] }
+        // sel $r7 $r12 $r6 $p1
+        Known { word: 0x5CA0008000670C07, op: .Sel, source: .Register, registers: [7, 12, 6] }
+        // shl w $r4 $r0 c1[0x0]
+        Known { word: 0x4C48008400070004, op: .Shl, source: .Bank, registers: [4, 0] }
+        // shl w $r9 $r5 0x18
+        Known { word: 0x3848008001870509, op: .Shl, source: .Int, registers: [9, 5] }
+        // shl w $r9 $r2 $r3
+        Known { word: 0x5C48008000370209, op: .Shl, source: .Register, registers: [9, 2, 3] }
+        // shr w $r1 $r0 c1[0x8]
+        Known { word: 0x4C29008400270001, op: .Shr, source: .Bank, registers: [1, 0] }
+        // shr u32 w $r13 $r7 0x1b
+        Known { word: 0x3828008001B7070D, op: .Shr, source: .Int, registers: [13, 7] }
+        // shr w $r20 $r2 $r14
+        Known { word: 0x5C29008000E70214, op: .Shr, source: .Register, registers: [20, 2, 14] }
+        // $p0 xmad psl $r8 h1 $r2 0x4dc8 $r3
+        Known { word: 0x36200194DC800208, op: .Xmad, source: .Half, registers: [8, 2, 3] }
+        // xmad psl cbcc $r13 h1 $r4 h1 $r3 $r5
+        Known { word: 0x5B3002980037040D, op: .Xmad, source: .Register, registers: [13, 4, 3, 5] }
+    ]
+}

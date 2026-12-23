@@ -1,0 +1,128 @@
+/// These build the fixtures with the real clang and lld, then take them through every command.
+namespace bogo
+
+priv const SOURCES: str = "tests/fixtures"
+
+/// A temporary folder that already holds the fixture `name` in `in`.
+priv fn folder_with(name: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("bogo-test")?
+    errdefer std.r#test.TempDir.close_quiet(move temp)
+    build_fixture(name, SOURCES, temp.join("in")?)?
+    temp
+}
+
+priv fn failure_of(action: Action) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        run(action)?
+        "no failure"
+    } catch {
+        Failure { message } => message
+        std.sys.IoError { path, .. } => "I/O error at $path"
+    }
+}
+
+priv fn call(number: u32, sites: u64) -> SystemCall { SystemCall { number, sites } }
+
+priv fn provider(m: ModuleReport, name: str) -> str {
+    for i in m.imports {
+        if i.name == name { return i.provided_by.clone() ?? "nobody" }
+    }
+    "not imported"
+}
+
+test "inspect describes the two-module fixture" {
+    provide { std.sys.Host } {
+        let temp = folder_with("program")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let r = inspect(load("$dir/in")?)
+        assert r.program is .Some(p) && p.title_id == "0100b06000001000" && p.address_space == "39-bit"
+        assert r.modules.len() == 2 && r.modules[0].name == "main" && r.modules[1].name == "sdk"
+        let main = r.modules[0]
+        assert main.x18_instructions >= 6
+        assert main.system_calls.len() == 1 && main.system_calls[0].number == 0x0B
+        assert main.imports.len() == 10 && main.exports == 0 && main.relocations == 14
+        assert provider(main, "sdk_mix") == "sdk" && provider(main, "bogo_host_add") == "nobody"
+        assert main.functions > 5 && main.problem is .None
+        let sdk = r.modules[1]
+        assert sdk.system_calls == [call(0x0B, 1), call(0x1E, 1), call(0x27, 1)]
+        assert sdk.exports == 7 && sdk.imports.len() == 0 && sdk.relocations == 4 && sdk.x18_instructions == 0
+        assert report_text(r).contains("bogo_host_add: needs the host")
+        assert std.json.decode<Report>(report_json(r))? == r
+    }
+}
+
+test "inspect counts instructions, not data" {
+    // svc 0x27, data that looks like svc 1, svc 0x27, mov x18 x0, ldr x0 [x18], svc 0, mov x0 x17.
+    let words = [0xD400_04E1u32, 0xD400_0021, 0xD400_04E1, 0xAA00_03F2, 0xF940_0240, 0xD400_0001, 0xAA11_03E0]
+    let bytes: Vec<u8> = []
+    for w in words { bytes.push_u32_le(w) }
+    let nothing = image.Span { from: 0x1C, to: 0x1C }
+    let r = inspect_module(image.Module {
+        name: "small"
+        kind: .Nso
+        build_id: Vec.zeroed_u8(32)
+        bytes
+        text: image.Span { from: 0, to: 0x1C }
+        ro: nothing
+        data: nothing
+        bss: image.Span { from: 0x1C, to: 0x20 }
+        text_data: [image.Span { from: 4, to: 8 }]
+        functions: []
+        dynamic: .None
+        relocs: []
+        symbols: []
+    }, Map.new())
+    assert r.system_calls == [call(0, 1), call(0x27, 2)]
+    assert r.x18_instructions == 2
+    assert r.problem is .Some(p) && p.contains("same 16 KB page")
+}
+
+test "all containers hold the same program" {
+    provide { std.sys.Host } {
+        let temp = folder_with("program")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        build_fixture("program-plain", SOURCES, "$dir/plain")?
+        build_fixture("nro", SOURCES, "$dir/nro")?
+        let packed = load("$dir/in")?
+        let plain = load("$dir/plain")?
+        for i in 0..2 {
+            let a = packed.modules[i].module
+            let b = plain.modules[i].module
+            assert packed.modules[i].sha256 != plain.modules[i].sha256
+            assert a.bytes == b.bytes && a.relocs == b.relocs && a.symbols == b.symbols && a.functions == b.functions
+            let c = load("$dir/nro/${a.name}.nro")?.modules[0].module
+            assert c.kind == .Nro && c.name == a.name
+            assert c.relocs == a.relocs && c.symbols == a.symbols && c.functions == a.functions
+            assert c.text_data == [image.Span { from: 4, to: 0x9C }]
+        }
+    }
+}
+
+test "a pack never replaces something that isn't a pack" {
+    provide { std.sys.Host } {
+        let temp = folder_with("program")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert failure_of(.Pack { input: "$dir/in", out: "$dir/in", target: "android" }).contains("isn't a pack, so it won't be replaced")
+        assert std.sys.Fs.exists("$dir/in/main")?
+        assert failure_of(.Pack { input: "$dir/in", out: "$dir/x", target: "windows" }).contains("unknown target 'windows'")
+        assert !std.sys.Fs.exists("$dir/x")?
+    }
+}
+
+test "mistakes get a useful message" {
+    provide { std.sys.Host } {
+        let temp = folder_with("program")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert failure_of(.Inspect { input: "$dir/missing", json: false }).contains("I/O error at $dir/missing")
+        assert failure_of(.Inspect { input: dir.clone(), json: false }).contains("has no file named 'main'")
+        assert failure_of(.Inspect { input: "$dir/in/main.npdm", json: false }).contains("not an NSO or NRO")
+        assert failure_of(.Verify { dir: "$dir/in" }).contains("isn't a pack: it has no pack.json")
+        assert failure_of(.Fixture { name: "x", out: dir.clone(), source: SOURCES }).contains("unknown fixture 'x'")
+        std.sys.Fs.remove("$dir/in/main.npdm")?
+        assert failure_of(.Inspect { input: "$dir/in", json: false }).contains("has no main.npdm")
+    }
+}

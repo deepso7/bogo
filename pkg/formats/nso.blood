@@ -1,0 +1,101 @@
+/// The NSO container: a 0x100-byte header and three segments, usually LZ4-compressed.
+namespace formats
+
+priv const NSO_HEADER: u64 = 0x100
+priv const NSO_FLAGS: u64 = 0x0C
+priv const NSO_SEGMENTS: u64 = 0x10
+priv const NSO_BSS_SIZE: u64 = 0x3C
+priv const NSO_BUILD_ID: u64 = 0x40
+priv const NSO_STORED_SIZES: u64 = 0x60
+priv const NSO_HASHES: u64 = 0xA0
+
+priv const NSO_CHECK_HASH: u64 = 0x08
+/// Text is execute-only on the console. It changes nothing about the bytes.
+priv const NSO_EXECUTE_ONLY: u64 = 0x40
+priv const NSO_ZBIC: u64 = 0x80
+
+/// An LZ4 block cannot expand further than this, so a larger claim is refused before decoding.
+priv const LZ4_MAX_RATIO: u64 = 255
+
+priv const SEGMENT_NAMES: [str; 3] = ["text", "read-only data", "writable data"]
+
+priv struct NsoSegment {
+    name: str
+    header_at: u64
+    file_at: u64
+    mem: image.Span
+    stored: u64
+    stored_field: u64
+    compressed: bool
+    hash_at: Option<u64>
+}
+
+pub fn read_nso(name: str, file: [u8]) -> image.Module fails { Error } {
+    if !has_magic(file, 0, b"NSO0") { fail in_file(0, "not an NSO: the NSO0 magic is missing") }
+    if file.len() < NSO_HEADER { fail in_file(file.len(), "the file ends inside the NSO header") }
+    let flags = u32_at(file, .File, NSO_FLAGS)?
+    check_nso_flags(flags)?
+    let text = nso_segment(file, flags, 0)?
+    let ro = nso_segment(file, flags, 1)?
+    let data = nso_segment(file, flags, 2)?
+    let bss = image.Span { from: data.mem.to, to: data.mem.to + u32_at(file, .File, NSO_BSS_SIZE)? }
+    let layout = Layout { text: text.mem, ro: ro.mem, data: data.mem, bss }
+    check_layout(layout, [text.header_at + 4, ro.header_at + 4, data.header_at + 4])?
+    let bytes: Vec<u8> = []
+    load_segment(file, text, mut bytes)?
+    load_segment(file, ro, mut bytes)?
+    load_segment(file, data, mut bytes)?
+    describe(name, .Nso, file[NSO_BUILD_ID..NSO_BUILD_ID + 32], move bytes, layout)?
+}
+
+priv fn check_nso_flags(flags: u64) fails { Error } {
+    if flags & NSO_ZBIC != 0 {
+        fail in_file(NSO_FLAGS, "the segments use Nintendo's zstd variant (ZBIC, flag bit 7), which isn't supported")
+    }
+    let unknown = flags & ~(0x3F | NSO_EXECUTE_ONLY)
+    if unknown != 0 { fail in_file(NSO_FLAGS, "unknown NSO flags ${hex(unknown)}") }
+}
+
+priv fn nso_segment(file: [u8], flags: u64, index: u64) -> NsoSegment fails { Error } {
+    let header_at = NSO_SEGMENTS + index * 0x10
+    let file_at = u32_at(file, .File, header_at)?
+    let from = u32_at(file, .File, header_at + 4)?
+    let size = u32_at(file, .File, header_at + 8)?
+    let compressed = (flags >> index) & 1 != 0
+    let stored_field = NSO_STORED_SIZES + index * 4
+    NsoSegment {
+        name: SEGMENT_NAMES[index].clone()
+        header_at
+        file_at
+        mem: image.Span { from, to: from + size }
+        stored: if compressed { u32_at(file, .File, stored_field)? } else { size }
+        stored_field
+        compressed
+        hash_at: if flags & (NSO_CHECK_HASH << index) != 0 { .Some(NSO_HASHES + index * 0x20) } else { .None }
+    }
+}
+
+/// Appends the segment at its memory offset, filling the gap before it with zeros.
+priv fn load_segment(file: [u8], s: NsoSegment, mut out: Vec<u8>) fails { Error } {
+    if s.file_at < NSO_HEADER { fail in_file(s.header_at, "${s.name} overlaps the NSO header") }
+    if !fits(file, s.file_at, s.stored) {
+        fail in_file(s.header_at, "${s.name} takes ${hex(s.stored)} bytes at ${hex(s.file_at)}, past the end of the file")
+    }
+    let stored = file[s.file_at..s.file_at + s.stored]
+    out.resize_u8(s.mem.from, 0)
+    if s.compressed { unpack(stored, s, mut out)? } else { append(mut out, stored) }
+    let .Some(hash_at) = s.hash_at else { return }
+    let actual = std.crypto.sha256(out.view_of()[s.mem.from..s.mem.to])
+    if !file[hash_at..hash_at + 32].eq(actual) { fail in_file(hash_at, "${s.name} doesn't match its SHA-256, so the file is damaged") }
+}
+
+priv fn unpack(stored: [u8], s: NsoSegment, mut out: Vec<u8>) fails { Error } {
+    let size = s.mem.to - s.mem.from
+    if size > stored.len() * LZ4_MAX_RATIO {
+        fail in_file(s.stored_field, "${s.name} can't be ${hex(size)} bytes: only ${hex(s.stored)} are stored")
+    }
+    let got = lz4.decompress_block_into(stored, size, mut out) catch {
+        e => fail in_file(s.file_at, "${s.name} isn't a valid LZ4 block of ${hex(size)} bytes: $e")
+    }
+    if got != size { fail in_file(s.file_at, "${s.name} unpacks to ${hex(got)} bytes, but the header says ${hex(size)}") }
+}

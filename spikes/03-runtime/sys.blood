@@ -1,0 +1,65 @@
+/// The C functions this host calls, and calls through bare addresses.
+namespace runtime
+
+shareable extern service C {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64 = "lseek"
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(at: u64, len: u64) -> i32 = "munmap"
+    fn mprotect(at: u64, len: u64, prot: i32) -> i32 = "mprotect"
+    fn write(fd: i32, at: u64, len: u64) -> i64 = "write"
+    fn dladdr(at: u64, @ptr mut info: [u64]) -> i32 = "dladdr"
+    fn clear_cache(from: u64, to: u64) = "__clear_cache"
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn sigaction(sig: i32, @ptr act: Option<[u64]>, @ptr mut old: [u64]) -> i32 = "sigaction"
+    fn sigaltstack(@ptr stack: [u64], old: u64) -> i32 = "sigaltstack"
+    fn qsort(@ptr mut xs: [u64], n: u64, size: u64, cmp: fn(Cell, Cell) -> i32) = "qsort"
+    fn pthread_create(mut id: u64, attr: u64, entry: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> i32 = "pthread_create"
+    fn pthread_join(id: u64, out: u64) -> i32 = "pthread_join"
+    fn key_create(mut key: u32, drop: u64) -> i32 = "pthread_key_create"
+    fn setspecific(key: u32, v: u64) -> i32 = "pthread_setspecific"
+    fn getspecific(key: u32) -> u64 = "pthread_getspecific"
+}
+
+shareable extern service Call {
+    @indirect fn call(fp: u64, a: u64, b: u64) -> u64
+}
+
+shareable extern service Entry {
+    @c_symbol("bogo_on_trap") fn on_trap() -> std.ffi.CFn<fn(u64, u32, u64)>
+    @c_symbol("bogo_on_fault_arm") fn on_fault_arm() -> std.ffi.CFn<fn(i32, u64, u64, u64, u64)>
+    @c_symbol("bogo_on_fault_x64") fn on_fault_x64() -> std.ffi.CFn<fn(i32, u64, u64, u64, u64)>
+    @c_symbol("bogo_thread") fn thread() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_fiber") fn fiber() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_twice") fn twice() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+}
+
+const PROT_R: i32 = 1
+const PROT_RW: i32 = 3
+const PROT_RX: i32 = 5
+const MAP_PRIVATE: i32 = 2
+const MAP_FIXED: i32 = 0x10
+const MAP_ANON: i32 = 0x20
+const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const PAGE: u64 = 0x4000
+
+pub struct OsFail { what: str }
+
+/// Fresh zeroed memory.
+fn pages(len: u64) -> u64 needs { C } fails { OsFail } {
+    let at = C.mmap(0, len, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0)
+    if at == MAP_FAILED { fail OsFail { what: "mmap" } }
+    at
+}
+
+/// Copies `code` into its own page and makes it executable, never writable at the same time.
+fn install(code: [u8]) -> u64 needs { C, std.Unsafe } fails { OsFail } {
+    let at = pages(PAGE)?
+    let p = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..code.len() { p.write_at(i, code[i]) }
+    if C.mprotect(at, PAGE, PROT_RX) != 0 { fail OsFail { what: "mprotect" } }
+    C.clear_cache(at, at + code.len())
+    at
+}

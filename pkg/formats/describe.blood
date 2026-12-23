@@ -1,0 +1,114 @@
+/// Everything found from inside the image: the module header (MOD0) and what it points to.
+namespace formats
+
+/// Word 1 of text holds the offset of the module header; word 2 may hold that of the SDK version.
+priv const HEADER_POINTER: u64 = 4
+priv const VERSION_POINTER: u64 = 8
+priv const VERSION_SIZE: u64 = 12
+/// The fields every version of the format has. Later ones are only offsets, so reading them as
+/// code by mistake finds nothing to rewrite.
+priv const MODULE_HEADER_SIZE: u64 = 0x1C
+
+@derive(Copy)
+priv struct ModuleHeader {
+    at: u64
+    dynamic: u64
+    unwind: image.Span
+}
+
+priv fn describe(name: str, kind: image.Kind, build_id: [u8], move bytes: Vec<u8>, l: Layout) -> image.Module fails { Error } {
+    let header = module_header(bytes, l)?
+    let text_data = known_text_data(bytes, kind, l.text, header)?
+    let functions: Vec<image.Span> = []
+    let dynamic: Option<image.Span> = .None
+    let symbols: Vec<image.Symbol> = []
+    let relocs: Vec<image.Reloc> = []
+    if header is .Some(h) {
+        let d = dynamic_span(bytes, h.dynamic)?
+        dynamic = .Some(d)
+        symbols = read_symbols(bytes, d, l.bss.to)?
+        relocs = read_relocs(bytes, d, l, symbols.len())?
+        functions = read_functions(bytes, h.unwind, l.text)?
+    }
+    image.Module {
+        name: name.clone()
+        kind
+        build_id: std.slice.to_vec(build_id)
+        bytes
+        text: l.text
+        ro: l.ro
+        data: l.data
+        bss: l.bss
+        text_data
+        functions
+        dynamic
+        relocs
+        symbols
+    }
+}
+
+/// `.None` when the pointer is zero, which means the module has no header.
+priv fn module_header(b: [u8], l: Layout) -> Option<ModuleHeader> fails { Error } {
+    let pointer = u32_at(b, .Image, HEADER_POINTER)?
+    if pointer == 0 { return .None }
+    let at = pointer
+    if at % 4 != 0 || !has_magic(b, at, b"MOD0") {
+        fail in_image(HEADER_POINTER, "the module header should be at ${hex(at)}, but MOD0 isn't there")
+    }
+    if !fits(b, at, MODULE_HEADER_SIZE) { fail in_image(at, "the module header runs past the end of the image") }
+    let bss = header_span(b, at, 0x08, "BSS")?
+    if bss.to > image.align_up(l.bss.to, image.GUEST_PAGE) || bss.from < l.data.from {
+        fail in_image(at + 8, "the module header puts the BSS at ${hex(bss.from)} to ${hex(bss.to)}, outside writable memory")
+    }
+    let unwind = header_span(b, at, 0x10, "unwind table")?
+    if unwind.to > b.len() { fail in_image(at + 0x10, "the unwind table ends at ${hex(unwind.to)}, past the end of the image") }
+    let dynamic = header_target(b, at, 4, "dynamic section")?
+    .Some(ModuleHeader { at, dynamic, unwind })
+}
+
+priv fn header_span(b: [u8], header: u64, field: u64, what: str) -> image.Span fails { Error } {
+    let from = header_target(b, header, field, what)?
+    let to = header_target(b, header, field + 4, what)?
+    if from > to { fail in_image(header + field, "the $what ends at ${hex(to)}, before it starts at ${hex(from)}") }
+    image.Span { from, to }
+}
+
+/// Header fields count from the header itself.
+priv fn header_target(b: [u8], header: u64, field: u64, what: str) -> u64 fails { Error } {
+    let .Some(target) = relative(header, u32_at(b, .Image, header + field)?) else {
+        fail in_image(header + field, "the $what is before the module's base")
+    }
+    target
+}
+
+/// The words of text that are certainly headers rather than instructions.
+priv fn known_text_data(b: [u8], kind: image.Kind, text: image.Span, header: Option<ModuleHeader>) -> Vec<image.Span> fails { Error } {
+    let found: Vec<image.Span> = []
+    let first = u32_at(b, .Image, 0)?
+    // Either a branch over the header, or zero or a small version number, never both.
+    let is_version = first < 0x1_0000
+    let from: u64 = if is_version { 0 } else { HEADER_POINTER }
+    let has_version = is_version && first != 0
+    let to: u64 = if kind is .Nro { NRO_HEADER } else if has_version { VERSION_POINTER + 4 } else { VERSION_POINTER }
+    found.push(image.Span { from, to: std.num.min(to, text.to) })
+    if has_version {
+        let at = u32_at(b, .Image, VERSION_POINTER)?
+        add_text_data(mut found, text, at, VERSION_SIZE)
+    }
+    if header is .Some(h) { add_text_data(mut found, text, h.at, MODULE_HEADER_SIZE) }
+    merged(move found)
+}
+
+priv fn add_text_data(mut found: Vec<image.Span>, text: image.Span, at: u64, size: u64) {
+    if at < text.to && at % 4 == 0 { found.push(image.Span { from: at, to: std.num.min(at + size, text.to) }) }
+}
+
+priv fn merged(move spans: Vec<image.Span>) -> Vec<image.Span> {
+    spans.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<image.Span> = []
+    for s in spans {
+        let n = out.len()
+        if n > 0 && out[n - 1].to >= s.from { out[n - 1].to = std.num.max(out[n - 1].to, s.to) } else { out.push(s) }
+    }
+    out
+}

@@ -1,0 +1,103 @@
+/// Writes and checks pack directories.
+namespace bogo
+
+/// Rewrites every module and publishes the pack, or leaves `out` as it was. Returns how many
+/// modules it packed.
+pub fn pack_program(p: Program, target: image.Target, out: str) -> u64 needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let destination = std.path.normalize(out)
+    check_destination(destination)?
+    let files: Vec<Vec<u8>> = []
+    let modules: Vec<pack.ModuleInfo> = []
+    for s in p.modules {
+        let file = pack_module(s.module, target)?
+        let index = modules.len()
+        modules.push(pack.ModuleInfo {
+            name: s.module.name.clone()
+            file: pack.module_file(index, s.module.name)
+            build_id: std.enc.hex_str(s.module.build_id)
+            source_sha256: s.sha256.clone()
+            sha256: std.enc.hex_32(std.crypto.sha256(file))
+        })
+        files.push(file)
+    }
+    let count = files.len()
+    let manifest = pack.Manifest { format: pack.FORMAT, target: pack.target_name(target), program: describe_npdm(p.npdm), modules }
+    publish(manifest, files, destination)?
+    count
+}
+
+priv fn pack_module(m: image.Module, target: image.Target) -> Vec<u8> fails { Failure } {
+    pack.check_pages(m.text, m.data, m.bss) catch { e => fail Failure { message: "${m.name}: $e" } }
+    let rewritten = rewrite_module(m, target)?
+    let file = pack.write(m, rewritten)
+    let _ = check_module(file, m.name)?
+    file
+}
+
+/// Reads a `.bmod` the way the loader will, and checks that each site leads to its stub.
+priv fn check_module(file: [u8], name: str) -> pack.Loadable fails { Failure } {
+    let l = pack.read(file) catch { e => fail Failure { message: "$name: $e" } }
+    for s in l.sites {
+        let word = std.bytes.load_u32_le(file, l.image.from + s.at)
+        if branch_target(word, s.at) != .Some(s.stub) {
+            fail Failure { message: "$name: the instruction at ${formats.hex(s.at)} doesn't branch to its stub at ${formats.hex(s.stub)}" }
+        }
+    }
+    l
+}
+
+/// Only an existing pack or an empty folder may be replaced.
+priv fn check_destination(out: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if !std.sys.Fs.exists(out)? { return }
+    let is_pack = std.sys.Fs.exists(std.path.join(out, pack.MANIFEST_NAME))?
+    if !is_pack && std.sys.Fs.list(out)?.len() > 0 { fail Failure { message: "$out exists and isn't a pack, so it won't be replaced" } }
+}
+
+/// Builds the pack beside `out`, writes the manifest last, then moves it into place. An
+/// interrupted run never leaves something that looks like a finished pack.
+priv fn publish(manifest: pack.Manifest, files: Vec<Vec<u8>>, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let partial = "$out.partial"
+    let old = "$out.old"
+    remove_if_present(partial)?
+    std.sys.Fs.make_dir_all(std.path.join(partial, "modules"))?
+    for i in 0..files.len() { write_synced(std.path.join(partial, manifest.modules[i].file), files[i])? }
+    write_synced(std.path.join(partial, pack.MANIFEST_NAME), pack.write_manifest(manifest))?
+    remove_if_present(old)?
+    if std.sys.Fs.exists(out)? { std.sys.Fs.rename(out, old)? }
+    std.sys.Fs.rename(partial, out)?
+    remove_if_present(old)?
+}
+
+priv fn write_synced(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+}
+
+priv fn remove_if_present(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}
+
+/// Returns how many modules the pack has.
+pub fn verify_pack(dir: str) -> u64 needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let path = std.path.join(dir, pack.MANIFEST_NAME)
+    if !std.sys.Fs.exists(path)? { fail Failure { message: "$dir isn't a pack: it has no ${pack.MANIFEST_NAME}" } }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail Failure { message: "$path isn't text" }
+        _ => ?
+    }
+    let manifest = pack.read_manifest(text) catch { e => fail Failure { message: "$path: $e" } }
+    for entry in manifest.modules { verify_module(dir, manifest.target, entry)? }
+    manifest.modules.len()
+}
+
+priv fn verify_module(dir: str, target: str, entry: pack.ModuleInfo) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let path = std.path.join(dir, entry.file)
+    let file = std.sys.Fs.read(path)?
+    if std.enc.hex_32(std.crypto.sha256(file)) != entry.sha256 { fail Failure { message: "$path doesn't match its SHA-256 in ${pack.MANIFEST_NAME}" } }
+    let l = check_module(file, path)?
+    if l.name != entry.name || std.enc.hex_str(l.build_id) != entry.build_id || pack.target_name(l.target) != target {
+        fail Failure { message: "$path isn't the module ${pack.MANIFEST_NAME} describes" }
+    }
+}

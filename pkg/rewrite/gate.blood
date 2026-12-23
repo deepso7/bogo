@@ -1,0 +1,184 @@
+/// The way into the host and back: the shared gate, the stubs that call it, and the routine that
+/// starts guest code.
+namespace rewrite
+
+/// The context, then the return address of the stub.
+priv const GATE_FRAME: u32 = image.CTX_SIZE + 16
+
+priv fn ctx_x(r: u32) -> u32 { image.CTX_X + r * 8 }
+
+/// Enters the gate with `w16` = the code and `x17` = the context's `pc`: `next`, where the guest
+/// continues, or for an import this stub's own address, which tells the host whose import it is.
+/// The gate restores all but `x17` and `x30`. An import returns to the `x30` in the context;
+/// nothing reads `pc` back.
+priv fn host_call(mut o: Out, code: u32, next: Option<u64>, gate: u64) fails { Fault } {
+    let stub = here(o)
+    word(mut o, a64.stp(16, 17, SP, -16))
+    word(mut o, a64.stur_x(30, SP, -24))
+    word(mut o, a64.movz_w(16, code & 0xFFFF))
+    word(mut o, a64.movk_w16(16, code >> 16))
+    address(mut o, 17, next ?? stub)?
+    let w = a64.bl(gate.to_i64() - here(o).to_i64()) catch { a64.OutOfRange { .. } => fail too_far(o) }
+    word(mut o, w)
+    load_block(mut o, 30)
+    word(mut o, a64.ldp(17, 30, 30, image.BLOCK_SCRATCH.to_i32()))
+    if next is .Some(to) { jump(mut o, to)? } else { word(mut o, a64.RET) }
+}
+
+/// One stub for each undefined symbol. Entry 0 of a symbol table is a placeholder without a name.
+priv fn emit_imports(mut o: Out, symbols: [image.Symbol], gate: u64) -> Vec<image.Import> fails { Fault } {
+    if symbols.len() >= 0x100_0000 { fail Fault.Range { what: "symbols" } }
+    let out: Vec<image.Import> = []
+    for n in 0..symbols.len() {
+        if symbols[n].defined || symbols[n].name.is_empty() { continue }
+        let stub = here(o)
+        host_call(mut o, image.code_of(image.CODE_IMPORT, out.len().to_u32()), .None, gate)?
+        out.push(image.Import { symbol: n.to_u32(), stub })
+    }
+    out
+}
+
+/// Saves the guest into an `image.Context` on the host stack, calls `dispatch(ctx, code, user)`,
+/// and reloads everything from the context. On entry the guest's x16, x17 and x30 are at
+/// `sp - 16`, `sp - 8` and `sp - 24`, and `x30` returns to the stub.
+priv fn emit_gate(mut o: Out) {
+    let code = image.BLOCK_SCRATCH
+    let block: u32 = 15
+    word(mut o, a64.stur_x(block, SP, -32))
+    load_block(mut o, block)
+    word(mut o, a64.stp(16, 30, block, code.to_i32()))
+    word(mut o, a64.str_x(17, block, code + 16))
+    word(mut o, a64.mov_sp(16, SP))
+    word(mut o, a64.ldr_x(17, block, image.BLOCK_HOST_SP))
+    word(mut o, a64.sub_i(SP, 17, GATE_FRAME))
+
+    for r in [0u32, 2, 4, 6, 8, 10, 12] { word(mut o, a64.stp(r, r + 1, SP, ctx_x(r).to_i32())) }
+    word(mut o, a64.str_x(14, SP, ctx_x(14)))
+    for (r, below) in [(15u32, -32i32), (16, -16), (17, -8), (30, -24)] {
+        word(mut o, a64.ldur_x(0, 16, below))
+        word(mut o, a64.str_x(0, SP, ctx_x(r)))
+    }
+    word(mut o, a64.ldr_x(0, block, image.BLOCK_X18))
+    word(mut o, a64.str_x(0, SP, ctx_x(18)))
+    for r in [19u32, 21, 23, 25, 27] { word(mut o, a64.stp(r, r + 1, SP, ctx_x(r).to_i32())) }
+    word(mut o, a64.str_x(29, SP, ctx_x(29)))
+    word(mut o, a64.str_x(16, SP, image.CTX_SP))
+    word(mut o, a64.ldr_x(0, block, code + 16))
+    word(mut o, a64.str_x(0, SP, image.CTX_PC))
+    for (reg, at) in STATUS {
+        word(mut o, a64.mrs(0, reg))
+        word(mut o, a64.str_x(0, SP, at))
+    }
+    for r in 0..16u32 { word(mut o, a64.stp_q(r * 2, r * 2 + 1, SP, (image.CTX_Q + r * 32).to_i32())) }
+
+    // The return address waits on the host stack, because a nested guest call reuses the scratch.
+    word(mut o, a64.ldp(1, 2, block, code.to_i32()))
+    word(mut o, a64.str_x(2, SP, image.CTX_SIZE))
+    word(mut o, a64.mov_sp(0, SP))
+    word(mut o, a64.ldr_x(2, block, image.BLOCK_USER))
+    word(mut o, a64.ldr_x(9, block, image.BLOCK_DISPATCH))
+    word(mut o, a64.blr(9))
+
+    load_block(mut o, block)
+    for r in 0..16u32 { word(mut o, a64.ldp_q(r * 2, r * 2 + 1, SP, (image.CTX_Q + r * 32).to_i32())) }
+    for (reg, at) in STATUS {
+        word(mut o, a64.ldr_x(0, SP, at))
+        word(mut o, a64.msr(reg, 0))
+    }
+    word(mut o, a64.ldr_x(0, SP, ctx_x(18)))
+    word(mut o, a64.str_x(0, block, image.BLOCK_X18))
+    // The stub reloads x17 and x30 from here once `sp` is the guest's again.
+    word(mut o, a64.ldr_x(0, SP, ctx_x(17)))
+    word(mut o, a64.ldr_x(1, SP, ctx_x(30)))
+    word(mut o, a64.stp(0, 1, block, image.BLOCK_SCRATCH.to_i32()))
+    word(mut o, a64.ldr_x(30, SP, image.CTX_SIZE))
+    word(mut o, a64.ldr_x(17, SP, image.CTX_SP))
+    for r in [0u32, 2, 4, 6, 8, 10, 12, 14, 19, 21, 23, 25, 27] { word(mut o, a64.ldp(r, r + 1, SP, ctx_x(r).to_i32())) }
+    word(mut o, a64.ldr_x(16, SP, ctx_x(16)))
+    word(mut o, a64.ldr_x(29, SP, ctx_x(29)))
+    word(mut o, a64.mov_sp(SP, 17))
+    word(mut o, a64.RET)
+}
+
+priv const STATUS: [(u32, u32); 3] = [(a64.NZCV, image.CTX_NZCV), (a64.FPCR, image.CTX_FPCR), (a64.FPSR, image.CTX_FPSR)]
+
+/// `enter(block: u64, ctx: *Context) -> u64`: runs guest code from `ctx.pc` until it returns to
+/// `ENTER_RETURN`, and answers the guest's `x0`.
+pub const ENTER: u64 = 0
+/// Where a guest's outermost function returns. Before calling `enter`, the host sets `ctx.x[30]`
+/// to this offset plus the address the routine was loaded at.
+pub const ENTER_RETURN: u64 = 244
+/// `leave(block: u64, result: u64)`: ends the innermost `enter` from inside dispatch, which makes
+/// that `enter` answer `result`. It never returns, and the host frames above are abandoned without
+/// running their cleanup.
+pub const ENTER_LEAVE: u64 = 324
+
+/// Host registers saved by `enter`: x19 to x30, d8 to d15, the outer host stack pointer, FPCR and
+/// the platform register.
+priv const ENTER_FRAME: u32 = 192
+priv const SAVED_D: u32 = 96
+priv const SAVED_HOST_SP: u32 = 160
+priv const SAVED_X18: u32 = 176
+
+/// Position-independent code for the host to map, with the three entry points above. The block
+/// passed in must already be the current thread's. All guest registers are loaded from the context
+/// except `x17`, which holds `ctx.pc`: the last jump needs a register, and a function may not
+/// expect anything in that one.
+pub fn enter_guest_code(target: image.Target) -> Vec<u8> {
+    let o = Out { code: std.bytes.Bytes.with_capacity(512), base: 0, slot: image.block_slot(target), site: 0 }
+    emit_enter(mut o)
+    assert here(o) == ENTER_RETURN
+    load_block(mut o, 9)
+    let finish = here(o)
+    emit_finish(mut o)
+    assert here(o) == ENTER_LEAVE
+    word(mut o, a64.mov(9, 0))
+    word(mut o, a64.mov(0, 1))
+    let back = a64.b(finish.to_i64() - here(o).to_i64()) ?? a64.brk(TRAP)
+    word(mut o, back)
+    o.code.into_vec()
+}
+
+priv fn emit_enter(mut o: Out) {
+    let block: u32 = 0
+    let ctx: u32 = 1
+    word(mut o, a64.sub_i(SP, SP, ENTER_FRAME))
+    for r in [19u32, 21, 23, 25, 27, 29] { word(mut o, a64.stp(r, r + 1, SP, ((r - 19) * 8).to_i32())) }
+    for r in [8u32, 10, 12, 14] { word(mut o, a64.stp_d(r, r + 1, SP, (SAVED_D + (r - 8) * 8).to_i32())) }
+    word(mut o, a64.ldr_x(9, block, image.BLOCK_HOST_SP))
+    word(mut o, a64.mrs(10, a64.FPCR))
+    word(mut o, a64.stp(9, 10, SP, SAVED_HOST_SP.to_i32()))
+    word(mut o, a64.str_x(18, SP, SAVED_X18))
+    word(mut o, a64.mov_sp(9, SP))
+    word(mut o, a64.str_x(9, block, image.BLOCK_HOST_SP))
+
+    word(mut o, a64.ldr_x(9, ctx, ctx_x(18)))
+    word(mut o, a64.str_x(9, block, image.BLOCK_X18))
+    for (reg, at) in STATUS {
+        word(mut o, a64.ldr_x(9, ctx, at))
+        word(mut o, a64.msr(reg, 9))
+    }
+    for r in 0..16u32 { word(mut o, a64.ldp_q(r * 2, r * 2 + 1, ctx, (image.CTX_Q + r * 32).to_i32())) }
+    word(mut o, a64.mov(17, ctx))
+    word(mut o, a64.ldr_x(16, 17, image.CTX_SP))
+    word(mut o, a64.mov_sp(SP, 16))
+    for r in [0u32, 2, 4, 6, 8, 10, 12, 14, 19, 21, 23, 25, 27, 29] { word(mut o, a64.ldp(r, r + 1, 17, ctx_x(r).to_i32())) }
+    word(mut o, a64.ldr_x(16, 17, ctx_x(16)))
+    word(mut o, a64.ldr_x(17, 17, image.CTX_PC))
+    word(mut o, a64.br(17))
+}
+
+/// Returns to the host from any stack, with `x9` = the block and `x0` = the result.
+priv fn emit_finish(mut o: Out) {
+    word(mut o, a64.ldr_x(10, 9, image.BLOCK_HOST_SP))
+    word(mut o, a64.mov_sp(SP, 10))
+    word(mut o, a64.ldp(11, 12, SP, SAVED_HOST_SP.to_i32()))
+    word(mut o, a64.str_x(11, 9, image.BLOCK_HOST_SP))
+    word(mut o, a64.msr(a64.FPCR, 12))
+    // Android's shadow call stack: `leave` skips frames that would have wound it back.
+    word(mut o, a64.ldr_x(18, SP, SAVED_X18))
+    for r in [19u32, 21, 23, 25, 27, 29] { word(mut o, a64.ldp(r, r + 1, SP, ((r - 19) * 8).to_i32())) }
+    for r in [8u32, 10, 12, 14] { word(mut o, a64.ldp_d(r, r + 1, SP, (SAVED_D + (r - 8) * 8).to_i32())) }
+    word(mut o, a64.add_i(SP, SP, ENTER_FRAME))
+    word(mut o, a64.RET)
+}

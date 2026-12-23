@@ -1,0 +1,67 @@
+/// Writing generated code, at known offsets from the module's base.
+namespace rewrite
+
+priv struct Out {
+    code: std.bytes.Bytes
+    /// Offset of the first word from the module's base.
+    base: u64
+    /// Offset of the block pointer from `tpidr_el0`.
+    slot: u32
+    /// The site being worked on, for errors.
+    site: u64
+}
+
+/// The `brk` that stands where a copied exclusive sequence can't be entered.
+pub const TRAP: u32 = 0xB060
+
+priv fn here(o: Out) -> u64 { o.base + o.code.len() }
+priv fn word(mut o: Out, w: u32) { o.code.push_u32_le(w) }
+
+priv fn too_far(o: Out) -> Fault { Fault.Refused { at: o.site, reason: .TooFar } }
+
+/// The word for a `b` at `from`.
+priv fn branch(o: Out, from: u64, to: u64) -> u32 fails { Fault } {
+    a64.b(to.to_i64() - from.to_i64()) catch { a64.OutOfRange { .. } => fail too_far(o) }
+}
+
+priv fn jump(mut o: Out, to: u64) fails { Fault } {
+    let w = branch(o, here(o), to)?
+    word(mut o, w)
+}
+
+/// Points the direct branch already written at `from` somewhere else.
+priv fn repoint(mut o: Out, from: u64, to: u64) fails { Fault } {
+    let at = from - o.base
+    let w = a64.retarget(word_at(o.code, at), to.to_i64() - from.to_i64()) catch { a64.OutOfRange { .. } => fail too_far(o) }
+    o.code.put_u32_le(at, w)
+}
+
+priv fn page_address(mut o: Out, d: u32, target: u64) fails { Fault } {
+    let w = a64.adrp(d, here(o), target) catch { a64.OutOfRange { .. } => fail too_far(o) }
+    word(mut o, w)
+}
+
+/// `d` = the address `target` bytes from the module's base.
+priv fn address(mut o: Out, d: u32, target: u64) fails { Fault } {
+    page_address(mut o, d, target)?
+    word(mut o, a64.add_i(d, d, (target % 4096).to_u32()))
+}
+
+/// The offset `delta` bytes from `at`, for an instruction that names it.
+priv fn relative(o: Out, at: u64, delta: i64) -> u64 fails { Fault } {
+    let to = at.to_i64() + delta
+    if to < 0 { fail too_far(o) }
+    to.to_u64()
+}
+
+/// `p` = the thread block.
+priv fn load_block(mut o: Out, p: u32) {
+    word(mut o, a64.mrs(p, a64.TPIDR_EL0))
+    word(mut o, a64.ldr_x(p, p, o.slot))
+}
+
+/// `r` = the guest's `x18`, using no other register.
+priv fn load_x18(mut o: Out, r: u32) {
+    load_block(mut o, r)
+    word(mut o, a64.ldr_x(r, r, image.BLOCK_X18))
+}

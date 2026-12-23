@@ -1,0 +1,298 @@
+/// Load/store-exclusive sequences. A stub inside one would touch memory while the reservation is
+/// held, which can make the store fail forever, so a sequence with a site in it is copied whole.
+///
+/// Sequences are found backwards from each store-exclusive, over every direct branch in the text.
+/// If all paths back reach a load-exclusive, the words on them are the whole sequence, and no
+/// direct branch elsewhere lands inside it.
+namespace rewrite
+
+/// Longest sequence followed, in words. The architecture promises progress only within 32.
+priv const REACH: u64 = 64
+
+priv struct Window {
+    /// Every word from the load-exclusives to the store-exclusives, both included.
+    nodes: Vec<u64>
+    /// Something other than a load-exclusive leads into it.
+    open: bool
+}
+
+/// Sources of the direct branches in the text, grouped by the 4 KB page of their target.
+priv struct Branches { first: Vec<u32>, from: Vec<u32> }
+
+priv struct Text { code: Vec<image.Span>, branches: Branches }
+
+/// The sequences that must be copied, in order.
+priv fn exclusive_copies(m: image.Module, code: Vec<image.Span>, scan: Scan) -> Vec<Window> fails { Fault } {
+    if scan.store_exclusives.is_empty() { return [] }
+    let t = Text { code: code.clone(), branches: index_branches(m.bytes, code, m.text.to) }
+    let windows: Vec<Window> = []
+    let owner: Map<u64, u64> = Map.new()
+    for s in scan.store_exclusives { join(mut windows, mut owner, trace_back(m.bytes, t, s)?) }
+
+    let out: Vec<Window> = []
+    for w in windows {
+        if !w.nodes.any({ n => kind_of(a64.decode(word_at(m.bytes, n))) is .Some(_) }) { continue }
+        check_movable(m.bytes, w)?
+        out.push(Window { nodes: w.nodes.clone(), open: w.open })
+    }
+    out.sort_by { a, b => a.nodes[0].cmp(b.nodes[0]) }
+    refuse_entries(m, scan, out)?
+    out
+}
+
+/// Where a direct branch or call goes.
+@inline
+priv fn branch_target(w: u32, at: u64) -> Option<u64> {
+    let direct = (w & 0x7C00_0000) == 0x1400_0000 || (w & 0x7C00_0000) == 0x3400_0000 || (w & 0xFF00_0000) == 0x5400_0000
+    if !direct { return .None }
+    let delta = match a64.decode(w).op {
+        .Jump(d) | .Branch(d) | .Call(d) => d
+        _ => return .None
+    }
+    let to = at.to_i64() + delta
+    if to < 0 { .None } else { .Some(to.to_u64()) }
+}
+
+priv fn index_branches(bytes: [u8], code: [image.Span], end: u64) -> Branches {
+    let pages = end / 4096 + 1
+    let first: Vec<u32> = Vec.with_capacity(pages + 1)
+    for _ in 0..pages + 1 { first.push(0) }
+    let count: u64 = 0
+    for s in code {
+        let at = s.from
+        while at < s.to {
+            if branch_target(word_at(bytes, at), at) is .Some(to) && to < end {
+                first[to / 4096] += 1
+                count += 1
+            }
+            at += 4
+        }
+    }
+    // Each entry becomes the end of its page's group, and filling it backwards leaves the start.
+    let sum: u32 = 0
+    for p in 0..pages + 1 {
+        sum += first[p]
+        first[p] = sum
+    }
+    let from: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { from.push(0) }
+    for s in code {
+        let at = s.from
+        while at < s.to {
+            if branch_target(word_at(bytes, at), at) is .Some(to) && to < end {
+                first[to / 4096] -= 1
+                from[first[to / 4096]] = at.to_u32()
+            }
+            at += 4
+        }
+    }
+    Branches { first, from }
+}
+
+priv fn is_code(code: [image.Span], at: u64) -> bool {
+    let n = std.slice.partition_point(code, { s => s.to <= at })
+    n < code.len() && code[n].from <= at
+}
+
+priv fn falls_through(op: a64.Op) -> bool { !(op is .Jump(_) | .JumpRegister | .Return | .Trap | .Unknown) }
+
+/// Every instruction that can run just before the one at `at`, as far as direct flow shows. A call
+/// counts both for its target and for the word it returns to.
+priv fn before(bytes: [u8], t: Text, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at >= 4 && is_code(t.code, at - 4) && falls_through(a64.decode(word_at(bytes, at - 4)).op) { out.push(at - 4) }
+    let page = at / 4096
+    for k in t.branches.first[page]..t.branches.first[page + 1] {
+        let from = t.branches.from[k].to_u64()
+        if branch_target(word_at(bytes, from), from) == .Some(at) && !out.contains(from) { out.push(from) }
+    }
+    out
+}
+
+/// The sequence that ends with the store-exclusive at `store`.
+priv fn trace_back(bytes: [u8], t: Text, store: u64) -> Window fails { Fault } {
+    let out = Window { nodes: [store], open: false }
+    let i: u64 = 0
+    while i < out.nodes.len() {
+        let n = out.nodes[i]
+        i += 1
+        if a64.decode(word_at(bytes, n)).op == .LoadExclusive { continue }
+        let sources = before(bytes, t, n)
+        if sources.is_empty() || out.nodes.len() > REACH { fail Fault.Refused { at: store, reason: .UnpairedStoreExclusive } }
+        for p in sources {
+            if out.nodes.contains(p) { continue }
+            match a64.decode(word_at(bytes, p)).op {
+                // These end any reservation, as does the exception return after a system call.
+                .ClearExclusive | .StoreExclusive | .Svc(_) => out.open = true
+                .Call(_) | .CallRegister => {
+                    refuse_reserved_call(bytes, t, p, store)?
+                    out.open = true
+                }
+                _ => out.nodes.push(p)
+            }
+        }
+    }
+    out.nodes.sort_u64()
+    out
+}
+
+/// A stub on the other side of a call could end a reservation held across it. The search stops without an
+/// answer at `REACH`: past it, the original had no promise of progress either.
+priv fn refuse_reserved_call(bytes: [u8], t: Text, call: u64, store: u64) fails { Fault } {
+    let seen: Vec<u64> = [call]
+    let i: u64 = 0
+    while i < seen.len() && seen.len() <= REACH {
+        let n = seen[i]
+        i += 1
+        for p in before(bytes, t, n) {
+            if seen.contains(p) { continue }
+            match a64.decode(word_at(bytes, p)).op {
+                .LoadExclusive => fail Fault.Refused { at: store, reason: .CallInExclusive }
+                .ClearExclusive | .StoreExclusive | .Svc(_) => {}
+                _ => seen.push(p)
+            }
+        }
+    }
+}
+
+/// Adds a sequence, merged with any it shares words with.
+priv fn join(mut windows: Vec<Window>, mut owner: Map<u64, u64>, w: Window) {
+    let merged = Window { nodes: w.nodes.clone(), open: w.open }
+    for n in w.nodes {
+        let old = owner.lookup(n) ?? windows.len()
+        if old == windows.len() { continue }
+        for other in windows[old].nodes { if !merged.nodes.contains(other) { merged.nodes.push(other) } }
+        merged.open = merged.open || windows[old].open
+        windows[old].nodes.clear()
+        for k in merged.nodes { let _ = owner.remove(k) }
+    }
+    merged.nodes.sort_u64()
+    for n in merged.nodes { let _ = owner.insert(n, windows.len()) }
+    windows.push(merged)
+}
+
+priv fn check_movable(bytes: [u8], w: Window) fails { Fault } {
+    for n in w.nodes {
+        let word = word_at(bytes, n)
+        let i = a64.decode(word)
+        refuse_groups(i, n)?
+        let exclusive = i.op is .LoadExclusive | .StoreExclusive
+        let enters_host = kind_of(i) is .Some(.Svc) | .Some(.Counter) | .Some(.WriteTpidr)
+        if (i.memory != .None && !exclusive) || enters_host || (i.writes() >> 31) & 1 == 1 {
+            fail Fault.Refused { at: n, reason: .ExclusiveNotMovable }
+        }
+    }
+    if w.open { fail Fault.Refused { at: w.nodes[0], reason: .ExclusiveEnteredMidway } }
+}
+
+/// Indirect branches can't be followed, but the addresses they could use can be checked: no
+/// symbol, relocation, function start or `adr` may point past the start of a copied sequence.
+priv fn refuse_entries(m: image.Module, scan: Scan, windows: [Window]) fails { Fault } {
+    let inside: Set<u64> = Set.new()
+    for w in windows {
+        for n in w.nodes { if a64.decode(word_at(m.bytes, n)).op != .LoadExclusive { let _ = inside.insert(n) } }
+    }
+    if inside.is_empty() { return }
+    for s in m.symbols { if s.defined { refuse_entry(inside, s.value)? } }
+    for f in m.functions { refuse_entry(inside, f.from)? }
+    for r in m.relocs { if r.kind == .Relative { refuse_entry(inside, r.addend.to_u64())? } }
+    for a in scan.addresses { refuse_entry(inside, a)? }
+}
+
+priv fn refuse_entry(inside: Set<u64>, at: u64) fails { Fault } {
+    if inside.contains(at) { fail Fault.Refused { at, reason: .ExclusiveEnteredMidway } }
+}
+
+/// Registers that stand in for guest values throughout a copied sequence.
+@derive(Copy)
+priv struct Held { x18: u32, block: u32, tpidrro: u32, tpidr: u32 }
+
+/// A direct branch already written, and the original address it must reach.
+@derive(Copy)
+priv struct Pending { at: u64, to: u64 }
+
+/// Writes a copy of the sequence. Everything it needs from memory is loaded before the
+/// load-exclusive, and the guest's `x18` is stored after the sequence is left. The original
+/// load-exclusives lead to the copy; other sites in the original lead to `trap`.
+priv fn copy_window(mut o: Out, bytes: [u8], w: Window, trap: u64, mut sites: Vec<image.Site>) fails { Fault } {
+    let used: u32 = 0
+    let written: u32 = 0
+    for n in w.nodes {
+        let i = a64.decode(word_at(bytes, n))
+        used |= i.reads() | i.writes()
+        written |= i.writes()
+    }
+    if (~used & BORROWABLE).popcount() < 4 { fail Fault.Refused { at: w.nodes[0], reason: .ExclusiveNotMovable } }
+    let free = spare(used)
+    let held = Held { x18: free[0], block: free[1], tpidrro: free[2], tpidr: free[3] }
+    let stores_x18 = (written >> 18) & 1 == 1
+
+    let pending: Vec<Pending> = []
+    let copied: Vec<u64> = []
+    for n in w.nodes {
+        o.site = n
+        if a64.decode(word_at(bytes, n)).op == .LoadExclusive {
+            sites.push(image.Site { at: n, stub: here(o), kind: .Exclusive })
+            enter_window(mut o, held)
+            pending.push(Pending { at: here(o), to: n })
+            jump(mut o, here(o))?
+        } else if kind_of(a64.decode(word_at(bytes, n))) is .Some(_) {
+            sites.push(image.Site { at: n, stub: trap, kind: .Exclusive })
+        }
+    }
+    for k in 0..w.nodes.len() {
+        let n = w.nodes[k]
+        o.site = n
+        copied.push(here(o))
+        let falls = copy_word(mut o, word_at(bytes, n), n, held, mut pending)?
+        if falls && (k + 1 == w.nodes.len() || w.nodes[k + 1] != n + 4) {
+            pending.push(Pending { at: here(o), to: n + 4 })
+            jump(mut o, here(o))?
+        }
+    }
+    resolve(mut o, w, copied, pending, held, stores_x18)?
+}
+
+priv fn enter_window(mut o: Out, h: Held) {
+    word(mut o, a64.stp(h.x18, h.block, SP, -16))
+    word(mut o, a64.stp(h.tpidrro, h.tpidr, SP, -32))
+    load_block(mut o, h.block)
+    word(mut o, a64.ldr_x(h.x18, h.block, image.BLOCK_X18))
+    word(mut o, a64.ldr_x(h.tpidrro, h.block, image.BLOCK_TPIDRRO))
+    word(mut o, a64.ldr_x(h.tpidr, h.block, image.BLOCK_TPIDR))
+}
+
+/// Copies one instruction. Answers whether the next word follows it.
+priv fn copy_word(mut o: Out, w: u32, at: u64, h: Held, mut pending: Vec<Pending>) -> bool fails { Fault } {
+    let i = a64.decode(w)
+    let d: u32 = if a64.field(w, 0) == 18 { h.x18 } else { a64.field(w, 0) }
+    match i.op {
+        .Jump(delta) | .Branch(delta) => {
+            pending.push(Pending { at: here(o), to: relative(o, at, delta)? })
+            word(mut o, a64.rename(w, 18, h.x18))
+        }
+        .Mrs(a64.TPIDRRO_EL0) => word(mut o, a64.mov(d, h.tpidrro))
+        .Mrs(a64.TPIDR_EL0) => word(mut o, a64.mov(d, h.tpidr))
+        _ => moved(mut o, w, i, at, h.x18)?
+    }
+    falls_through(i.op)
+}
+
+/// Points each branch at the copy of its target, or at an exit that puts everything back first.
+priv fn resolve(mut o: Out, w: Window, copied: [u64], pending: [Pending], h: Held, stores_x18: bool) fails { Fault } {
+    let exits: Map<u64, u64> = Map.new()
+    for p in pending {
+        if (try w.nodes.binary_search(p.to)).ok() is .Some(k) {
+            repoint(mut o, p.at, copied[k])?
+            continue
+        }
+        if exits.lookup(p.to) is .None {
+            let _ = exits.insert(p.to, here(o))
+            if stores_x18 { word(mut o, a64.str_x(h.x18, h.block, image.BLOCK_X18)) }
+            word(mut o, a64.ldp(h.tpidrro, h.tpidr, SP, -32))
+            word(mut o, a64.ldp(h.x18, h.block, SP, -16))
+            jump(mut o, p.to)?
+        }
+        repoint(mut o, p.at, exits.lookup(p.to) ?? p.to)?
+    }
+}

@@ -1,0 +1,66 @@
+/// The few AArch64 instruction words this tool reads and writes.
+namespace patcher.a64
+
+pub struct OutOfRange { pub delta: i64 }
+
+pub const NOP: u32 = 0xD503_201F
+pub const RET: u32 = 0xD65F_03C0
+pub const SP: u32 = 31
+
+@inline pub fn is_svc(w: u32) -> bool { (w & 0xFFE0_001F) == 0xD400_0001 }
+@inline pub fn svc_imm(w: u32) -> u32 { (w >> 5) & 0xFFFF }
+
+/// `mrs xN, tpidrro_el0`, for any N.
+@inline pub fn is_mrs_tpidrro(w: u32) -> bool { (w & 0xFFFF_FFE0) == 0xD53B_D060 }
+@inline pub fn rt(w: u32) -> u32 { w & 31 }
+
+priv fn branch(op: u32, from: u64, to: u64) -> u32 fails { OutOfRange } {
+    let delta = to.to_i64() - from.to_i64()
+    if delta % 4 != 0 || delta < -0x800_0000 || delta > 0x7FF_FFFC { fail OutOfRange { delta } }
+    op | ((delta >> 2).to_u32() & 0x03FF_FFFF)
+}
+
+pub fn b(from: u64, to: u64) -> u32 fails { OutOfRange } { branch(0x1400_0000, from, to)? }
+pub fn bl(from: u64, to: u64) -> u32 fails { OutOfRange } { branch(0x9400_0000, from, to)? }
+
+/// Where a `b` or `bl` at `from` lands.
+pub fn branch_target(w: u32, from: u64) -> Option<u64> {
+    if (w & 0x7C00_0000) != 0x1400_0000 { return .None }
+    let off: i64 = ((w << 6).to_i32() >> 4).to_i64()
+    .Some((from.to_i64() + off).to_u64())
+}
+
+/// `ldr xT, <label>`, which reaches 1 MiB either way.
+pub fn ldr_lit(t: u32, from: u64, to: u64) -> u32 fails { OutOfRange } {
+    let delta = to.to_i64() - from.to_i64()
+    if delta % 4 != 0 || delta < -0x10_0000 || delta > 0xF_FFFC { fail OutOfRange { delta } }
+    0x5800_0000 | (((delta >> 2).to_u32() & 0x7_FFFF) << 5) | t
+}
+
+priv fn pair(op: u32, scale: i32, a: u32, c: u32, n: u32, off: i32) -> u32
+    requires off % scale == 0
+    requires off / scale >= -64 && off / scale <= 63
+{
+    op | (((off / scale).to_u32() & 0x7F) << 15) | (c << 10) | (n << 5) | a
+}
+
+pub fn stp_pre(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0xA980_0000, 8, a, c, n, off) }
+pub fn ldp_post(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0xA8C0_0000, 8, a, c, n, off) }
+pub fn stp(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0xA900_0000, 8, a, c, n, off) }
+pub fn ldp(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0xA940_0000, 8, a, c, n, off) }
+pub fn stp_q(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0xAD00_0000, 16, a, c, n, off) }
+pub fn ldp_q(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0xAD40_0000, 16, a, c, n, off) }
+
+pub fn str_x(t: u32, n: u32, off: u32) -> u32 requires off % 8 == 0 && off < 32768 { 0xF900_0000 | ((off / 8) << 10) | (n << 5) | t }
+pub fn ldr_x(t: u32, n: u32, off: u32) -> u32 requires off % 8 == 0 && off < 32768 { 0xF940_0000 | ((off / 8) << 10) | (n << 5) | t }
+pub fn add_i(d: u32, n: u32, v: u32) -> u32 requires v < 4096 { 0x9100_0000 | (v << 10) | (n << 5) | d }
+pub fn sub_i(d: u32, n: u32, v: u32) -> u32 requires v < 4096 { 0xD100_0000 | (v << 10) | (n << 5) | d }
+pub fn movz_w(d: u32, v: u32) -> u32 requires v < 65536 { 0x5280_0000 | (v << 5) | d }
+pub fn movk_w16(d: u32, v: u32) -> u32 requires v < 65536 { 0x72A0_0000 | (v << 5) | d }
+pub fn mov_w(d: u32, m: u32) -> u32 { 0x2A00_03E0 | (m << 16) | d }
+pub fn mrs_nzcv(t: u32) -> u32 { 0xD53B_4200 | t }
+pub fn msr_nzcv(t: u32) -> u32 { 0xD51B_4200 | t }
+pub fn blr(n: u32) -> u32 { 0xD63F_0000 | (n << 5) }
+pub fn stp_d(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0x6D00_0000, 8, a, c, n, off) }
+pub fn ldp_d(a: u32, c: u32, n: u32, off: i32) -> u32 { pair(0x6D40_0000, 8, a, c, n, off) }
+pub fn br(n: u32) -> u32 { 0xD61F_0000 | (n << 5) }

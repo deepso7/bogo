@@ -1,0 +1,179 @@
+namespace runtime
+
+fn report(name: str, ok: bool, mut bad: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { bad += 1 }
+    let word = if ok { "PASS" } else { "FAIL" }
+    std.sys.Stdio.write_out("$word $name\n")?
+}
+
+/// Whether this program is arm64, from its own ELF header. Blood has no way to ask at compile
+/// time, and `uname` names the real machine when the program is being translated.
+fn machine_is_arm() -> bool needs { C, Entry, std.Unsafe } {
+    let info: [u64; 4] = [0; 4]
+    let _ = C.dladdr(Entry.twice().raw(), mut info)
+    std.ffi.Ptr.from_raw<u16>(info[1] + 18).read() == 183
+}
+
+/// Fills in `struct sigaction`, whose layout differs between bionic and glibc.
+fn action(bionic: bool, handler: u64, flags: u64) -> [u64; 19] {
+    let a: [u64; 19] = [0; 19]
+    if bionic {
+        a[0] = flags
+        a[1] = handler
+    } else {
+        a[0] = handler
+        a[17] = flags
+    }
+    a
+}
+
+fn run_guest(entry: u64, slot: u64, mut host: Host) -> i64 needs { C, Call, Entry, std.Unsafe } {
+    let s = std.ffi.MutPtr.from_raw<u64>(slot)
+    let h = install_host(host)
+    s.write_at(0, Entry.on_trap().raw())
+    s.write_at(1, h.raw())
+    let got = Call.call(entry, 0, 0).to_i64()
+    host = h.read()
+    got
+}
+
+/// The host record at an address that stays put while the guest runs.
+fn install_host(host: Host) -> std.ffi.MutPtr<Host> needs { C, std.Unsafe } {
+    let at = pages(PAGE) ?? 0
+    let p = std.ffi.MutPtr.from_raw<Host>(at)
+    p.write(host)
+    p
+}
+
+/// Maps the patched library by hand: one read-execute piece and one writable piece.
+fn map_guest(path: std.ffi.CStr) -> u64 needs { C } fails { OsFail } {
+    let fd = C.open(path, 0)
+    if fd < 0 { fail OsFail { what: "open" } }
+    let len = C.lseek(fd, 0, 2).to_u64()
+    let base = C.mmap(0, len, PROT_R, MAP_PRIVATE, fd, 0)
+    let data = patcher.elf.slot_address(1)
+    let rx = C.mmap(base + PAGE, data - PAGE, PROT_RX, MAP_PRIVATE | MAP_FIXED, fd, PAGE.to_i64())
+    let rw = C.mmap(base + data, len - data, PROT_RW, MAP_PRIVATE | MAP_FIXED, fd, data.to_i64())
+    let _ = C.close(fd)
+    if base == MAP_FAILED || rx == MAP_FAILED || rw == MAP_FAILED { fail OsFail { what: "mmap file" } }
+    base
+}
+
+fn all(guest: Option<str>) -> u64 needs { C, Call, Entry, std.Unsafe, std.sys.Stdio } fails { OsFail, std.sys.IoError, std.Malformed } {
+    let bad: u64 = 0
+    let arm = machine_is_arm()
+    let bionic = C.dlsym(0, c"__system_property_get") != 0
+    std.sys.Stdio.write_out("machine arm64=$arm bionic=$bionic\n")?
+
+    let add = install(runtime.code.add(arm))?
+    report("generated code runs", Call.call(add, 40, 2) == 42, mut bad)?
+    let bound = install(runtime.code.bind(arm, Entry.twice().raw(), 1000))?
+    report("generated code calls back into Blood with a context", Call.call(bound, 21, 0) == 1042, mut bad)?
+
+    let xs: [u64; 5] = [9, 3, 7, 1, 5]
+    C.qsort(mut xs, 5, 8, by_value)
+    report("C calls a Blood function (qsort)", xs == [1, 3, 5, 7, 9], mut bad)?
+
+    let tp = install(runtime.code.thread_pointer(arm))?
+    report("thread pointer read by generated code", Call.call(tp, 0, 0) != 0, mut bad)?
+
+    let sum = install(runtime.code.fetch_add(arm))?
+    let key: u32 = 0
+    let _ = C.key_create(mut key, 0)
+    let mem = std.ffi.MutPtr.from_raw<u64>(pages(PAGE)?)
+    let ids: [u64; 4] = [0; 4]
+    for t in 0..4 {
+        let args = mem.add(8 + t * 8)
+        args.write_at(0, mem.raw())
+        args.write_at(1, sum)
+        args.write_at(2, key.to_u64())
+        let _ = C.pthread_create(mut ids[t], 0, Entry.thread(), args.raw())
+    }
+    let returned: u64 = 0
+    let tls_ok: bool = true
+    for t in 0..4 {
+        let args = mem.add(8 + t * 8)
+        if C.pthread_join(ids[t], args.raw() + 32) != 0 { tls_ok = false }
+        returned += args.read_at(4)
+        if args.read_at(3) != args.raw() { tls_ok = false }
+    }
+    report("4 pthreads run Blood code, atomic adds at a raw address", mem.read() == 400_000 && returned == 400, mut bad)?
+    report("per-thread values through pthread keys", tls_ok && C.getspecific(key) == 0, mut bad)?
+
+    let sw = install(runtime.code.switch(arm))?
+    let start = install(runtime.code.fiber_start(arm))?
+    let stack = pages(PAGE * 16)?
+    let f = std.ffi.MutPtr.from_raw<u64>(pages(PAGE)?)
+    let saved: u64 = if arm { 160 } else { 56 }
+    let first = std.ffi.MutPtr.from_raw<u64>(stack + PAGE * 16 - 64 - saved)
+    if arm {
+        first.write_at(0, Entry.fiber().raw())
+        first.write_at(1, f.raw())
+        first.write_at(11, start)
+    } else {
+        first.write_at(2, Entry.fiber().raw())
+        first.write_at(3, f.raw())
+        first.write_at(6, start)
+    }
+    f.write_at(0, sw)
+    f.write_at(1, first.raw())
+    for _ in 0..4 { let _ = Call.call(sw, f.raw() + 16, f.read_at(1)) }
+    report("Blood code on its own stack, switched 4 times", f.read_at(3) == 10, mut bad)?
+
+    let log = std.ffi.MutPtr.from_raw<FaultLog>(pages(PAGE)?)
+    log.write(FaultLog { seen: 0, addr: 0, pc: 0, stack: 0 })
+    let on_fault = if arm { Entry.on_fault_arm().raw() } else { Entry.on_fault_x64().raw() }
+    let handler = install(runtime.code.bind(arm, on_fault, log.raw()))?
+    let alt = pages(PAGE * 4)?
+    let _ = C.sigaltstack([alt, 0, PAGE * 4], 0)
+    let old: [u64; 19] = [0; 19]
+    let act = action(bionic, handler, 0x0800_0004)
+    let set = C.sigaction(11, .Some(act), mut old)
+    let hole = C.mmap(0, PAGE, 0, MAP_PRIVATE | MAP_ANON, -1, 0)
+    let peek = install(runtime.code.peek(arm))?
+    let got = Call.call(peek, hole + 0x128, 0)
+    let _ = C.sigaction(11, .Some(old), mut act)
+    let seen = log.read()
+    report("SIGSEGV handler in Blood fixes a fault and resumes", set == 0 && got == 77 && seen.seen == 1 && seen.addr == hole + 0x128 && seen.pc == peek, mut bad)?
+    report("the handler ran on the alternate stack", seen.stack > alt && seen.stack < alt + PAGE * 4, mut bad)?
+
+    if guest is .Some(path) && arm {
+        let _ = C.setspecific(key, pages(PAGE)?)
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path)?
+            for how in ["mmap", "dlopen"] {
+                let entry: u64 = 0
+                let slot: u64 = 0
+                if how == "mmap" {
+                    let base = map_guest(cpath)?
+                    entry = base + PAGE + 8
+                    slot = base + patcher.elf.slot_address(1)
+                } else {
+                    let lib = C.dlopen(cpath, 2)
+                    if lib == 0 { fail OsFail { what: "dlopen" } }
+                    entry = C.dlsym(lib, c"bogo_entry")
+                    slot = C.dlsym(lib, c"bogo_slot")
+                }
+                let host = Host { tls_key: key.to_u64(), calls: 0, tls_reads: 0, checksum: 0 }
+                let r = run_guest(entry, slot, mut host)
+                std.sys.Stdio.write_out("guest returned $r after ${host.calls} calls and ${host.tls_reads} thread pointer reads\n")?
+                report("patched guest through $how", r == 1385 && host.calls == 13 && host.tls_reads == 5 && host.checksum == 0x27 + 10 + 2 + 0xFFFF, mut bad)?
+            }
+        }
+    }
+    bad
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let guest: Option<str> = if args.len() > 0 { .Some(args[0].clone()) } else { .None }
+    provide { std.Unsafe, C, Entry } { provide { Call } {
+        try { if all(guest)? == 0 { 0 } else { 1 } } catch {
+            OsFail { what } => {
+                std.sys.Stdio.eprintln("failed: $what")
+                3
+            }
+            std.sys.IoError { .. } | std.Malformed { .. } => 4
+        }
+    } }
+}

@@ -1,0 +1,132 @@
+namespace maxwell
+
+/// Why a shader can't be translated. `at` is an offset into the program's bytes, header included.
+@derive(Eq, Show)
+pub struct Error { pub at: u32, pub why: str }
+
+/// Bytes before the first instruction: the shader program header.
+pub const HEADER_BYTES: u32 = 0x50
+
+pub struct Instruction {
+    /// Offset from the first instruction word.
+    pub at: u32
+    pub word: u64
+    pub op: Op
+    pub source: Source
+    pub slots: Vec<Slot>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Operand {
+    Register { index: u32 }
+    Constant { value: u32 }
+    Bank { bank: u32, byte: u32 }
+}
+
+/// A predicate register, perhaps inverted. Number 7 is always true.
+@derive(Copy, Eq, Show)
+pub struct Predicate { pub index: u32, pub inverted: bool }
+
+pub fn Predicate.always(p: Predicate) -> bool { p.index == PT && !p.inverted }
+pub fn Predicate.never(p: Predicate) -> bool { p.index == PT && p.inverted }
+
+/// A field's bits, if this form has the field.
+pub fn Instruction.find(i: Instruction, field: Field) -> Option<u32> {
+    for s in i.slots { if s.field == field { return .Some(((i.word & s.mask()) >> s.at).to_u32()) } }
+    .None
+}
+
+/// A field's bits, or 0 if this form doesn't have the field.
+pub fn Instruction.get(i: Instruction, field: Field) -> u32 { i.find(field) ?? 0 }
+
+pub fn Instruction.has(i: Instruction, field: Field) -> bool { i.get(field) != 0 }
+
+pub fn Instruction.guard(i: Instruction) -> Predicate {
+    // The instructions that open a jump target have no guard.
+    if !i.slots.contains(GUARD[0]) { return Predicate { index: PT, inverted: false } }
+    Predicate { index: i.get(.Guard), inverted: i.has(.GuardNot) }
+}
+
+fn Instruction.bank(i: Instruction) -> Operand { .Bank { bank: i.get(.Bank), byte: i.get(.BankWord) * 4 } }
+
+/// The second source.
+pub fn Instruction.b(i: Instruction) -> Operand {
+    let low = i.get(.Imm)
+    let sign = i.get(.ImmSign)
+    match i.source {
+        .Register => .Register(i.get(.B))
+        .BankThird => .Register(i.get(.C))
+        .Bank => i.bank()
+        .Float => .Constant((low << 12) | (sign << 31))
+        .Int => .Constant(if sign == 1 { low | 0xFFF8_0000 } else { low })
+        .Word => .Constant(i.get(.Word))
+        .Half => .Constant(i.get(.Half))
+    }
+}
+
+/// The third source.
+pub fn Instruction.c(i: Instruction) -> Operand {
+    if i.source is .BankThird { i.bank() } else { .Register(i.get(.C)) }
+}
+
+/// Where a jump goes, as an offset like `at`. Scheduling words aren't instructions, so a jump to one
+/// means the instruction after it.
+pub fn Instruction.target(i: Instruction) -> i64 {
+    let raw = i.get(.Jump)
+    let distance = (raw << 8).to_i32() >> 8
+    let to = i.at.to_i64() + 8 + distance.to_i64()
+    if to % 32 == 0 { to + 8 } else { to }
+}
+
+/// The instruction after this one.
+pub fn after(at: u32) -> u32 { if (at + 8) % 32 == 0 { at + 16 } else { at + 8 } }
+
+/// The first instruction; a scheduling word comes before it.
+pub const FIRST: u32 = 8
+
+priv fn word_at(code: [u8], at: u32) -> u64 {
+    let v: u64 = 0
+    for k in 0..8 { v |= code[at.to_u64() + k].to_u64() << (k * 8) }
+    v
+}
+
+/// Reads instructions one at a time, so data after the last one is never looked at.
+pub struct Decoder { priv rows: Vec<Row> }
+
+pub fn Decoder.new() -> Decoder { Decoder { rows: table() } }
+
+pub fn Decoder.decode(d: Decoder, code: [u8], at: u32) -> Instruction fails { Error } {
+    if at % 8 != 0 || at % 32 == 0 || at.to_u64() + 8 > code.len() {
+        fail Error { at: at + HEADER_BYTES, why: "no instruction here" }
+    }
+    let word = word_at(code, at)
+    for r in d.rows {
+        if (word ^ r.code) & r.fixed() == 0 {
+            return Instruction { at, word, op: r.op, source: r.source, slots: r.slots.clone() }
+        }
+    }
+    fail Error { at: at + HEADER_BYTES, why: "unknown instruction ${hex(word)}" }
+}
+
+priv fn hex(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for k in 0..16 { out.push_byte(digits.byte((v >> (60 - k * 4)) & 15)) }
+    out.to_str() ?? ""
+}
+
+/// What the scheduling word says about one instruction. The translator doesn't need it, because it
+/// only describes timing.
+@derive(Copy, Eq, Show)
+pub struct Schedule { pub stall: u32, pub yields: bool, pub write_barrier: u32, pub read_barrier: u32, pub wait: u32, pub reuse: u32 }
+
+/// `slot` is 0 to 2, the instruction's place after the scheduling word.
+pub fn Schedule.read(word: u64, slot: u32) -> Schedule
+    requires slot < 3
+{
+    let v = (word >> (slot * 21)).to_u32()
+    Schedule {
+        stall: v & 15, yields: (v >> 4) & 1 == 1, write_barrier: (v >> 5) & 7, read_barrier: (v >> 8) & 7
+        wait: (v >> 11) & 63, reuse: (v >> 17) & 15
+    }
+}

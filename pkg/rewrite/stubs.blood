@@ -1,0 +1,187 @@
+/// The stub for one instruction outside any copied exclusive sequence.
+///
+/// A stub needs registers the instruction doesn't use. It spills them below the guest's `sp`,
+/// within `image.SPILL_BYTES`, and puts them back before it leaves.
+namespace rewrite
+
+priv const SP: u32 = a64.SP
+
+priv fn emit_stub(mut o: Out, w: u32, f: Found, gate: u64) fails { Fault } {
+    let i = a64.decode(w)
+    let next = f.at + 4
+    match (f.kind, i.op) {
+        (.Svc, .Svc(n)) => host_call(mut o, image.code_of(image.CODE_SVC, n), .Some(next), gate)?
+        (.Counter, _) => host_call(mut o, image.code_of(image.CODE_COUNTER, a64.field(w, 0)), .Some(next), gate)?
+        (.ReadTpidrro, _) => read_slot(mut o, a64.field(w, 0), image.BLOCK_TPIDRRO, next)?
+        (.ReadTpidr, _) => read_slot(mut o, a64.field(w, 0), image.BLOCK_TPIDR, next)?
+        (.WriteTpidr, _) => write_tpidr(mut o, a64.field(w, 0), next)?
+        _ => x18_stub(mut o, w, i, f.at)?
+    }
+}
+
+/// x0 to x17.
+priv const BORROWABLE: u32 = 0x3_FFFF
+
+/// Registers to borrow: the first ones not in `used`, starting with the least precious.
+priv fn spare(used: u32) -> [u32; 4] {
+    let out: [u32; 4] = [0; 4]
+    let n: u64 = 0
+    for r in [16u32, 17, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0] {
+        if n < 4 && (used >> r) & 1 == 0 {
+            out[n] = r
+            n += 1
+        }
+    }
+    out
+}
+
+priv fn read_slot(mut o: Out, d: u32, slot: u32, next: u64) fails { Fault } {
+    if d == 18 {
+        word(mut o, a64.stp(16, 17, SP, -16))
+        load_block(mut o, 17)
+        word(mut o, a64.ldr_x(16, 17, slot))
+        word(mut o, a64.str_x(16, 17, image.BLOCK_X18))
+        word(mut o, a64.ldp(16, 17, SP, -16))
+    } else if d != a64.ZR {
+        load_block(mut o, d)
+        word(mut o, a64.ldr_x(d, d, slot))
+    }
+    jump(mut o, next)?
+}
+
+priv fn write_tpidr(mut o: Out, t: u32, next: u64) fails { Fault } {
+    if t == 18 {
+        word(mut o, a64.stp(16, 17, SP, -16))
+        load_block(mut o, 17)
+        word(mut o, a64.ldr_x(16, 17, image.BLOCK_X18))
+        word(mut o, a64.str_x(16, 17, image.BLOCK_TPIDR))
+        word(mut o, a64.ldp(16, 17, SP, -16))
+    } else {
+        let p = spare(1u32 << t)[0]
+        word(mut o, a64.stur_x(p, SP, -8))
+        load_block(mut o, p)
+        word(mut o, a64.str_x(t, p, image.BLOCK_TPIDR))
+        word(mut o, a64.ldur_x(p, SP, -8))
+    }
+    jump(mut o, next)?
+}
+
+/// `br x18` and `ret x18` are refused. A64 can only jump to an address held in a register, so a
+/// stub must leave the target in one it has not restored. At a jump table every register may be
+/// live at the target, and the target isn't known here. Only recovering the table, or proving a
+/// register dead at every target, would make it safe. `blr x18` is a call, and the procedure call
+/// standard lets any call lose `x17`.
+priv fn x18_stub(mut o: Out, w: u32, i: a64.Insn, at: u64) fails { Fault } {
+    match i.op {
+        .JumpRegister | .Return => fail Fault.Refused { at, reason: .JumpThroughX18 }
+        .CallRegister => call_x18(mut o, w, at)?
+        .Branch(d) => branch_on_x18(mut o, w, at, relative(o, at, d)?)?
+        _ => with_x18(mut o, w, i, at)?
+    }
+}
+
+/// The return address must be the original one: unwinders and stack traces look it up.
+priv fn call_x18(mut o: Out, w: u32, at: u64) fails { Fault } {
+    // The authenticated forms sign and check addresses, which a copy would not reproduce.
+    if w != a64.blr(18) { fail Fault.Refused { at, reason: .JumpThroughX18 } }
+    load_x18(mut o, 17)
+    address(mut o, 30, at + 4)?
+    word(mut o, a64.br(17))
+}
+
+priv fn branch_on_x18(mut o: Out, w: u32, at: u64, taken: u64) fails { Fault } {
+    word(mut o, a64.stur_x(16, SP, -8))
+    load_x18(mut o, 16)
+    let branch_at = here(o)
+    word(mut o, a64.rename(w, 18, 16))
+    word(mut o, a64.ldur_x(16, SP, -8))
+    jump(mut o, at + 4)?
+    let there = here(o)
+    repoint(mut o, branch_at, there)?
+    word(mut o, a64.ldur_x(16, SP, -8))
+    jump(mut o, taken)?
+}
+
+/// Runs an ordinary instruction with another register standing in for `x18`.
+priv fn with_x18(mut o: Out, w: u32, i: a64.Insn, at: u64) fails { Fault } {
+    refuse_groups(i, at)?
+    let reads = i.reads()
+    let writes = i.writes()
+    let changes = (writes >> 18) & 1 == 1
+    let uses_sp = i.names(31)
+    let free = spare(reads | writes)
+    let (r, p) = (free[0], free[1])
+    let own = only_written(reads, writes)
+
+    if !changes && own < 31 {
+        // The instruction's own result register can hold x18 until it is overwritten.
+        load_x18(mut o, own)
+        moved(mut o, w, i, at, own)?
+    } else if uses_sp && ((writes >> 31) & 1 == 1 || i.memory == .Anywhere) {
+        through_block(mut o, w, i, at, r, p)?
+    } else if !changes {
+        word(mut o, a64.stur_x(r, SP, -8))
+        load_x18(mut o, r)
+        moved(mut o, w, i, at, r)?
+        word(mut o, a64.ldur_x(r, SP, -8))
+    } else {
+        word(mut o, a64.stp(r, p, SP, -16))
+        load_block(mut o, p)
+        if (reads >> 18) & 1 == 1 { word(mut o, a64.ldr_x(r, p, image.BLOCK_X18)) }
+        moved(mut o, w, i, at, r)?
+        word(mut o, a64.str_x(r, p, image.BLOCK_X18))
+        word(mut o, a64.ldp(r, p, SP, -16))
+    }
+    jump(mut o, at + 4)?
+}
+
+/// The instruction moves `sp`, or may write below it, so nothing can stay spilled there while it
+/// runs. The borrowed registers wait in the block instead, which one of them points to until the
+/// last load.
+priv fn through_block(mut o: Out, w: u32, i: a64.Insn, at: u64, r: u32, p: u32) fails { Fault } {
+    let saved = image.BLOCK_SCRATCH
+    word(mut o, a64.stp(r, p, SP, -16))
+    load_block(mut o, p)
+    word(mut o, a64.ldur_x(r, SP, -16))
+    word(mut o, a64.str_x(r, p, saved))
+    word(mut o, a64.ldur_x(r, SP, -8))
+    word(mut o, a64.str_x(r, p, saved + 8))
+    word(mut o, a64.ldr_x(r, p, image.BLOCK_X18))
+    moved(mut o, w, i, at, r)?
+    if (i.writes() >> 18) & 1 == 1 { word(mut o, a64.str_x(r, p, image.BLOCK_X18)) }
+    word(mut o, a64.ldp(r, p, p, saved.to_i32()))
+}
+
+/// A register the instruction writes without reading, or 31.
+priv fn only_written(reads: u32, writes: u32) -> u32 {
+    for r in 0..31u32 {
+        if r != 18 && (writes & ~reads) >> r & 1 == 1 { return r }
+    }
+    31
+}
+
+priv fn refuse_groups(i: a64.Insn, at: u64) fails { Fault } {
+    for k in 0..i.used {
+        let u = i.slots[k]
+        if u.count > 1 && u.reg <= 18 && u.reg + u.count > 18 { fail Fault.Refused { at, reason: .X18InGroup } }
+    }
+}
+
+/// The instruction from `at`, with `r` for `x18`, doing the same from here.
+priv fn moved(mut o: Out, w: u32, i: a64.Insn, at: u64, r: u32) fails { Fault } {
+    let d: u32 = if a64.field(w, 0) == 18 { r } else { a64.field(w, 0) }
+    match i.op {
+        .Adr(delta) => address(mut o, d, relative(o, at, delta)?)?
+        .Adrp(delta) => page_address(mut o, d, relative(o, at / 4096 * 4096, delta)?)?
+        .LoadLiteral(delta) => {
+            address(mut o, d, relative(o, at, delta)?)?
+            let load: u32 = match w >> 30 {
+                0 => 0xB940_0000
+                1 => 0xF940_0000
+                _ => 0xB980_0000
+            }
+            word(mut o, load | (d << 5) | d)
+        }
+        _ => word(mut o, a64.rename(w, 18, r))
+    }
+}

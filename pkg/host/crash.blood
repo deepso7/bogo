@@ -1,0 +1,120 @@
+/// Reports a crash: the signal, where it was in the program, and the registers.
+///
+/// A signal handler may do very little, so this one only saves the registers and returns to
+/// `bogo_report_crash` instead of to the code that crashed. That runs as an ordinary function on a
+/// stack of its own and ends the process.
+namespace host
+
+@repr(C) @derive(Copy)
+priv struct SignalInfo { signal: i32, error: i32, code: i32, unused: i32, address: u64 }
+
+/// The start of `ucontext_t` on arm64, in 8-byte words. The same on Bionic and glibc.
+@repr(C) @derive(Copy)
+priv struct MachineState { words: [u64; 57] }
+
+priv const STATE_X0: u64 = 23
+priv const STATE_SP: u64 = 54
+priv const STATE_PC: u64 = 55
+
+@repr(C) @derive(Copy)
+priv struct Crash {
+    /// This record's own address.
+    at: u64
+    host: u64
+    /// Address of a mutex that the first thread to crash takes and never gives back.
+    lock: u64
+    stack_top: u64
+    report: u64
+    thread: i32
+    signal: i32
+    address: u64
+    /// x0 to x30, sp and pc.
+    registers: [u64; 33]
+}
+
+priv const SA_SIGINFO_ONSTACK: u64 = 0x0800_0004
+priv const CRASH_STACK: u64 = 0x4_0000
+
+priv const SIGNALS: [(i32, str); 7] = [
+    (4, "illegal instruction"), (5, "breakpoint or trap"), (6, "abort"), (7, "bus error"), (8, "arithmetic error"),
+    (11, "invalid memory access"), (31, "system call the kernel refuses")
+]
+
+@c_fn("bogo_on_signal", signal_safe: true)
+priv fn on_signal(signal: i32, info: SignalInfo, mut state: MachineState, mut crash: Crash) needs { C } {
+    if C.mutex_trylock(crash.lock) != 0 {
+        if crash.thread == C.gettid() {
+            let _ = C.write(1, b"result: crashed again while reporting a crash\n")
+            C.exit_now(EXIT_CRASHED)
+        }
+        while true { let _ = C.pause() }
+    }
+    crash.thread = C.gettid()
+    crash.signal = signal
+    crash.address = info.address
+    for i in 0..33u64 { crash.registers[i] = state.words[STATE_X0 + i] }
+    state.words[STATE_X0] = crash.at
+    state.words[STATE_SP] = crash.stack_top
+    state.words[STATE_PC] = crash.report
+}
+
+priv fn install_crash_handler(host_at: u64, bionic: bool) needs { C, Entry, std.Unsafe } fails { Error } {
+    let page = allocate(image.HOST_PAGE)?
+    let lock = page + image.HOST_PAGE / 2
+    let _ = C.mutex_init(lock, 0)
+    at<Crash>(page).write(Crash {
+        at: page, host: host_at, lock, stack_top: allocate(CRASH_STACK)? + CRASH_STACK, report: Entry.report_crash().raw(),
+        thread: 0, signal: 0, address: 0, registers: [0; 33],
+    })
+    let entry = install_signal_entry(Entry.on_signal().raw(), page)?
+    for (signal, _) in SIGNALS {
+        if C.sigaction(signal, signal_action(bionic, entry), 0) != 0 { fail bad("can't handle signal $signal") }
+    }
+}
+
+/// `struct sigaction`. Blood's own has glibc's layout, which is wrong on Android.
+priv fn signal_action(bionic: bool, handler: u64) -> [u64; 19] {
+    let a: [u64; 19] = [0; 19]
+    if bionic {
+        a[0] = SA_SIGINFO_ONSTACK
+        a[1] = handler
+    } else {
+        a[0] = handler
+        a[17] = SA_SIGINFO_ONSTACK
+    }
+    a
+}
+
+@c_fn("bogo_report_crash")
+priv fn report_crash(crash: u64) {
+    provide { C, std.Unsafe } { provide { Call } {
+        // The crash may have interrupted something that holds the allocator's lock.
+        let _ = C.alarm(5)
+        let c = at<Crash>(crash).read()
+        let h = at<Host>(c.host).read()
+        end_run(h, EXIT_CRASHED, crash_text(h, c))
+    } }
+}
+
+priv fn crash_text(h: Host, c: Crash) -> str needs { Native } {
+    let name = signal_name(c.signal)
+    let out: str = "crash: $name (signal ${c.signal}) at address ${hex(c.address)}\n"
+    out.push("  in ${describe(h, c.registers[32])}\n  called from ${describe(h, c.registers[30])}\n")
+    let slot = at<u64>(Call.call(h.routines.thread_pointer, 0, 0, 0) + h.block_slot).read()
+    if slot >= h.slots && slot < h.slots + MAX_THREADS * SLOT_SIZE {
+        let g = at<Guest>(slot + SLOT_GUEST).read()
+        out.push("  guest thread ${g.index}, guest x18 ${hex(at<u64>(slot).read_at((image.BLOCK_X18 / 8).to_u64()))}\n")
+        if module_at(h, c.registers[32]) is .None && g.context != 0 {
+            let x = at<image.Context>(g.context).read()
+            out.push("  in a host call from ${describe(h, x.pc)}, which returns to ${describe(h, x.x[30])}\n")
+        }
+    } else { out.push("  not a guest thread\n") }
+    for i in 0..31u64 { out.push("  x$i ${hex(c.registers[i])}${if i % 4 == 3 { "\n" } else { "" }}") }
+    out.push("  sp ${hex(c.registers[31])}\n  pc ${hex(c.registers[32])}\nresult: crashed: $name at ${describe(h, c.registers[32])}")
+    out
+}
+
+priv fn signal_name(signal: i32) -> str {
+    for (known, name) in SIGNALS { if known == signal { return name.clone() } }
+    "unknown signal"
+}

@@ -1,0 +1,197 @@
+/// Rewrites test programs and random instructions, and writes them out for `harness.c` to run.
+namespace exec
+
+/// What `harness.c` maps, at the same addresses. Keep the two in step.
+priv const TEXT: u64 = 0x4000_0000
+priv const DATA: u64 = 0x1000_0000
+priv const STACK: u64 = 0x2000_0000
+/// Each random instruction sits in a block of four words.
+priv const BLOCK: u64 = 16
+
+priv fn module(move text: Vec<u8>, imports: u64) -> image.Module {
+    let bytes = std.bytes.Bytes.from_vec(move text)
+    while bytes.len() % 4096 != 0 { bytes.push_byte(0) }
+    let end = bytes.len()
+    let symbols: Vec<image.Symbol> = [image.Symbol { name: "", value: 0, size: 0, defined: false, weak: false, is_function: false }]
+    for n in 0..imports { symbols.push(image.Symbol { name: "import$n", value: 0, size: 0, defined: false, weak: false, is_function: true }) }
+    let none = image.Span { from: end, to: end }
+    image.Module {
+        name: "test", kind: .Nso, build_id: [], bytes: bytes.into_vec(), text: image.Span { from: 0, to: end },
+        ro: none, data: none, bss: none, text_data: [], functions: [], dynamic: .None, relocs: [], symbols,
+    }
+}
+
+priv fn write_out(path: str, m: image.Module, target: image.Target) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, rewrite.Fault, rewrite.Unsound } {
+    let r = rewrite.rewrite(m, target)?
+    rewrite.verify(m, r)?
+    let enter = rewrite.enter_guest_code(target)
+    let out = std.bytes.Bytes.new()
+    for v in [m.bytes.len(), r.code_off, r.code.len(), r.imports.len(), enter.len(), rewrite.ENTER_RETURN, rewrite.ENTER_LEAVE, image.block_slot(target).to_u64()] { out.push_u64_le(v) }
+    for i in r.imports { out.push_u64_le(i.stub) }
+    out.push_bytes(m.bytes)
+    out.push_bytes(r.bytes)
+    out.push_bytes(r.code)
+    out.push_bytes(enter)
+    std.sys.Fs.write(path, out.into_vec())?
+    std.sys.Stdio.write_out("${r.sites.len()} sites, ${r.code.len()} bytes of generated code\n")?
+}
+
+@overflow(wrap)
+priv fn next(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s * 0x2545_F491_4F6C_DD1D
+}
+
+/// One random instruction and the registers to run it with.
+priv struct Case { word: u32, x: Vec<u64>, sp: u64, nzcv: u64, ignore: u64 }
+
+/// Offsets of a load that could read what a stub spilled just below `sp`. The contract gives
+/// those 32 bytes to stubs, so such a load has no defined result.
+priv fn reads_spill(w: u32, i: a64.Insn) -> bool {
+    if a64.field(w, 5) != 31 || i.memory != .Anywhere { return false }
+    let offset: i32 = match (w >> 24) & 0x3B {
+        0x38 | 0x19 => (w << 11).to_i32() >> 23
+        0x28 | 0x29 => ((w << 10).to_i32() >> 25) * 16
+        _ => return false
+    }
+    offset < 0
+}
+
+/// Whether the harness can run this instruction by itself in both forms.
+priv fn runnable(w: u32, i: a64.Insn) -> bool {
+    if !i.names(18) || reads_spill(w, i) { return false }
+    for k in 0..i.used { if i.slots[k].count > 1 { return false } }
+    match i.op {
+        .Plain => (w >> 24) != 0xD5
+        .Branch(_) | .Adr(_) | .Adrp(_) | .LoadLiteral(_) | .LoadExclusive => true
+        .CallRegister => w == a64.blr(18)
+        .Mrs(r) | .Msr(r) => r == a64.NZCV || r == a64.FPCR || r == a64.FPSR || r == a64.TPIDR_EL0 || (r == a64.TPIDRRO_EL0 && w >> 20 == 0xD53)
+        _ => false
+    }
+}
+
+priv fn random_word(mut s: u64) -> u32 {
+    let groups: [u32; 12] = [4, 5, 5, 6, 8, 9, 10, 12, 13, 13, 14, 15]
+    let r = next(mut s)
+    let w = ((r >> 32).to_u32() & 0xE1FF_FFFF) | (groups[r % 12] << 25)
+    let system: [u32; 6] = [a64.NZCV, a64.FPCR, a64.FPSR, a64.TPIDR_EL0, a64.TPIDRRO_EL0, a64.NZCV]
+    match (r >> 8) % 40 {
+        0 => return a64.mrs(18, system[(r >> 16) % 6])
+        1 => return a64.msr(system[(r >> 16) % 4], 18)
+        2 => return a64.blr(18)
+        // The stack pointer's own forms are rare among random words.
+        3 | 4 => w = (w & 0xE1FF_FC1F) | (5u32 << 25) | 0x0100_0000 | (31u32 << 5)
+        5 | 6 => w = (w & 0xE1FF_FC1F) | (4u32 << 25) | (31u32 << 5) | (if (r >> 20) & 1 == 0 { 0x3000_0000u32 } else { 0x2000_0000 })
+        _ => {}
+    }
+    let at = [0u32, 5, 10, 16, 0, 5][(r >> 24) % 6]
+    w = (w & ~(31u32 << at)) | (18u32 << at)
+    match a64.decode(w).op {
+        // Taken branches land on the third word of the block, and literals start there.
+        .Branch(_) => a64.retarget(w, 8) ?? a64.NOP
+        .LoadLiteral(_) => (w & 0xFF00_001F) | (2u32 << 5)
+        // An address before the module is refused.
+        .Adr(_) | .Adrp(_) => w & 0xFF7F_FFFF
+        _ => w
+    }
+}
+
+priv fn random_case(at: u64, mut s: u64) -> Case {
+    let w = random_word(mut s)
+    while !runnable(w, a64.decode(w)) { w = random_word(mut s) }
+    let i = a64.decode(w)
+    let x: Vec<u64> = []
+    for _ in 0..31 {
+        let v = next(mut s)
+        x.push(if v % 3 == 0 { v >> 58 } else { v })
+    }
+    if i.memory != .None {
+        for k in 0..i.used {
+            let u = i.slots[k]
+            if u.reg < 31 && u.at == 16 { x[u.reg] = next(mut s) % 8 * 16 }
+        }
+        for k in 0..i.used {
+            let u = i.slots[k]
+            if u.reg < 31 && (u.at == 5 || (w & 0x3B20_0C00) == 0x1900_0400) { x[u.reg] = DATA + 4096 + next(mut s) % 32 * 16 }
+        }
+    }
+    if i.op == .CallRegister { x[18] = at + 12 }
+    // A call may lose x17; nothing else may.
+    let ignore: u64 = if i.op == .CallRegister { 1 << 17 } else { 0 }
+    Case { word: w, x, sp: STACK + 2048, nzcv: (next(mut s) >> 60) << 28, ignore }
+}
+
+/// Writes random single instructions with `x18` in them, and the state to start each one in.
+priv fn fuzz(out: str, count: u64, seed: u64, target: image.Target) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, rewrite.Fault, rewrite.Unsound } {
+    let text = std.bytes.Bytes.new()
+    let table = std.bytes.Bytes.new()
+    let s = seed * 2 + 1
+    table.push_u64_le(count)
+    for n in 0..count {
+        let c = random_case(TEXT + n * BLOCK, mut s)
+        text.push_u32_le(c.word)
+        for v in 1..4u32 { text.push_u32_le(a64.brk(v)) }
+        table.push_u64_le(n * BLOCK)
+        for v in c.x { table.push_u64_le(v) }
+        for v in [c.sp, c.nzcv, c.ignore] { table.push_u64_le(v) }
+    }
+    write_out(out, module(text.into_vec(), 0), target)?
+    std.sys.Fs.write("$out.cases", table.into_vec())?
+}
+
+/// Ordinary code with one site in every `every` words and an exclusive loop in every 4 KB.
+priv fn synthetic(len: u64, every: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let plain: [u32; 8] = [0xF940_0261, 0x9100_4294, 0xEB01_001F, 0xB400_0060, 0xAA13_03E0, 0x9400_0010, 0xF900_07E8, 0x5400_0021]
+    let sites: [u32; 8] = [0xAA12_03E0, 0xF940_0252, 0x9100_4252, 0xF900_0012, 0xD53B_D068, 0xB400_0032, 0x9000_0012, 0xD400_0021]
+    let atomic: [u32; 4] = [0xC85F_FC08, 0x9100_0508, 0xC809_FC08, 0x35FF_FFA9]
+    for i in 0..len / 4 {
+        let in_page = i % 1024
+        out.push_u32_le(if in_page < 4 { atomic[in_page] } else if i % every == 7 { sites[i / every % 8] } else { plain[i % 8] })
+    }
+    out.into_vec()
+}
+
+priv fn bench(mb: u64, every: u64) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, rewrite.Fault, rewrite.Unsound } {
+    let m = module(synthetic(mb * 1_000_000, every), 100)
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let r = rewrite.rewrite(m, .Android)?
+        let t1 = std.sys.Clock.now()
+        rewrite.verify(m, r)?
+        let t2 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("$mb MB, ${r.sites.len()} sites, ${r.code.len()} bytes generated: rewrite ${(t1 - t0) / 1000} us, verify ${(t2 - t1) / 1000} us\n")?
+    }
+}
+
+priv fn target_named(s: str) -> image.Target { if s == "android" { .Android } else { .LinuxTest } }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    try {
+        if args.len() == 5 && args[0] == "pack" {
+            write_out(args[2], module(std.sys.Fs.read(args[1])?, std.num.parse_u64(args[3])?), target_named(args[4]))?
+        } else if args.len() == 5 && args[0] == "fuzz" {
+            fuzz(args[1], std.num.parse_u64(args[2])?, std.num.parse_u64(args[3])?, target_named(args[4]))?
+        } else if args.len() == 3 && args[0] == "bench" {
+            bench(std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?)?
+        } else {
+            std.sys.Stdio.eprintln("usage: exec pack TEXT OUT IMPORTS linux|android | fuzz OUT COUNT SEED linux|android | bench MB EVERY")
+            return 2
+        }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write $path")
+        rewrite.Fault.Range { what } => complain("bad range: $what")
+        rewrite.Fault.Refused { at, reason } => complain("refused at $at: $reason")
+        rewrite.Unsound { at, what } => complain("unsound at $at: $what")
+        std.Malformed { .. } | std.Overflow { .. } => complain("not a number")
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("exec: $why")
+    1
+}

@@ -200,9 +200,10 @@ expect() {
     fi
 }
 
+# Some graphics drivers print lines of their own first, under the app's name.
 test_endings() {
     while IFS='|' read -r number code pattern; do
-        expect "$1" endings "$number" "$code" "$pattern" </dev/null || true
+        expect "$1" endings "$number" "$code" "*$pattern" </dev/null || true
     done <<'TABLE'
 1|0|result: exited
 2|70|result: stopped: system call 0x7f at main+0x* (original code) isn't implemented
@@ -245,7 +246,7 @@ test_pictures() {
     case $output in *"Validation Error"*) fail "$1 scene3d: Vulkan's validation layer" "$output"; return 1 ;; esac
     matched=$(echo "$output" | python3 "$root/tests/pictures.py") || { fail "$1 scene3d" "$matched"; return 1; }
     echo "$1: $matched"
-    echo "$output" | sed -n "s/^scene: microseconds for \(.*\) \([0-9]*\) 0$/$1 (software graphics): \2 us for \1/p; s/^graphics: \(.* programs ready\)/$1 (software graphics): \1/p"
+    echo "$output" | sed -n "s/^scene: microseconds for \(.*\) \([0-9]*\) 0$/$1: \2 us for \1/p; s/^graphics: \(.* programs ready\)/$1: \1/p"
 }
 
 # For the benchmark, whose numbers mean little when the code is translated.

@@ -45,6 +45,7 @@ priv fn check_one(c: Command, memory: [Span]) needs { Tiling } fails { Error } {
             if span.bytes > MAX_UNIFORM_BYTES { fail bad("a uniform buffer has at most 64 KB") }
             check_span(span, memory)?
         }
+        .SetConstants { bytes, .. } => { if bytes.len() == 0 || bytes.len() > MAX_UNIFORM_BYTES { fail bad("a uniform buffer of ${bytes.len()} bytes") } }
         .SetStorage { span, .. } => {
             check_span(span, memory)?
             if span.at % STORAGE_ALIGNMENT != 0 { fail bad("a storage buffer at ${span.at}, which isn't a multiple of $STORAGE_ALIGNMENT") }
@@ -83,6 +84,17 @@ priv fn check_one(c: Command, memory: [Span]) needs { Tiling } fails { Error } {
             check_span(Span { at, bytes: 8 }, memory)?
             if at % 8 != 0 { fail bad("a count can't be written to $at, which isn't a multiple of 8") }
         }
+        .SetCondition(c) => {
+            let .Some(both) = c else { return }
+            for at in [both.a, both.b] {
+                check_span(Span { at, bytes: 8 }, memory)?
+                if at % 8 != 0 { fail bad("a number to compare at $at, which isn't a multiple of 8") }
+            }
+        }
+        .Announce { at, .. } => {
+            check_span(Span { at, bytes: 4 }, memory)?
+            if at % 4 != 0 { fail bad("a number can't be written to $at, which isn't a multiple of 4") }
+        }
         .Resolve { from, to } => { check_resolve(from, to, memory)? }
         .Update { at, bytes } => { check_span(Span { at, bytes: bytes.len() }, memory)? }
         .CopyBuffer { from, to } => {
@@ -91,7 +103,7 @@ priv fn check_one(c: Command, memory: [Span]) needs { Tiling } fails { Error } {
         }
         .CopyToTexture { from, to, area } => { check_transfer(from, to, area, memory)? }
         .CopyFromTexture { from, area, to } => { check_transfer(to, from, area, memory)? }
-        .CopyTexture { from, from_area, to, to_area, .. } => { check_copy(from, from_area, to, to_area, memory)? }
+        .CopyTexture { from, from_area, to, to_area, mirror, .. } => { check_copy(from, from_area, to, to_area, mirror, memory)? }
         .Present(slice) | .PresentUpsideDown(slice) => {
             check_single(slice, memory)?
             if slice.texture.format.storage().kind != .Color { fail bad("only plain colour textures can be shown") }
@@ -241,7 +253,7 @@ priv fn check_transfer(p: Pixels, s: Slice, a: Area, memory: [Span]) needs { Til
     check_span(p.span(s.texture.format, a), memory)?
 }
 
-priv fn check_copy(from: Slice, from_area: Area, to: Slice, to_area: Area, memory: [Span]) needs { Tiling } fails { Error } {
+priv fn check_copy(from: Slice, from_area: Area, to: Slice, to_area: Area, mirror: (bool, bool), memory: [Span]) needs { Tiling } fails { Error } {
     check_single(from, memory)?
     check_single(to, memory)?
     check_blocks(from, from_area)?
@@ -249,8 +261,9 @@ priv fn check_copy(from: Slice, from_area: Area, to: Slice, to_area: Area, memor
     if from.texture.at == to.texture.at { fail bad("copying a texture to itself isn't supported") }
     let same = from.texture.format.plain() == to.texture.format.plain()
     let plain = from.texture.format.storage().kind is .Color && to.texture.format.storage().kind is .Color
-    let same_size = from_area.width == to_area.width && from_area.height == to_area.height
-    if !plain && !(same && same_size) { fail bad("compressed and depth textures can only be copied as they are") }
+    let same_size = from_area.width == to_area.width && from_area.height == to_area.height && mirror == (false, false)
+    let depth = same && from.texture.format.is_depth()
+    if !plain && !depth && !(same && same_size) { fail bad("compressed textures can only be copied as they are, and depth only to the same format") }
     if plain && from.texture.format.storage().number != to.texture.format.storage().number { fail bad("copying between whole numbers and floats") }
 }
 

@@ -1,0 +1,69 @@
+/// Syncs, and windows.
+namespace switch.nvn
+
+// Syncs. A `Sync` holds the fence of what was sent before it, and 0 if it was never used.
+
+priv const ALREADY_DONE: u64 = 0
+priv const DONE: u64 = 1
+priv const TOO_LATE: u64 = 2
+priv const WAIT_FAILED: u64 = 3
+
+/// Waits for a fence and answers an `NVNsyncWaitResult`.
+fn Call.wait(c: Call, fence: u64, ns: u64) -> u64 needs { Native } {
+    let clock = host.host_of(c.guest).clock
+    for limit in [0u64, ns] {
+        match switch.graphics.wait_for(c.graphics(), clock, fence, limit) {
+            .None => return WAIT_FAILED
+            .Some(true) => return if limit == 0 { ALREADY_DONE } else { DONE }
+            .Some(false) => {}
+        }
+    }
+    TOO_LATE
+}
+
+// Windows
+
+/// `nvnWindowBuilderSetTextures(builder, count, textures)`
+fn Call.set_window_textures(c: Call) needs { std.Unsafe } {
+    let count = std.num.min(c.int(1), 4)
+    change<WindowBuilder>(c.arg(0)) { w =>
+        let out = WindowBuilder { count, ..w }
+        for k in 0..count.to_u64() { out.textures[k] = host.at<u64>(c.arg(2)).read_at(k) }
+        out
+    }
+}
+
+/// Answers which texture to draw next, at `index_at`, and the fence of when it was last shown.
+fn Call.acquire(c: Call, window: u64, index_at: u64) -> u64 needs { std.Unsafe } {
+    let w = host.at<Window>(window).read()
+    let k = w.next % std.num.max(w.made.count.to_u64(), 1)
+    host.at<u32>(index_at).write(k.to_u32())
+    host.at<Window>(window).write(Window { next: k + 1, ..w })
+    w.fences[k]
+}
+
+/// `nvnQueuePresentTexture(queue, window, index)`. Waits while the program is two frames ahead.
+fn Call.present(c: Call) needs { Native } {
+    let w = host.at<Window>(c.arg(1)).read()
+    let k = c.int(2)
+    if k >= w.made.count { return }
+    if w.made.interval > 1 { c.missing(NOTE_WINDOW, 0) { "each frame shown ${w.made.interval} times" } }
+    let q = host.at<Queue>(c.arg(0)).read()
+    let .Some(t) = host.at<Texture>(w.made.textures[k]).read().shape() else { return }
+    if w.crop != [0u32; 4] && w.crop != [0, 0, t.width, t.height] { c.missing(NOTE_WINDOW, 1) { "a window that shows a part of its textures: ${w.crop[2]} by ${w.crop[3]} at ${w.crop[0]}, ${w.crop[1]}" } }
+    let fence = switch.graphics.show(c.graphics(), gfx.Slice { texture: t }, host.at<Device>(q.device).read().upper_left == 0)
+    host.at<Queue>(c.arg(0)).write(Queue { fence, ..q })
+    w.fences[k] = fence
+    host.at<Window>(c.arg(1)).write(w)
+}
+
+/// `nvnWindowGetCrop(window, rectangle)`. Without one, it's the whole first texture.
+fn Call.get_crop(c: Call) needs { std.Unsafe } {
+    let w = host.at<Window>(c.arg(0)).read()
+    let crop = w.crop
+    if (crop[2] == 0 || crop[3] == 0) && w.made.count != 0 {
+        let t = host.at<Texture>(w.made.textures[0]).read()
+        crop = [0, 0, t.width, t.height]
+    }
+    host.at<[u32; 4]>(c.arg(1)).write(crop)
+}

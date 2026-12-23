@@ -1,0 +1,201 @@
+/// What a package records that puts a system's own graphics library on this one. It uses pkg/gfx's
+/// types instead of the C structs of `records.blood`, and can say everything pkg/gfx can.
+namespace switch.graphics
+
+/// A command that always has the same size. The others are functions of `Writer`.
+@derive(Copy)
+pub enum Record {
+    Viewport(gfx.Viewport)
+    Scissor(gfx.Area)
+    /// Numbers from `new_program` and `new_compute`.
+    UseProgram(u32)
+    UseCompute(u32)
+    VertexBuffer { index: u32, span: gfx.Span }
+    IndexBuffer { span: gfx.Span, wide: bool }
+    Uniform { stage: gfx.Stage, slot: u32, span: gfx.Span }
+    /// The slots of what a shader finds through a number that it loads are in `Need`.
+    Storage { stage: gfx.Stage, slot: u32, span: gfx.Span }
+    Texture { stage: gfx.Stage, slot: u32, view_: gfx.View, sampler: gfx.Sampler }
+    Texels { stage: gfx.Stage, slot: u32, span: gfx.Span, format: gfx.Format }
+    Image { stage: gfx.Stage, slot: u32, view_: gfx.View }
+    ImageTexels { stage: gfx.Stage, slot: u32, span: gfx.Span, format: gfx.Format }
+    Raster(gfx.Raster)
+    Depth(gfx.Depth)
+    ClearColor { target: u32, value: [u32; 4] }
+    ClearDepth { depth: Option<f32>, stencil: Option<u32> }
+    Draw { shape: gfx.Shape, first: u32, count: u32, instances: u32, first_instance: u32 }
+    DrawIndexed { shape: gfx.Shape, count: u32, base: i32, instances: u32, first_instance: u32, restart: bool }
+    DrawIndirect { shape: gfx.Shape, at: u64, draws: u32, stride: u32 }
+    DrawIndexedIndirect { shape: gfx.Shape, at: u64, draws: u32, stride: u32, restart: bool }
+    Dispatch([u32; 3])
+    DispatchIndirect { at: u64 }
+    CopyBuffer { from: gfx.Span, to: u64 }
+    CopyToTexture { from: gfx.Pixels, to: gfx.Slice, area: gfx.Area }
+    CopyFromTexture { from: gfx.Slice, area: gfx.Area, to: gfx.Pixels }
+    CopyTexture { from: gfx.Slice, from_area: gfx.Area, to: gfx.Slice, to_area: gfx.Area, filter: gfx.Filter, mirror: (bool, bool) }
+    Resolve { from: gfx.Slice, to: gfx.Slice }
+    StartCounting
+    StopCounting
+    WriteCount { at: u64 }
+    Condition(Option<gfx.Condition>)
+    Announce { at: u64, value: u32, adds: bool }
+}
+
+fn Record.command(r: Record) -> gfx.Command {
+    match r {
+        .Viewport(v) => .SetViewport(v)
+        .Scissor(a) => .SetScissor(a)
+        .UseProgram(n) => .SetProgram(n)
+        .UseCompute(n) => .SetComputeProgram(n)
+        .VertexBuffer { index, span } => .SetVertexBuffer { index, span }
+        .IndexBuffer { span, wide } => .SetIndexBuffer { span, wide }
+        .Uniform { stage, slot, span } => .SetUniform { stage, slot, span }
+        .Storage { stage, slot, span } => .SetStorage { stage, slot, span }
+        .Texture { stage, slot, view_, sampler } => .SetTexture { stage, slot, view_, sampler }
+        .Texels { stage, slot, span, format } => .SetTexels { stage, slot, span, format }
+        .Image { stage, slot, view_ } => .SetImage { stage, slot, view_ }
+        .ImageTexels { stage, slot, span, format } => .SetImageTexels { stage, slot, span, format }
+        .Raster(v) => .SetRaster(v)
+        .Depth(d) => .SetDepth(d)
+        .ClearColor { target, value } => .ClearColor { target, value }
+        .ClearDepth { depth, stencil } => .ClearDepth { depth, stencil }
+        .Draw { shape, first, count, instances, first_instance } => .Draw { shape, first, count, instances, first_instance }
+        .DrawIndexed { shape, count, base, instances, first_instance, restart } => .DrawIndexed { shape, first: 0, count, base, instances, first_instance, restart }
+        .DrawIndirect { shape, at, draws, stride } => .DrawIndirect { shape, at, draws, stride }
+        .DrawIndexedIndirect { shape, at, draws, stride, restart } => .DrawIndexedIndirect { shape, at, draws, stride, restart }
+        .Dispatch(counts) => .Dispatch(counts)
+        .DispatchIndirect { at } => .DispatchIndirect { at }
+        .CopyBuffer { from, to } => .CopyBuffer { from, to }
+        .CopyToTexture { from, to, area } => .CopyToTexture { from, to, area }
+        .CopyFromTexture { from, area, to } => .CopyFromTexture { from, area, to }
+        .CopyTexture { from, from_area, to, to_area, filter, mirror } => .CopyTexture { from, from_area, to, to_area, filter, mirror }
+        .Resolve { from, to } => .Resolve { from, to }
+        .StartCounting => .StartCounting
+        .StopCounting => .StopCounting
+        .WriteCount { at } => .WriteCount { at }
+        .Condition(c) => .SetCondition(c)
+        .Announce { at, value, adds } => .Announce { at, value, adds }
+    }
+}
+
+// In a list, these come after the program's kinds. What follows the first word of the others is an
+// array of the struct named here.
+
+priv const RECORD: u64 = 100
+/// The depth target comes last, and there is one if the number of words before it says so.
+priv const TARGETS: u64 = 101
+priv const LAYOUT: u64 = 102
+priv const BLENDS: u64 = 103
+priv const CONSTANTS: u64 = 104
+priv const UPDATE: u64 = 105
+
+/// Two numbers that say what the array is for.
+@repr(C) @derive(Copy)
+priv struct Ahead { a: u64, b: u64 }
+
+priv const AHEAD: u64 = 16
+
+/// An open list that only its maker writes to, so nothing has to be locked.
+@derive(Copy)
+pub struct Writer { list: u64, start: u64, at: u64, end: u64 }
+
+/// `.None` if the program keeps all lists open.
+pub fn new_list(s: System) -> Option<Writer> needs { host.C, std.Unsafe } {
+    let g = graphics_at(s.address)
+    let list = begin_list(g)?
+    let start = g.commands + list % MAX_LISTS * LIST_BYTES
+    .Some(Writer { list, start, at: start, end: start + LIST_BYTES })
+}
+
+/// How many more bytes fit. No command takes more than `MOST_RECORD` and what it holds.
+pub fn Writer.room(w: Writer) -> u64 { w.end - w.at }
+pub const MOST_RECORD: u64 = 1024
+
+/// Starts a command with `bytes` of data and answers where they go. The caller must have asked `room`.
+priv fn Writer.next(mut w: Writer, kind: u64, bytes: u64) -> u64 needs { std.Unsafe } {
+    assert bytes + 8 <= w.end - w.at
+    host.at<u64>(w.at).write(kind | bytes << 8)
+    let at = w.at + 8
+    w.at = at + image.align_up(bytes, 8)
+    at
+}
+
+pub fn Writer.add(mut w: Writer, r: Record) needs { std.Unsafe } { host.at<Record>(w.next(RECORD, std.mem.size_of<Record>())).write(r) }
+
+/// Starts a command with `count` items after two numbers, and answers the address of the first.
+priv fn Writer.array(mut w: Writer, kind: u64, ahead: Ahead, bytes: u64) -> u64 needs { std.Unsafe } {
+    let at = w.next(kind, AHEAD + bytes)
+    host.at<Ahead>(at).write(ahead)
+    at + AHEAD
+}
+
+pub fn Writer.targets(mut w: Writer, colors: [gfx.Slice], depth: Option<gfx.Slice>) needs { std.Unsafe } {
+    let to = host.at<gfx.Slice>(w.array(TARGETS, Ahead { a: colors.len(), b: if depth.is_some() { 1 } else { 0 } }, (colors.len() + 1) * std.mem.size_of<gfx.Slice>()))
+    for k in 0..colors.len() { to.write_at(k, colors[k]) }
+    if depth is .Some(d) { to.write_at(colors.len(), d) }
+}
+
+pub fn Writer.layout(mut w: Writer, attributes: [gfx.Attribute], streams: [gfx.Stream]) needs { std.Unsafe } {
+    let split = attributes.len() * std.mem.size_of<gfx.Attribute>()
+    let at = w.array(LAYOUT, Ahead { a: attributes.len(), b: streams.len() }, split + streams.len() * std.mem.size_of<gfx.Stream>())
+    for k in 0..attributes.len() { host.at<gfx.Attribute>(at).write_at(k, attributes[k]) }
+    for k in 0..streams.len() { host.at<gfx.Stream>(at + split).write_at(k, streams[k]) }
+}
+
+pub fn Writer.blends(mut w: Writer, targets: [gfx.Blend], constant: [f32; 4]) needs { std.Unsafe } {
+    let at = w.array(BLENDS, Ahead { a: targets.len(), b: 0 }, 16 + targets.len() * std.mem.size_of<gfx.Blend>())
+    host.at<[f32; 4]>(at).write(constant)
+    for k in 0..targets.len() { host.at<gfx.Blend>(at + 16).write_at(k, targets[k]) }
+}
+
+/// A uniform buffer with these contents.
+pub fn Writer.constants(mut w: Writer, stage: gfx.Stage, slot: u32, bytes: [u8]) needs { host.C, std.Unsafe } {
+    let at = w.array(CONSTANTS, Ahead { a: place_in(STAGES, stage).to_u64(), b: slot.to_u64() }, bytes.len())
+    let _ = host.C.copy_in(at, bytes)
+}
+
+/// Writes `bytes` bytes from `from`, which must be readable, to a buffer at `to`.
+pub fn Writer.update(mut w: Writer, to: u64, from: u64, bytes: u64) needs { host.C, std.Unsafe } {
+    let at = w.array(UPDATE, Ahead { a: to, b: 0 }, bytes)
+    let _ = host.C.copy(at, from, bytes)
+}
+
+/// The same with bytes of the caller's.
+pub fn Writer.update_with(mut w: Writer, to: u64, bytes: [u8]) needs { host.C, std.Unsafe } {
+    let at = w.array(UPDATE, Ahead { a: to, b: 0 }, bytes.len())
+    let _ = host.C.copy_in(at, bytes)
+}
+
+/// Fills `bytes` bytes at `to` with a number.
+pub fn Writer.fill(mut w: Writer, to: u64, value: u32, bytes: u64) needs { host.C, std.Unsafe } {
+    let at = w.array(UPDATE, Ahead { a: to, b: 0 }, bytes)
+    for k in 0..bytes / 4 { host.at<u32>(at).write_at(k, value) }
+}
+
+/// Sends a list to the GPU and answers the fence it reaches.
+pub fn Writer.send(w: Writer, s: System) -> Option<u64> needs { host.C, std.Unsafe } {
+    let g = graphics_at(s.address)
+    set_used(g, w.list, w.at - w.start)
+    send_list(g, w.list)
+}
+
+/// The command of kind `kind` whose `bytes` bytes are at `at`.
+fn decode_record(kind: u64, at: u64, bytes: u64) -> gfx.Command needs { host.C, std.Unsafe } fails { gfx.Error } {
+    if kind == RECORD { return host.at<Record>(at).read().command() }
+    let n = host.at<Ahead>(at).read()
+    let data = at + AHEAD
+    match kind {
+        TARGETS => {
+            let s = host.at<gfx.Slice>(data)
+            .SetTargets { colors: [s.read_at(k) for k in 0..n.a], depth: if n.b != 0 { .Some(s.read_at(n.a)) } else { .None } }
+        }
+        LAYOUT => {
+            let streams = host.at<gfx.Stream>(data + n.a * std.mem.size_of<gfx.Attribute>())
+            .SetVertexLayout { attributes: [host.at<gfx.Attribute>(data).read_at(k) for k in 0..n.a], streams: [streams.read_at(k) for k in 0..n.b] }
+        }
+        BLENDS => .SetBlend { constant: host.at<[f32; 4]>(data).read(), targets: [host.at<gfx.Blend>(data + 16).read_at(k) for k in 0..n.a] }
+        CONSTANTS => .SetConstants { stage: STAGES[n.a], slot: n.b.to_u32(), bytes: host.read_bytes(data, bytes - AHEAD) }
+        UPDATE => .Update { at: n.a, bytes: host.read_bytes(data, bytes - AHEAD) }
+        _ => fail bad("there is no command $kind")
+    }
+}

@@ -254,6 +254,9 @@ test_nvn() {
     case $output in *skipped*) return ;; esac
     expect "$1" nvn 0 0 "*result: returned 0" || return 0
     case $output in *"Validation Error"*) fail "$1 nvn: Vulkan's validation layer" "$output" ;; esac
+    for name in nvnNobodyHasThis nvnCommandBufferDrawTexture; do
+        [ "$(echo "$output" | grep -c "not supported yet: $name")" = 1 ] || fail "$1 nvn: one line must say that $name isn't supported" "$output"
+    done
 }
 
 # The second run must find what the driver compiled in the first.

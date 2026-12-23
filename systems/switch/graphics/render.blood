@@ -8,6 +8,15 @@ bundle Drawing = { host.Native, gfx.Native, gfx.Tiling, std.sys.Fs }
 @derive(Eq, Hash)
 priv struct Variant { program: u32, facts: Vec<Fact> }
 
+/// The program the guest chose, and the number pkg/gfx has for it now.
+@derive(Copy)
+priv struct Chosen {
+    program: Option<u32> = .None
+    bound: Option<u32> = .None
+    /// Whether `bound` may be out of date.
+    stale: bool = true
+}
+
 struct Renderer {
     g: Graphics
     /// The GPU, or nothing while it can't be used. A list, because changes to what a pattern takes out
@@ -16,11 +25,12 @@ struct Renderer {
     ranges: u32
     /// The numbers pkg/gfx gave, or none for a program that can't be used.
     variants: Map<Variant, Option<u32>>
-    /// The program the guest chose, and the number pkg/gfx has for it now.
-    program: Option<u32>
-    bound: Option<u32>
-    /// Whether `bound` may be out of date.
-    stale: bool
+    /// Programs translated without facts, or none if that was refused, and whether they are compute
+    /// shaders. To see which facts matter.
+    plain: Map<u32, Option<(Ready, bool)>>
+    /// For drawing, and for compute shaders.
+    draws: Chosen
+    dispatches: Chosen
     facts: Vec<Fact>
     /// The last command of each kind that sets something, by what it sets.
     state: Vec<(u64, gfx.Command)>
@@ -44,7 +54,7 @@ priv const MAX_FAILURES: u64 = 16
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], ranges: 0, variants: Map.new(), program: .None, bound: .None, stale: true, facts: [], state: []
+        g, gpu: [], ranges: 0, variants: Map.new(), plain: Map.new(), draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
         waiting: [], shown: .None, calm: SETTLED, losses: 0, pace: host.Pace.new(), said: Set.new()
     }
 }
@@ -168,15 +178,21 @@ priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx
     let out: Vec<gfx.Command> = []
     for c in commands {
         match c {
-            .SetProgram(n) => {
-                r.program = .Some(n)
-                r.stale = true
+            .SetProgram(n) => { r.draws = Chosen { program: .Some(n), stale: true, ..r.draws } }
+            .SetComputeProgram(n) => { r.dispatches = Chosen { program: .Some(n), stale: true, ..r.dispatches } }
+            .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => {
+                let before = r.draws.bound
+                r.draws = r.bind(r.draws)
+                if r.draws.bound is .Some(n) {
+                    if before != r.draws.bound { out.push(.SetProgram(n)) }
+                    out.push(c.clone())
+                }
             }
-            .Draw { .. } | .DrawIndexed { .. } => {
-                let before = r.bound
-                if r.stale { r.bind() }
-                if r.bound is .Some(n) {
-                    if before != r.bound { out.push(.SetProgram(n)) }
+            .Dispatch(_) | .DispatchIndirect { .. } => {
+                let before = r.dispatches.bound
+                r.dispatches = r.bind(r.dispatches)
+                if r.dispatches.bound is .Some(n) {
+                    if before != r.dispatches.bound { out.push(.SetComputeProgram(n)) }
                     out.push(c.clone())
                 }
             }
@@ -189,21 +205,28 @@ priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx
     out
 }
 
-/// Finds the program for the next draws, and makes it the first time it is used this way.
-priv fn Renderer.bind(mut r: Renderer) needs { Drawing } {
-    r.stale = false
-    let .Some(program) = r.program else {
-        r.bound = .None
-        return
-    }
-    let v = Variant { program, facts: r.facts.clone() }
-    if r.variants.lookup(v) is .Some(known) {
-        r.bound = known
-        return
-    }
+/// Finds the program to use next, and makes it the first time it is used this way.
+priv fn Renderer.bind(mut r: Renderer, c: Chosen) -> Chosen needs { Drawing } {
+    if !c.stale { return c }
+    let .Some(program) = c.program else { return Chosen { bound: .None, stale: false, ..c } }
+    let v = Variant { program, facts: if r.facts.is_empty() { [] } else { r.facts_for(program) } }
+    if r.variants.lookup(v) is .Some(known) { return Chosen { bound: known, stale: false, ..c } }
     r.calm = 0
-    r.bound = r.make(v)
-    r.variants.insert(move v, r.bound)
+    let bound = r.make(v)
+    r.variants.insert(move v, bound)
+    Chosen { bound, stale: false, ..c }
+}
+
+/// The facts that matter to a program. All of them if it can't be translated without any.
+priv fn Renderer.facts_for(mut r: Renderer, program: u32) -> Vec<Fact> needs { Drawing } {
+    if !r.plain.contains(program) {
+        let known: Option<(Ready, bool)> = if prepared_program(r.g, program) is .Some(p) {
+            if unpack(host.read_bytes(p.ready.at, p.ready.bytes)) is .Some(ready) { .Some((ready, p.compute != 0)) } else { .None }
+        } else { .None }
+        r.plain.insert(program, move known)
+    }
+    let .Some(.Some((ready, compute))) = r.plain.lookup(program) else { return r.facts.clone() }
+    [f for f in r.facts if matters(f, ready, compute)]
 }
 
 priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawing } {
@@ -223,7 +246,7 @@ priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawin
     // An empty one was refused, and the shader thread has said why.
     let ready = unpack(bytes)?
     if r.gpu.is_empty() { return .None }
-    let result = try r.gpu[0].add_program(ready.vertex, ready.fragment)
+    let result = if p.compute != 0 { try r.gpu[0].add_compute(ready.vertex) } else { try r.gpu[0].add_program(ready.vertex, ready.fragment) }
     match result {
         .Ok(n) => .Some(n)
         .Err(gfx.Error { problem, .. }) => {
@@ -238,16 +261,24 @@ priv fn Renderer.remember(mut r: Renderer, c: gfx.Command) {
     let about = part_of(c) ?? { return }
     match c {
         .SetVertexLayout { attributes, .. } => {
-            let numbers: Vec<(u32, gfx.Number)> = [(a.location, a.format.storage().number) for a in attributes]
-            r.learn(.Attribute, .None, numbers)
+            let found: Vec<Fact> = [Fact { about: .Attribute, index: a.location, number: a.format.storage().number } for a in attributes]
+            r.learn(.Attribute, .None, found)
         }
         .SetTargets { colors, .. } => {
-            let numbers: Vec<(u32, gfx.Number)> = []
-            for k in 0..colors.len() { numbers.push((k.to_u32(), colors[k].texture.format.storage().number)) }
-            r.learn(.Color, .None, numbers)
+            let found: Vec<Fact> = [Fact { about: .Color, index: k.to_u32(), number: colors[k].texture.format.storage().number } for k in 0..colors.len()]
+            r.learn(.Color, .None, found)
         }
         .SetTexture { stage, slot, view_, .. } => {
-            r.learn(if stage == .Vertex { .VertexTexture } else { .FragmentTexture }, .Some(slot), [(slot, view_.texture.format.storage().number)])
+            r.learn(texture_of(stage), .Some(slot), [Fact { about: texture_of(stage), index: slot, number: view_.texture.format.storage().number }])
+        }
+        .SetTexels { stage, slot, format, .. } => {
+            r.learn(texture_of(stage), .Some(slot), [Fact { about: texture_of(stage), index: slot, number: format.storage().number, buffer: true }])
+        }
+        .SetImage { stage, slot, view_ } => {
+            r.learn(image_of(stage), .Some(slot), [Fact { about: image_of(stage), index: slot, number: view_.texture.format.storage().number }])
+        }
+        .SetImageTexels { stage, slot, format, .. } => {
+            r.learn(image_of(stage), .Some(slot), [Fact { about: image_of(stage), index: slot, number: format.storage().number }])
         }
         _ => {}
     }
@@ -269,23 +300,30 @@ priv fn part_of(c: gfx.Command) -> Option<u64> {
         .SetVertexLayout { .. } => (4, .Vertex, 0)
         .SetVertexBuffer { index, .. } => (5, .Vertex, index)
         .SetIndexBuffer { .. } => (6, .Vertex, 0)
-        .SetUniform { stage, slot, .. } => (7, stage, slot)
-        .SetTexture { stage, slot, .. } => (8, stage, slot)
+        .SetUniform { stage, slot, .. } | .SetConstants { stage, slot, .. } => (7, stage, slot)
+        .SetTexture { stage, slot, .. } | .SetTexels { stage, slot, .. } => (8, stage, slot)
         .SetRaster(_) => (9, .Vertex, 0)
         .SetDepth(_) => (10, .Vertex, 0)
         .SetBlend { .. } => (11, .Vertex, 0)
+        .SetStorage { stage, slot, .. } => (12, stage, slot)
+        .SetImage { stage, slot, .. } | .SetImageTexels { stage, slot, .. } => (13, stage, slot)
+        .SetCondition(_) => (14, .Vertex, 0)
         _ => return .None
     }
-    .Some(kind << 40 | (if stage == .Vertex { 0u64 } else { 1 }) << 32 | slot.to_u64())
+    .Some(kind << 40 | place_in(STAGES, stage).to_u64() << 32 | slot.to_u64())
 }
 
-/// Replaces the facts about one thing, or about the one with number `only`.
-priv fn Renderer.learn(mut r: Renderer, about: About, only: Option<u32>, numbers: [(u32, gfx.Number)]) {
+/// Replaces the facts about one thing, or about the one with number `only`. Those that say nothing
+/// unusual aren't kept.
+priv fn Renderer.learn(mut r: Renderer, about: About, only: Option<u32>, found: [Fact]) {
     let new: Vec<Fact> = [f for f in r.facts if f.about != about || only.is_some() && only != .Some(f.index)]
-    for n in numbers { if n.1 != .Float { new.push(Fact { about, index: n.0, number: n.1 }) } }
+    for f in found { if f.number != .Float || f.buffer { new.push(f) } }
     if new == r.facts { return }
     new.sort_by_key({ f => (place_in(ABOUTS, f.about), f.index) })
-    if new != r.facts { r.stale = true }
+    if new != r.facts {
+        r.draws.stale = true
+        r.dispatches.stale = true
+    }
     r.facts = new
 }
 
@@ -307,9 +345,9 @@ fn Renderer.follow_window(mut r: Renderer, idle: bool) needs { Drawing } {
     if idle && r.shown is .Some(show) { r.submit([show.clone()]) }
 }
 
-priv fn Renderer.show(mut r: Renderer, picture: TextureRecord, upside_down: bool, mut commands: Vec<gfx.Command>) needs { Drawing } {
-    let slice = picture.slice() ?? { return }
-    let _ = change(r.g, { s => Shared { width: std.num.max(picture.width >> picture.level, 1), height: std.num.max(picture.height >> picture.level, 1), ..s } })
+priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, upside_down: bool, mut commands: Vec<gfx.Command>) needs { Drawing } {
+    let picture = slice.texture
+    let _ = change(r.g, { s => Shared { width: std.num.max(picture.width >> slice.level, 1), height: std.num.max(picture.height >> slice.level, 1), ..s } })
     // A program can first show pictures of its own, which the `Screen` draws with its own thread.
     if r.shown.is_none() && screen_of(r.g) is .Some(screen) { screen.hand_over() }
     let show: gfx.Command = if upside_down { .PresentUpsideDown(slice) } else { .Present(slice) }
@@ -351,8 +389,8 @@ fn Renderer.recover(mut r: Renderer) needs { Drawing } {
     r.waiting.retain({ _f => false })
     r.ranges = 0
     r.variants.clear()
-    r.bound = .None
-    r.stale = true
+    r.draws = Chosen { program: r.draws.program }
+    r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {
         r.open()
         r.submit([s.1.clone() for s in r.state])

@@ -33,26 +33,63 @@ struct Texture {
     offset: u64
     width: u32
     height: u32
+    /// Or layers, for a target that has them. A cube always has six.
+    depth: u32
     levels: u32
+    samples: u32
     /// NVN's numbers.
     format: u32
     target: u32
     flags: u32
+    stencil: u32
+    swizzle: [u8; 4]
+    /// From row to row, for a linear one. 0 for as little as fits.
+    stride: u32
+    unused: u32
+    /// A packaged texture's own layout, whose first byte has the block's size. 0 for none, else with
+    /// bit 63 on.
+    packaged: u64
 }
+
+/// What to see of a texture. `set` has a bit for each part that a program chose.
+@repr(C) @derive(Copy, Eq)
+struct TextureView {
+    set: u8
+    target: u8
+    format: u8
+    stencil: u8
+    first_level: u8
+    levels: u8
+    swizzle: [u8; 4]
+    first_layer: u16
+    layers: u16
+}
+
+const HAS_LEVELS: u8 = 1
+const HAS_LAYERS: u8 = 2
+const HAS_FORMAT: u8 = 4
+const HAS_SWIZZLE: u8 = 8
+const HAS_STENCIL: u8 = 16
+const HAS_TARGET: u8 = 32
 
 /// Programs tell samplers apart by the bytes from the eighth on. So equal ones must have equal bytes,
 /// and nothing that matters may come before.
 @repr(C) @derive(Copy)
 struct Sampler {
     unused: u64
-    shrink: u32
-    grow: u32
-    wrap_x: u32
-    wrap_y: u32
+    shrink: u8
+    grow: u8
+    wrap_x: u8
+    wrap_y: u8
+    wrap_z: u8
+    compares: u8
+    compare: u8
+    reduction: u8
     min_level: f32
     max_level: f32
     anisotropy: f32
-    unused_too: [u32; 3]
+    bias: f32
+    border: [f32; 4]
 }
 
 /// A pool of textures or samplers: `count` descriptors at `at`.
@@ -61,10 +98,30 @@ struct Table { at: u64, count: u64 }
 
 /// What a texture pool holds, in the 32 bytes that the GPU's own descriptors take.
 @repr(C) @derive(Copy)
-struct TextureEntry { at: u64, format: u32, width: u32, height: u32, layers: u16, levels: u16, layout: u32, kind: u32 }
+struct TextureEntry { texture: Packed, first_level: u8, levels: u8, parts: u16, layer: u16, unused: u16, kind: u32 }
+
+/// A texture in as few words as possible, for records and pools. `pack_texture` says how.
+@repr(C) @derive(Copy)
+struct Packed { words: [u32; 5] }
 
 @repr(C) @derive(Copy)
-struct SamplerEntry { min_level: f32, max_level: f32, anisotropy: f32, shrink: u8, grow: u8, mix: u8, wrap_x: u8, wrap_y: u8, unused: [u8; 7], kind: u32 }
+struct SamplerEntry {
+    min_level: f32
+    max_level: f32
+    anisotropy: f32
+    bias: f32
+    shrink: u8
+    grow: u8
+    mix: u8
+    wrap_x: u8
+    wrap_y: u8
+    wrap_z: u8
+    border: u8
+    /// 1 more than the place of a comparison, or 0.
+    compare: u8
+    unused: u32
+    kind: u32
+}
 
 const TEXTURE_BYTES: u64 = 32
 const SAMPLER_BYTES: u64 = 32
@@ -75,9 +132,14 @@ const A_SAMPLER: u32 = 0x5A3B_0B06
 @repr(C) @derive(Copy)
 struct Program { device: u64, bound: BoundProgram }
 
-/// A program as `switch.graphics` knows it, and the constants in the code of its two shaders.
+/// A program as `switch.graphics` knows it, and the constants in the code of its shaders. `is_set` is
+/// one of `NOT_SET`, `DRAWS` and `COMPUTES`; a compute shader's constants are in `vertex`.
 @repr(C) @derive(Copy)
 struct BoundProgram { number: u32, is_set: u32, vertex: Constants, fragment: Constants }
+
+const NOT_SET: u32 = 0
+const DRAWS: u32 = 1
+const COMPUTES: u32 = 2
 
 @repr(C) @derive(Copy)
 struct Constants { at: u64, bytes: u64 }
@@ -88,10 +150,21 @@ struct Constants { at: u64, bytes: u64 }
 struct Blend { target: u8, mix: u8, mix_alpha: u8, source: u8, below: u8, source_alpha: u8, below_alpha: u8, unused: u8 }
 
 @repr(C) @derive(Copy)
-struct Polygon { cull: u8, front: u8, unused: u16 }
+struct Polygon { cull: u8, front: u8, mode: u8, offsets: u8 }
 
 @repr(C) @derive(Copy)
-struct DepthTest { on: u8, write: u8, compare: u8, unused: [u8; 5] }
+struct DepthTest { on: u8, write: u8, compare: u8, stencil_on: u8, front: Face, back: Face }
+
+/// A stencil test: its comparison and three actions, each in 4 bits as NVN numbers them.
+@repr(C) @derive(Copy)
+struct Face { all: u16 }
+
+/// Which targets blend, a logic operation, and an alpha test: 8, 4 and 4 bits.
+@repr(C) @derive(Copy)
+struct ColorState { all: u32 }
+
+@repr(C) @derive(Copy)
+struct Multisample { on: u8, samples: u8, coverage: u8, unused: u8 }
 
 @repr(C) @derive(Copy)
 struct Attribute { format: u8, stream: u8, offset: u16 }
@@ -99,9 +172,9 @@ struct Attribute { format: u8, stream: u8, offset: u16 }
 @repr(C) @derive(Copy)
 struct Stream { stride: u32, divisor: u32 }
 
+/// The part of a command buffer that every command reads.
 @repr(C) @derive(Copy)
-struct CommandBuffer {
-    device: u64
+struct Commands {
     recording: u64
     /// The program's: NVN's own header writes here.
     unused: u64
@@ -111,6 +184,12 @@ struct CommandBuffer {
     end: u64
     /// The first record that isn't in the list yet.
     piece: u64
+}
+
+@repr(C) @derive(Copy)
+struct CommandBuffer {
+    device: u64
+    commands: Commands
     /// The same for control memory, which holds the list of pieces.
     list_next: u64
     list_start: u64
@@ -120,6 +199,9 @@ struct CommandBuffer {
     last: u64
     callback: u64
     callback_data: u64
+    /// Between the rows and the images of buffers in copies. 0 for as close as they fit.
+    row_stride: u32
+    image_stride: u32
 }
 
 @repr(C) @derive(Copy)
@@ -136,78 +218,75 @@ struct Queue {
 @repr(C) @derive(Copy)
 struct Sync { fence: u64 }
 
+/// An event and its builder: the pool, and where the number is.
+@repr(C) @derive(Copy)
+struct Event { pool: u64, offset: u64 }
+
 @repr(C) @derive(Copy)
 struct WindowBuilder { device: u64, native: u64, count: u32, interval: u32, textures: [u64; 4] }
 
 /// `fences` say when each texture was last shown.
 @repr(C) @derive(Copy)
-struct Window { made: WindowBuilder, next: u64, fences: [u64; 4] }
+struct Window { made: WindowBuilder, next: u64, fences: [u64; 4], crop: [u32; 4] }
 
 // Flags and numbers of NVN's.
 
 const POOL_GPU_NO_ACCESS: u64 = 8
 const POOL_VIRTUAL: u64 = 0x200
 
-/// For the display, for images, compressible, and two hints about depth. Others change the layout.
-const PLAIN_FLAGS: u32 = 1 | 4 | 8 | 0x80 | 0x100
+/// For the display, for images, compressible, and three hints about depth: these change nothing here.
+const PLAIN_FLAGS: u32 = 1 | 4 | 8 | 0x80 | 0x100 | 0x400
+const LINEAR: u32 = 0x10
+const LINEAR_TARGET: u32 = 0x40
+const MINIMAL: u32 = 0x200
 
+const TARGET_1D: u32 = 0
 const TARGET_2D: u32 = 1
+const TARGET_3D: u32 = 2
+const TARGET_1D_ARRAY: u32 = 3
+const TARGET_2D_ARRAY: u32 = 4
+const TARGET_MULTISAMPLE: u32 = 5
+const TARGET_MULTISAMPLE_ARRAY: u32 = 6
+const TARGET_RECTANGLE: u32 = 7
 const TARGET_CUBE: u32 = 8
+const TARGET_CUBE_ARRAY: u32 = 9
+const TARGET_BUFFER: u32 = 10
 
-/// NVN's formats by number, as far as `pkg/gfx` has them and their bits are certain.
-const FORMATS: [Option<gfx.Format>; 81] = [
+/// NVN's formats by number, as far as `pkg/gfx` has them.
+const FORMATS: [Option<gfx.Format>; 157] = [
     .None, .Some(.R8), .Some(.R8Snorm), .Some(.R8Uint), .Some(.R8Sint), .Some(.R16Float), .Some(.R16), .Some(.R16Snorm)
     .Some(.R16Uint), .Some(.R16Sint), .Some(.R32Float), .Some(.R32Uint), .Some(.R32Sint), .Some(.Rg8), .Some(.Rg8Snorm), .Some(.Rg8Uint)
     .Some(.Rg8Sint), .Some(.Rg16Float), .Some(.Rg16), .Some(.Rg16Snorm), .Some(.Rg16Uint), .Some(.Rg16Sint), .Some(.Rg32Float), .Some(.Rg32Uint)
     .Some(.Rg32Sint), .None, .None, .None, .None, .None, .None, .None
     .None, .None, .Some(.Rgb32Float), .Some(.Rgb32Uint), .Some(.Rgb32Sint), .Some(.Rgba8), .Some(.Rgba8Snorm), .Some(.Rgba8Uint)
     .Some(.Rgba8Sint), .Some(.Rgba16Float), .Some(.Rgba16), .Some(.Rgba16Snorm), .Some(.Rgba16Uint), .Some(.Rgba16Sint), .Some(.Rgba32Float), .Some(.Rgba32Uint)
-    .Some(.Rgba32Sint), .None, .Some(.D16), .None, .Some(.D32Float), .Some(.D24S8), .Some(.D32FloatS8), .None
-    .Some(.Rgba8Srgb), .None, .None, .None, .None, .Some(.Rgb10a2), .Some(.Rgb10a2Uint), .Some(.R11g11b10Float)
-    .Some(.Rgb9e5Float), .None, .Some(.Bc1), .Some(.Bc2), .Some(.Bc3), .None, .Some(.Bc1Srgb), .Some(.Bc2Srgb)
+    .Some(.Rgba32Sint), .None, .Some(.D16), .Some(.D24S8), .Some(.D32Float), .Some(.D24S8), .Some(.D32FloatS8), .Some(.Rgba8Srgb)
+    .Some(.Rgba8Srgb), .None, .Some(.B5g5r5a1), .Some(.B5g5r5a1), .Some(.R5g6b5), .Some(.Rgb10a2), .Some(.Rgb10a2Uint), .Some(.R11g11b10Float)
+    .Some(.Rgb9e5Float), .Some(.Bc1), .Some(.Bc1), .Some(.Bc2), .Some(.Bc3), .Some(.Bc1Srgb), .Some(.Bc1Srgb), .Some(.Bc2Srgb)
     .Some(.Bc3Srgb), .Some(.Bc4), .Some(.Bc4Snorm), .Some(.Bc5), .Some(.Bc5Snorm), .Some(.Bc7), .Some(.Bc7Srgb), .Some(.Bc6hSfloat)
-    .Some(.Bc6hUfloat)
+    .Some(.Bc6hUfloat), .None, .None, .None, .None, .None, .None, .None
+    .None, .None, .None, .None, .None, .None, .None, .None
+    .None, .None, .None, .None, .None, .None, .None, .None
+    .None, .None, .None, .None, .None, .Some(.Rgba8), .Some(.Rgba8Snorm), .Some(.Rgba8Uint)
+    .Some(.Rgba8Sint), .Some(.Rgba16Float), .Some(.Rgba16), .Some(.Rgba16Snorm), .Some(.Rgba16Uint), .Some(.Rgba16Sint), .Some(.Rgba32Float), .Some(.Rgba32Uint)
+    .Some(.Rgba32Sint), .Some(.Astc(.B4x4)), .Some(.Astc(.B5x4)), .Some(.Astc(.B5x5)), .Some(.Astc(.B6x5)), .Some(.Astc(.B6x6)), .Some(.Astc(.B8x5)), .Some(.Astc(.B8x6))
+    .Some(.Astc(.B8x8)), .Some(.Astc(.B10x5)), .Some(.Astc(.B10x6)), .Some(.Astc(.B10x8)), .Some(.Astc(.B10x10)), .Some(.Astc(.B12x10)), .Some(.Astc(.B12x12)), .Some(.AstcSrgb(.B4x4))
+    .Some(.AstcSrgb(.B5x4)), .Some(.AstcSrgb(.B5x5)), .Some(.AstcSrgb(.B6x5)), .Some(.AstcSrgb(.B6x6)), .Some(.AstcSrgb(.B8x5)), .Some(.AstcSrgb(.B8x6)), .Some(.AstcSrgb(.B8x8)), .Some(.AstcSrgb(.B10x5))
+    .Some(.AstcSrgb(.B10x6)), .Some(.AstcSrgb(.B10x8)), .Some(.AstcSrgb(.B10x10)), .Some(.AstcSrgb(.B12x10)), .Some(.AstcSrgb(.B12x12)), .Some(.B5g6r5), .Some(.B5g5r5a1), .Some(.B5g5r5a1)
+    .None, .Some(.Bgra8), .Some(.Bgra8), .Some(.Bgra8Srgb), .Some(.Bgra8Srgb)
 ]
 
 fn format_of(n: u32) -> Option<gfx.Format> { if n.to_u64() < FORMATS.len() { FORMATS[n] } else { .None } }
 
-/// The format's number in the records of `switch.graphics`.
+/// NVN's number for a format.
 fn number_of(f: gfx.Format) -> u32 {
-    for k in 0..switch.graphics.FORMATS.len() { if switch.graphics.FORMATS[k] == f { return k.to_u32() } }
+    for k in 0..FORMATS.len() { if FORMATS[k] == .Some(f) { return k.to_u32() } }
     0
 }
 
-/// `.None` if there is something about the texture that isn't supported yet.
-fn Texture.shape(t: Texture) -> Option<gfx.Texture> needs { std.Unsafe } {
-    let format = format_of(t.format)?
-    if t.flags & ~PLAIN_FLAGS != 0 || t.target != TARGET_2D && t.target != TARGET_CUBE { return .None }
-    let at = if t.pool == 0 { 0 } else { std.u64.wrapping_add(host.at<Pool>(t.pool).read().at, t.offset) }
-    let layers: u32 = if t.target == TARGET_CUBE { 6 } else { 1 }
-    .Some(gfx.Texture { at, format, width: t.width, height: t.height, layers, levels: t.levels, layout: textures.block_linear(block_height(t.height, format)) })
-}
-
-/// How many GOBs high NVN makes the blocks, as a power of two: the largest that is at most 1.5 times
-/// as high as the texture, up to 16. From dm/gfx/nvn/nvn_tex.c of nxnative; see NOTICE.
-fn block_height(height: u32, format: gfx.Format) -> u32 {
-    let step = format.storage().height.to_u64()
-    let gobs = (height.to_u64() + step - 1) / step * 3 / 16
-    let out: u32 = 0
-    while out < 4 && gobs >> (out + 1) != 0 { out += 1 }
-    out
-}
-
-/// Fails for sizes that make no sense.
-fn storage_bytes(t: gfx.Texture) -> u64 fails { gfx.Error } {
-    if t.width == 0 || t.height == 0 || t.width > MAX_SIDE || t.height > MAX_SIDE || t.levels == 0 || t.levels > 15 {
-        fail gfx.Error { problem: "a texture of ${t.width} by ${t.height} with ${t.levels} levels" }
-    }
-    let p = provide { textures.BlockLinear } { t.places()? }
-    p.layer_bytes * t.layers.to_u64()
-}
-
-const MAX_SIDE: u32 = 16384
-
-fn record_of(t: gfx.Texture) -> switch.graphics.TextureRecord {
-    let layout: u32 = if t.layout is .Tiled(n) { n } else { 0 }
-    switch.graphics.TextureRecord { at: t.at, format: number_of(t.format), width: t.width, height: t.height, layers: t.layers, levels: t.levels, layout, level: 0, layer: 0 }
+/// What the parts of a format are in ours: `X` has no alpha, and two have red where ours has blue.
+/// The order of the bits in 16 is from dm/gfx/tex/nvn_fmt_mtl.c of nxnative; see NOTICE.
+fn parts_of(format: u32) -> [gfx.Part; 4] {
+    let alpha: gfx.Part = match format { 0x37 | 0x3A | 0x41 | 0x45 | 0x96 | 0x99 | 0x9B => .One, _ => if format >= 0x6D && format <= 0x78 { .One } else { .A } }
+    if format == 0x3A || format == 0x3B { [.B, .G, .R, alpha] } else { [.R, .G, .B, alpha] }
 }

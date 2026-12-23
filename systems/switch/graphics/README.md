@@ -5,6 +5,7 @@ Lets a program draw. Its calls become commands for `pkg/gfx`, and its Maxwell sh
 | File | Job |
 |---|---|
 | `records.blood` | The structs a program passes, and `decode`, the only place that gives their numbers a meaning |
+| `commands.blood` | What other packages record instead: everything `pkg/gfx` can do |
 | `lists.blood` | Command lists, jobs and fences in memory that all threads share |
 | `programs.blood` | The thread that translates shaders as soon as the program hands them over |
 | `translate.blood` | One translation, and its file in the cache |
@@ -36,6 +37,8 @@ All answer -1 for arguments that make no sense, and always if there is no GPU. A
 
 Uniform slot N is `cN` in the shader. Texture slot N is the handle in word N of `c15`; only the slot counts, the handle isn't read.
 
+Packages such as `switch.nvn` don't use those structs. They get a `Writer` from `new_list`, which takes the types of `pkg/gfx` and writes to the list without a lock. `needs` says which buffers, textures and images a program's shaders use, and `origin_of` where each shader finds its address or handle.
+
 A mistake that only shows when a list runs, such as a texture outside the GPU's memory, is logged once. That command is left out and the rest of the list runs.
 
 ## Shaders
@@ -54,7 +57,7 @@ A refused shader is logged with every problem and its offset, and its draws are 
 
 ## Not connected yet
 
-Compute shaders, storage buffers and images, texture handles that a shader loads itself, stencil, samples, indirect draws, 3D textures, and giving memory back. `pkg/gfx` and the translator have most of these.
+The C functions have no compute shaders, storage buffers, images, stencil or samples; a `Writer` has. Nothing gives memory back yet.
 
 ## Tests
 

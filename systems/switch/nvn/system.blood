@@ -14,7 +14,7 @@ pub struct System { address: u64 }
 @repr(C) @derive(Copy)
 struct Shared {
     graphics: switch.graphics.System
-    /// Address of one byte for each `NOTE_*`: whether it has been said.
+    /// Address of `MAX_NOTES` numbers: what has been said.
     said: u64
 }
 
@@ -23,24 +23,31 @@ bundle Native = { host.Native, switch.graphics.Entry }
 pub fn new_nvn(graphics: switch.graphics.System) -> System needs { host.C, std.Unsafe } fails { host.Error } {
     // `functions` needs a multiple of `HOST_PAGE`, and the machine's own pages can be smaller.
     let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
-    host.at<Shared>(page).write(Shared { graphics, said: page + 0x100 })
+    host.at<Shared>(page).write(Shared { graphics, said: host.allocate(MAX_NOTES * 8)? })
     System { address: page }
 }
 
 /// What the program can ask for by name. It imports only the first.
 pub fn functions(s: System) -> Vec<host.Function> needs { Entry } {
-    [host.Function { name: NAMES[k].clone(), address: Entry.call().raw(), data: s.address + k, overrides: k == 0, by_address: true } for k in 0..NAMES.len()]
+    [host.Function { name: name_at(k), address: Entry.call().raw(), data: s.address + k, overrides: k == 0, by_address: true } for k in 0..FUNCTIONS.len() + UNSUPPORTED.len()]
 }
 
-/// `data` is the address of the `Shared`, plus the place of a function in `NAMES`.
+/// Those that are supported come first.
+fn name_at(k: u64) -> str { if k < FUNCTIONS.len() { name_of(FUNCTIONS[k]) } else { UNSUPPORTED[k - FUNCTIONS.len()].clone() } }
+
+/// `data` is the address of the `Shared`, plus the place of a function.
 @c_fn("bogo_nvn_call")
 priv fn call(ctx: u64, guest: u64, data: u64) {
     provide { host.C, std.Unsafe, switch.graphics.Entry } { provide { host.Call } {
         let address = host.align_down(data, image.HOST_PAGE)
         let c = Call { shared: address, guest, x: ctx }
-        let answer = c.run(NAMES[data - address])
-        host.at<u64>(ctx).write(answer)
+        call_number(c, data - address)
     } }
+}
+
+fn call_number(c: Call, k: u64) needs { Native } {
+    if k >= FUNCTIONS.len() { c.missing(NOTE_FUNCTION, k) { name_at(k) } }
+    host.at<u64>(c.x).write(if k < FUNCTIONS.len() { c.run(FUNCTIONS[k]) } else { 0 })
 }
 
 /// A call by the program. `x` is the address of its registers.
@@ -61,7 +68,8 @@ fn Call.float(c: Call, n: u64) -> f32 needs { std.Unsafe } { host.at<f32>(c.x + 
 fn Call.graphics(c: Call) -> switch.graphics.System needs { std.Unsafe } { host.at<Shared>(c.shared).read().graphics }
 fn Call.log(c: Call, text: str) needs { host.Native } { host.say(host.host_of(c.guest), "nvn: $text") }
 
-// Problems that are said once each.
+// Notes, each said once: what a program uses that isn't supported, which makes a list of what to do,
+// and what it does wrong.
 
 const NOTE_LIST: u64 = 0
 const NOTE_CONTROL: u64 = 1
@@ -72,18 +80,44 @@ const NOTE_VIEW: u64 = 5
 const NOTE_POOL: u64 = 6
 const NOTE_DRAW: u64 = 7
 const NOTE_CLEAR: u64 = 8
-const NOTE_WRAP: u64 = 9
+const NOTE_SAMPLER: u64 = 9
 const NOTE_HANDLE: u64 = 10
-const NOTE_REFUSED: u64 = 11
+const NOTE_TEXTURE: u64 = 11
 const NOTE_COPY: u64 = 12
 const NOTE_DIVISOR: u64 = 13
-const NOTE_INTERVAL: u64 = 14
+const NOTE_WINDOW: u64 = 14
 const NOTE_PROGRAM: u64 = 15
-const NOTE_COUNT: u64 = 16
+const NOTE_STATE: u64 = 16
+const NOTE_STORAGE: u64 = 17
+const NOTE_COUNTER: u64 = 18
+const NOTE_EVENT: u64 = 19
+const NOTE_FUNCTION: u64 = 20
+const NOTE_LOOKUP: u64 = 21
+const NOTE_INTEGER: u64 = 22
 
-fn Call.warn(c: Call, note: u64, what: str) needs { host.Native } {
-    let said = host.at<u8>(host.at<Shared>(c.shared).read().said + note)
-    if said.read() != 0 { return }
-    said.write(1)
-    c.log("warning: $what")
+const MAX_NOTES: u64 = 1024
+
+/// Says that something isn't supported, once for each `value`.
+fn Call.missing(c: Call, note: u64, value: u64, what: () -> str from { what }) needs { host.Native } {
+    if c.is_new(note, value) { c.log("not supported yet: ${what()}") }
+}
+
+/// Says once that something is wrong.
+fn Call.warn(c: Call, note: u64, what: str) needs { host.Native } { if c.is_new(note, 0xFFFF) { c.log("warning: $what") } }
+
+/// Whether nobody noted this before. Two threads at once may both be told so.
+fn Call.is_new(c: Call, note: u64, value: u64) -> bool needs { std.Unsafe } {
+    let key = (note + 1) << 56 | value & 0xFF_FFFF_FFFF_FFFF
+    let said = host.at<u64>(host.at<Shared>(c.shared).read().said)
+    let start = std.u64.wrapping_mul(key, 0x9E37_79B9_7F4A_7C15) >> 32
+    for k in 0..MAX_NOTES {
+        let place = (start + k) % MAX_NOTES
+        let old = said.read_at(place)
+        if old == key { return false }
+        if old == 0 {
+            said.write_at(place, key)
+            return true
+        }
+    }
+    false
 }

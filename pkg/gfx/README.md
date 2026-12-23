@@ -27,6 +27,10 @@ What to know when recording:
 - What shaders write to buffers is in guest memory once a later `Signal` is done. What they change next to the guest's own writes is merged byte by byte.
 - What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil.
 - `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
+- `SetConstants` brings a uniform buffer's bytes with the command, for what isn't in guest memory.
+- `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to write one of them, it draws.
+- `CopyTexture` scales, mirrors, and converts between colours. Depth can be scaled and mirrored too, but only into the same format, and compressed textures only copied as they are.
+- `Announce` writes or adds a number when everything before it is done.
 - Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.
 - `remove_memory` takes back a range given to `add_memory`. Guest memory then has all that the GPU did there.
 - When `is_lost` says the GPU stopped working, nothing works any more but `remove_memory` and `close`. Open a new `Gpu` and give it everything again.

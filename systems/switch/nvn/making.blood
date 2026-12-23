@@ -15,6 +15,36 @@ fn Call.byte(c: Call, n: u64) -> u8 needs { std.Unsafe } { (c.arg(n) & 255).to_u
 /// Puts `bits` where `mask` is, `n` bits up, if there is such a place.
 fn with_bits(all: u32, n: u32, mask: u32, bits: u32) -> u32 { if n < 32 { all & ~(mask << n) | bits << n } else { all } }
 
+/// Where `with_bits` puts nothing.
+const NO_PLACE: u32 = 32
+
+/// Changes a stencil test for the faces that argument 1 names: 1 for the front and 2 for the back.
+fn Call.change_faces(c: Call, f: u32 -> u32) needs { std.Unsafe } {
+    let which = c.int(1)
+    let d = host.at<DepthTest>(c.arg(0)).read()
+    if which & 1 != 0 { d.front = Face { all: f(d.front.all.to_u32()).to_u16() } }
+    if which & 2 != 0 { d.back = Face { all: f(d.back.all.to_u32()).to_u16() } }
+    host.at<DepthTest>(c.arg(0)).write(d)
+}
+
+/// Arguments 1 to 4.
+fn Call.swizzle(c: Call) -> [u8; 4] needs { std.Unsafe } { [c.byte(1), c.byte(2), c.byte(3), c.byte(4)] }
+
+fn Call.set_view(c: Call, part: u8, f: TextureView -> TextureView) needs { std.Unsafe } {
+    change<TextureView>(c.arg(0)) { v =>
+        let next = f(v)
+        TextureView { set: next.set | part, ..next }
+    }
+}
+
+fn Call.upper_left(c: Call) -> u32 needs { std.Unsafe } { host.at<Device>(c.buffer().read().device).read().upper_left }
+
+/// `(buffer, first, count, items)` for viewports and such. Only the first one is ever used.
+fn Call.is_only_first(c: Call) -> bool needs { host.Native } {
+    if std.u32.saturating_add(c.int(1), c.int(2)) > 1 { c.missing(NOTE_STATE, 3) { "more than one viewport" } }
+    c.int(1) == 0 && c.int(2) != 0
+}
+
 /// A 32-bit number that may be negative.
 fn signed(v: u32) -> f32 { if v < 0x8000_0000 { v.to_f32() } else { 0.0 - std.u32.wrapping_sub(0, v).to_f32() } }
 
@@ -22,13 +52,23 @@ fn signed(v: u32) -> f32 { if v < 0x8000_0000 { v.to_f32() } else { 0.0 - std.u3
 // from OpenGL.
 
 const FIRST_BLEND: Blend = Blend { target: 0, mix: 1, mix_alpha: 1, source: 2, below: 1, source_alpha: 2, below_alpha: 1, unused: 0 }
-const FIRST_POLYGON: Polygon = Polygon { cull: 0, front: 1, unused: 0 }
-const FIRST_DEPTH: DepthTest = DepthTest { on: 0, write: 1, compare: 2, unused: [0; 5] }
-const FIRST_SAMPLER: Sampler = Sampler { unused: 0, shrink: 4, grow: 1, wrap_x: 1, wrap_y: 1, min_level: -1000.0, max_level: 1000.0, anisotropy: 1.0, unused_too: [0; 3] }
+const FIRST_POLYGON: Polygon = Polygon { cull: 0, front: 1, mode: FILLED, offsets: 0 }
+const FILLED: u8 = 2
+const FIRST_DEPTH: DepthTest = DepthTest { on: 0, write: 1, compare: 2, stencil_on: 0, front: FIRST_FACE, back: FIRST_FACE }
+/// Always passes, and keeps the stencil.
+const FIRST_FACE: Face = Face { all: 0x1118 }
+const FIRST_COLORS: ColorState = ColorState { all: COPIES << 8 | ALWAYS << 12 }
+/// The logic operation that takes the new colour, and the alpha test that lets everything pass.
+const COPIES: u32 = 3
+const ALWAYS: u32 = 8
+const FIRST_TEXTURE: Texture = Texture {
+    pool: 0, offset: 0, width: 1, height: 1, depth: 1, levels: 1, samples: 1, format: 0, target: TARGET_2D, flags: 0, stencil: 0, swizzle: [2, 3, 4, 5], stride: 0, unused: 0, packaged: 0
+}
+const FIRST_SAMPLER: Sampler = Sampler { unused: 0, shrink: 4, grow: 1, wrap_x: 1, wrap_y: 1, wrap_z: 1, compares: 0, compare: 2, reduction: 0, min_level: -1000.0, max_level: 1000.0, anisotropy: 1.0, bias: 0.0, border: [0.0; 4] }
 const NO_CONSTANTS: Constants = Constants { at: 0, bytes: 0 }
-const NO_PROGRAM: BoundProgram = BoundProgram { number: 0, is_set: 0, vertex: NO_CONSTANTS, fragment: NO_CONSTANTS }
+const NO_PROGRAM: BoundProgram = BoundProgram { number: 0, is_set: NOT_SET, vertex: NO_CONSTANTS, fragment: NO_CONSTANTS }
 const NO_BUFFER: CommandBuffer = CommandBuffer {
-    device: 0, recording: 0, unused: 0, next: 0, start: 0, end: 0, piece: 0, list_next: 0, list_start: 0, list_end: 0, first: 0, last: 0, callback: 0, callback_data: 0
+    device: 0, commands: Commands { recording: 0, unused: 0, next: 0, start: 0, end: 0, piece: 0 }, list_next: 0, list_start: 0, list_end: 0, first: 0, last: 0, callback: 0, callback_data: 0, row_stride: 0, image_stride: 0
 }
 
 /// How much memory NVN asks for with the sizes it starts with. Ours is elsewhere.
@@ -38,8 +78,15 @@ const QUEUE_MEMORY: u64 = 0x5_4000
 fn Call.find(c: Call, name_at: u64) -> u64 needs { host.Native } {
     let name = if name_at == 0 { "" } else { host.read_c_text(name_at) }
     let found = host.address_of(host.host_of(c.guest), name)
-    if found == 0 { c.log("warning: the program asked for $name, which isn't there") }
+    if found == 0 { c.missing(NOTE_LOOKUP, name_number(name)) { "$name, which isn't a function that is known" } }
     found
+}
+
+/// Tells names apart, for notes.
+priv fn name_number(name: str) -> u64 {
+    let out: u64 = 0
+    for b in std.bytes.of_str(name) { out = std.u64.wrapping_add(std.u64.wrapping_mul(out, 31), b.to_u64()) }
+    out
 }
 
 /// What the Switch's driver answers for each `NVNdeviceInfo`: the version 55.15, limits, sizes and
@@ -56,7 +103,7 @@ const INTEGERS: [u32; 96] = [
 /// `nvnDeviceGetInteger(device, what, int *)`
 fn Call.get_integer(c: Call) needs { host.Native } {
     let what = c.int(1).to_u64()
-    if what >= INTEGERS.len() { c.log("warning: the program asked for the device's number ${host.hex(what)}, which isn't known") }
+    if what >= INTEGERS.len() { c.missing(NOTE_INTEGER, what) { "number ${host.hex(what)} of the device" } }
     host.at<u32>(c.arg(2)).write(if what < INTEGERS.len() { INTEGERS[what] } else { 0 })
 }
 
@@ -64,7 +111,7 @@ fn Call.get_integer(c: Call) needs { host.Native } {
 fn Call.make_pool(c: Call) -> u64 needs { Native } {
     let p = host.at<Pool>(c.arg(1)).read()
     if p.flags & POOL_VIRTUAL != 0 || p.at == 0 {
-        c.warn(NOTE_POOL, "a memory pool without memory of its own, which isn't supported yet")
+        c.missing(NOTE_POOL, 0) { "a memory pool without memory of its own" }
         return 0
     }
     if p.flags & POOL_GPU_NO_ACCESS == 0 && !switch.graphics.use_memory(c.graphics(), c.guest, switch.graphics.Range { at: p.at, bytes: p.bytes }) {
@@ -78,15 +125,16 @@ fn Call.make_pool(c: Call) -> u64 needs { Native } {
 /// How much memory a builder's texture needs. `.None` if it can't be made.
 fn Call.storage_size(c: Call, builder: u64) -> Option<u64> needs { host.Native } {
     let t = host.at<Texture>(builder).read()
+    if t.target == TARGET_BUFFER && format_of(t.format) is .Some(f) { return .Some(t.width.to_u64() * f.storage().bytes.to_u64()) }
     let .Some(shape) = t.shape() else {
-        c.warn(NOTE_FORMAT, "a texture with format ${t.format}, target ${t.target} and flags ${host.hex(t.flags.to_u64())}, which isn't supported yet")
+        c.missing_texture(t)
         return .None
     }
-    let size = try storage_bytes(gfx.Texture { at: 0, ..shape })
+    let size = try storage_bytes(gfx.Texture { at: 0, ..shape }, t.target == TARGET_1D_ARRAY || t.target == TARGET_2D_ARRAY)
     match size {
         .Ok(n) => .Some(n)
         .Err(e) => {
-            c.warn(NOTE_FORMAT, e.problem)
+            c.warn(NOTE_TEXTURE, e.problem)
             .None
         }
     }
@@ -96,55 +144,78 @@ fn Call.storage_size(c: Call, builder: u64) -> Option<u64> needs { host.Native }
 @repr(C) @derive(Copy)
 struct Region { x: u32, y: u32, layer: u32, width: u32, height: u32, depth: u32 }
 
-/// `nvnTextureWriteTexels(texture, view, region, rows)`
-fn Call.write_texels(c: Call) needs { Native } {
-    if !c.has_no_view(1) { return }
-    let r = host.at<Region>(c.arg(2)).read()
-    let .Some(t) = host.at<Texture>(c.arg(0)).read().shape() else { return }
-    let written = provide { textures.BlockLinear } { try write_rows(t, r, c.arg(3)) }
-    if written.is_err() { c.warn(NOTE_COPY, "texels were written outside of a texture") }
-}
-
-/// Puts plain rows into the first level of one layer or more.
-fn write_rows(t: gfx.Texture, r: Region, from: u64) needs { host.C, gfx.Tiling } fails { gfx.Error } {
-    let places = t.places()?
-    let l = places.levels[0]
-    let f = t.format.storage()
-    let fits = r.x <= t.width && r.width <= t.width - r.x && r.y <= t.height && r.height <= t.height - r.y && r.layer <= t.layers && r.depth <= t.layers - r.layer
-    if !fits || r.x % f.width != 0 || r.y % f.height != 0 { fail gfx.Error { problem: "" } }
-    let row = ((r.width + f.width - 1) / f.width * f.bytes).to_u64()
-    let count = ((r.height + f.height - 1) / f.height).to_u64()
-    let start = (r.y / f.height * l.row_bytes + r.x / f.width * f.bytes).to_u64()
-    for k in 0..r.depth.to_u64() {
-        let at = t.at + (r.layer.to_u64() + k) * places.layer_bytes
-        let tiled = host.read_bytes(at, l.bytes)
-        let rows: Vec<u8> = []
-        gfx.Tiling.untile(t, l, tiled, mut rows)
-        let new = host.read_bytes(from + k * row * count, row * count)
-        for y in 0..count {
-            let to = start + y * l.row_bytes.to_u64()
-            let _ = std.slice.copy_bytes(mut rows[to..to + row], new[y * row..(y + 1) * row])
-        }
-        gfx.Tiling.tile(t, l, rows, mut tiled)
-        let _ = host.C.copy_in(at, tiled)
+fn Call.missing_texture(c: Call, t: Texture) needs { host.Native } {
+    c.missing(NOTE_TEXTURE, (t.format & 0xFF).to_u64() | (t.target & 0xF).to_u64() << 8 | (t.flags & 0xFFFF).to_u64() << 12 | (t.packaged & 0xFFF) << 28) {
+        "a texture with format ${host.hex(t.format.to_u64())}, target ${t.target}, flags ${host.hex(t.flags.to_u64())} and layout ${host.hex(t.packaged & 0xFFF)}"
     }
 }
 
-/// Views aren't supported yet. False, and says so, if argument `n` is one.
-fn Call.has_no_view(c: Call, n: u64) -> bool needs { host.Native } {
-    if c.arg(n) != 0 { c.warn(NOTE_VIEW, "a texture is used through a view, which isn't supported yet") }
-    c.arg(n) == 0
+/// Bytes from row to row, for a texture without blocks.
+fn Call.stride(c: Call) -> u64 needs { std.Unsafe } {
+    let t = host.at<Texture>(c.arg(0)).read()
+    if t.shape() is .Some(gfx.Texture { layout: .Linear { stride }, .. }) { stride.to_u64() } else { t.stride.to_u64() }
 }
 
-/// `nvnTexturePoolRegisterTexture(pool, id, texture, view)`
+/// `nvnTextureWriteTexels(texture, view, region, rows)` and the ones like it: moves plain rows into
+/// one level of a texture, or out of it. A stride of 0 stands for as close as they fit.
+fn Call.move_texels(c: Call, writes: bool, row_stride: u64, image_stride: u64) needs { Native } {
+    let .Some(s) = c.seen(0) else { return }
+    let r = host.at<Region>(c.arg(2)).read()
+    let good = provide { textures.BlockLinear } { try move_rows(s.view_, r, c.arg(3), writes, row_stride, image_stride) }
+    if good.is_err() { c.warn(NOTE_COPY, "a program moved texels outside of a texture") }
+}
+
+fn move_rows(v: gfx.View, r: Region, rows_at: u64, writes: bool, row_stride: u64, image_stride: u64) needs { host.C, gfx.Tiling } fails { gfx.Error } {
+    let t = v.texture
+    let places = t.places()?
+    let l = places.levels[v.first_level]
+    let f = t.format.storage()
+    let (width, height) = (std.num.max(t.width >> v.first_level, 1), std.num.max(t.height >> v.first_level, 1))
+    let is_volume = t.form is .Volume
+    let deep = if is_volume { std.num.max(t.depth >> v.first_level, 1) } else { t.layers - v.layer }
+    let fits = r.x <= width && r.width <= width - r.x && r.y <= height && r.height <= height - r.y && r.layer <= deep && r.depth <= deep - r.layer
+    if !fits || r.x % f.width != 0 || r.y % f.height != 0 { fail gfx.Error { problem: "" } }
+    let row = ((r.width + f.width - 1) / f.width * f.bytes).to_u64()
+    let count = ((r.height + f.height - 1) / f.height).to_u64()
+    let stride = if row_stride != 0 { row_stride } else { row }
+    let image_bytes = if image_stride != 0 { image_stride } else { stride * count }
+    let slice_rows = l.rows.to_u64()
+    let start = (r.y / f.height * l.row_bytes + r.x / f.width * f.bytes).to_u64()
+    for k in 0..r.depth.to_u64() {
+        // A volume's slices are tiled together, and a texture's layers apart.
+        let (first, layer) = if is_volume { ((r.layer.to_u64() + k) * slice_rows * l.row_bytes.to_u64(), 0u64) } else { (0u64, (v.layer + r.layer).to_u64() + k) }
+        let at = t.at + layer * places.layer_bytes + l.offset
+        let tiled = host.read_bytes(at, l.bytes)
+        let rows: Vec<u8> = []
+        gfx.untile(t, l, tiled, mut rows)
+        for y in 0..count {
+            let (inside, outside) = (first + start + y * l.row_bytes.to_u64(), rows_at + k * image_bytes + y * stride)
+            if writes { let _ = std.slice.copy_bytes(mut rows[inside..inside + row], host.read_bytes(outside, row)) } else { let _ = host.C.copy_in(outside, rows[inside..inside + row]) }
+        }
+        if writes {
+            gfx.tile(t, l, rows, mut tiled)
+            let _ = host.C.copy_in(at, tiled)
+        }
+    }
+}
+
+/// `nvnTexturePoolRegisterTexture(pool, id, texture, view)`, and the same for images.
 fn Call.register_texture(c: Call) needs { Native } {
     let table = host.at<Table>(c.arg(0)).read()
     let id = c.int(1).to_u64()
-    let .Some(shape) = host.at<Texture>(c.arg(2)).read().shape() else { return }
-    if id >= table.count || !c.has_no_view(3) { return }
-    let t = record_of(shape)
-    host.at<TextureEntry>(table.at + id * TEXTURE_BYTES).write(TextureEntry {
-        at: t.at, format: t.format, width: t.width, height: t.height, layers: t.layers.to_u16(), levels: t.levels.to_u16(), layout: t.layout, kind: A_TEXTURE
+    if id >= table.count { return }
+    let t = host.at<Texture>(c.arg(2)).read()
+    let to = host.at<TextureEntry>(table.at + id * TEXTURE_BYTES)
+    if t.target == TARGET_BUFFER {
+        to.write(TextureEntry { texture: pack_texels(t.address(), t.format, t.width), first_level: 0, levels: 1, parts: 0, layer: 0, unused: 0, kind: A_TEXTURE })
+        return
+    }
+    let .Some(s) = c.seen(2) else { return }
+    let has_stencil = s.view_.texture.format is .D24S8 | .D32FloatS8
+    if has_stencil && t.shows_stencil(c.arg(3)) { c.missing(NOTE_VIEW, 1) { "a shader that reads a stencil" } }
+    let v = s.view_
+    to.write(TextureEntry {
+        texture: pack_texture(v.texture, s.format), first_level: v.first_level.to_u8(), levels: v.levels.to_u8(), parts: pack_parts(v.parts), layer: v.layer.to_u16(), unused: 0, kind: A_TEXTURE
     })
 }
 
@@ -162,28 +233,39 @@ const ONE_LEVEL: f32 = 0.25
 priv fn Call.sampler_entry(c: Call, s: Sampler) -> SamplerEntry needs { host.Native } {
     let has_levels = s.shrink >= 2
     let max_level = if s.max_level < 0.0 { 0.0 } else if s.max_level > 15.0 { 15.0 } else { s.max_level }
+    if s.reduction != 0 { c.missing(NOTE_SAMPLER, 0) { "a sampler that takes the least or the most of its texels" } }
     SamplerEntry {
         min_level: if s.min_level > 0.0 && has_levels { if s.min_level < max_level { s.min_level } else { max_level } } else { 0.0 }
         max_level: if has_levels { max_level } else { ONE_LEVEL }
-        anisotropy: if s.anisotropy >= 1.0 && s.anisotropy <= 16.0 { s.anisotropy } else { 1.0 }
+        anisotropy: if s.anisotropy >= 1.0 && s.anisotropy <= 16.0 { s.anisotropy } else { 1.0 }, bias: s.bias
         // Odd numbers are linear within a level. From 4 on, between levels too.
-        shrink: (s.shrink & 1).to_u8(), grow: (s.grow & 1).to_u8(), mix: if s.shrink >= 4 { 1 } else { 0 }
-        wrap_x: c.wrap_of(s.wrap_x), wrap_y: c.wrap_of(s.wrap_y), unused: [0; 7], kind: A_SAMPLER
+        shrink: s.shrink & 1, grow: s.grow & 1, mix: if s.shrink >= 4 { 1 } else { 0 }
+        wrap_x: c.wrap_of(s.wrap_x), wrap_y: c.wrap_of(s.wrap_y), wrap_z: c.wrap_of(s.wrap_z), border: c.border_of(s), compare: if s.compares != 0 { s.compare } else { 0 }, unused: 0, kind: A_SAMPLER
     }
 }
 
-/// Repeat, mirror, edge or border, as `switch.graphics` counts them.
-priv fn Call.wrap_of(c: Call, n: u32) -> u8 needs { host.Native } {
+/// The place in `WRAPS`.
+priv fn Call.wrap_of(c: Call, n: u8) -> u8 needs { host.Native } {
     match n {
         1 => 0
         6 => 1
         5 => 3
         0 | 7 => 2
         _ => {
-            c.warn(NOTE_WRAP, "a texture that is mirrored once, which isn't supported yet")
+            c.missing(NOTE_SAMPLER, n.to_u64()) { "a texture that is mirrored once, as wrap mode $n" }
             2
         }
     }
+}
+
+/// Transparent, black or white: whatever is nearest. Phones don't have to know any others.
+priv fn Call.border_of(c: Call, s: Sampler) -> u8 needs { host.Native } {
+    let used = s.wrap_x == 5 || s.wrap_y == 5 || s.wrap_z == 5
+    let b = s.border
+    let (white, solid) = (b[0] + b[1] + b[2] > 1.5, b[3] > 0.5)
+    let whole = b[0] == b[1] && b[1] == b[2] && (b[0] == 0.0 || b[0] == 1.0) && (b[3] == 1.0 || b[3] == 0.0 && b[0] == 0.0)
+    if used && !whole { c.missing(NOTE_SAMPLER, 16) { "a border that isn't transparent, black or white" } }
+    if white { 2 } else if solid { 1 } else { 0 }
 }
 
 // Programs
@@ -194,48 +276,63 @@ priv struct ShaderData { code: u64, control: u64 }
 
 /// The code starts with this many bytes for NVN itself. The shader's own header follows.
 const CODE_START: u64 = 0x30
-priv const CONTROL_MAGIC: u32 = 0x9876_1234
+const CONTROL_MAGIC: u32 = 0x9876_1234
 /// In the control section: where the constants start in the code, and how long the code is.
-priv const CONTROL_CONSTANTS: u64 = 0x700
-priv const CONTROL_SIZE: u64 = 0x704
+const CONTROL_CONSTANTS: u64 = 0x700
+const CONTROL_SIZE: u64 = 0x704
 
 /// A shader's machine code with its header, and its constants.
 @derive(Copy)
-priv struct Shader { code: switch.graphics.Range, constants: Constants }
+priv struct Shader { code: switch.graphics.Range, constants: Constants, launch: switch.graphics.Launch }
 
 /// `nvnProgramSetShaders(program, count, { code, control } *)`. The offsets in the control section
 /// are from dm/gfx/tools/shader_split.py and dmsh_build.py of nxnative; see NOTICE.
 fn Call.set_shaders(c: Call) -> u64 needs { Native } {
-    let none = Shader { code: switch.graphics.Range { at: 0, bytes: 0 }, constants: NO_CONSTANTS }
-    let (vertex, fragment) = (none, none)
+    let none = Shader { launch: switch.graphics.Launch { size: [0; 3], shared_bytes: 0 },  code: switch.graphics.Range { at: 0, bytes: 0 }, constants: NO_CONSTANTS }
+    let (vertex, fragment, compute) = (none, none, none)
     let count = c.int(1).to_u64()
     for k in 0..std.num.min(count, 6) {
         let .Some((stage, s)) = read_shader(host.at<ShaderData>(c.arg(2)).read_at(k)) else {
-            c.warn(NOTE_PROGRAM, "a shader in a form that isn't known")
+            c.missing(NOTE_PROGRAM, 256) { "a shader in a form that isn't known" }
             return 0
         }
         match stage {
             VERTEX_KIND => { vertex = s }
             FRAGMENT_KIND => { fragment = s }
+            COMPUTE_KIND => { compute = s }
             _ => {
-                c.warn(NOTE_PROGRAM, "a shader of kind $stage, which isn't supported yet")
+                c.missing(NOTE_PROGRAM, stage.to_u64()) { "a shader of kind $stage" }
                 return 0
             }
         }
     }
     let p = host.at<Program>(c.arg(0)).read()
+    if compute.code.bytes != 0 {
+        let .Some(n) = switch.graphics.new_compute(c.graphics(), compute.code, compute.launch) else {
+            c.warn(NOTE_PROGRAM, "a compute program more than fit")
+            return 0
+        }
+        host.at<Program>(c.arg(0)).write(Program { bound: BoundProgram { number: n, is_set: COMPUTES, vertex: compute.constants, fragment: NO_CONSTANTS }, ..p })
+        return 1
+    }
     let signed_depth = host.at<Device>(p.device).read().zero_depth == 0
     let number: Option<u32> = if vertex.code.bytes == 0 { .None } else { switch.graphics.new_program(c.graphics(), vertex.code, fragment.code, signed_depth) }
     let .Some(n) = number else {
         c.warn(NOTE_PROGRAM, "a program without a vertex shader, or one more than fit")
         return 0
     }
-    host.at<Program>(c.arg(0)).write(Program { bound: BoundProgram { number: n, is_set: 1, vertex: vertex.constants, fragment: fragment.constants }, ..p })
+    host.at<Program>(c.arg(0)).write(Program { bound: BoundProgram { number: n, is_set: DRAWS, vertex: vertex.constants, fragment: fragment.constants }, ..p })
     1
 }
 
 const VERTEX_KIND: u32 = 1
 const FRAGMENT_KIND: u32 = 5
+/// Not in any header, as compute shaders have none.
+const COMPUTE_KIND: u32 = 100
+/// What the code of a compute shader starts with. Others have one less.
+const COMPUTE_MAGIC: u32 = 0x1234_5679
+/// In the control section of a compute shader: the size of a group, and how many bytes it shares.
+const CONTROL_GROUP: u64 = 0x748
 
 /// The kind of a shader, from its own header, and where its parts are.
 priv fn read_shader(d: ShaderData) -> Option<(u32, Shader)> needs { std.Unsafe } {
@@ -245,9 +342,12 @@ priv fn read_shader(d: ShaderData) -> Option<(u32, Shader)> needs { std.Unsafe }
     if size <= CODE_START + 0x50 || constants > size { return .None }
     // Without constants, the offset is 0 or the end.
     let end = if constants > CODE_START { constants } else { size }
-    let kind = host.at<u32>(d.code + CODE_START).read() >> 10 & 15
+    let is_compute = host.at<u32>(d.code).read() == COMPUTE_MAGIC
+    let kind = if is_compute { COMPUTE_KIND } else { host.at<u32>(d.code + CODE_START).read() >> 10 & 15 }
+    let g = host.at<u32>(d.control + CONTROL_GROUP)
     .Some((kind, Shader {
         code: switch.graphics.Range { at: d.code + CODE_START, bytes: end - CODE_START }
         constants: Constants { at: d.code + end, bytes: size - end }
+        launch: switch.graphics.Launch { size: if is_compute { [g.read(), g.read_at(1), g.read_at(2)] } else { [0; 3] }, shared_bytes: if is_compute { g.read_at(3) } else { 0 } }
     }))
 }

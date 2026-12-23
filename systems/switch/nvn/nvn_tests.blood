@@ -2,7 +2,7 @@
 /// whatever Vulkan driver there is.
 ///
 /// Asking the program for more memory, finding functions and windows need a running program:
-/// tests/fixtures/nvn does that.
+/// tests/fixtures/nvn does that. What feature_tests.blood uses too isn't private.
 namespace switch.nvn
 
 /// From tests/fixtures/nvn/shaders.h.
@@ -45,47 +45,53 @@ bundle Rigged = { Native, host.Entry, gfx.C, TestSystem }
 
 /// A program's memory with a device and a memory pool over all of it.
 @derive(Copy)
-priv struct Rig { c: Call, memory: u64, device: u64, pool: u64, buffer: u64 }
+struct Rig { c: Call, memory: u64, device: u64, pool: u64, buffer: u64 }
 
 priv const MEMORY: u64 = 0x20_0000
 /// Offsets in the memory. Objects come first, 0x100 bytes for each.
 priv const COMMANDS: u64 = 0x1_0000
 priv const CONTROL: u64 = 0x2_0000
-priv const LISTS: u64 = 0x2_8000
+const LISTS: u64 = 0x2_8000
 priv const VERTICES: u64 = 0x3_0000
 priv const INDICES: u64 = 0x3_4000
-priv const UNIFORMS: u64 = 0x3_8000
-priv const CODE: u64 = 0x4_0000
-priv const TABLES: u64 = 0x5_0000
-priv const TEXELS: u64 = 0x6_0000
-priv const TEXTURES: u64 = 0x8_0000
-priv const RESULT: u64 = 0x10_0000
+const UNIFORMS: u64 = 0x3_8000
+const CODE: u64 = 0x4_0000
+const TABLES: u64 = 0x5_0000
+const TEXELS: u64 = 0x6_0000
+const TEXTURES: u64 = 0x8_0000
+const RESULT: u64 = 0x10_0000
 
-priv fn Rig.object(r: Rig, n: u64) -> u64 { r.memory + n * 0x100 }
+fn Rig.object(r: Rig, n: u64) -> u64 { r.memory + n * 0x100 }
 
 /// Calls a function by its name and answers its x0.
-priv fn Rig.call(r: Rig, name: str, arguments: [u64]) -> u64 needs { Native } {
-    let known = false
-    for n in NAMES { if n == name { known = true } }
-    assert known
+fn Rig.call(r: Rig, name: str, arguments: [u64]) -> u64 needs { Native } {
+    let places = [k for k in 0..FUNCTIONS.len() if name_at(k) == name]
+    assert places.len() == 1
     // What is left from other calls must not matter.
     for k in 0..8u64 { host.at<u64>(r.c.x).write_at(k, if k < arguments.len() { arguments[k] } else { 0xEEEE_EEEE_EEEE_EEEE }) }
-    r.c.run(name)
+    r.c.run(FUNCTIONS[places[0]])
 }
 
 /// The floats of the next call.
-priv fn Rig.floats(r: Rig, values: [f32]) needs { std.Unsafe } {
+fn Rig.floats(r: Rig, values: [f32]) needs { std.Unsafe } {
     for k in 0..values.len() { host.at<f32>(r.c.x + image.CTX_Q.to_u64()).write_at(k * 4, values[k]) }
 }
 
-priv fn Rig.put<T: std.Copy>(r: Rig, at: u64, values: [T]) needs { std.Unsafe } { for k in 0..values.len() { host.at<T>(r.memory + at).write_at(k, values[k].clone()) } }
+fn Rig.put<T: std.Copy>(r: Rig, at: u64, values: [T]) needs { std.Unsafe } { for k in 0..values.len() { host.at<T>(r.memory + at).write_at(k, values[k].clone()) } }
 
-priv fn Rig.word(r: Rig, at: u64) -> u32 needs { std.Unsafe } { host.at<u32>(r.memory + at).read() }
+fn Rig.word(r: Rig, at: u64) -> u32 needs { std.Unsafe } { host.at<u32>(r.memory + at).read() }
 
-/// Whether a warning was given.
-priv fn Rig.said(r: Rig, note: u64) -> bool needs { std.Unsafe } { host.at<u8>(host.at<Shared>(r.c.shared).read().said + note).read() != 0 }
+/// What was said so far: one of `NOTE_*` and its value.
+fn Rig.notes(r: Rig) -> Vec<(u64, u64)> needs { std.Unsafe } {
+    let all = host.at<u64>(host.at<Shared>(r.c.shared).read().said)
+    [((all.read_at(k) >> 56) - 1, all.read_at(k) & 0xFF_FFFF_FFFF_FFFF) for k in 0..MAX_NOTES if all.read_at(k) != 0]
+}
 
-priv fn rig() -> Rig needs { Rigged } fails { host.Error } {
+fn Rig.said(r: Rig, note: u64) -> bool needs { std.Unsafe } { r.notes().any({ n => n.0 == note }) }
+
+priv fn Rig.forget_notes(r: Rig) needs { std.Unsafe } { for k in 0..MAX_NOTES { host.at<u64>(host.at<Shared>(r.c.shared).read().said).write_at(k, 0) } }
+
+fn rig() -> Rig needs { Rigged } fails { host.Error } {
     let graphics = switch.graphics.new_graphics(switch.graphics.Options { validate: true })?
     let s = new_nvn(graphics)?
     let h = host.new_host(host.Options { functions: [] })?
@@ -108,20 +114,20 @@ priv fn rig() -> Rig needs { Rigged } fails { host.Error } {
 }
 
 /// Records with `record` and answers the list's handle.
-priv fn Rig.record(r: Rig, commands: () -> () from { commands }) -> u64 needs { Native } {
+fn Rig.record(r: Rig, commands: () -> () from { commands }) -> u64 needs { Native } {
     r.call("nvnCommandBufferBeginRecording", [r.buffer])
     commands()
     r.call("nvnCommandBufferEndRecording", [r.buffer])
 }
 
 /// Submits a list and waits for it.
-priv fn Rig.submit(r: Rig, queue: u64, list: u64) needs { Native } {
+fn Rig.submit(r: Rig, queue: u64, list: u64) needs { Native } {
     host.at<u64>(r.memory + LISTS).write(list)
     r.call("nvnQueueSubmitCommands", [queue, 1, r.memory + LISTS])
     let _ = r.call("nvnQueueFinish", [queue])
 }
 
-priv fn Rig.make_queue(r: Rig) -> u64 needs { Native } {
+fn Rig.make_queue(r: Rig) -> u64 needs { Native } {
     let (queue, builder) = (r.object(4), r.object(5))
     r.call("nvnQueueBuilderSetDevice", [builder, r.device])
     r.call("nvnQueueBuilderSetDefaults", [builder])
@@ -130,7 +136,7 @@ priv fn Rig.make_queue(r: Rig) -> u64 needs { Native } {
 }
 
 /// Object `n`: a texture of `side` by `side` in the pool at `at`.
-priv fn Rig.make_texture(r: Rig, n: u64, at: u64, side: u64, format: u64) -> u64 needs { Native } {
+fn Rig.make_texture(r: Rig, n: u64, at: u64, side: u64, format: u64) -> u64 needs { Native } {
     let builder = r.object(6)
     r.call("nvnTextureBuilderSetDevice", [builder, r.device])
     r.call("nvnTextureBuilderSetDefaults", [builder])
@@ -142,12 +148,12 @@ priv fn Rig.make_texture(r: Rig, n: u64, at: u64, side: u64, format: u64) -> u64
     r.object(n)
 }
 
-priv const RGBA8: u64 = 0x25
+const RGBA8: u64 = 0x25
 priv const D32F: u64 = 0x34
 priv const SIDE: u64 = 64
 
 /// A texel of the picture, whose sides are 4.
-priv fn texel(x: u64, y: u64) -> [u32; 3] { [40 + (x * 60).to_u32(), 40 + (y * 60).to_u32(), if (x + y) % 2 == 0 { 250 } else { 50 }] }
+fn texel(x: u64, y: u64) -> [u32; 3] { [40 + (x * 60).to_u32(), 40 + (y * 60).to_u32(), if (x + y) % 2 == 0 { 250 } else { 50 }] }
 
 /// A flat shape across the view: where it is in clip space, how far away, and which way it's lit.
 @derive(Copy)
@@ -327,7 +333,7 @@ test "draws a textured, lit scene, whichever way up the program wants its textur
             r.put<f32>(UNIFORMS + 256, [0.0, 0.0, 0.0])
             r.submit(queue, list)
             assert r.wrong_pixels(upper_left == 1) > SIDE * SIDE / 2
-            for note in 0..NOTE_COUNT { assert !r.said(note) }
+            assert r.notes().is_empty()
         }
     } }
 }
@@ -342,12 +348,14 @@ test "what a queue has bound stays for its next lists" {
         let (target, depth) = (r.make_texture(7, 0xA_0000, SIDE, RGBA8), r.make_texture(8, 0xC_0000, SIDE, D32F))
         let (program, handle) = (r.make_program(), r.make_picture())
         r.submit(queue, r.record() { r.draw_scene(target, depth, program, handle) })
-        // The first draw has no target, and the second one still leaves out red.
+        // The first draws have no target, and the last one still leaves out red.
         let (at, b) = (r.object(16), r.buffer)
-        r.submit(queue, r.record() {
+        r.call("nvnCommandBufferAddCommandMemory", [b, r.pool, COMMANDS, 0x1_0000])
+        let many = r.record() {
             r.call("nvnCommandBufferSetRenderTargets", [b, 0, 0, 0, depth, 0])
-            // More than fit in one list of `switch.graphics`.
-            for _ in 0..MOST_DRAWS + 10 { r.call("nvnCommandBufferDrawElementsBaseVertex", [b, 4, 1, 6, r.memory + INDICES, 4]) }
+            for _ in 0..2000u32 { r.call("nvnCommandBufferDrawElementsBaseVertex", [b, 4, 1, 6, r.memory + INDICES, 4]) }
+        }
+        let last = r.record() {
             host.at<u64>(at).write(target)
             r.call("nvnCommandBufferSetRenderTargets", [b, 1, at, 0, depth, 0])
             host.at<[f32; 4]>(at).write([0.0, 0.0, 0.0, 1.0])
@@ -355,7 +363,14 @@ test "what a queue has bound stays for its next lists" {
             r.call("nvnCommandBufferDrawElementsBaseVertex", [b, 4, 1, 6, r.memory + INDICES, 4])
             host.at<[u32; 6]>(at).write([0, 0, 0, SIDE.to_u32(), SIDE.to_u32(), 1])
             let _ = r.call("nvnCommandBufferCopyTextureToBuffer", [b, target, 0, at, r.memory + RESULT, 0])
-        })
+        }
+        // More than fit in one list of `switch.graphics`.
+        r.put<u64>(LISTS, [many; 10])
+        r.put<u64>(LISTS + 80, [last])
+        let before = host.at<Queue>(queue).read().fence
+        r.call("nvnQueueSubmitCommands", [queue, 11, r.memory + LISTS])
+        r.call("nvnQueueFinish", [queue])
+        assert host.at<Queue>(queue).read().fence > before + 1
         let green: u64 = 0
         for k in 0..SIDE * SIDE {
             let got = r.word(RESULT + k * 4)
@@ -478,7 +493,7 @@ test "a list keeps its order over added memory and other lists" {
         let want: [u32; 6] = [1, 10, 10, 2, 3, 4]
         assert got.len() == want.len()
         for k in 0..want.len() { assert got[k] == (SET_SCISSOR, want[k]) }
-        for note in 0..NOTE_COUNT { assert !r.said(note) }
+        assert r.notes().is_empty()
     } }
 }
 
@@ -529,7 +544,7 @@ test "a command outside of a recording, and lists that aren't any, do nothing" {
         // A record of a kind that doesn't exist, one that is longer than its list, and one too short
         // for what it is.
         for word in [0x0000_0063u32, 0x0009_0001, 0x0001_0002] {
-            host.at<u8>(host.at<Shared>(r.c.shared).read().said + NOTE_LIST).write(0)
+            r.forget_notes()
             r.put<u32>(COMMANDS, [word, 0, 0, 0])
             r.put<u64>(CONTROL, [entry(r.memory + COMMANDS, 2) | 1 << 62])
             r.submit(queue, r.memory + CONTROL)
@@ -595,11 +610,11 @@ test "what isn't supported is refused, and said" {
         let (builder, texture) = (r.object(6), r.object(7))
         let good = r.make_texture(7, TEXTURES, 64, RGBA8)
         assert r.call("nvnTextureBuilderGetStorageSize", [builder]) == 64 * 64 * 4
-        for (name, value) in [("nvnTextureBuilderSetFormat", 0x31u64), ("nvnTextureBuilderSetTarget", 2), ("nvnTextureBuilderSetFlags", 0x10), ("nvnTextureBuilderSetSize2D", 0)] {
+        for (name, value) in [("nvnTextureBuilderSetFormat", 0x31u64), ("nvnTextureBuilderSetTarget", 11), ("nvnTextureBuilderSetFlags", 0x20), ("nvnTextureBuilderSetSize2D", 0)] {
             r.make_texture(8, TEXTURES, 64, RGBA8)
             r.call(name, [builder, value, value])
-            host.at<u8>(host.at<Shared>(r.c.shared).read().said + NOTE_FORMAT).write(0)
-            assert r.call("nvnTextureInitialize", [texture, builder]) == 0 && r.said(NOTE_FORMAT)
+            r.forget_notes()
+            assert r.call("nvnTextureInitialize", [texture, builder]) == 0 && r.said(NOTE_TEXTURE)
         }
         // Writing outside of a texture.
         r.put<u32>(LISTS, [61, 0, 0, 4, 4, 1])

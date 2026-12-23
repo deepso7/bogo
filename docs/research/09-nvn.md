@@ -36,7 +36,7 @@ Sources: the README of each in nxnative's `dm/games`. A copy of a game will add 
 
 A game imports a single function, `nvnBootstrapLoader`. It answers the address of `nvnDeviceGetProcAddress`, and the game asks that for every other function by name. [N: `dm/gfx/nvn/hle_nvn.c`] So the whole interface passes through one place, and `host.address_of` already answers names this way. [M]
 
-nxnative knows 743 names and implements about 420, some of them for the Switch 2. [M, counted in `names.txt` and `hle_nvn.c`] Our first part, a clear and a lit scene, has 139. [M]
+nxnative knows 743 names and implements about 420, some of them for the Switch 2. [M, counted in `names.txt` and `hle_nvn.c`] Our first part, a clear and a lit scene, had 139; there are 326 now. [M]
 
 ### B. Run the SDK's driver, and emulate the GPU
 
@@ -94,8 +94,8 @@ game ─ NVN calls ─► records in the game's command memory
 | Program | `graphics` translates it as soon as `nvnProgramSetShaders` is called |
 | Uniform slot *r* | `c(3 + r)` in the shader [N: `dmsh_abi.h`], uniform slot `3 + r` in `graphics` |
 | Texture slot *r* | The handle at byte `0x20 + 8r` of `c2` [N], so handle word `8 + 2r` in the translator and `graphics` |
-| Separate texture *r*, sampler *r* | Bytes `0x168 + 8r` and `0x568 + 8r` of `c2` [N]. The translator doesn't join separate handles yet |
-| Storage buffer *r* | Address and size at `0x110 + 16r` of `c0` for vertex and `0x510 + 16r` for pixel shaders [N]. The translator finds them; `graphics` doesn't bind them yet |
+| Separate texture *r*, sampler *r* | Bytes `0x168 + 8r` and `0x568 + 8r` of `c2` [N]. Joined when a draw needs them |
+| Storage buffer *r* | Address and size at `0x110 + 16r` of `c0` for vertex and `0x510 + 16r` for pixel shaders [N]. Compute shaders have theirs at `0x310 + 16r`, the counts at `0x200`, and addresses of uniform buffers at `0x210 + 16r` |
 | The program's own constants, `c1` | The part of its code that the control section points to [N], as a uniform buffer |
 | Depth from -1 to 1, NVN's default | `maxwell.Options.signed_depth`, there already. `graphics` passes it on |
 | Lower-left origin, NVN's default | A viewport turned around, and the front face with it |
@@ -170,17 +170,17 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
 | Real shaders | Mesa compiles our GLSL to the same machine code; its handles are moved to where NVN's compiler puts them |
 | Calls from ARM64 code, on its own threads and stacks | A C program of ours, on the emulator and the device |
 | Record sizes against the driver | Only nxnative's numbers |
-| Which functions a game asks for, and in what order | **Needs a game.** Unknown names are logged and answered with 0 |
+| Which functions a game asks for, and in what order | **Needs a game.** What isn't supported is logged once, when it's called |
 | NVIDIA's compiler: what it writes that Mesa doesn't | **Needs a game** |
 | Memory used as texture and buffer at once; sparse pools | Our own cases can be tested; which ones matter **needs a game** |
 
 ## Order of work
 
 1. **Done:** device, pools, buffers, textures, programs, command buffers, queue, sync, window: a clear and a textured, lit scene, from our own program. Depth from -1 to 1 in `graphics`. See `systems/switch/nvn`.
-2. What is missing in `graphics`: storage buffers, stencil, compute.
-3. Copies, clears of textures, events, counters, render conditions.
-4. Separate textures and samplers.
-5. With a game: log every name it asks for and every call without an answer, and fill the gaps in the order it meets them.
+2. **Done:** storage buffers, stencil, compute, multisampling.
+3. **Done:** views, copies, clears of textures, events, counters, render conditions.
+4. **Done:** separate textures and samplers.
+5. With a game: its first run logs every function and kind of argument that isn't supported. Fill the gaps in the order it meets them.
 
 ## Sources
 

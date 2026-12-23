@@ -1,0 +1,227 @@
+/// Draws and dispatches: what each needs of what is bound, in the types of `pkg/gfx`.
+namespace switch.nvn
+
+/// What clears need too.
+fn Follower.pass_targets(mut f: Follower) needs { Native } {
+    f.reserve(8)
+    if f.changed & TARGETS != 0 {
+        let colors: Vec<gfx.Slice> = []
+        for k in 0..f.s.color_count { if words_slice(f.s.targets[k]) is .Some(s) { colors.push(s) } }
+        f.to.targets(colors, if f.s.has_depth != 0 { words_slice(f.s.targets[8]) } else { .None })
+    }
+    if f.changed & VIEW != 0 {
+        f.to.add(.Viewport(f.s.viewport))
+        f.to.add(.Scissor(f.s.scissor))
+    }
+    if f.changed & CONDITION != 0 { f.to.add(.Condition(f.render_condition())) }
+    f.changed &= ~(TARGETS | VIEW | CONDITION)
+}
+
+priv fn words_slice(s: SliceWords) -> Option<gfx.Slice> {
+    let w = s.words
+    .Some(gfx.Slice { texture: unpack_texture(Packed { words: [w[0], w[1], w[2], w[3], w[4]] })?, level: w[5] & 255, layer: w[5] >> 8 })
+}
+
+priv fn Follower.render_condition(f: Follower) -> Option<gfx.Condition> {
+    if f.s.renders < RENDER_IF_SAME { return .None }
+    .Some(gfx.Condition { a: f.condition, b: std.u64.wrapping_add(f.condition, 16), same: f.s.renders == RENDER_IF_SAME })
+}
+
+/// Passes on everything a draw needs that has changed.
+priv fn Follower.prepare(mut f: Follower) needs { Native } {
+    f.reserve(32 + f.draw_needs.len())
+    f.pass_targets()
+    if f.changed & PROGRAM != 0 { f.to.add(.UseProgram(f.s.draws.number)) }
+    if f.changed & LAYOUT != 0 { f.pass_layout() }
+    if f.changed & RASTER != 0 { f.to.add(.Raster(f.raster())) }
+    if f.changed & DEPTH != 0 { f.to.add(.Depth(f.depth())) }
+    if f.changed & BLENDS != 0 { f.pass_blends() }
+    f.changed &= COMPUTE_PROGRAM
+    for k in 0..16u32 {
+        if f.changed_buffers >> k == 0 { break }
+        let b = f.s.vertex_buffers[k]
+        if f.changed_buffers >> k & 1 != 0 && b.bytes != 0 { f.to.add(.VertexBuffer { index: k, span: gfx.Span { at: b.at, bytes: b.bytes } }) }
+    }
+    f.changed_buffers = 0
+    for k in 0..f.draw_needs.len() { f.pass_need(f.draw_needs[k]) }
+}
+
+priv fn Follower.pass_layout(mut f: Follower) needs { Native } {
+    let attributes: Vec<gfx.Attribute> = []
+    for k in 0..f.s.attribute_count {
+        let a = f.s.attributes[k]
+        // A program can leave out numbers, and its shader doesn't read them.
+        if a.format == 0 { continue }
+        let .Some(format) = format_of(a.format.to_u32()) else {
+            f.c.missing(NOTE_FORMAT, a.format.to_u64()) { "vertices with format ${host.hex(a.format.to_u64())}" }
+            continue
+        }
+        attributes.push(gfx.Attribute { location: k, buffer: a.stream.to_u32(), offset: a.offset.to_u32(), format })
+    }
+    let streams: Vec<gfx.Stream> = []
+    for k in 0..f.s.stream_count {
+        let s = f.s.streams[k]
+        if s.divisor > 1 { f.c.missing(NOTE_DIVISOR, s.divisor.to_u64()) { "vertices that stay for ${s.divisor} instances" } }
+        streams.push(gfx.Stream { stride: s.stride, per_instance: s.divisor != 0 })
+    }
+    f.to.layout(attributes, streams)
+}
+
+priv const OFFSET_FILLS: u8 = 4
+
+priv fn Follower.raster(f: Follower) -> gfx.Raster needs { Native } {
+    let p = f.s.polygon
+    if p.mode != FILLED { f.c.missing(NOTE_STATE, 16 + p.mode.to_u64()) { "polygons drawn as points or lines" } }
+    let raster = gfx.Raster {
+        cull: match p.cull { 1 => .Front, 2 => .Back, 3 => .Both, _ => .None }
+        // A picture that is stored bottom row first is seen from behind, so to say.
+        front_clockwise: (p.front == 0) != f.lower_left
+    }
+    if p.offsets & OFFSET_FILLS == 0 { return raster }
+    gfx.Raster { slope_bias: f.s.offset[0], bias: f.s.offset[1], bias_limit: f.s.offset[2], ..raster }
+}
+
+/// NVN counts comparisons from 1, and 0 is none.
+fn compare_of(n: u32) -> gfx.Compare {
+    match n {
+        1 => .Never
+        2 => .Less
+        3 => .Equal
+        4 => .LessEqual
+        5 => .Greater
+        6 => .NotEqual
+        7 => .GreaterEqual
+        _ => .Always
+    }
+}
+
+priv fn action_of(n: u32) -> gfx.StencilAction {
+    match n {
+        2 => .Zero
+        3 => .Replace
+        4 => .IncreaseClamp
+        5 => .DecreaseClamp
+        6 => .Invert
+        7 => .IncreaseWrap
+        8 => .DecreaseWrap
+        _ => .Keep
+    }
+}
+
+priv fn stencil_of(face: Face, n: StencilNumbers) -> gfx.Stencil {
+    let all = face.all.to_u32()
+    gfx.Stencil {
+        compare: compare_of(all & 15), fail_: action_of(all >> 4 & 15), depth_fail: action_of(all >> 8 & 15), pass: action_of(all >> 12)
+        reference: n.reference, read_mask: n.read_mask, write_mask: n.write_mask
+    }
+}
+
+priv fn Follower.depth(f: Follower) -> gfx.Depth {
+    let d = f.s.depth
+    gfx.Depth {
+        on: d.on != 0, write: d.write != 0, compare: compare_of(d.compare.to_u32()), stencil_on: d.stencil_on != 0
+        front: stencil_of(d.front, f.s.stencils[0]), back: stencil_of(d.back, f.s.stencils[1])
+    }
+}
+
+/// NVN numbers these from 1 to 11, and from 0x61 on.
+priv fn factor(n: u8) -> gfx.Factor {
+    match n {
+        1 => .Zero
+        3 => .Source
+        4 => .OneMinusSource
+        5 => .SourceAlpha
+        6 => .OneMinusSourceAlpha
+        7 => .TargetAlpha
+        8 => .OneMinusTargetAlpha
+        9 => .Target
+        10 => .OneMinusTarget
+        11 => .SourceAlphaSaturate
+        0x61 => .Constant
+        0x62 => .OneMinusConstant
+        0x63 => .ConstantAlpha
+        0x64 => .OneMinusConstantAlpha
+        _ => .One
+    }
+}
+
+priv fn mix_of(n: u8) -> gfx.Mix {
+    match n {
+        2 => .Subtract
+        3 => .ReverseSubtract
+        4 => .Min
+        5 => .Max
+        _ => .Add
+    }
+}
+
+priv fn Follower.pass_blends(mut f: Follower) needs { Native } {
+    let all = f.s.colors.all
+    let (operation, test_) = (all >> 8 & 15, all >> 12 & 15)
+    if operation != COPIES { f.c.missing(NOTE_STATE, 32 + operation.to_u64()) { "logic operation $operation between colours" } }
+    if test_ != ALWAYS { f.c.missing(NOTE_STATE, 48 + test_.to_u64()) { "alpha test $test_" } }
+    let targets: Vec<gfx.Blend> = []
+    for k in 0..f.s.color_count {
+        let b = f.s.blends[k]
+        let write_mask = f.s.channels >> (k * 4) & 15
+        targets.push(if all >> k & 1 == 0 { gfx.Blend { write_mask } } else {
+            gfx.Blend {
+                on: true, write_mask, source: factor(b.source), target: factor(b.below), mix: mix_of(b.mix)
+                source_alpha: factor(b.source_alpha), target_alpha: factor(b.below_alpha), mix_alpha: mix_of(b.mix_alpha)
+            }
+        })
+    }
+    f.to.blends(targets, f.s.blend_constant)
+}
+
+/// A draw's shape, or none if nothing can be drawn.
+priv fn Follower.shape(f: Follower, primitive: u32) -> Option<gfx.Shape> needs { Native } {
+    if f.s.draws.is_set == NOT_SET || f.s.discards != 0 || !f.is_drawing() { return .None }
+    match primitive {
+        0 => .Some(.Points)
+        1 => .Some(.Lines)
+        3 => .Some(.LineStrip)
+        4 => .Some(.Triangles)
+        5 => .Some(.TriangleStrip)
+        6 => .Some(.TriangleFan)
+        _ => {
+            f.c.missing(NOTE_DRAW, primitive.to_u64()) { "primitive $primitive" }
+            .None
+        }
+    }
+}
+
+fn Follower.draw(mut f: Follower, primitive: u32, first: u32, count: u32, first_instance: u32, instances: u32) needs { Native } {
+    if count == 0 || instances == 0 { return }
+    let .Some(shape) = f.shape(primitive) else { return }
+    f.prepare()
+    f.to.add(.Draw { shape, first, count, instances, first_instance })
+}
+
+/// `more` is the index type and the primitive.
+fn Follower.draw_indexed(mut f: Follower, more: u32, count: u32, base: i32, at: u64, first_instance: u32, instances: u32) needs { Native } {
+    if count == 0 || instances == 0 { return }
+    let .Some(shape) = f.shape(more & 31) else { return }
+    let size = more >> 5
+    if size != 1 && size != 2 {
+        f.c.missing(NOTE_DRAW, 256) { "indices of 8 bits" }
+        return
+    }
+    f.prepare()
+    f.to.add(.IndexBuffer { span: gfx.Span { at, bytes: count.to_u64() * 2 * size.to_u64() }, wide: size == 2 })
+    f.to.add(.DrawIndexed { shape, count, base, instances, first_instance, restart: f.s.restarts != 0 })
+}
+
+/// `from` is where the GPU should read the counts: it may still be writing them. A shader that asks for
+/// them gets what was there before.
+fn Follower.dispatch(mut f: Follower, counts: [u32; 3], from: Option<u64>) needs { Native } {
+    if f.s.computes.is_set == NOT_SET { return }
+    f.reserve(8 + f.compute_needs.len())
+    if f.changed & COMPUTE_PROGRAM != 0 { f.to.add(.UseCompute(f.s.computes.number)) }
+    f.changed &= ~COMPUTE_PROGRAM
+    // Its shader may ask how many there are.
+    f.counts = counts
+    f.changed_uniforms[2] |= 1
+    for k in 0..f.compute_needs.len() { f.pass_need(f.compute_needs[k]) }
+    f.to.add(if from is .Some(at) { .DispatchIndirect { at } } else { .Dispatch(counts) })
+}

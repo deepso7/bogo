@@ -4,7 +4,7 @@ test "a new translator needs a new version" {
     let r = translate(box_source(), [], 0)?
     // If this fails because the translator changed, raise `VERSION` and put the new hash here.
     let found = "version $VERSION gives ${std.enc.hex_32(std.crypto.sha256(pack(r)))}"
-    assert found == "version 2 gives 0ecae27d0d090380ddf0af627f936a9ea711a24d7b6ab92a942af599e84c05a0"
+    assert found == "version 3 gives 8aeccb9937f4914025f3f7f11fba7c0f113588dc914bec85a8140ac98b68f8a8"
 }
 
 test "packed translations come back the same, and damaged ones not at all" {
@@ -86,4 +86,52 @@ test "a refused program lists every problem" {
         ""
     } catch { Refused { why } => why.clone() }
     assert why.contains("vertex shader, at 0x58") && why.contains("fragment shader, at 0x58")
+}
+
+/// A compute shader that uses one of everything.
+priv fn everything() -> Ready {
+    let shader = gfx.Shader {
+        words: [1, 2, 3], uniforms: [gfx.UniformSlot { slot: 3, binding: 1, bytes: 64 }]
+        textures: [gfx.TextureSlot { slot: 8, binding: 2, shape: .Cubes, number: .Uint, compares: true }]
+        images: [gfx.ImageSlot { slot: 9, binding: 3, shape: .Buffer, format: .Some(.R32Sint), written: true }, gfx.ImageSlot { slot: 10, binding: 4 }]
+        storage: [gfx.StorageSlot { slot: loaded_slot(maxwell.Word { bank: 0, byte: 0x310 }), binding: 5, written: true }]
+    }
+    Ready { vertex: shader, fragment: .None }
+}
+
+test "images and storage buffers survive packing" {
+    let r = everything()
+    let bytes = pack(r)
+    assert unpack(bytes) == .Some(r)
+    // The format of the first image becomes one that doesn't exist.
+    assert bytes[80] == 4
+    bytes[80] = 200
+    assert unpack(bytes) is .None
+}
+
+test "what must be bound is known from a translation" {
+    let want: [Need; 5] = [
+        Need { stage: .Compute, kind: .Uniform, slot: 3, bytes: 64 }, Need { stage: .Compute, kind: .Storage, slot: 0x8000_0310 }
+        Need { stage: .Compute, kind: .Texture, slot: 8 }, Need { stage: .Compute, kind: .Image, slot: 9 }, Need { stage: .Compute, kind: .Image, slot: 10 }
+    ]
+    assert needs_of(everything(), true) == want
+}
+
+test "a slot says where a shader looks" {
+    let (first, second) = (maxwell.Word { bank: 2, byte: 0x168 }, maxwell.Word { bank: 2, byte: 0x568 })
+    for h in [maxwell.Handle.Bound(77), .Loaded(maxwell.Word { bank: 5, byte: 0xFFFC }), .Joined { first, second }] { assert handle_of(slot_of(h)?) == h }
+    assert origin_of(slot_of(.Joined { first, second })?) == .Joined { bank: 2, first: 0x168, second: 0x568 }
+    assert (try slot_of(.Joined { first, second: maxwell.Word { bank: 2, byte: 0x2000 } })).is_err()
+}
+
+priv fn uint_fact(about: About, index: u32) -> Fact { Fact { about, index, number: .Uint } }
+
+test "facts about what a program doesn't use don't matter to it" {
+    let r = everything()
+    for (f, does) in [(uint_fact(.ComputeTexture, 8), true), (uint_fact(.ComputeTexture, 9), false), (uint_fact(.FragmentTexture, 8), false), (uint_fact(.ComputeImage, 9), true), (uint_fact(.Attribute, 0), false), (uint_fact(.Color, 0), false)] {
+        assert matters(f, r, true) == does
+    }
+    let drawn = translate(box_source(), [], 0)?
+    assert matters(uint_fact(.Attribute, 0), drawn, false) && !matters(uint_fact(.Attribute, 1), drawn, false)
+    assert matters(uint_fact(.Color, 0), drawn, false) && !matters(uint_fact(.Color, 1), drawn, false)
 }

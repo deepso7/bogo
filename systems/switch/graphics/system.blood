@@ -226,9 +226,8 @@ priv fn present(mut ctx: image.Context, guest: u64, address: u64) {
         let from = ctx.x[0]
         ctx.x[0] = FAILED
         if from % 8 != 0 || !host.can_read(guest, from, std.mem.size_of<TextureRecord>()) || !is_started(guest, address) { return }
-        let picture = host.at<TextureRecord>(from).read()
-        if (try picture.slice()).is_err() || picture.level > 15 { return }
-        ctx.x[0] = send_picture(graphics_at(address), picture)
+        let picture = host.at<TextureRecord>(from).read().slice() ?? { return }
+        if picture.level < 16 { ctx.x[0] = send_picture(graphics_at(address), picture) }
     } }
 }
 
@@ -262,16 +261,21 @@ pub fn new_program(s: System, vertex: Range, fragment: Range, signed_depth: bool
     add_program(graphics_at(s.address), vertex, fragment, signed_depth)
 }
 
-pub fn new_list(s: System) -> Option<u64> needs { host.C, std.Unsafe } { begin_list(graphics_at(s.address)) }
+/// A compute shader, without a header.
+pub fn new_compute(s: System, code: Range, launch: Launch) -> Option<u32> needs { host.C, std.Unsafe } {
+    if code.bytes == 0 || code.bytes > MAX_SHADER_BYTES { return .None }
+    add_program(graphics_at(s.address), code, Range { at: 0, bytes: 0 }, false, .Some(launch))
+}
 
-/// The fence it reaches, or `.None` if the list isn't open.
-pub fn send(s: System, list: u64) -> Option<u64> needs { host.C, std.Unsafe } { send_list(graphics_at(s.address), list) }
+/// What a program needs bound, once it has been translated: this waits for that. Nothing, if it was
+/// refused.
+pub fn needs(s: System, program: u32) -> Vec<Need> needs { host.C, std.Unsafe } {
+    let .Some(p) = prepared_program(graphics_at(s.address), program) else { return [] }
+    [host.at<Need>(p.needs.at).read_at(k) for k in 0..p.needs.bytes / std.mem.size_of<Need>()]
+}
 
 /// Shows a texture like `bogo_gfx_present`. `upside_down` if its first row is the picture's lowest.
-pub fn show(s: System, picture: TextureRecord, upside_down: bool) -> Option<u64> needs { host.C, std.Unsafe } {
-    if (try picture.slice()).is_err() || picture.level > 15 { return .None }
-    .Some(send_picture(graphics_at(s.address), picture, upside_down))
-}
+pub fn show(s: System, picture: gfx.Slice, upside_down: bool) -> u64 needs { host.C, std.Unsafe } { send_picture(graphics_at(s.address), picture, upside_down) }
 
 /// Whether the GPU got to a fence within `ns` of the time that `clock` shows. `.None` for one that
 /// nobody was given.
@@ -283,38 +287,4 @@ pub fn wait_for(s: System, clock: u64, fence: u64, ns: u64) -> Option<bool> need
         if done != .Some(false) || host.clock_time(clock) >= until { return done }
         host.wait_while_paused(clock)
     }
-}
-
-/// A command and its struct.
-@derive(Copy)
-pub enum Record {
-    Targets(TargetsRecord), Viewport(ViewportRecord), Scissor(ScissorRecord), UseProgram(u32), VertexLayout(LayoutRecord)
-    VertexBuffer(BufferRecord), IndexBuffer(BufferRecord), Uniform(BufferRecord), Texture(TextureUse), State(StateRecord)
-    ClearColor(ClearRecord), ClearDepth(f32), Draw(DrawRecord), DrawIndexed(IndexedRecord), ReadTexture(ReadRecord)
-}
-
-/// Adds a command to a list. False if it makes no sense or doesn't fit.
-pub fn add(s: System, list: u64, r: Record) -> bool needs { host.C, std.Unsafe } {
-    let g = graphics_at(s.address)
-    match r {
-        .Targets(v) => put_record(g, list, 0, v)
-        .Viewport(v) => put_record(g, list, 1, v)
-        .Scissor(v) => put_record(g, list, 2, v)
-        .UseProgram(v) => put_record(g, list, 3, v)
-        .VertexLayout(v) => put_record(g, list, 4, v)
-        .VertexBuffer(v) => put_record(g, list, 5, v)
-        .IndexBuffer(v) => put_record(g, list, 6, v)
-        .Uniform(v) => put_record(g, list, 7, v)
-        .Texture(v) => put_record(g, list, 8, v)
-        .State(v) => put_record(g, list, 9, v)
-        .ClearColor(v) => put_record(g, list, 10, v)
-        .ClearDepth(v) => put_record(g, list, 11, v)
-        .Draw(v) => put_record(g, list, 12, v)
-        .DrawIndexed(v) => put_record(g, list, 13, v)
-        .ReadTexture(v) => put_record(g, list, 14, v)
-    }
-}
-
-priv fn put_record<T: std.Copy>(g: Graphics, list: u64, kind: u64, value: T) -> bool needs { host.C, std.Unsafe } {
-    append(g, list, kind) { to => host.at<T>(to).write(value.clone()) }
 }

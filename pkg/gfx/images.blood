@@ -500,7 +500,7 @@ fn Gpu.copy_from_texture(mut g: Gpu, from: Slice, area: Area, to: Pixels) needs 
     g.state.ready = false
 }
 
-fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter: Filter) needs { Native, Tiling } fails { Error } {
+fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter: Filter, mirror: (bool, bool)) needs { Native, Tiling } fails { Error } {
     let source = g.image(from.texture)?
     let target = g.image(to.texture)?
     g.leave_pass()?
@@ -512,7 +512,7 @@ fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter
     g.use_image(commands, source, Range { layer: source_layer, level: from.level }, COPIED_FROM)
     g.use_image(commands, target, Range { layer: target_layer, level: to.level }, COPIED_TO)
     let (x, y) = (g.images[source].handle, g.images[target].handle)
-    if g.images[source].format == g.images[target].format && a.width == b.width && a.height == b.height {
+    if g.images[source].format == g.images[target].format && a.width == b.width && a.height == b.height && mirror == (false, false) {
         let part = g.d.scratch.put(vk.ImageCopy {
             src_subresource: one_layer(aspect, from.level, source_layer), src_offset: vk.Offset3D { x: a.x.to_i32(), y: a.y.to_i32(), z: source_z }
             dst_subresource: one_layer(aspect, to.level, target_layer), dst_offset: vk.Offset3D { x: b.x.to_i32(), y: b.y.to_i32(), z: target_z }
@@ -525,7 +525,7 @@ fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter
         if !can { fail bad("this GPU can't copy ${from.texture.format} to ${to.texture.format}") }
         let part = g.d.scratch.put(vk.ImageBlit {
             src_subresource: one_layer(aspect, from.level, source_layer), src_offsets: corners(a, source_z)
-            dst_subresource: one_layer(aspect, to.level, target_layer), dst_offsets: corners(b, target_z)
+            dst_subresource: one_layer(aspect, to.level, target_layer), dst_offsets: turned(corners(b, target_z), mirror)
         })
         let f = g.usable_filter(filter, g.images[source].format)
         g.d.f.cmd_blit_image(commands, x, COPIED_FROM.layout, y, COPIED_TO.layout, 1, part, f)
@@ -550,6 +550,12 @@ fn Gpu.resolve(mut g: Gpu, from: Slice, to: Slice) needs { Native, Tiling } fail
     g.mark_ahead(target)
 }
 
+priv fn turned(c: [vk.Offset3D; 2], mirror: (bool, bool)) -> [vk.Offset3D; 2] {
+    let (first, last) = (c[0], c[1])
+    let (x, y) = (if mirror.0 { (last.x, first.x) } else { (first.x, last.x) }, if mirror.1 { (last.y, first.y) } else { (first.y, last.y) })
+    [vk.Offset3D { x: x.0, y: y.0, z: first.z }, vk.Offset3D { x: x.1, y: y.1, z: last.z }]
+}
+
 priv fn corners(a: Area, z: i32 = 0) -> [vk.Offset3D; 2] {
     [
         vk.Offset3D { x: a.x.to_i32(), y: a.y.to_i32(), z }
@@ -559,6 +565,6 @@ priv fn corners(a: Area, z: i32 = 0) -> [vk.Offset3D; 2] {
 
 /// Not every format can be blended between texels; those take the nearest one.
 fn Gpu.usable_filter(mut g: Gpu, f: Filter, format: Format) -> u32 needs { Native } {
-    let linear = f is .Linear && g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+    let linear = f is .Linear && !format.is_depth() && g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
     if linear { vk.FILTER_LINEAR } else { vk.FILTER_NEAREST }
 }

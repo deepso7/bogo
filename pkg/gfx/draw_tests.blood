@@ -279,9 +279,9 @@ test "several targets, levels, layers and scaled copies" {
             .SetScissor(Area { width: 16, height: 32 }), .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }
             .CopyTexture {
                 from: Slice { texture: one }, from_area: whole()
-                to: Slice { texture: target(PICTURE) }, to_area: Area { x: 8, y: 8, width: 2, height: 1 }, filter: .Nearest
+                to: Slice { texture: target(PICTURE) }, to_area: Area { x: 8, y: 8, width: 2, height: 1 }, filter: .Nearest, mirror: (false, false)
             }
-            .CopyTexture { from: Slice { texture: one }, from_area: Area { x: 14, width: 4, height: 1 }, to: Slice { texture: target(PICTURE) }, to_area: Area { width: 4, height: 1 }, filter: .Nearest }
+            .CopyTexture { from: Slice { texture: one }, from_area: Area { x: 14, width: 4, height: 1 }, to: Slice { texture: target(PICTURE) }, to_area: Area { width: 4, height: 1 }, filter: .Nearest, mirror: (false, false) }
         ])?
         // 8, -1, 0.5 and 1 as half floats.
         assert b.g.read(Slice { texture: two })?[..8].to_vec() == [0, 0x48, 0, 0xBC, 0, 0x38, 0, 0x3C]
@@ -362,5 +362,91 @@ test "the highest index starts over in lists too" {
             // Validation refuses the pipeline of the second round if it still asks for a restart.
             b.close()?
         }
+    } }
+}
+
+priv fn paint(r: f32, green: f32) -> Command { .SetConstants { stage: .Fragment, slot: 3, bytes: floats([9.0, 9.0, 9.0, 9.0, r, green, 0.0, 1.0]) } }
+priv fn move_(x: f32) -> Command { .SetConstants { stage: .Vertex, slot: 2, bytes: floats([x, 0.0, 0.0, 0.0]) } }
+
+test "constants come with the command, and end what was bound" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, -0.5, 1.0, 0.0, [0.0; 4]))
+        b.write(UNIFORMS, floats([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]))
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .ClearColor { target: 0, value: BLACK }
+            .SetUniform { stage: .Fragment, slot: 3, span: Span { at: UNIFORMS, bytes: 32 } }
+            move_(0.0), paint(1.0, 0.0), draw(0, 6), move_(0.5), paint(0.0, 1.0), draw(0, 6)
+            move_(1.0), .SetUniform { stage: .Fragment, slot: 3, span: Span { at: UNIFORMS, bytes: 32 } }, draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        // They stay for later submissions, and what is missing at the end is 0.
+        b.g.submit([move_(1.5), .SetConstants { stage: .Fragment, slot: 3, bytes: floats([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]) }])?
+        b.g.submit([draw(0, 6)])?
+        let image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let want: [u8; 4] = match x / 8 { 0 => [255, 0, 0, 255], 1 => [0, 255, 0, 255], 2 => [255; 4], _ => [0, 0, 255, 0] }
+                assert pixel(image, x, y) == want
+            }
+        }
+        b.close()?
+    } }
+}
+
+test "a copy can mirror" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let bytes: Vec<u8> = [((k * 31 + k / 97) % 256).to_u8() for k in 0..4096u64]
+        b.write(PICTURE, bytes)
+        for mirror in [(true, false), (false, true), (true, true)] {
+            b.g.submit([.CopyTexture {
+                from: Slice { texture: target(PICTURE) }, from_area: Area { x: 2, y: 4, width: 8, height: 6 }
+                to: Slice { texture: target() }, to_area: Area { x: 10, y: 20, width: 8, height: 6 }, filter: .Nearest, mirror
+            }])?
+            let image = b.g.read(Slice { texture: target() })?
+            for y in 0..6u32 { for x in 0..8u32 {
+                let (u, v) = (if mirror.0 { 7 - x } else { x }, if mirror.1 { 5 - y } else { y })
+                assert pixel(image, 10 + x, 20 + y) == pixel(bytes, 2 + u, 4 + v)
+            } }
+        }
+        b.close()?
+    } }
+}
+
+test "a condition leaves draws and clears out, and numbers are announced in order" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+        b.write(RESULT, [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 9, 5, 0, 0, 0, 0, 0, 0, 0])
+        for t in [(8u64, true, true), (8, false, false), (16, true, false), (16, false, true)] {
+            for clears in [true, false] {
+                b.g.submit(setup(target(), p, 192))?
+                b.g.submit([
+                    .SetCondition(.None), .ClearColor { target: 0, value: BLACK }
+                    .SetCondition(.Some(Condition { a: RESULT, b: RESULT + t.0, same: t.1 }))
+                    if clears { Command.ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) } } else { draw(0, 6) }
+                ])?
+                assert pixel(b.g.read(Slice { texture: target() })?, 3, 3)[0] == (if t.2 { 255u8 } else { 0u8 })
+            }
+        }
+        // The GPU isn't done with one of them, so nobody knows.
+        b.g.submit([
+            .SetCondition(.None), .ClearColor { target: 0, value: BLACK }, .StartCounting, draw(0, 6), .WriteCount { at: RESULT }
+            .SetCondition(.Some(Condition { a: RESULT, b: RESULT + 8, same: true })), draw(0, 6), .SetCondition(.None), .StopCounting
+        ])?
+        assert pixel(b.g.read(Slice { texture: target() })?, 3, 3)[0] == 255
+        b.g.submit([
+            .Announce { at: RESULT + 24, value: 7, adds: true }, .Announce { at: RESULT + 28, value: 3, adds: false }
+            .Announce { at: RESULT + 28, value: 0xFFFF_FFFF, adds: true }, .Signal(5)
+        ])?
+        b.g.wait(5)?
+        assert b.read(RESULT + 24, 8) == [12, 0, 0, 0, 2, 0, 0, 0]
+        let wrong = try b.g.submit([.SetCondition(.Some(Condition { a: RESULT + 4, b: RESULT, same: true }))])
+        assert wrong is .Err(_)
+        b.close()?
     } }
 }

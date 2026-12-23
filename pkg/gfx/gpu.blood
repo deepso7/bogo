@@ -61,7 +61,7 @@ fn Gpu.now(mut g: Gpu) -> u64 needs { C, std.Unsafe } {
 
 /// A place in a GPU buffer, and where the CPU sees it.
 @derive(Copy)
-struct Place { buffer: u64, offset: u64, mapped: u64 }
+struct Place { buffer: u64, offset: u64, mapped: u64, room: u64 }
 
 priv const SLOTS: u64 = 3
 priv const STREAM_BYTES: u64 = 0x40_0000
@@ -122,6 +122,7 @@ enum LandingKind {
     CountFromZero
     AddCount { pool: u64, query: u32 }
     PutCount
+    PutNumber { value: u32, adds: bool }
 }
 
 /// For landings that aren't about guest memory.
@@ -242,6 +243,7 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
 
 priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.d.scratch.clear()
+    if c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } | .ClearColor { .. } | .ClearDepth { .. } && !g.is_on() { return }
     if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) { g.do_clears()? }
     match c {
         .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
@@ -271,11 +273,17 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
         .CopyBuffer { from, to } => { g.copy_buffer(from, to)? }
         .CopyToTexture { from, to, area } => { g.copy_to_texture(from, to, area)? }
         .CopyFromTexture { from, area, to } => { g.copy_from_texture(from, area, to)? }
-        .CopyTexture { from, from_area, to, to_area, filter } => { g.copy_texture(from, from_area, to, to_area, filter)? }
+        .CopyTexture { from, from_area, to, to_area, filter, mirror } => { g.copy_texture(from, from_area, to, to_area, filter, mirror)? }
         .Resolve { from, to } => { g.resolve(from, to)? }
         .StartCounting => { g.start_counting()? }
         .StopCounting => { g.stop_counting() }
         .WriteCount { at } => { g.write_count(at)? }
+        .SetCondition(condition) => { g.state.condition = condition }
+        .Announce { at, value, adds } => {
+            let span = Span { at, bytes: 4 }
+            g.settle(span, .None)?
+            g.expect(Landing { span, what: .PutNumber { value, adds } })
+        }
         .Signal(n) => {
             g.return_buffers()?
             let s = g.slot()
@@ -471,7 +479,7 @@ fn Gpu.stream(mut g: Gpu, bytes: u64, align: u64) -> Place needs { Native } fail
         let at = up_to(g.slots[k].stream_used, align)
         if at + bytes <= s.piece.bytes {
             g.slots[k].stream_used = at + bytes
-            return Place { buffer: s.buffer, offset: at, mapped: s.piece.mapped + at }
+            return Place { buffer: s.buffer, offset: at, mapped: s.piece.mapped + at, room: bytes }
         }
         g.slots[k].stream_at += 1
         g.slots[k].stream_used = 0
@@ -557,6 +565,10 @@ priv fn Gpu.land(mut g: Gpu, l: Landing) needs { Native, Tiling } {
         .CountFromZero => { g.counted = 0 }
         .AddCount { pool, query } => { g.counted += g.query_result(pool, query) }
         .PutCount => { store(g.host(l.span.at), g.counted) }
+        .PutNumber { value, adds } => {
+            let at = g.host(l.span.at)
+            store(at, if adds { std.u32.wrapping_add(load<u32>(at), value) } else { value })
+        }
     }
     if l.span.bytes > 0 { g.touch(l.span) }
 }

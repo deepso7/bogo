@@ -82,7 +82,7 @@ priv const LIST_SENT: u32 = 2
 /// Something for the render thread. `list` is the index of a list to run, or `NO_LIST` to show
 /// `picture`.
 @repr(C) @derive(Copy)
-struct Job { list: u64, fence: u64, picture: TextureRecord, upside_down: u64 }
+struct Job { list: u64, fence: u64, picture: gfx.Slice, upside_down: u64 }
 
 priv const NO_LIST: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
@@ -164,7 +164,7 @@ priv fn append(g: Graphics, handle: u64, kind: u64, write: u64 -> () from { writ
         let to = g.commands + i * LIST_BYTES + l.used
         let next = l.used + 8 + image.align_up(size, 8)
         if next <= LIST_BYTES {
-            host.at<u64>(to).write(kind)
+            host.at<u64>(to).write(kind | size << 8)
             write(to + 8)
             // Only the copy counts: another thread may be changing the original.
             added = (try decode(kind, to + 8)).is_ok()
@@ -175,15 +175,25 @@ priv fn append(g: Graphics, handle: u64, kind: u64, write: u64 -> () from { writ
     added
 }
 
+/// Says how much of a list a `Writer` filled.
+fn set_used(g: Graphics, handle: u64, used: u64) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    if open_list(g, handle) is .Some(i) { list_place(g, i).write(List { used, ..list_place(g, i).read() }) }
+    let _ = host.C.mutex_unlock(g.lock)
+}
+
 /// The commands of a list that was sent. Nobody changes it any more.
-fn read_list(g: Graphics, i: u64) -> Vec<gfx.Command> needs { std.Unsafe } {
+fn read_list(g: Graphics, i: u64) -> Vec<gfx.Command> needs { host.C, std.Unsafe } {
     let from = g.commands + i * LIST_BYTES
     let end = from + list_place(g, i).read().used
     let out: Vec<gfx.Command> = []
     while from < end {
-        let kind = host.at<u64>(from).read()
-        for c in decode(kind, from + 8) ?? { [] } { out.push(c.clone()) }
-        from += 8 + image.align_up(KINDS[kind].1, 8)
+        let first = host.at<u64>(from).read()
+        let (kind, bytes) = (first & 255, first >> 8)
+        if kind < KINDS.len() { for c in decode(kind, from + 8) ?? { [] } { out.push(c.clone()) } } else {
+            if (try decode_record(kind, from + 8, bytes)) is .Ok(c) { out.push(c.clone()) }
+        }
+        from += 8 + image.align_up(bytes, 8)
     }
     out
 }
@@ -200,7 +210,7 @@ fn free_list(g: Graphics, i: u64) needs { host.C, std.Unsafe } {
 priv fn job_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Job> needs { std.Unsafe } { host.at<Job>(g.jobs + n % MAX_JOBS * std.mem.size_of<Job>()) }
 
 /// Adds a job once there is room, and answers its fence. The caller holds the lock.
-priv fn add_job(g: Graphics, list: u64, picture: TextureRecord, upside_down: bool) -> u64 needs { host.C, std.Unsafe } {
+priv fn add_job(g: Graphics, list: u64, picture: gfx.Slice, upside_down: bool) -> u64 needs { host.C, std.Unsafe } {
     let _ = wait_until(g, .None, { s => s.jobs_added - s.jobs_taken < MAX_JOBS })
     let s = host.at<Shared>(g.shared).read()
     let fence = s.fence + 1
@@ -216,17 +226,17 @@ fn send_list(g: Graphics, handle: u64) -> Option<u64> needs { host.C, std.Unsafe
     let out: Option<u64> = .None
     if open_list(g, handle) is .Some(i) {
         list_place(g, i).write(List { state: LIST_SENT, ..list_place(g, i).read() })
-        out = .Some(add_job(g, i, NO_TEXTURE, false))
+        out = .Some(add_job(g, i, NO_PICTURE, false))
     }
     let _ = host.C.mutex_unlock(g.lock)
     out
 }
 
-priv const NO_TEXTURE: TextureRecord = TextureRecord { at: 0, format: 0, width: 0, height: 0, layers: 0, levels: 0, layout: 0, level: 0, layer: 0 }
+priv const NO_PICTURE: gfx.Slice = gfx.Slice { texture: gfx.Texture { at: 0, format: .Rgba8, width: 0, height: 0, layout: .Tiled(0) } }
 
 /// Shows a picture after everything sent so far, and answers its fence. Returns when the frame before
 /// the last one is done, so that a program is never more than two frames ahead of the display.
-fn send_picture(g: Graphics, picture: TextureRecord, upside_down: bool = false) -> u64 needs { host.C, std.Unsafe } {
+fn send_picture(g: Graphics, picture: gfx.Slice, upside_down: bool = false) -> u64 needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(g.lock)
     let fence = add_job(g, NO_LIST, picture, upside_down)
     let s = host.at<Shared>(g.shared).read()

@@ -1,0 +1,214 @@
+/// What a texture and a view of it are to `pkg/gfx`, and how records and pools hold them.
+namespace switch.nvn
+
+const MAX_SIDE: u32 = 16384
+
+/// The first byte of a packaged texture's layout: the block's height, and its depth. Bits 8 to 11 say
+/// that the width is aligned.
+const HAS_PACKAGE: u64 = 1 << 63
+
+/// `.None` if there is something about the texture that isn't supported. A buffer isn't a texture here.
+fn Texture.shape(t: Texture) -> Option<gfx.Texture> needs { std.Unsafe } {
+    let format = format_of(t.format)?
+    let whole = gfx.Texture { at: t.address(), format, width: t.width, height: t.height, levels: t.levels, layout: .Tiled(0) }
+    let shaped: gfx.Texture = match t.target {
+        TARGET_1D => gfx.Texture { form: .Line, height: 1, ..whole }
+        TARGET_1D_ARRAY => gfx.Texture { form: .Line, layers: t.height, height: 1, ..whole }
+        TARGET_2D | TARGET_RECTANGLE => whole
+        TARGET_3D => gfx.Texture { form: .Volume, depth: t.depth, ..whole }
+        TARGET_2D_ARRAY | TARGET_CUBE_ARRAY => gfx.Texture { layers: t.depth, ..whole }
+        TARGET_CUBE => gfx.Texture { layers: 6, ..whole }
+        TARGET_MULTISAMPLE => gfx.Texture { samples: t.samples, ..whole }
+        TARGET_MULTISAMPLE_ARRAY => gfx.Texture { samples: t.samples, layers: t.depth, ..whole }
+        _ => return .None
+    }
+    .Some(gfx.Texture { layout: t.layout(shaped)?, ..shaped })
+}
+
+fn Texture.address(t: Texture) -> u64 needs { std.Unsafe } { if t.pool == 0 { 0 } else { std.u64.wrapping_add(host.at<Pool>(t.pool).read().at, t.offset) } }
+
+priv fn Texture.layout(t: Texture, shaped: gfx.Texture) -> Option<gfx.Layout> {
+    let linear = t.flags & (LINEAR | LINEAR_TARGET)
+    if t.flags & ~(PLAIN_FLAGS | LINEAR | LINEAR_TARGET | MINIMAL) != 0 { return .None }
+    if linear != 0 {
+        let f = shaped.format.storage()
+        let step: u32 = if linear & LINEAR_TARGET != 0 { 128 } else { 32 }
+        let row = (std.num.min(shaped.width, MAX_SIDE) + f.width - 1) / f.width * f.bytes
+        return .Some(.Linear { stride: if t.stride != 0 { t.stride } else { (row + step - 1) / step * step } })
+    }
+    if t.packaged != 0 {
+        if t.packaged >> 8 & 15 != 0 { return .None }
+        let (height, depth) = ((t.packaged & 15).to_u32(), (t.packaged >> 4 & 15).to_u32())
+        return .Some(textures.block_linear(if shaped.form is .Line { 0 } else { height }, if shaped.form is .Volume { depth } else { 0 }))
+    }
+    let chosen = match shaped.form {
+        .Line => textures.block_linear(0)
+        .Plane => textures.block_linear(block_height(std.num.min(shaped.height, MAX_SIDE) * (if shaped.samples > 2 { 2 } else { 1 }), shaped.format))
+        .Volume => textures.block_linear(0, block_log2(std.num.min(shaped.depth, MAX_SIDE).to_u64() * 3 / 2))
+    }
+    if t.flags & MINIMAL != 0 {
+        // Large blocks only where they waste nothing.
+        let large = storage_bytes(gfx.Texture { at: 0, layout: chosen, ..shaped }) ?? { return .None }
+        let small = storage_bytes(gfx.Texture { at: 0, layout: textures.block_linear(0), ..shaped }) ?? { return .None }
+        if large != small { return .Some(textures.block_linear(0)) }
+    }
+    .Some(chosen)
+}
+
+/// How many GOBs high NVN makes the blocks, as a power of two: the largest that is at most 1.5 times
+/// as high as the texture, up to 16. The slices of a volume's blocks go the same way. From
+/// dm/gfx/nvn/nvn_tex.c of nxnative; see NOTICE.
+fn block_height(height: u32, format: gfx.Format) -> u32 {
+    let step = format.storage().height.to_u64()
+    block_log2((height.to_u64() + step - 1) / step * 3 / 16)
+}
+
+priv fn block_log2(most: u64) -> u32 {
+    let out: u32 = 0
+    while out < 4 && most >> (out + 1) != 0 { out += 1 }
+    out
+}
+
+/// Fails for sizes that make no sense. In a texture made for layers, even a single one is as large as
+/// if another followed.
+fn storage_bytes(t: gfx.Texture, has_layers: bool = false) -> u64 fails { gfx.Error } {
+    let sides = [t.width, t.height, t.depth, t.layers]
+    if sides.any({ n => n == 0 || n > MAX_SIDE }) || t.levels == 0 || t.levels > 15 {
+        fail gfx.Error { problem: "a texture of ${t.width} by ${t.height} by ${t.depth} with ${t.layers} layers and ${t.levels} levels" }
+    }
+    if t.layout is .Linear { stride } {
+        // The driver counts rows of pixels, also for blocks.
+        return stride.to_u64() * t.height.to_u64()
+    }
+    let p = provide { textures.BlockLinear } { gfx.Texture { layers: if has_layers { std.num.max(t.layers, 2) } else { t.layers }, ..t }.places()? }
+    p.layer_bytes * t.layers.to_u64()
+}
+
+// Views
+
+/// What a program sees of a texture: some of its levels and layers, perhaps in another format.
+struct Seen {
+    view_: gfx.View
+    layers: u32
+    /// NVN's number.
+    format: u32
+}
+
+/// `view_at` is the address of a `TextureView`, or 0 for the whole texture.
+fn Texture.seen(t: Texture, view_at: u64) -> Option<Seen> needs { std.Unsafe } {
+    let whole = t.shape()?
+    let v = if view_at == 0 { NO_VIEW } else { host.at<TextureView>(view_at).read() }
+    let has = chosen_in(v)
+    let number = if has.format { v.format.to_u32() } else { t.format }
+    let format = format_of(number)?
+    let (old, new) = (whole.format.storage(), format.storage())
+    if (old.bytes, old.width, old.height) != (new.bytes, new.width, new.height) { return .None }
+    let swizzle = if has.swizzle { v.swizzle } else { t.swizzle }
+    let own = parts_of(number)
+    let parts: [gfx.Part; 4] = [part(own, swizzle[0]), part(own, swizzle[1]), part(own, swizzle[2]), part(own, swizzle[3])]
+    let (layer, first_level) = (if has.layers { v.first_layer.to_u32() } else { 0 }, if has.levels { v.first_level.to_u32() } else { 0 })
+    if first_level >= whole.levels || layer >= std.num.max(whole.layers, whole.depth) { return .None }
+    let layers = if has.layers && v.layers != 0 { v.layers.to_u32() } else { whole.layers - std.num.min(layer, whole.layers) }
+    let levels = if has.levels && v.levels != 0 { std.num.min(v.levels.to_u32(), whole.levels - first_level) } else { whole.levels - first_level }
+    .Some(Seen { view_: gfx.View { texture: gfx.Texture { format, ..whole }, layer, first_level, levels, parts }, layers, format: number })
+}
+
+/// What is chosen in a view.
+@derive(Copy)
+priv struct Has { levels: bool, layers: bool, format: bool, swizzle: bool }
+
+priv fn chosen_in(v: TextureView) -> Has {
+    Has { levels: v.set & HAS_LEVELS != 0, layers: v.set & HAS_LAYERS != 0, format: v.set & HAS_FORMAT != 0, swizzle: v.set & HAS_SWIZZLE != 0 }
+}
+
+const NO_VIEW: TextureView = TextureView { set: 0, target: 0, format: 0, stencil: 0, first_level: 0, levels: 0, swizzle: [0; 4], first_layer: 0, layers: 0 }
+
+/// 0 and 1 are those numbers, and the parts follow.
+priv fn part(own: [gfx.Part; 4], n: u8) -> gfx.Part {
+    match n {
+        0 => .Zero
+        1 => .One
+        2 | 3 | 4 | 5 => own[n - 2]
+        _ => own[0]
+    }
+}
+
+/// Whether a texture's stencil is what shaders should see of it.
+fn Texture.shows_stencil(t: Texture, view_at: u64) -> bool needs { std.Unsafe } {
+    if view_at != 0 {
+        let v = host.at<TextureView>(view_at).read()
+        if v.set & HAS_STENCIL != 0 { return v.stencil != 0 }
+    }
+    t.stencil != 0
+}
+
+// Packing
+
+const IS_LINEAR: u32 = 1 << 31
+
+/// 48 bits of address, 8 of format, 2 of form, 2 of samples and 4 of levels; the width; 16 bits of
+/// height and as many of depth or layers; and the layout, with `IS_LINEAR` and the stride or the
+/// blocks. `format` is NVN's.
+fn pack_texture(t: gfx.Texture, format: u32) -> Packed {
+    let form: u32 = match t.form { .Line => 0, .Plane => 1, .Volume => 2 }
+    let samples: u32 = match t.samples { 8 => 3, 4 => 2, 2 => 1, _ => 0 }
+    let layout = match t.layout { .Linear { stride } => stride | IS_LINEAR, .Tiled(n) => n }
+    Packed { words: [
+        low(t.at), high(t.at) & 0xFFFF | format << 16 | form << 24 | samples << 26 | t.levels << 28
+        t.width, t.height | std.num.max(t.layers, t.depth) << 16, layout
+    ] }
+}
+
+/// The other way around. A program can write anything into its memory, so nothing may trap here.
+fn unpack_texture(p: Packed) -> Option<gfx.Texture> {
+    let w = p.words
+    let format = format_of(w[1] >> 16 & 255)?
+    let form: gfx.Form = match w[1] >> 24 & 3 { 0 => .Line, 1 => .Plane, 2 => .Volume, _ => return .None }
+    let count = w[3] >> 16
+    .Some(gfx.Texture {
+        at: address(w[0], w[1] & 0xFFFF), format, form, width: w[2], height: w[3] & 0xFFFF
+        depth: if form is .Volume { count } else { 1 }, layers: if form is .Volume { 1 } else { count }
+        levels: w[1] >> 28, samples: 1 << (w[1] >> 26 & 3), layout: if w[4] & IS_LINEAR != 0 { .Linear { stride: w[4] & ~IS_LINEAR } } else { .Tiled(w[4]) }
+    })
+}
+
+const A_BUFFER: u32 = 3 << 24
+
+/// A buffer of texels: its address, format and number of texels.
+fn pack_texels(at: u64, format: u32, count: u32) -> Packed { Packed { words: [low(at), high(at) & 0xFFFF | format << 16 | A_BUFFER, count, 0, 0] } }
+
+/// The buffer, if it is one.
+fn unpack_texels(p: Packed) -> Option<(gfx.Span, gfx.Format)> {
+    let w = p.words
+    if w[1] & A_BUFFER != A_BUFFER { return .None }
+    let format = format_of(w[1] >> 16 & 255)?
+    .Some((gfx.Span { at: address(w[0], w[1] & 0xFFFF), bytes: w[2].to_u64() * format.storage().bytes.to_u64() }, format))
+}
+
+const PART_ORDER: [gfx.Part; 6] = [.Zero, .One, .R, .G, .B, .A]
+
+fn pack_parts(parts: [gfx.Part; 4]) -> u16 {
+    let out: u32 = 0
+    for k in 0..4u32 { for n in 0..6u32 { if PART_ORDER[n] == parts[k] { out |= n << (k * 3) } } }
+    out.to_u16()
+}
+
+fn unpack_parts(all: u16) -> [gfx.Part; 4] {
+    let out: [gfx.Part; 4] = [.R; 4]
+    for k in 0..4u32 { out[k] = PART_ORDER[std.num.min(all.to_u32() >> (k * 3) & 7, 5)] }
+    out
+}
+
+/// One level of one layer, as records have it: a `Packed`, and a word with both numbers.
+const SLICE_WORDS: u64 = 6
+
+fn slice_words(s: Seen, layer: u32) -> [u32; 6] {
+    let w = pack_texture(s.view_.texture, s.format).words
+    [w[0], w[1], w[2], w[3], w[4], s.view_.first_level | (s.view_.layer + layer) << 8]
+}
+
+/// `at` is the address of the first word.
+fn slice_at(at: u64) -> Option<gfx.Slice> needs { std.Unsafe } {
+    let which = host.at<u32>(at).read_at(SLICE_WORDS - 1)
+    .Some(gfx.Slice { texture: unpack_texture(host.at<Packed>(at).read())?, level: which & 255, layer: which >> 8 })
+}

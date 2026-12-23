@@ -45,6 +45,14 @@ static int finds_functions(void) {
     return 1;
 }
 
+// A function that isn't supported can be called, and `tests/common.sh` looks for a single line about it.
+static int calls_what_is_missing(void) {
+    commands unused = {0};
+    u64 (*draw_texture)(commands *) = (u64 (*)(commands *))nvnDeviceGetProcAddress(&the_device, "nvnCommandBufferDrawTexture");
+    CHECK(draw_texture && draw_texture(&unused) == 0 && draw_texture(&unused) == 0);
+    return 1;
+}
+
 static int starts(void) {
     builder b;
     int major = 0;
@@ -273,7 +281,7 @@ static int turns_around(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    int (*const tests[])(void) = {finds_functions, starts, makes_textures, makes_program, draws, shows, turns_around};
+    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_program, draws, shows, turns_around};
     for (u32 i = 0; i < sizeof tests / sizeof tests[0]; i++) if (!tests[i]()) return (int)i + 1;
     return 0;
 }

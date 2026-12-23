@@ -175,3 +175,39 @@ test "a count goes on across passes and submissions, and starts again" {
         b.close()?
     } }
 }
+
+test "depth and stencil are copied to a smaller texture, upside down" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for format in [Format.D16, .D24S8, .D32Float, .D32FloatS8] {
+            let b = Bench.open()?
+            let (rows, _) = depth_rows(format)
+            b.write(DEPTH_TARGET, rows)
+            let size = format.storage().bytes
+            let half = Texture { at: OTHER_TARGET, width: 16, height: 16, layout: .Linear { stride: 16 * size }, ..target(DEPTH_TARGET, format) }
+            b.g.submit([
+                .CopyTexture {
+                    from: Slice { texture: target(DEPTH_TARGET, format) }, from_area: whole(), to: Slice { texture: half }
+                    to_area: Area { width: 16, height: 16 }, filter: .Linear, mirror: (false, true)
+                }
+                .CopyFromTexture { from: Slice { texture: half }, area: Area { width: 16, height: 16 }, to: Pixels { at: RESULT, stride: 16 * size } }, .Signal(1)
+            ])?
+            b.g.wait(1)?
+            let got = b.read(RESULT, (256 * size).to_u64())
+            // Halfway between four pixels, so either neighbour is right; the same one everywhere.
+            let step: Option<(u32, u32)> = .None
+            for y in 0..16u32 { for x in 0..16u32 {
+                let at = ((y * 16 + x) * size).to_u64()
+                let same = [s for s in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] if {
+                    let from = (((31 - y * 2 - s.1) * 32 + x * 2 + s.0) * size).to_u64()
+                    // Lavapipe scales D24S8 through floats, which can end one step off.
+                    let near = format is .D24S8 && got[at] == rows[from] + 1
+                    (near || got[at] == rows[from]) && got[at + 1..at + size.to_u64()] == rows[from + 1..from + size.to_u64()]
+                }]
+                assert "$format $x $y ${same.len()}" == "$format $x $y 1"
+                assert step is .None || step == .Some(same[0])
+                step = .Some(same[0])
+            } }
+            b.close()?
+        }
+    } }
+}

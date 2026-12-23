@@ -1,0 +1,130 @@
+/// Copies and clears of textures and buffers. A record has one level of one layer, and how many layers
+/// or slices to go over from there.
+namespace switch.nvn
+
+/// The parts of a record: where in a texture, and how many layers.
+@derive(Copy)
+priv struct Box { slice: gfx.Slice, area: gfx.Area, depth: u32 }
+
+priv fn Box.layer(b: Box, k: u32) -> gfx.Slice { gfx.Slice { layer: std.u32.wrapping_add(b.slice.layer, k), ..b.slice } }
+
+/// An area and a depth.
+priv fn area_at(w: std.ffi.MutPtr<u32>, n: u64) -> (gfx.Area, u32) needs { std.Unsafe } {
+    (gfx.Area { x: w.read_at(n), y: w.read_at(n + 1), width: w.read_at(n + 2), height: w.read_at(n + 3) }, std.num.min(w.read_at(n + 4), 2048))
+}
+
+priv fn box_at(at: u64) -> Option<Box> needs { std.Unsafe } {
+    let slice = slice_at(at)?
+    let (area, depth) = area_at(host.at<u32>(at), SLICE_WORDS)
+    .Some(Box { slice, area, depth })
+}
+
+/// Runs a record that `Follower.run` doesn't know. False if it isn't one.
+fn Follower.run_copy(mut f: Follower, kind: u32, more: u32, at: u64, words: u32) -> bool needs { Native } {
+    let w = host.at<u32>(at)
+    match kind {
+        COPY_FROM_TEXTURE | COPY_TO_TEXTURE => { f.copy_buffer_and_texture(kind, at) }
+        COPY_TEXTURE => { f.copy_textures(more, at) }
+        CLEAR_TEXTURE => { f.clear_texture(at) }
+        DOWNSAMPLE => { f.downsample(at) }
+        COPY_BUFFER => {
+            f.reserve(1)
+            f.to.add(.CopyBuffer { from: gfx.Span { at: address(w.read(), w.read_at(1)), bytes: w.read_at(4).to_u64() }, to: address(w.read_at(2), w.read_at(3)) })
+        }
+        CLEAR_BUFFER => { f.clear_buffer(address(w.read(), w.read_at(1)), address(w.read_at(2), w.read_at(3)), w.read_at(4)) }
+        UPDATE => {
+            let bytes = w.read_at(2).to_u64()
+            if bytes == 0 || bytes > (words.to_u64() - 3) * 4 { return false }
+            f.reserve(1 + bytes / switch.graphics.MOST_RECORD + 1)
+            f.to.update(address(w.read(), w.read_at(1)), at + 12, bytes)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Follower.copy_buffer_and_texture(mut f: Follower, kind: u32, at: u64) needs { Native } {
+    let w = host.at<u32>(at)
+    let .Some(slice) = slice_at(at) else { return }
+    let start = address(w.read_at(6), w.read_at(7))
+    let (area, depth) = area_at(w, 8)
+    let format = slice.texture.format.storage()
+    let row = std.num.min(area.width, MAX_SIDE).to_u64() + format.width.to_u64() - 1
+    let stride = if w.read_at(13) != 0 { w.read_at(13) } else { (row / format.width.to_u64()).to_u32() * format.bytes }
+    let rows = (std.num.min(area.height, MAX_SIDE) + format.height - 1) / format.height
+    let image = if w.read_at(14) != 0 { w.read_at(14).to_u64() } else { stride.to_u64() * rows.to_u64() }
+    let b = Box { slice, area, depth }
+    for k in 0..depth {
+        f.reserve(1)
+        let pixels = gfx.Pixels { at: std.u64.wrapping_add(start, image * k.to_u64()), stride }
+        f.to.add(if kind == COPY_TO_TEXTURE { .CopyToTexture { from: pixels, to: b.layer(k), area } } else { .CopyFromTexture { from: b.layer(k), area, to: pixels } })
+    }
+}
+
+priv const LINEAR_COPY: u32 = 1
+priv const MIRROR_X: u32 = 4
+priv const MIRROR_Y: u32 = 8
+priv const MIRROR_Z: u32 = 16
+
+priv fn Follower.copy_textures(mut f: Follower, flags: u32, at: u64) needs { Native } {
+    let (.Some(from), .Some(to)) = (box_at(at), box_at(at + 44)) else { return }
+    if from.depth != to.depth || flags & MIRROR_Z != 0 {
+        f.c.missing(NOTE_COPY, 1) { "a copy that scales or mirrors layers" }
+        return
+    }
+    let mirror = (flags & MIRROR_X != 0, flags & MIRROR_Y != 0)
+    for k in 0..from.depth {
+        f.reserve(1)
+        f.to.add(.CopyTexture { from: from.layer(k), from_area: from.area, to: to.layer(k), to_area: to.area, filter: filter_of((flags & LINEAR_COPY).to_u8()), mirror })
+    }
+}
+
+/// Averages samples, or makes a texture with one sample as small as the other.
+priv fn Follower.downsample(mut f: Follower, at: u64) needs { Native } {
+    let (.Some(from), .Some(to)) = (slice_at(at), slice_at(at + 24)) else { return }
+    f.reserve(1)
+    if from.texture.samples > 1 {
+        f.to.add(.Resolve { from, to })
+        return
+    }
+    f.to.add(.CopyTexture { from, from_area: whole_of(from), to, to_area: whole_of(to), filter: .Linear, mirror: (false, false) })
+}
+
+priv fn whole_of(s: gfx.Slice) -> gfx.Area {
+    let l = std.num.min(s.level, 15)
+    gfx.Area { width: std.num.max(s.texture.width >> l, 1), height: std.num.max(s.texture.height >> l, 1) }
+}
+
+/// Draws nothing on it, so to say: the targets and the scissor come back with the next draw.
+priv fn Follower.clear_texture(mut f: Follower, at: u64) needs { Native } {
+    let .Some(b) = box_at(at) else { return }
+    let value = host.at<[u32; 4]>(at + 44).read()
+    f.reserve(2)
+    // Render conditions are for draws and for clears of targets.
+    f.to.add(.Condition(.None))
+    f.to.add(.Scissor(b.area))
+    let is_depth = b.slice.texture.format.is_depth()
+    for k in 0..b.depth {
+        f.reserve(3)
+        if is_depth {
+            f.to.targets([], .Some(b.layer(k)))
+            f.to.add(.ClearDepth { depth: .Some(std.f32.from_bits(value[0])), stencil: .None })
+        } else {
+            f.to.targets([b.layer(k)], .None)
+            f.to.add(.ClearColor { target: 0, value })
+        }
+    }
+    f.changed |= TARGETS | VIEW | CONDITION
+}
+
+priv const MOST_FILLED: u64 = 0x1_0000
+
+priv fn Follower.clear_buffer(mut f: Follower, at: u64, bytes: u64, value: u32) needs { Native } {
+    let done: u64 = 0
+    while done < bytes {
+        let n = std.num.min(bytes - done, MOST_FILLED)
+        f.reserve(2 + n / switch.graphics.MOST_RECORD)
+        f.to.fill(at + done, value, n)
+        done += n
+    }
+}

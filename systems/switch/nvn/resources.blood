@@ -1,0 +1,211 @@
+/// Where shaders find what is bound. NVN's compiler and driver agree on constant buffers of their own:
+/// `c0` has addresses and sizes, `c1` the program's constants, `c2` handles, and uniform slot N is
+/// `c(3 + N)`. All of this is from dm/gfx/dmsh_abi.h of nxnative; see NOTICE.
+namespace switch.nvn
+
+const DRIVER_CONSTANTS: u32 = 0
+const OWN_CONSTANTS: u32 = 1
+const HANDLES: u32 = 2
+const FIRST_UNIFORM: u32 = 3
+
+/// In `c0`: where each stage's storage buffers start, 16 bytes each for an address and a size.
+priv const STORAGE_TABLES: [u32; 3] = [0x110, 0x510, 0x310]
+/// For compute shaders only: how many groups there are, and the uniform buffers, which they read
+/// through their addresses.
+priv const GROUP_COUNTS: u32 = 0x200
+priv const UNIFORM_TABLE: u32 = 0x210
+
+/// In `c2`, 8 bytes each: 32 textures with their samplers, then 8 images, and 128 of each when they are apart.
+priv const TEXTURE_HANDLES: u32 = 0x20
+priv const IMAGE_HANDLES: u32 = 0x120
+priv const SEPARATE_TEXTURES: u32 = 0x168
+priv const SEPARATE_SAMPLERS: u32 = 0x568
+priv const HANDLES_END: u32 = 0x968
+
+priv fn stage_index(s: gfx.Stage) -> u32 { match s { .Vertex => 0, .Fragment => 1, .Compute => 2 } }
+
+/// Passes on something a program needs, unless it is still there from before.
+fn Follower.pass_need(mut f: Follower, n: switch.graphics.Need) needs { Native } {
+    match n.kind {
+        .Uniform => { f.pass_uniform(n) }
+        .Storage => { f.pass_storage(n) }
+        .Texture => { f.pass_texture(n) }
+        .Image => { f.pass_image(n) }
+    }
+}
+
+priv fn Follower.pass_uniform(mut f: Follower, n: switch.graphics.Need) needs { Native } {
+    let stage = stage_index(n.stage)
+    let bit = 1u32 << n.slot
+    if f.changed_uniforms[stage] & bit == 0 { return }
+    f.changed_uniforms[stage] &= ~bit
+    if n.slot == DRIVER_CONSTANTS {
+        f.to.constants(n.stage, n.slot, f.driver_constants(stage, n.bytes))
+        return
+    }
+    let b = f.constants(stage, n.slot)
+    // What isn't bound reads as 0. So do the handles, which are only good for finding textures.
+    if b.bytes == 0 { f.to.constants(n.stage, n.slot, [0u8; 16]) } else { f.to.add(.Uniform { stage: n.stage, slot: n.slot, span: gfx.Span { at: b.at, bytes: b.bytes } }) }
+}
+
+/// What is bound as one of the program's constant buffers.
+priv fn Follower.constants(f: Follower, stage: u32, bank: u32) -> Constants {
+    if bank == OWN_CONSTANTS { return if stage == 2 { f.s.computes.vertex } else if stage == 1 { f.s.draws.fragment } else { f.s.draws.vertex } }
+    if bank >= FIRST_UNIFORM && bank < FIRST_UNIFORM + 16 { f.s.uniforms[stage * 16 + bank - FIRST_UNIFORM] } else { NO_CONSTANTS }
+}
+
+/// The start of `c0`, as far as a shader reads it.
+priv fn Follower.driver_constants(f: Follower, stage: u32, bytes: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for k in 0..(std.num.min(bytes, 0x610) + 15) / 16 {
+        let at = k * 16
+        if stage == 2 && at == GROUP_COUNTS {
+            for n in f.counts { out.push_u32_le(n) }
+            out.push_u32_le(0)
+            continue
+        }
+        let b = f.buffer_at(stage, at)
+        out.push_u64_le(b.at)
+        out.push_u64_le(b.bytes)
+    }
+    out.into_vec()
+}
+
+/// The buffer whose address is at a byte of `c0`.
+priv fn Follower.buffer_at(f: Follower, stage: u32, byte: u32) -> Constants {
+    let table = STORAGE_TABLES[stage]
+    if byte >= table && byte < table + 256 { return f.s.storage[stage * 16 + (byte - table) / 16] }
+    if stage == 2 && byte >= UNIFORM_TABLE && byte < UNIFORM_TABLE + 256 { return f.s.uniforms[stage * 16 + (byte - UNIFORM_TABLE) / 16] }
+    NO_CONSTANTS
+}
+
+/// How much a shader can reach through an address of its own, whose size nobody says.
+priv const REACH: u64 = 0x1_0000
+
+priv fn Follower.pass_storage(mut f: Follower, n: switch.graphics.Need) needs { Native } {
+    let .Loaded { bank, byte } = switch.graphics.origin_of(n.slot) else { return }
+    let stage = stage_index(n.stage)
+    let b = if bank == DRIVER_CONSTANTS { f.buffer_at(stage, byte) } else {
+        let c = f.constants(stage, bank)
+        if byte.to_u64() + 8 > c.bytes { NO_CONSTANTS } else { Constants { at: host.at<u64>(c.at + byte.to_u64()).read(), bytes: REACH } }
+    }
+    if b.bytes == 0 {
+        f.c.missing(NOTE_STORAGE, n.slot.to_u64() | stage.to_u64() << 32) { "a shader that uses a storage buffer without one being bound" }
+        return
+    }
+    let key = (n.kind, stage, n.slot)
+    let value = b.at ^ b.bytes << 48
+    if f.passed.lookup(key) == .Some(value) { return }
+    f.passed.insert(key, value)
+    // Shaders know that it's bound from a multiple of this on.
+    let start = b.at / gfx.STORAGE_ALIGNMENT * gfx.STORAGE_ALIGNMENT
+    f.to.add(.Storage { stage: n.stage, slot: n.slot, span: gfx.Span { at: start, bytes: b.at - start + b.bytes } })
+}
+
+// Handles
+
+/// The handle at a byte of a constant buffer. Texture slots past the 32nd would be where images are.
+priv fn Follower.handle_at(f: Follower, stage: u32, bank: u32, byte: u32) -> Option<u32> needs { Native } {
+    if bank != HANDLES {
+        let c = f.constants(stage, bank)
+        return if byte.to_u64() + 4 > c.bytes { .None } else { .Some(host.at<u32>(c.at + byte.to_u64()).read()) }
+    }
+    let slot = slot_in(byte)
+    if byte < TEXTURE_HANDLES || byte >= HANDLES_END { return .None }
+    if byte < IMAGE_HANDLES { return .Some(f.s.handles[stage * 32 + slot]) }
+    if byte < IMAGE_HANDLES + 64 { return .Some(f.s.images[stage * 8 + slot]) }
+    if byte < SEPARATE_TEXTURES { return .None }
+    .Some(if byte < SEPARATE_SAMPLERS { f.s.separate_textures[stage * 128 + slot] } else { f.s.separate_samplers[stage * 128 + slot] })
+}
+
+priv fn slot_in(byte: u32) -> u32 {
+    let start = if byte >= SEPARATE_SAMPLERS { SEPARATE_SAMPLERS } else if byte >= SEPARATE_TEXTURES { SEPARATE_TEXTURES } else if byte >= IMAGE_HANDLES { IMAGE_HANDLES } else { TEXTURE_HANDLES }
+    std.u32.wrapping_sub(byte, start) / 8
+}
+
+/// The handle for a slot, if it isn't the one that was passed on before.
+priv fn Follower.new_handle(mut f: Follower, n: switch.graphics.Need) -> Option<u32> needs { Native } {
+    let stage = stage_index(n.stage)
+    let handle = match switch.graphics.origin_of(n.slot) {
+        .Slot(word) => {
+            let byte = word * 4
+            if byte >= TEXTURE_HANDLES && byte < IMAGE_HANDLES {
+                let bit = 1u32 << slot_in(byte)
+                if f.changed_handles[stage] & bit == 0 { return .None }
+                f.changed_handles[stage] &= ~bit
+                return f.handle_at(stage, HANDLES, byte)
+            }
+            f.handle_at(stage, HANDLES, byte)?
+        }
+        .Loaded { bank, byte } => f.handle_at(stage, bank, byte)?
+        .Joined { bank, first, second } => f.handle_at(stage, bank, first)? | f.handle_at(stage, bank, second)?
+    }
+    let key = (n.kind, stage, n.slot)
+    if f.passed.lookup(key) == .Some(handle.to_u64()) { return .None }
+    f.passed.insert(key, handle.to_u64())
+    .Some(handle)
+}
+
+/// Looks up what a texture's number stands for now, as late as possible: programs may bind first and
+/// register after that.
+priv fn Follower.entry(f: Follower, id: u64) -> Option<TextureEntry> needs { Native } {
+    if id < f.s.textures.count {
+        let e = host.at<TextureEntry>(f.s.textures.at + id * TEXTURE_BYTES).read()
+        if e.kind == A_TEXTURE { return .Some(e) }
+    }
+    f.c.warn(NOTE_HANDLE, "a shader uses texture number $id, which isn't registered")
+    .None
+}
+
+priv fn Follower.sampler(f: Follower, id: u64) -> Option<gfx.Sampler> needs { Native } {
+    if id < f.s.samplers.count {
+        let s = host.at<SamplerEntry>(f.s.samplers.at + id * SAMPLER_BYTES).read()
+        if s.kind == A_SAMPLER { return .Some(s.sampler()) }
+    }
+    // Handles for reading single texels have no sampler, which looks like number 0.
+    if id == 0 { return .Some(gfx.Sampler {}) }
+    f.c.warn(NOTE_HANDLE, "a shader uses sampler number $id, which isn't registered")
+    .None
+}
+
+priv fn Follower.pass_texture(mut f: Follower, n: switch.graphics.Need) needs { Native } {
+    let .Some(handle) = f.new_handle(n) else { return }
+    let .Some(e) = f.entry((handle & 0xF_FFFF).to_u64()) else { return }
+    if unpack_texels(e.texture) is .Some((span, format)) {
+        if f.is_aligned(span) { f.to.add(.Texels { stage: n.stage, slot: n.slot, span, format }) }
+        return
+    }
+    let (.Some(view_), .Some(sampler)) = (e.view(), f.sampler((handle >> 20).to_u64())) else { return }
+    f.to.add(.Texture { stage: n.stage, slot: n.slot, view_, sampler })
+}
+
+priv fn Follower.pass_image(mut f: Follower, n: switch.graphics.Need) needs { Native } {
+    let .Some(handle) = f.new_handle(n) else { return }
+    let .Some(e) = f.entry((handle & 0xF_FFFF).to_u64()) else { return }
+    if unpack_texels(e.texture) is .Some((span, format)) {
+        if f.is_aligned(span) { f.to.add(.ImageTexels { stage: n.stage, slot: n.slot, span, format }) }
+        return
+    }
+    if e.view() is .Some(v) { f.to.add(.Image { stage: n.stage, slot: n.slot, view_: gfx.View { levels: 1, parts: [.R, .G, .B, .A], ..v } }) }
+}
+
+priv fn Follower.is_aligned(f: Follower, span: gfx.Span) -> bool needs { Native } {
+    let good = span.at % gfx.STORAGE_ALIGNMENT == 0
+    if !good { f.c.missing(NOTE_STORAGE, 1) { "a buffer of texels at ${host.hex(span.at)}, which isn't a multiple of ${gfx.STORAGE_ALIGNMENT}" } }
+    good
+}
+
+priv fn TextureEntry.view(e: TextureEntry) -> Option<gfx.View> {
+    .Some(gfx.View { texture: unpack_texture(e.texture)?, layer: e.layer.to_u32(), first_level: e.first_level.to_u32(), levels: e.levels.to_u32(), parts: unpack_parts(e.parts) })
+}
+
+priv fn SamplerEntry.sampler(s: SamplerEntry) -> gfx.Sampler {
+    gfx.Sampler {
+        shrink: filter_of(s.shrink), grow: filter_of(s.grow), mix: filter_of(s.mix), wrap_x: WRAPS[s.wrap_x & 3], wrap_y: WRAPS[s.wrap_y & 3], wrap_z: WRAPS[s.wrap_z & 3]
+        border: match s.border { 1 => .Black, 2 => .White, _ => .Transparent }
+        bias: s.bias, min_level: s.min_level, max_level: s.max_level, anisotropy: s.anisotropy, compare: if s.compare == 0 { .None } else { .Some(compare_of(s.compare.to_u32())) }
+    }
+}
+
+fn filter_of(n: u8) -> gfx.Filter { if n != 0 { .Linear } else { .Nearest } }
+const WRAPS: [gfx.Wrap; 4] = [.Repeat, .Mirror, .Edge, .Border]

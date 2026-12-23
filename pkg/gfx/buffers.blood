@@ -332,11 +332,32 @@ fn Gpu.texel_view(mut g: Gpu, k: u64, span: Span, format: Format) -> u64 needs {
     handle
 }
 
+/// What is bound to a uniform slot, where the GPU can read it.
+fn Gpu.bound_place(mut g: Gpu, stage: Stage, slot: UniformSlot) -> Place needs { Native } fails { Error } {
+    for k in 0..g.state.constants.len() {
+        if g.state.constants[k].stage != stage || g.state.constants[k].slot != slot.slot { continue }
+        let ready = g.state.constants[k].place
+        if g.state.constants[k].submission == g.submission && ready.room >= slot.bytes.to_u64() { return ready }
+        let n = g.state.constants[k].bytes.len()
+        let place = g.uniform_room(std.num.max(slot.bytes.to_u64(), n))?
+        let _ = C.copy_in(place.mapped, g.state.constants[k].bytes)
+        if n < place.room { let _ = C.fill(place.mapped + n, 0, place.room - n) }
+        g.state.constants[k].place = place
+        g.state.constants[k].submission = g.submission
+        return place
+    }
+    g.uniform(g.bound_uniform(stage, slot.slot)?, slot.bytes.to_u64())?
+}
+
+priv fn Gpu.uniform_room(mut g: Gpu, bytes: u64) -> Place needs { Native } fails { Error } {
+    g.stream(bytes, std.num.max(g.d.limits.min_uniform_buffer_offset_alignment, 16))?
+}
+
 /// A copy of a uniform buffer, followed by zeros if the shader can read more than the guest bound.
 fn Gpu.uniform(mut g: Gpu, span: Span, bytes: u64) -> Place needs { Native } fails { Error } {
     let key = UniformKey { span, bytes }
     if g.uniforms.lookup(key) is .Some(p) { return p }
-    let place = g.stream(bytes, std.num.max(g.d.limits.min_uniform_buffer_offset_alignment, 16))?
+    let place = g.uniform_room(bytes)?
     let n = std.num.min(span.bytes, bytes)
     let _ = C.copy(place.mapped, g.host(span.at), n)
     if n < bytes { let _ = C.fill(place.mapped + n, 0, bytes - n) }

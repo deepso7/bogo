@@ -40,16 +40,72 @@ const SET_STREAMS: u32 = 14
 const SET_TARGETS: u32 = 15
 /// Target; four floats.
 const CLEAR_COLOR: u32 = 16
-/// The depth.
+/// 1 for depth and 2 for stencil; both values.
 const CLEAR_DEPTH: u32 = 17
-/// Texture and address.
-const READ_TEXTURE: u32 = 18
+/// Slice, address, area and strides.
+const COPY_FROM_TEXTURE: u32 = 18
+const COPY_TO_TEXTURE: u32 = 19
+/// Flags; slice and area, twice.
+const COPY_TEXTURE: u32 = 20
+/// Slice, area and four numbers.
+const CLEAR_TEXTURE: u32 = 21
+/// Two slices.
+const DOWNSAMPLE: u32 = 22
+/// Two addresses and a size.
+const COPY_BUFFER: u32 = 23
+/// Address, size and a number.
+const CLEAR_BUFFER: u32 = 24
+/// Address, size and that many bytes.
+const UPDATE: u32 = 25
+/// Stage and slot; address and size.
+const SET_STORAGE: u32 = 26
+/// Stage and slot; the handle.
+const SET_IMAGE: u32 = 27
+/// Slot, and 128 more for a sampler; stage and handle.
+const SET_SEPARATE: u32 = 28
+/// One of `DYNAMIC_*`; its numbers.
+const SET_DYNAMIC: u32 = 29
+/// Three counts, or with a 1 the address of them.
+const DISPATCH: u32 = 30
+/// Kind of counter; the address, except for the first.
+const RESET_COUNTER: u32 = 31
+const REPORT_COUNTER: u32 = 32
+/// One of `RENDER_*`; an address.
+const SET_RENDER: u32 = 33
+/// Whether it adds; address and number.
+const SIGNAL: u32 = 34
+/// Whether more is fine too; address and number.
+const WAIT: u32 = 35
+/// Address of a `Sync`.
+const FENCE_SYNC: u32 = 36
 
 const STATE_BLEND: u32 = 0
 const STATE_COLOR: u32 = 1
 const STATE_MASK: u32 = 2
 const STATE_POLYGON: u32 = 3
 const STATE_DEPTH: u32 = 4
+const STATE_MULTISAMPLE: u32 = 5
+
+/// Four floats.
+const DYNAMIC_BLEND: u32 = 0
+/// The faces, as bits, and a number.
+const DYNAMIC_REFERENCE: u32 = 1
+const DYNAMIC_READ_MASK: u32 = 2
+const DYNAMIC_WRITE_MASK: u32 = 3
+/// Slope, bias and limit.
+const DYNAMIC_OFFSET: u32 = 4
+/// Near and far.
+const DYNAMIC_DEPTH_RANGE: u32 = 5
+/// Whether, and the index.
+const DYNAMIC_RESTART: u32 = 6
+/// Whether.
+const DYNAMIC_DISCARD: u32 = 7
+
+const RENDER_NEVER: u32 = 0
+const RENDER_ALWAYS: u32 = 1
+/// If two numbers, 16 bytes apart, are the same, or aren't.
+const RENDER_IF_SAME: u32 = 2
+const RENDER_IF_NOT: u32 = 3
 
 /// A record's first word: its kind, 8 bits of what it needs most, and how many words follow.
 fn head(kind: u32, more: u32, words: u64) -> u32 { kind | (more & 255) << 8 | words.to_u32() << 16 }
@@ -92,12 +148,14 @@ fn each_piece(list: u64, run: (u64, u64) -> () from { run }) -> bool needs { std
 
 fn Call.buffer(c: Call) -> std.ffi.MutPtr<CommandBuffer> needs { std.Unsafe } { host.at<CommandBuffer>(c.arg(0)) }
 
+/// They come after the device.
+fn Call.commands(c: Call) -> std.ffi.MutPtr<Commands> needs { std.Unsafe } { host.at<Commands>(c.arg(0) + 8) }
+
 /// `nvnCommandBufferAddCommandMemory(buffer, pool, offset, size)`
 fn Call.add_command_memory(c: Call) needs { Native } {
     c.close_piece()
     let start = std.u64.wrapping_add(host.at<Pool>(c.arg(1)).read().at, c.arg(2))
-    let b = c.buffer().read()
-    c.buffer().write(CommandBuffer { next: start, start, end: std.u64.saturating_add(start, c.arg(3)) / 4 * 4, piece: start, ..b })
+    c.commands().write(Commands { next: start, start, end: std.u64.saturating_add(start, c.arg(3)) / 4 * 4, piece: start, ..c.commands().read() })
 }
 
 /// `nvnCommandBufferAddControlMemory(buffer, memory, size)`
@@ -111,7 +169,7 @@ fn Call.add_control_memory(c: Call) needs { std.Unsafe } {
 
 fn Call.begin(c: Call) needs { std.Unsafe } {
     let b = c.buffer().read()
-    c.buffer().write(CommandBuffer { recording: 1, piece: b.next, first: 0, last: 0, ..b })
+    c.buffer().write(CommandBuffer { commands: Commands { recording: 1, piece: b.commands.next, ..b.commands }, first: 0, last: 0, ..b })
 }
 
 /// Answers the list's handle, or 0 if there was no room for it.
@@ -121,7 +179,7 @@ fn Call.end(c: Call) -> u64 needs { Native } {
     if c.buffer().read().first == 0 { c.add_entry(entry(0, 0)) }
     let b = c.buffer().read()
     if b.last != 0 { host.at<u64>(b.last).write(host.at<u64>(b.last).read() | IS_LAST) }
-    c.buffer().write(CommandBuffer { recording: 0, first: 0, last: 0, ..b })
+    c.buffer().write(CommandBuffer { commands: Commands { recording: 0, ..b.commands }, first: 0, last: 0, ..b })
     b.first
 }
 
@@ -137,10 +195,10 @@ fn Call.call_lists(c: Call) needs { Native } {
 
 /// Puts the records so far into the list.
 priv fn Call.close_piece(c: Call) needs { Native } {
-    let b = c.buffer().read()
+    let b = c.commands().read()
     if b.recording != 0 && b.next > b.piece { c.add_entry(entry(b.piece, (b.next - b.piece) / 4)) }
-    let after = c.buffer().read()
-    c.buffer().write(CommandBuffer { piece: after.next, ..after })
+    let after = c.commands().read()
+    c.commands().write(Commands { piece: after.next, ..after })
 }
 
 priv fn Call.add_entry(c: Call, e: u64) needs { Native } {
@@ -161,7 +219,7 @@ priv const OUT_OF_CONTROL_MEMORY: u64 = 1
 priv fn Call.has_room(c: Call, event: u64, bytes: u64) -> bool needs { Native } {
     for asked in [false, true] {
         let b = c.buffer().read()
-        let (next, end) = if event == OUT_OF_COMMAND_MEMORY { (b.next, b.end) } else { (b.list_next, b.list_end) }
+        let (next, end) = if event == OUT_OF_COMMAND_MEMORY { (b.commands.next, b.commands.end) } else { (b.list_next, b.list_end) }
         if next != 0 && end >= next && end - next >= bytes { return true }
         if asked || b.callback == 0 { return false }
         let _ = host.call_guest(c.guest, host.at<image.Context>(c.x).read(), b.callback, [c.arg(0), event, bytes, b.callback_data])
@@ -171,27 +229,31 @@ priv fn Call.has_room(c: Call, event: u64, bytes: u64) -> bool needs { Native } 
 
 /// Adds a record.
 fn Call.put(c: Call, kind: u32, more: u32, words: [u32]) needs { Native } {
-    let b = c.buffer().read()
-    if b.recording == 0 {
-        c.warn(NOTE_CLOSED, "a command was recorded in a command buffer that isn't recording")
-        return
-    }
     let bytes = (words.len() + 1) * 4
-    if (b.next - b.piece + bytes) / 4 > MOST_WORDS { c.close_piece() }
-    if b.end < b.next || b.end - b.next < bytes {
-        // Closing the piece needs control memory. The program's functions for the two kinds of memory
-        // may not be inside each other.
-        c.close_piece()
-        if !c.has_room(OUT_OF_COMMAND_MEMORY, bytes) {
-            c.warn(NOTE_COMMANDS, "a command buffer has no memory left, so commands are lost")
-            return
-        }
+    let b = c.commands().read()
+    if b.recording == 0 || b.end < b.next || b.end - b.next < bytes || b.next - b.piece + bytes > MOST_WORDS * 4 {
+        if !c.make_room(bytes) { return }
+        b = c.commands().read()
     }
-    let now = c.buffer().read()
-    let to = host.at<u32>(now.next)
+    let to = host.at<u32>(b.next)
     to.write(head(kind, more, words.len()))
     for k in 0..words.len() { to.write_at(k + 1, words[k]) }
-    c.buffer().write(CommandBuffer { next: now.next + bytes, ..now })
+    b.next += bytes
+    c.commands().write(b)
+}
+
+/// Whether there is room for a record of `bytes` bytes after all.
+priv fn Call.make_room(c: Call, bytes: u64) -> bool needs { Native } {
+    if c.commands().read().recording == 0 {
+        c.warn(NOTE_CLOSED, "a command was recorded in a command buffer that isn't recording")
+        return false
+    }
+    // Closing the piece needs control memory. The program's functions for the two kinds of memory may
+    // not be inside each other.
+    c.close_piece()
+    let good = c.has_room(OUT_OF_COMMAND_MEMORY, bytes)
+    if !good { c.warn(NOTE_COMMANDS, "a command buffer has no memory left, so commands are lost") }
+    good
 }
 
 // Records that need more than the call's numbers. The objects may change after the call, so what they
@@ -209,12 +271,18 @@ fn Call.put_array(c: Call, kind: u32, words: u64) needs { Native } {
     c.put_copy(kind, count, c.arg(2), count.to_u64() * words)
 }
 
+const COMPUTE_STAGE: u32 = 0x20
+
 /// `nvnCommandBufferBindProgram(buffer, program, stages)`. Without a program, nothing is drawn.
 fn Call.put_program(c: Call) needs { Native } {
     let p = if c.arg(1) == 0 { NO_PROGRAM } else { host.at<Program>(c.arg(1)).read().bound }
     let (v, f) = (p.vertex, p.fragment)
-    c.put(SET_PROGRAM, p.is_set, [p.number, low(v.at), high(v.at), low(v.bytes), low(f.at), high(f.at), low(f.bytes)])
+    let kind = if p.is_set != NOT_SET { p.is_set } else if c.int(2) & COMPUTE_STAGE != 0 { COMPUTES } else { DRAWS }
+    c.put(SET_PROGRAM, kind, [if p.is_set == NOT_SET { NO_NUMBER } else { p.number }, low(v.at), high(v.at), low(v.bytes), low(f.at), high(f.at), low(f.bytes)])
 }
+
+/// Instead of a program's.
+const NO_NUMBER: u32 = 0xFFFF_FFFF
 
 /// `(buffer, pool)`
 fn Call.put_table(c: Call, which: u32) needs { Native } {
@@ -222,67 +290,153 @@ fn Call.put_table(c: Call, which: u32) needs { Native } {
     c.put(SET_TABLE, which, [low(t.at), high(t.at), low(t.count)])
 }
 
-const TARGET_WORDS: u64 = 9
-
-fn target_words(t: switch.graphics.TextureRecord) -> [u32; 9] {
-    [low(t.at), high(t.at), t.format, t.width, t.height, t.layers, t.levels, t.layout, t.layer]
-}
-
-/// The other way around. `at` is the address of the first word.
-fn target_at(at: u64) -> switch.graphics.TextureRecord needs { std.Unsafe } {
-    let w = host.at<[u32; 9]>(at).read()
-    switch.graphics.TextureRecord { at: address(w[0], w[1]), format: w[2], width: w[3], height: w[4], layers: w[5], levels: w[6], layout: w[7], level: 0, layer: w[8] }
-}
-
 fn address(low_half: u32, high_half: u32) -> u64 { low_half.to_u64() | high_half.to_u64() << 32 }
 
-/// The texture at `at`, if it can be drawn to or copied.
-priv fn Call.target(c: Call, at: u64) -> Option<switch.graphics.TextureRecord> needs { std.Unsafe } {
-    if at == 0 { return .None }
-    .Some(record_of(host.at<Texture>(at).read().shape()?))
+/// `(buffer, first, count, items)`, or with a stage before `first`: calls `put_one(stage, slot, item)`
+/// with the address of each item of `bytes` bytes.
+fn Call.each_bound(c: Call, has_stage: bool, bytes: u64, put_one: (u32, u32, u64) -> () from { put_one }) needs { std.Unsafe } {
+    let n: u64 = if has_stage { 2 } else { 1 }
+    for k in 0..std.num.min(c.int(n + 1), 256) { put_one(if has_stage { c.int(1) } else { 0 }, std.u32.wrapping_add(c.int(n), k), c.arg(n + 2) + k.to_u64() * bytes) }
+}
+
+/// An address and a size.
+fn Call.put_span(c: Call, kind: u32, more: u32, at: u64, bytes: u64) needs { Native } { c.put(kind, more, [low(at), high(at), low(bytes)]) }
+
+/// The same from a range of the program's.
+fn Call.put_range(c: Call, kind: u32, more: u32, from: u64) needs { Native } {
+    let r = host.at<Constants>(from).read()
+    c.put_span(kind, more, r.at, r.bytes)
+}
+
+/// `slot` counts up to 128, so it can't share a byte with the stage.
+fn Call.put_separate(c: Call, is_sampler: bool, stage: u32, slot: u32, handle: u32) needs { Native } {
+    if slot < 128 { c.put(SET_SEPARATE, slot | if is_sampler { 128 } else { 0 }, [stage, handle]) }
+}
+
+/// What a call names by a texture and a view, whose addresses are arguments `n` and `n + 1`.
+fn Call.seen(c: Call, n: u64) -> Option<Seen> needs { host.Native } { c.seen_at(c.arg(n), c.arg(n + 1)) }
+
+/// Says so if there is something about it that isn't supported.
+fn Call.seen_at(c: Call, texture: u64, view_at: u64) -> Option<Seen> needs { host.Native } {
+    if texture == 0 { return .None }
+    let t = host.at<Texture>(texture).read()
+    let seen = t.seen(view_at)
+    if seen is .None {
+        let number = if view_at == 0 { 0 } else { host.at<TextureView>(view_at).read().format.to_u64() }
+        c.missing(NOTE_VIEW, t.format.to_u64() | number << 8 | t.target.to_u64() << 16) { "texture format ${host.hex(t.format.to_u64())} of kind ${t.target}, seen as format ${host.hex(number)}" }
+    }
+    seen
 }
 
 /// `nvnCommandBufferSetRenderTargets(buffer, count, textures, views, depth, depth view)`
 fn Call.put_targets(c: Call) needs { Native } {
     let count = c.int(1).to_u64()
-    if count > 8 || !c.has_no_view(5) { return }
+    if count > 8 { return }
     let words: Vec<u32> = []
     for k in 0..count {
-        if c.arg(3) != 0 && host.at<u64>(c.arg(3)).read_at(k) != 0 {
-            c.warn(NOTE_VIEW, "a texture is drawn to through a view, which isn't supported yet")
-            return
-        }
-        let .Some(t) = c.target(host.at<u64>(c.arg(2)).read_at(k)) else {
+        let view_at = if c.arg(3) == 0 { 0 } else { host.at<u64>(c.arg(3)).read_at(k) }
+        let .Some(s) = c.seen_at(host.at<u64>(c.arg(2)).read_at(k), view_at) else {
             c.warn(NOTE_FORMAT, "a target that can't be drawn to")
             return
         }
-        for w in target_words(t) { words.push(w) }
+        for w in slice_words(s, 0) { words.push(w) }
     }
-    let depth = c.target(c.arg(4))
-    if depth is .Some(t) { for w in target_words(t) { words.push(w) } }
+    let depth = c.seen(4)
+    if depth is .Some(s) { for w in slice_words(s, 0) { words.push(w) } }
     c.put(SET_TARGETS, c.int(1) | (if depth.is_some() { 16 } else { 0 }), words)
 }
 
-/// `nvnCommandBufferClearColor(buffer, target, color, mask)`
+/// `nvnCommandBufferClearColor(buffer, target, color, mask)`, whatever kind of numbers it has.
 fn Call.put_clear(c: Call) needs { Native } {
-    if c.int(3) & 15 != 15 {
-        c.warn(NOTE_CLEAR, "a clear of some channels only, which isn't supported yet")
-        return
-    }
-    c.put_copy(CLEAR_COLOR, c.int(1), c.arg(2), 4)
+    if c.has_all_channels(3) { c.put_copy(CLEAR_COLOR, c.int(1), c.arg(2), 4) }
 }
 
-/// `nvnCommandBufferCopyTextureToBuffer(buffer, texture, view, region, address, flags)`
-fn Call.put_read(c: Call) needs { Native } {
-    if !c.has_no_view(2) { return }
-    let r = host.at<Region>(c.arg(3)).read()
-    let .Some(t) = c.target(c.arg(1)) else { return }
-    if r.x != 0 || r.y != 0 || r.width != t.width || r.height != t.height || r.depth != 1 {
-        c.warn(NOTE_COPY, "a copy of a part of a texture, which isn't supported yet")
-        return
+priv fn Call.has_all_channels(c: Call, n: u64) -> bool needs { host.Native } {
+    let mask = c.int(n) & 15
+    if mask != 15 { c.missing(NOTE_CLEAR, mask.to_u64()) { "a clear of some channels only: ${host.hex(mask.to_u64())}" } }
+    mask == 15
+}
+
+/// `nvnCommandBufferClearDepthStencil(buffer, depth, whether, stencil, mask)`; the depth is a float.
+fn Call.put_depth_clear(c: Call) needs { Native } {
+    let mask = c.int(3) & 255
+    if mask != 0 && mask != 255 { c.missing(NOTE_CLEAR, 16 + mask.to_u64()) { "a clear of some bits of the stencil only: ${host.hex(mask.to_u64())}" } }
+    let what = c.bit(1) | if mask == 255 { 2 } else { 0 }
+    if what != 0 { c.put(CLEAR_DEPTH, what, [c.float(0).to_bits(), c.int(2) & 255]) }
+}
+
+priv fn area_words(r: Region) -> [u32; 5] { [r.x, r.y, r.width, r.height, r.depth] }
+
+/// `(buffer, texture, view, region, address, flags)`, or the other way around with the address first.
+fn Call.put_buffer_copy(c: Call, kind: u32) needs { Native } {
+    let n: u64 = if kind == COPY_FROM_TEXTURE { 1 } else { 2 }
+    let at = c.arg(if kind == COPY_FROM_TEXTURE { 4 } else { 1 })
+    let .Some(s) = c.seen(n) else { return }
+    let r = host.at<Region>(c.arg(n + 2)).read()
+    let b = c.buffer().read()
+    let words = slice_words(s, r.layer).to_vec()
+    for w in [low(at), high(at)] { words.push(w) }
+    for w in area_words(r) { words.push(w) }
+    for w in [b.row_stride, b.image_stride] { words.push(w) }
+    c.put(kind, 0, words)
+}
+
+/// `nvnCommandBufferCopyTextureToTexture(buffer, from, view, region, to, view, region, flags)`
+fn Call.put_texture_copy(c: Call) needs { Native } {
+    let (.Some(from), .Some(to)) = (c.seen(1), c.seen(4)) else { return }
+    let words: Vec<u32> = []
+    let (a, b) = (host.at<Region>(c.arg(3)).read(), host.at<Region>(c.arg(6)).read())
+    for p in [(from, a), (to, b)] {
+        for w in slice_words(p.0, p.1.layer) { words.push(w) }
+        for w in area_words(p.1) { words.push(w) }
     }
-    let words = target_words(switch.graphics.TextureRecord { layer: r.layer, ..t }).to_vec()
-    words.push(low(c.arg(4)))
-    words.push(high(c.arg(4)))
-    c.put(READ_TEXTURE, 0, words)
+    c.put(COPY_TEXTURE, c.int(7), words)
+}
+
+/// `nvnCommandBufferClearTexture(buffer, texture, view, region, color, mask)`
+fn Call.put_texture_clear(c: Call) needs { Native } {
+    let .Some(s) = c.seen(1) else { return }
+    if !c.has_all_channels(5) { return }
+    let r = host.at<Region>(c.arg(3)).read()
+    let words = slice_words(s, r.layer).to_vec()
+    for w in area_words(r) { words.push(w) }
+    for k in 0..4u64 { words.push(host.at<u32>(c.arg(4)).read_at(k)) }
+    c.put(CLEAR_TEXTURE, 0, words)
+}
+
+/// `(buffer, from, to)`, or with a view after each.
+fn Call.put_downsample(c: Call, has_views: bool) needs { Native } {
+    let (from, to) = if has_views { (c.seen(1), c.seen(3)) } else { (c.seen_at(c.arg(1), 0), c.seen_at(c.arg(2), 0)) }
+    let (.Some(a), .Some(b)) = (from, to) else { return }
+    let words = slice_words(a, 0).to_vec()
+    for w in slice_words(b, 0) { words.push(w) }
+    c.put(DOWNSAMPLE, 0, words)
+}
+
+/// The most bytes of an update in one record.
+priv const MOST_BYTES: u64 = 0x8000
+
+/// `nvnCommandBufferUpdateUniformBuffer(buffer, address, size of the buffer, offset, bytes, data)`
+fn Call.put_update(c: Call) needs { Native } {
+    let (to, from, bytes) = (std.u64.wrapping_add(c.arg(1), c.arg(3)), c.arg(5), c.arg(4))
+    let done: u64 = 0
+    while done < bytes {
+        let n = std.num.min(bytes - done, MOST_BYTES)
+        let words: Vec<u32> = [low(to + done), high(to + done), low(n)]
+        for k in 0..(n + 3) / 4 { words.push(host.at<u32>(from + done).read_at(k)) }
+        c.put(UPDATE, 0, words)
+        done += n
+    }
+}
+
+/// Where an event keeps its number.
+fn event_address(event: u64) -> u64 needs { std.Unsafe } {
+    let e = host.at<Event>(event).read()
+    std.u64.wrapping_add(host.at<Pool>(e.pool).read().at, e.offset)
+}
+
+/// `(buffer, event, mode, ..., number)`
+fn Call.put_event(c: Call, kind: u32, number: u64) needs { Native } {
+    let at = event_address(c.arg(1))
+    c.put(kind, c.int(2), [low(at), high(at), c.int(number)])
 }

@@ -1,0 +1,176 @@
+namespace switch.services
+
+priv const NEAR: u64 = 0x7F41_0000_0000
+
+/// A request as libnx writes it: the pieces of its header in order, then the arguments at a multiple of 16.
+priv fn message(words: [u32], arguments: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in words { out.push_u32_le(w) }
+    out.resize((out.len() + 15) / 16 * 16, 0)
+    out.push_bytes(arguments)
+    out.resize(MESSAGE_BYTES, 0)
+    out.into_vec()
+}
+
+/// A command with one word for it.
+priv fn command(number: u32, argument: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in [REQUEST_MAGIC, 0, number, 0, argument] { out.push_u32_le(w) }
+    out.into_vec()
+}
+
+priv fn problem(m: [u8], in_domain: bool = false) -> str { try { "${read_request(m, in_domain, NEAR)?}" } catch { Refused { why } => why.clone() } }
+
+test "a command" {
+    let r = read_request(message([4, 9], command(7, 0x1234)), false, NEAR)?
+    assert r.action is .Command
+    assert r.command == 7 && r.object == 0
+    assert r.word(0)? == 0x1234
+    assert (r.long(1000) catch { Refused { .. } => 5 }) == 5
+    assert (r.input(0) catch { Refused { .. } => Buffer { at: 1, size: 2 } }) == Buffer { at: 1, size: 2 }
+}
+
+test "handles, a process number, buffers and pointers" {
+    // One pointer, one buffer to read, one to write, one place for a pointer, and two handles.
+    let head = 4u32 | 1 << 16 | 1 << 20 | 1 << 24
+    let special = 1u32 | 2 << 1
+    let words = [
+        head, 8 | 3 << 10 | 1 << 31, special, 81, 0, 0x11, 0x12
+        0x301 << 16 | 0x2 << 12, 0x3000_0010
+        0, 0, 0
+        0x40, 0x5000_0000, 1 << 28 | 0x1FC << 2
+    ]
+    let out = std.bytes.Bytes.from_vec(message(words, command(8, 3)))
+    // The place for a pointer comes after the data, which starts at byte 60 and has 8 words.
+    out.put_u32_le(60 + 32, 0)
+    out.put_u32_le(60 + 36, 0)
+    let r = read_request(out, false, NEAR)?
+    assert r.command == 8
+    assert r.inputs == [Buffer { at: 0x7C02_3000_0010, size: 0x301 }]
+    assert r.outputs == [Buffer { at: 0x1FC1_5000_0000, size: 0x40 }]
+}
+
+test "messages to objects of a domain" {
+    let header = std.bytes.Bytes.new()
+    for w in [1u32 | 20 << 16, 9, 0, 0] { header.push_u32_le(w) }
+    header.push_bytes(command(3, 77))
+    let r = read_request(message([4, 13], header), true, NEAR)?
+    assert r.object == 9 && r.command == 3 && r.data.len() == 4 && r.word(0)? == 77
+    header.put_u32_le(0, 2)
+    assert read_request(message([4, 13], header), true, NEAR)?.action is .CloseObject
+    header.put_u32_le(0, 1 | 200 << 16)
+    assert problem(message([4, 13], header), true) == "a message whose arguments don't fit it"
+    header.put_u32_le(0, 1 | 1 << 8 | 20 << 16)
+    assert problem(message([4, 13], header), true) == "a message that passes objects"
+}
+
+test "messages that make no sense" {
+    assert problem(message([1, 0], [])) == "a message of type 1"
+    assert problem(message([4, 9], [])) == "a message without a command"
+    assert problem(message([4, 100], command(1, 1))) == "a message that is longer than its 256 bytes"
+    assert problem(message([4 | 15 << 20 | 15 << 24, 9], [])) == "a message that is longer than its 256 bytes"
+    assert problem(message([4 | 1 << 28, 9], [])) == "a message with a buffer for both directions"
+    assert problem(message([4 | 1 << 16 | 1 << 20, 9, 5 << 16, 0, 5, 0, 0], command(1, 1))) == "a message with pointers and buffers side by side"
+    assert problem(message([4, 9 | 1 << 10], command(1, 1))) == "a message that wants results inside itself"
+    assert problem([]) == "a message that is longer than its 256 bytes"
+}
+
+test "no message can do more than be refused" {
+    let state: u64 = 88172645463325252
+    for _ in 0..20000 {
+        let m = Vec.zeroed_u8(MESSAGE_BYTES)
+        for i in 0..MESSAGE_BYTES {
+            state = state ^ (state << 13 & std.u64.MAX)
+            state = state ^ state >> 7
+            state = state ^ (state << 17 & std.u64.MAX)
+            m[i] = (state >> 32 & 0xFF).to_u8()
+        }
+        // Half of them get past the first checks.
+        m[0] = 4 + (state % 4).to_u8()
+        m[1] = 0
+        if state % 2 == 0 { for i in 2..12u64 { m[i] = 0 } }
+        let _ = problem(m, state % 3 == 0)
+        try {
+            let payload = read_parcel(m)?
+            let _ = read_slot(payload[arguments_of(payload)?..])?
+        } catch { Refused { .. } => {} }
+    }
+}
+
+test "replies" {
+    let r = Reply { result: 0x202, data: [1, 2, 3, 4], moves: [0x8005] }
+    let b = r.bytes(false)
+    let words = read_words(b)
+    // One handle to keep, then 5 words from the next multiple of 16.
+    assert words == [0, 5 | 1 << 31, 1 << 5, 0x8005, REPLY_MAGIC, 0, 0x202, 0, 0x0403_0201]
+    let d = read_words(Reply { objects: [6], data: [7, 0, 0, 0] }.bytes(true))
+    assert d[4..] == [1, 0, 0, 0, REPLY_MAGIC, 0, 0, 0, 7, 6]
+}
+
+test "paths stay on the card" {
+    assert parse_path(b"/switch//game\0rest") == .Some(["switch", "game"])
+    assert parse_path(b"/\0") == .Some([])
+    for bad in ["", "switch\0", "/../x\0", "/a/./b\0", "/a\\b\0", "/c:/x\0", "/a\nb\0", "/no end"] { assert parse_path(std.bytes.of_str(bad)) is .None }
+}
+
+test "a folder's entries" {
+    let items = [host.Item { name: "save", found: .Folder }, host.Item { name: "two", found: .File(5) }, host.Item { name: "link", found: .Nothing }]
+    assert list_entries(items, 3).len() == 2 * ENTRY_BYTES
+    let files = list_entries(items, 2)
+    assert files.len() == ENTRY_BYTES && text_until_zero(files) == "two"
+    assert word_at(files, 0x304)? == IS_FILE && word_at(files, 0x308)? == 5
+}
+
+test "dates" {
+    // From `date -u -d @N`: a leap day, the last second of a year, and the first of all.
+    for (seconds, date) in [(1709210096u64, [2024u64, 2, 29, 12, 34, 56, 4, 59]), (1798761599, [2026, 12, 31, 23, 59, 59, 4, 364]), (0, [1970, 1, 1, 0, 0, 0, 4, 0])] {
+        let out: Vec<u8> = []
+        push_date(mut out, seconds)
+        assert out.len() == 32
+        assert [out[0].to_u64() | out[1].to_u64() << 8, out[2].to_u64(), out[3].to_u64(), out[4].to_u64(), out[5].to_u64(), out[6].to_u64(), out[8].to_u64(), out[12].to_u64() | out[13].to_u64() << 8] == date
+    }
+}
+
+test "sticks also press buttons" {
+    assert stick_buttons(0, 0) == 0
+    assert stick_buttons(-32767, 32767) == 3
+    assert stick_buttons(20000, -20000) == 12
+}
+
+test "pictures leave the queue in order" {
+    let q = NO_QUEUE
+    for i in 0..3u64 { q.slots[i] = Slot { map: 1, ..NO_SLOT } }
+    assert !q.advance()
+    assert q.free_slot() == .Some(0)
+    q.slots[2].state = QUEUED
+    q.slots[2].order = 0
+    q.slots[0].state = QUEUED
+    q.slots[0].order = 1
+    assert q.free_slot() == .Some(1)
+    assert q.advance() && q.slots[2].state == SHOWN && q.slots[0].state == QUEUED
+    assert q.advance() && q.slots[2].state == FREE && q.slots[0].state == SHOWN
+    // The last picture stays on the screen.
+    assert !q.advance() && q.slots[0].state == SHOWN
+}
+
+test "colours with 16 bits" {
+    let out = std.bytes.Bytes.new()
+    push_565(mut out, [0x00, 0xF8, 0xE0, 0x07, 0x1F, 0x00, 0xFF, 0xFF])
+    assert read_words(out) == [0xFF00_00FF, 0xFF00_FF00, 0xFFFF_0000, 0xFFFF_FFFF]
+}
+
+test "sound buffers come back in order" {
+    let q = Sound { count: 3, heard: 2, ..NO_SOUND }
+    for i in 0..3u64 { q.buffers[i].tag = 10 + i }
+    assert q.take_heard(1).view_of() == [10, 0, 0, 0, 0, 0, 0, 0]
+    assert q.take_heard(9).len() == 8
+    assert q.count == 1 && q.heard == 0 && q.buffers[0].tag == 12
+}
+
+test "scripts for the controller" {
+    let steps = read_script("# comment\n5 A ZR left=-3,4\n\n9\n")?
+    assert steps.len() == 2
+    assert steps[0].from == 5 && steps[0].pad == Pad { buttons: 1 | 1 << 9, left_x: -3, left_y: 4, right_x: 0, right_y: 0 }
+    assert steps[1].pad == STILL
+    for bad in ["A", "3 C", "3 left=1", "3 left=1,99999"] { assert (read_script(bad) catch { Refused { .. } => [] }).len() == 0 }
+}

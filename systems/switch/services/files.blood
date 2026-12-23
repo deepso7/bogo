@@ -1,0 +1,206 @@
+/// The SD card, which is a folder of this machine, and the files that the program carries.
+///
+/// No link is followed, so nothing outside of the folder can be reached. Unlike on a real card, names
+/// that differ only in case are different files.
+namespace switch.services
+
+/// How a program opens a file.
+priv const CAN_READ: u32 = 1
+priv const CAN_WRITE: u32 = 2
+
+priv const IS_FOLDER: u32 = 0
+priv const IS_FILE: u32 = 1
+
+/// Bytes of a path that a program sends, with the 0 at its end.
+priv const PATH_BYTES: u64 = 0x301
+/// Of one entry of a folder: the name, whether it is a file, and its size.
+priv const ENTRY_BYTES: u64 = 0x310
+
+priv fn open_program_files(rom: str) -> i32 needs { host.C, host.Entry, std.Unsafe } fails { host.Error } {
+    if rom.is_empty() { return -1 }
+    let folder = host.open_root(rom)?
+    let fd = folder.open(["romfs.bin"], .Read)
+    folder.close()
+    fd
+}
+
+fn Services.file_services(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match c.request.command {
+        1 => .Some(SUCCESS)
+        18 => if !s.card.exists() { .Some(NO_CARD) } else { s.give(mut c, .FileSystem)? }
+        200 => if s.files < 0 { .Some(NO_PROGRAM_FILES) } else { s.give(mut c, .Storage, s.files.to_u64())? }
+        _ => .None
+    }
+}
+
+fn Services.file_system(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    let n = c.request.command
+    // Everything is on the card as soon as it is written.
+    if n == 10 { return .Some(SUCCESS) }
+    if n > 9 && n != 14 { return .None }
+    let path = read_path(c, 0)? ?? return .Some(BAD_FILE_NAME)
+    let found = s.card.look(path)
+    // Commands come in pairs, for files and for folders.
+    let fits = match n {
+        1 | 5 | 8 => found is .File(_)
+        3 | 6 | 9 => found is .Folder
+        7 | 14 => found != .Nothing
+        _ => true
+    }
+    if !fits { return .Some(NO_SUCH_FILE) }
+    match n {
+        0 | 2 => {
+            if found != .Nothing { return .Some(FILE_EXISTS) }
+            if n == 2 { return .Some(result_of(s.card.make_folder(path), NO_SUCH_FILE)) }
+            let size = c.request.long(8)?
+            .Some(if size > MOST_BYTES { OUT_OF_RANGE } else { result_of(s.card.make_file(path, size), NO_SUCH_FILE) })
+        }
+        1 => .Some(result_of(s.card.remove(path), NO_SUCH_FILE))
+        3 => .Some(result_of(s.card.remove(path), FOLDER_NOT_EMPTY))
+        5 | 6 => {
+            let to = read_path(c, 1)? ?? return .Some(BAD_FILE_NAME)
+            if s.card.look(to) != .Nothing { return .Some(FILE_EXISTS) }
+            .Some(result_of(s.card.rename(path, to), NO_SUCH_FILE))
+        }
+        7 => {
+            c.reply.data.push_u32_le(if found is .Folder { IS_FOLDER } else { IS_FILE })
+            .Some(SUCCESS)
+        }
+        8 => {
+            let mode = c.request.word(0)?
+            let fd = s.card.open(path, if mode & CAN_WRITE != 0 { .Change } else { .Read })
+            if fd < 0 { .Some(NO_SUCH_FILE) } else { s.give(mut c, .File, fd.to_u64(), mode)? }
+        }
+        9 => {
+            let list = open_listing(list_entries(s.card.list(path) ?? [], c.request.word(0)?)) ?? return .Some(OUT_OF_RANGE)
+            s.give(mut c, .Directory, list)?
+        }
+        14 => {
+            // Three times, and whether they are known. They aren't.
+            for _ in 0..4 { c.reply.data.push_u64_le(0) }
+            .Some(SUCCESS)
+        }
+        _ => .None
+    }
+}
+
+priv fn result_of(done: bool, problem: u32) -> u32 { if done { SUCCESS } else { problem } }
+
+priv fn read_path(c: Call, i: u64) -> Option<Vec<str>> needs { host.Native } fails { Refused } {
+    let b = c.request.input(i)?
+    parse_path(read_memory(c.guest, Buffer { at: b.at, size: std.num.min(b.size, PATH_BYTES) })?)
+}
+
+/// The names of the folders on the way and of the thing itself. Nothing for the whole card.
+fn parse_path(bytes: [u8]) -> Option<Vec<str>> {
+    let end = bytes.find_byte(0, bytes.len(), 0)
+    if end == bytes.len() { return .None }
+    let path = std.bytes.to_str(bytes[..end]) ?? return .None
+    if !path.starts_with("/") { return .None }
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if p.is_empty() { continue }
+        if p == "." || p == ".." || p.contains("\\") || p.contains(":") { return .None }
+        for b in std.bytes.of_str(p) { if b < ' ' { return .None } }
+        out.push(p.clone())
+    }
+    .Some(out)
+}
+
+priv fn file(o: Object, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    let fd = o.value.to_i32()
+    match c.request.command {
+        0 => {
+            if o.mode & CAN_READ == 0 { return .Some(NOT_OPEN_TO_READ) }
+            let n = read_into(c, fd, c.request.output(0)?, c.request.long(8)?, c.request.long(16)?)?
+            c.reply.data.push_u64_le(n)
+        }
+        1 => {
+            if o.mode & CAN_WRITE == 0 { return .Some(NOT_OPEN_TO_WRITE) }
+            let (b, at, size) = (c.request.input(0)?, c.request.long(8)?, c.request.long(16)?)
+            if size > b.size || at > MOST_BYTES { return .Some(OUT_OF_RANGE) }
+            if !host.can_read(c.guest, b.at, size) { fail refused("a program writes to a file from memory it doesn't have") }
+            if host.C.pwrite(fd, b.at, size, at.to_i64()) != size.to_i64() { return .Some(OUT_OF_RANGE) }
+        }
+        2 => {}
+        3 => {
+            if o.mode & CAN_WRITE == 0 { return .Some(NOT_OPEN_TO_WRITE) }
+            let size = c.request.long(0)?
+            if size > MOST_BYTES || host.C.ftruncate(fd, size.to_i64()) != 0 { return .Some(OUT_OF_RANGE) }
+        }
+        4 => c.reply.data.push_u64_le(host.C.lseek(fd, 0, 2).to_u64())
+        _ => return .None
+    }
+    .Some(SUCCESS)
+}
+
+/// No file is that large, and no offset below it is negative to the machine.
+priv const MOST_BYTES: u64 = 1 << 40
+
+/// Answers how many bytes there were.
+priv fn read_into(c: Call, fd: i32, b: Buffer, at: u64, size: u64) -> u64 needs { host.Native } fails { Refused } {
+    let most = std.num.min(size, b.size)
+    if at > MOST_BYTES { return 0 }
+    if !host.can_write(c.guest, b.at, most) { fail refused("a program reads a file into memory it doesn't have") }
+    let n = host.C.pread(fd, b.at, most, at.to_i64())
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+/// The program's own files.
+priv fn storage(o: Object, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    let fd = o.value.to_i32()
+    match c.request.command {
+        0 => {
+            let size = c.request.long(8)?
+            if read_into(c, fd, c.request.output(0)?, c.request.long(0)?, size)? != size { return .Some(OUT_OF_RANGE) }
+        }
+        4 => c.reply.data.push_u64_le(host.C.lseek(fd, 0, 2).to_u64())
+        _ => return .None
+    }
+    .Some(SUCCESS)
+}
+
+/// The entries of a folder as programs read them. `wanted` has bit 0 for folders and bit 1 for files.
+fn list_entries(items: [host.Item], wanted: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        let (kind, size) = match item.found {
+            .File(size) => (IS_FILE, size)
+            .Folder => (IS_FOLDER, 0u64)
+            .Nothing => continue
+        }
+        if wanted >> kind & 1 == 0 { continue }
+        let start = out.len()
+        out.push_str(item.name)
+        out.resize(start + ENTRY_BYTES - 12, 0)
+        out.push_u32_le(kind)
+        out.push_u64_le(size)
+    }
+    out
+}
+
+/// Before the entries of a list in raw memory: how many bytes of them there are, and were read.
+priv const LIST_START: u64 = 16
+
+/// A program reads a folder as it was when it opened it.
+priv fn open_listing(entries: [u8]) -> Option<u64> needs { host.C, std.Unsafe } {
+    let at = host.allocate(LIST_START + entries.len()) ?? return .None
+    host.at<u64>(at).write(entries.len())
+    let _ = host.C.copy_in(at + LIST_START, entries)
+    .Some(at)
+}
+
+fn close_listing(at: u64) needs { host.C, std.Unsafe } { let _ = host.C.munmap(at, LIST_START + host.at<u64>(at).read()) }
+
+/// Reads the next entries.
+priv fn directory(o: Object, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    if c.request.command != 0 { return .None }
+    let b = c.request.output(0)?
+    let list = host.at<u64>(o.value)
+    let done = list.read_at(1)
+    let n = std.num.min(b.size / ENTRY_BYTES * ENTRY_BYTES, list.read() - done)
+    write_memory(c.guest, b, host.read_bytes(o.value + LIST_START + done, n))?
+    list.write_at(1, done + n)
+    c.reply.data.push_u64_le(n / ENTRY_BYTES)
+    .Some(SUCCESS)
+}

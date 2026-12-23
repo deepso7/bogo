@@ -1,0 +1,213 @@
+/// The 256 bytes at the start of a thread's thread-local region, where a program puts a request and
+/// finds the reply. switchbrew.org/wiki/IPC_Marshalling describes them.
+///
+/// Everything in a request is the program's choice, so nothing is read before its place is checked.
+namespace switch.services
+
+pub const MESSAGE_BYTES: u64 = 0x100
+
+/// Memory of the program's that a request names. Nobody has checked yet that the program has it.
+@derive(Copy, Eq, Show)
+pub struct Buffer { pub at: u64, pub size: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    /// To one of the service's commands.
+    Command
+    /// To the session itself, whatever its service.
+    Control
+    CloseSession
+    CloseObject
+}
+
+@derive(Eq, Show)
+pub struct Request {
+    pub action: Action
+    pub command: u32 = 0
+    /// Which object of a domain is meant. 0 outside of domains.
+    pub object: u32 = 0
+    /// The command's arguments. Can have some bytes too many.
+    pub data: Vec<u8> = []
+    pub inputs: Vec<Buffer> = []
+    pub outputs: Vec<Buffer> = []
+}
+
+/// Why a program can't go on: it asked for something that isn't there or makes no sense.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+priv fn refused(why: str) -> Refused { Refused { why: why.clone() } }
+
+priv const REQUEST_MAGIC: u32 = 0x4943_4653
+priv const REPLY_MAGIC: u32 = 0x4F43_4653
+
+/// Reads the words of a message one after another.
+@derive(Copy)
+priv struct Cursor { at: u64 = 0 }
+
+priv fn word_at(m: [u8], at: u64) -> u32 fails { Refused } {
+    if at + 4 > m.len() { fail refused("a message that is longer than its $MESSAGE_BYTES bytes") }
+    m[at].to_u32() | m[at + 1].to_u32() << 8 | m[at + 2].to_u32() << 16 | m[at + 3].to_u32() << 24
+}
+
+priv fn Cursor.word(mut c: Cursor, m: [u8]) -> u64 fails { Refused } {
+    let out = word_at(m, c.at)?
+    c.at += 4
+    out.to_u64()
+}
+
+/// Commands for an object in a domain have one more header: `in_domain` says so.
+///
+/// A pointer in a message has only 42 bits, which is plenty on a Switch. A machine can place the program
+/// higher up, so the rest comes from `near`, an address of the program's. If that is wrong, the program
+/// turns out not to have the memory.
+pub fn read_request(m: [u8], in_domain: bool, near: u64) -> Request fails { Refused } {
+    let c = Cursor {}
+    let (head, sizes) = (c.word(m)?, c.word(m)?)
+    let kind = head & 0xFFFF
+    if kind == 2 { return Request { action: .CloseSession } }
+    // Bit 0 of the kind is set for controls. 6 and 7 add a number for tracing.
+    if kind < 4 || kind > 7 { fail refused("a message of type $kind") }
+    if sizes >> 31 != 0 { skip_special(mut c, m)? }
+    let pointers = read_pointers(mut c, m, head >> 16 & 15, near)?
+    let sent = read_buffers(mut c, m, head >> 20 & 15)?
+    let received = read_buffers(mut c, m, head >> 24 & 15)?
+    if head >> 28 != 0 { fail refused("a message with a buffer for both directions") }
+    let end = c.at + (sizes & 0x3FF) * 4
+    if end > m.len() { fail refused("a message that is longer than its $MESSAGE_BYTES bytes") }
+    let out = read_command(m[..end], c.at, in_domain && kind % 2 == 0)?
+    if out.action is .CloseObject { return out }
+    if kind % 2 == 1 { out.action = .Control }
+    c.at = end
+    out.inputs = join_buffers(pointers, sent)?
+    out.outputs = join_buffers(read_places(mut c, m, sizes >> 10 & 15)?, received)?
+    out
+}
+
+/// The program's process number and handles. No service here needs them: there is only one program.
+priv fn skip_special(mut c: Cursor, m: [u8]) fails { Refused } {
+    let special = c.word(m)?
+    if special & 1 != 0 { c.at += 8 }
+    c.at += ((special >> 1 & 15) + (special >> 5 & 15)) * 4
+}
+
+priv fn read_pointers(mut c: Cursor, m: [u8], count: u64, near: u64) -> Vec<Buffer> fails { Refused } {
+    let out: Vec<Buffer> = []
+    for _ in 0..count {
+        let (a, low) = (c.word(m)?, c.word(m)?)
+        out.push(Buffer { at: low | (a >> 12 & 15) << 32 | (a >> 6 & 0x3F) << 36 | near >> 42 << 42, size: a >> 16 })
+    }
+    out
+}
+
+priv fn read_buffers(mut c: Cursor, m: [u8], count: u64) -> Vec<Buffer> fails { Refused } {
+    let out: Vec<Buffer> = []
+    for _ in 0..count {
+        let (size, low, high) = (c.word(m)?, c.word(m)?, c.word(m)?)
+        out.push(Buffer { at: low | (high >> 28) << 32 | (high >> 2 & 0x3F_FFFF) << 36, size: size | (high >> 24 & 15) << 32 })
+    }
+    out
+}
+
+/// Where the program wants what a service answers by pointer.
+priv fn read_places(mut c: Cursor, m: [u8], mode: u64) -> Vec<Buffer> fails { Refused } {
+    let out: Vec<Buffer> = []
+    if mode == 1 { fail refused("a message that wants results inside itself") }
+    let count = if mode == 2 { 1 } else if mode > 2 { mode - 2 } else { 0 }
+    for _ in 0..count {
+        let (low, high) = (c.word(m)?, c.word(m)?)
+        out.push(Buffer { at: low | (high & 0xFFFF) << 32, size: high >> 16 })
+    }
+    out
+}
+
+/// A program can send a buffer in one of two ways and leave the other empty. Services don't care
+/// which one it chose.
+priv fn join_buffers(pointers: [Buffer], buffers: [Buffer]) -> Vec<Buffer> fails { Refused } {
+    let out: Vec<Buffer> = []
+    for i in 0..std.num.max(pointers.len(), buffers.len()) {
+        let nothing = Buffer { at: 0, size: 0 }
+        let p = if i < pointers.len() { pointers[i] } else { nothing }
+        let b = if i < buffers.len() { buffers[i] } else { nothing }
+        if p.size != 0 && b.size != 0 { fail refused("a message with pointers and buffers side by side") }
+        out.push(if p.size != 0 { p } else { b })
+    }
+    out
+}
+
+/// `m` ends where the message's data does. The data starts at the next multiple of 16.
+priv fn read_command(m: [u8], data: u64, in_domain: bool) -> Request fails { Refused } {
+    let c = Cursor { at: (data + 15) / 16 * 16 }
+    let object: u32 = 0
+    let end = m.len()
+    if in_domain {
+        let (header, number) = (c.word(m)?, c.word(m)?)
+        object = number.to_u32()
+        c.at += 8
+        if header & 0xFF == 2 { return Request { action: .CloseObject, object } }
+        if header & 0xFF != 1 { fail refused("a message to a domain of type ${header & 0xFF}") }
+        if header >> 8 & 0xFF != 0 { fail refused("a message that passes objects") }
+        end = c.at + (header >> 16)
+        if end > m.len() { fail refused("a message whose arguments don't fit it") }
+    }
+    if c.word(m)?.to_u32() != REQUEST_MAGIC { fail refused("a message without a command") }
+    c.at += 4
+    let command = c.word(m)?.to_u32()
+    c.at += 4
+    if c.at > end { fail refused("a message whose arguments don't fit it") }
+    Request { action: .Command, command, object, data: m[c.at..end].to_vec() }
+}
+
+// Arguments
+
+pub fn Request.word(r: Request, at: u64) -> u32 fails { Refused } {
+    if at + 4 > r.data.len() { fail refused("a message without all its arguments") }
+    word_at(r.data, at)?
+}
+
+pub fn Request.long(r: Request, at: u64) -> u64 fails { Refused } { r.word(at)?.to_u64() | r.word(at + 4)?.to_u64() << 32 }
+
+pub fn Request.input(r: Request, i: u64) -> Buffer fails { Refused } {
+    if i < r.inputs.len() { r.inputs[i] } else { fail refused("a message without all its buffers") }
+}
+
+pub fn Request.output(r: Request, i: u64) -> Buffer fails { Refused } {
+    if i < r.outputs.len() { r.outputs[i] } else { fail refused("a message without all its buffers") }
+}
+
+// Replies
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub result: u32 = 0
+    pub data: Vec<u8> = []
+    /// Handles the program may keep using and handles it now owns. They differ only for who sent them.
+    pub copies: Vec<u32> = []
+    pub moves: Vec<u32> = []
+    /// Numbers of new objects in the domain.
+    pub objects: Vec<u32> = []
+}
+
+/// The caller keeps within a message's size: services answer a few words.
+pub fn Reply.bytes(r: Reply, in_domain: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(MESSAGE_BYTES)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    let has_handles = r.copies.len() + r.moves.len() > 0
+    if has_handles {
+        out.push_u32_le((r.copies.len() << 1 | r.moves.len() << 5).to_u32())
+        for h in r.copies { out.push_u32_le(h) }
+        for h in r.moves { out.push_u32_le(h) }
+    }
+    let start = out.len()
+    out.resize((start + 15) / 16 * 16, 0)
+    if in_domain { for word in [r.objects.len().to_u32(), 0, 0, 0] { out.push_u32_le(word) } }
+    for word in [REPLY_MAGIC, 0, r.result, 0] { out.push_u32_le(word) }
+    out.push_bytes(r.data)
+    out.resize((out.len() + 3) / 4 * 4, 0)
+    for o in r.objects { out.push_u32_le(o) }
+    // Room for the padding, wherever the program finds the data to start.
+    let words = (out.len() - start) / 4
+    out.put_u32_le(4, words.to_u32() | (if has_handles { 1u32 << 31 } else { 0 }))
+    out.into_vec()
+}

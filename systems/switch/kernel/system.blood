@@ -12,11 +12,14 @@ pub shareable extern service Entry {
     @c_symbol("bogo_kernel_finish") fn finish() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_step") fn step() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
     @c_symbol("bogo_kernel_resume") fn resume() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
+    @c_symbol("bogo_kernel_object") fn object() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_kernel_write_shared") fn write_shared() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
 }
 
 /// Calls to `step` and `resume`, which must see raw memory as a value they alone may change.
 shareable extern service Records {
     @indirect fn step(f: u64, kernel: u64, ctx: u64, me: u32, number: u32, now: u64) -> u64
+    @indirect fn answer(f: u64, services: u64, guest: u64, ctx: u64, message: u64)
 }
 
 // Starting
@@ -37,6 +40,7 @@ priv const DEFAULT_PRIORITY: i32 = 44
 /// Gives a loaded program its memory and its first thread, for `host.run` to start.
 pub fn start(p: host.Program) -> host.System needs { host.Native, Entry } fails { host.Error } {
     let k = new_kernel(p.info, MEMORY_LIMIT, p.host)?
+    if p.exports.lookup(MAIN) is .None { mark_relocated(p.modules[0]) }
     for m in p.modules { add_module(mut k, m)? }
     start_main(mut k, p)?
     let data = host.allocate(std.mem.size_of<Kernel>())?
@@ -60,6 +64,7 @@ priv fn new_kernel(program: Option<pack.ProgramInfo>, memory_limit: u64, host_at
     k.fixed = Fixed {
         host: host_at, conditions: host.new_conditions(host.MAX_THREADS)?, step: Entry.step().raw(), resume: Entry.resume().raw()
         yields: host.allocate(host.MAX_THREADS * std.mem.size_of<Yields>())?
+        services: 0, answer: 0, thread_local: stack.to
     }
     k.routines = host.at<host.Host>(host_at).read().routines
     if program is .Some(i) {
@@ -118,7 +123,18 @@ priv fn system_call(h: host.Host, ctx: u64, guest: u64, number: u32) needs { hos
         0x0B => sleep(h, guest, x)
         0x1E => x.write(counter_at(host.clock_time(h.clock)))
         0x27 => x.write((if host.print_text(h, x.read(), x.read_at(1)) { SUCCESS } else { INVALID_POINTER }).to_u64())
+        0x1F | 0x21 => ask_services(h, guest, ctx, number)
         _ => locked_call(h, guest, ctx, number)
+    }
+}
+
+/// Services take their own time, and the lock where they need it.
+priv fn ask_services(h: host.Host, guest: u64, ctx: u64, number: u32) needs { host.Native, Records } {
+    let f = host.at<Fixed>(h.system.data).read()
+    if f.answer != 0 {
+        Records.answer(f.answer, f.services, guest, ctx, if number == 0x21 { thread_local_in(f.thread_local, host.thread_of(guest)) } else { 0 })
+    } else {
+        host.refuse(h, ctx, "system call ${host.hex(number.to_u64())} at ${host.call_place(h, host.at<image.Context>(ctx).read())} isn't implemented")
     }
 }
 

@@ -17,6 +17,7 @@ The app runs the pack in `files/pack` in its external files folder, with `files/
 | `functions.blood` | What programs can call: `tests/fixtures/app.h` |
 | `bars.blood` | Calls Java's methods, and hides the system bars |
 | `motor.blood` | Vibration, on a thread of its own |
+| `services.blood` | The screen, controller and sound for `systems/switch/services`, which homebrew uses |
 | `settings.blood` | What the user can choose, in `files/settings.json` |
 
 `files/settings.json` may hold `{ "nintendo_layout": true }`. The right button is then A and the upper one X, as on Nintendo's controllers. Without it the buttons are what Android calls them, which is what is printed on most devices.

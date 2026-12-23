@@ -23,6 +23,9 @@ pub const KIND_NOTHING: u32 = 0
 pub const KIND_THREAD: u32 = 1
 pub const KIND_WRITER: u32 = 2
 pub const KIND_READER: u32 = 3
+pub const KIND_SESSION: u32 = 4
+pub const KIND_SHARED: u32 = 5
+pub const KIND_TRANSFER: u32 = 6
 
 /// How far a thread has come.
 pub const UNUSED: u32 = 0
@@ -93,6 +96,11 @@ priv struct Fixed {
     resume: u64
     /// Address of one `Yields` for each thread, which only that thread uses.
     yields: u64
+    /// From `set_services`, or 0.
+    services: u64
+    answer: u64
+    /// Where the thread-local regions start.
+    thread_local: u64
 }
 
 @repr(C) @derive(Copy)
@@ -116,13 +124,16 @@ pub struct Kernel {
     pub next_handle: u64
     pub threads: [Thread; 256]
     pub events: [Event; 1024]
+    /// How many handles lead to each session.
+    pub sessions: [u32; 256]
+    pub shared: [Shared; 8]
     pub handles: [Handle; 4096]
 }
 
 pub fn Kernel.new() -> Kernel {
     let nowhere = Area { from: 0, to: 0 }
     Kernel {
-        fixed: Fixed { host: 0, conditions: 0, step: 0, resume: 0, yields: 0 }
+        fixed: Fixed { host: 0, conditions: 0, step: 0, resume: 0, yields: 0, services: 0, answer: 0, thread_local: 0 }
         routines: host.NO_ROUTINES
         memory: MemoryMap { count: 0, blocks: [Block { from: 0, to: 0, state: STATE_FREE, permission: 0, attribute: 0 }; 4096] }
         regions: Regions { alias: nowhere, heap: nowhere, stack: nowhere, thread_local: nowhere }
@@ -130,6 +141,8 @@ pub fn Kernel.new() -> Kernel {
         running: 0, next_thread_id: 1, next_order: 0, next_handle: 0
         threads: [NO_THREAD; 256]
         events: [Event { references: 0, signaled: 0 }; 1024]
+        sessions: [0; 256]
+        shared: [NO_SHARED; 8]
         handles: [Handle { kind: KIND_NOTHING, index: 0, generation: 0 }; 4096]
     }
 }
@@ -174,6 +187,9 @@ pub fn Kernel.retain(mut k: Kernel, kind: u32, index: u64) {
     match kind {
         KIND_NOTHING => {}
         KIND_THREAD => k.threads[index].references += 1
+        KIND_SESSION => k.sessions[index] += 1
+        KIND_SHARED => k.shared[index].references += 1
+        KIND_TRANSFER => {}
         _ => k.events[index].references += 1
     }
 }
@@ -185,6 +201,9 @@ pub fn Kernel.release(mut k: Kernel, kind: u32, index: u64) {
             k.threads[index].references -= 1
             k.reclaim_thread(index)
         }
+        KIND_SESSION => k.sessions[index] -= 1
+        KIND_SHARED => k.shared[index].references -= 1
+        KIND_TRANSFER => {}
         _ => k.events[index].references -= 1
     }
 }
@@ -263,8 +282,10 @@ priv const THREAD_LOCALS_PER_PAGE: u64 = 7
 priv const THREAD_LOCAL_HANDLE: u64 = 0x110
 
 /// Where thread `i`'s thread-local region is.
-pub fn Kernel.thread_local(k: Kernel, i: u64) -> u64 {
-    k.regions.thread_local.from + i / THREAD_LOCALS_PER_PAGE * image.GUEST_PAGE + (i % THREAD_LOCALS_PER_PAGE + 1) * THREAD_LOCAL_SIZE
+pub fn Kernel.thread_local(k: Kernel, i: u64) -> u64 { thread_local_in(k.regions.thread_local.from, i) }
+
+priv fn thread_local_in(start: u64, i: u64) -> u64 {
+    start + i / THREAD_LOCALS_PER_PAGE * image.GUEST_PAGE + (i % THREAD_LOCALS_PER_PAGE + 1) * THREAD_LOCAL_SIZE
 }
 
 pub fn Kernel.map_thread_local(mut k: Kernel, i: u64) -> bool needs { host.Native } {

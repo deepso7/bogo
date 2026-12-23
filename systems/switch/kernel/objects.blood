@@ -1,0 +1,192 @@
+/// What the system's services need from the kernel: sessions, events of their own and shared memory.
+/// A package of its own answers the messages; see `set_services`.
+///
+/// The functions here take the host's lock, so a service may not hold it when it calls them.
+namespace switch.kernel
+
+pub const MAX_SESSIONS: u64 = 256
+pub const MAX_SHARED: u64 = 8
+
+/// Memory that a service fills in for the program to read. The program chooses where it appears, at
+/// any multiple of 4 KB, which a machine with larger pages can't do for the same memory twice. So
+/// the program gets a copy, and `write_shared` changes both.
+@repr(C) @derive(Copy)
+pub struct Shared {
+    pub references: u32
+    pub unused: u32
+    /// The service's copy.
+    pub at: u64
+    pub size: u64
+    /// Where the program has it, or 0.
+    pub mapped: u64
+}
+
+pub const NO_SHARED: Shared = Shared { references: 0, unused: 0, at: 0, size: 0, mapped: 0 }
+
+/// Has `answer` called for every ConnectToNamedPort and SendSyncRequest, as `(services, guest, ctx,
+/// message)`. `message` is the address of the thread's message, or 0 for ConnectToNamedPort. It puts
+/// the results in `ctx` itself.
+pub fn set_services(s: host.System, services: u64, answer: u64) needs { std.Unsafe } {
+    let f = host.at<Fixed>(s.data).read()
+    host.at<Fixed>(s.data).write(Fixed { services, answer, ..f })
+}
+
+priv const NEW_SESSION: u64 = 1
+priv const SESSION_OF: u64 = 2
+priv const NEW_EVENT: u64 = 3
+priv const OPEN_EVENT: u64 = 4
+priv const SIGNAL_EVENT: u64 = 5
+priv const CLEAR_EVENT: u64 = 6
+priv const NEW_SHARED: u64 = 7
+priv const OPEN_SHARED: u64 = 8
+
+priv const FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A new session: its handle and its number, which is below `MAX_SESSIONS`. Numbers of sessions
+/// that no handle leads to any more are used again.
+pub fn new_session(h: host.Host) -> Option<(u32, u64)> needs { host.Native, Entry } {
+    let made = with_object(h, NEW_SESSION, 0)
+    if made == FAILED { .None } else { .Some((made.to_u32(), made >> 32)) }
+}
+
+/// The number of the session a handle names.
+pub fn session_of(h: host.Host, handle: u32) -> Option<u64> needs { host.Native, Entry } { found(with_object(h, SESSION_OF, handle.to_u64())) }
+
+/// The number of a new event that stays for good.
+pub fn new_event(h: host.Host) -> Option<u64> needs { host.Native, Entry } { found(with_object(h, NEW_EVENT, 0)) }
+
+/// A new handle with which the program can wait for the event.
+pub fn open_event(h: host.Host, event: u64) -> Option<u32> needs { host.Native, Entry } { handle_in(with_object(h, OPEN_EVENT, event)) }
+
+pub fn set_event(h: host.Host, event: u64, on: bool) needs { host.Native, Entry } { let _ = with_object(h, if on { SIGNAL_EVENT } else { CLEAR_EVENT }, event) }
+
+/// The number of new shared memory that stays for good, all zeros. `size` is a multiple of 4 KB.
+pub fn new_shared(h: host.Host, size: u64) -> Option<u64> needs { host.Native, Entry } { found(with_object(h, NEW_SHARED, size)) }
+
+pub fn open_shared(h: host.Host, shared: u64) -> Option<u32> needs { host.Native, Entry } { handle_in(with_object(h, OPEN_SHARED, shared)) }
+
+/// Copies `size` bytes of the host's into shared memory. The caller keeps within its size.
+pub fn write_shared(h: host.Host, shared: u64, offset: u64, from: u64, size: u64) needs { host.Native, Entry } {
+    let _ = host.C.mutex_lock(h.lock)
+    let _ = host.Call.call(Entry.write_shared().raw(), h.system.data, shared << 32 | offset, from | size << 48)
+    let _ = host.C.mutex_unlock(h.lock)
+}
+
+priv fn found(value: u64) -> Option<u64> { if value == FAILED { .None } else { .Some(value) } }
+priv fn handle_in(value: u64) -> Option<u32> { if value == FAILED { .None } else { .Some(value.to_u32()) } }
+
+priv fn with_object(h: host.Host, operation: u64, value: u64) -> u64 needs { host.Native, Entry } {
+    let _ = host.C.mutex_lock(h.lock)
+    let out = host.Call.call(Entry.object().raw(), h.system.data, operation, value)
+    let _ = host.C.mutex_unlock(h.lock)
+    out
+}
+
+@c_fn("bogo_kernel_object")
+priv fn object_step(mut k: Kernel, operation: u64, value: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } { change_object(mut k, operation, value) ?? FAILED } }
+}
+
+fn change_object(mut k: Kernel, operation: u64, value: u64) -> Option<u64> needs { host.Native } {
+    match operation {
+        NEW_SESSION => {
+            for i in 0..MAX_SESSIONS {
+                if k.sessions[i] == 0 { return .Some(k.open(KIND_SESSION, i)?.to_u64() | i << 32) }
+            }
+            .None
+        }
+        SESSION_OF => {
+            let h = k.handles[k.slot_of(value.to_u32())?]
+            if h.kind == KIND_SESSION { .Some(h.index.to_u64()) } else { .None }
+        }
+        NEW_EVENT => {
+            for i in 0..MAX_EVENTS {
+                if k.events[i].references != 0 { continue }
+                k.events[i].signaled = 0
+                k.retain(KIND_READER, i)
+                return .Some(i)
+            }
+            .None
+        }
+        OPEN_EVENT => .Some(k.open(KIND_READER, value)?.to_u64())
+        SIGNAL_EVENT => {
+            k.events[value].signaled = 1
+            k.wake_waiters(KIND_READER, value)
+            .Some(0)
+        }
+        CLEAR_EVENT => {
+            k.events[value].signaled = 0
+            .Some(0)
+        }
+        NEW_SHARED => {
+            for i in 0..MAX_SHARED {
+                if k.shared[i].references != 0 { continue }
+                let at = host.allocate(value) ?? return .None
+                k.shared[i] = Shared { references: 1, unused: 0, at, size: value, mapped: 0 }
+                return .Some(i)
+            }
+            .None
+        }
+        OPEN_SHARED => .Some(k.open(KIND_SHARED, value)?.to_u64())
+        _ => .None
+    }
+}
+
+@c_fn("bogo_kernel_write_shared")
+priv fn write_step(k: Kernel, place: u64, bytes: u64) -> u64 {
+    provide { host.C } {
+        let s = k.shared[place >> 32]
+        let (offset, from, size) = (place & 0xFFFF_FFFF, bytes & 0xFFFF_FFFF_FFFF, bytes >> 48)
+        let _ = host.C.copy(s.at + offset, from, size)
+        if s.mapped != 0 { let _ = host.C.copy(s.mapped + offset, from, size) }
+    }
+    0
+}
+
+/// The shared memory a handle names, if the program may map all of it at `address`, or unmap it.
+priv fn Kernel.shared_at(k: Kernel, handle: u32, address: u64, size: u64) -> Result<u64, u32> {
+    let problem = check_range(address, size)
+    if problem != SUCCESS { return .Err(problem) }
+    let slot = k.slot_of(handle) ?? return .Err(INVALID_HANDLE)
+    let h = k.handles[slot]
+    if h.kind != KIND_SHARED { return .Err(INVALID_HANDLE) }
+    if k.shared[h.index].size != size { return .Err(INVALID_SIZE) }
+    // Other free addresses may be the host's own.
+    if !k.regions.stack.holds(address, size) { return .Err(INVALID_MEMORY_REGION) }
+    .Ok(h.index.to_u64())
+}
+
+/// The program could write to it, unlike on a Switch, and would only mislead itself.
+pub fn Kernel.map_shared(mut k: Kernel, handle: u32, address: u64, size: u64, permission: u32) -> u32 needs { host.Native } {
+    let i = match k.shared_at(handle, address, size) {
+        .Ok(i) => i
+        .Err(e) => return e
+    }
+    if permission != host.READ { return INVALID_NEW_PERMISSION }
+    if k.shared[i].mapped != 0 || !k.memory.is_free(address, address + size) { return INVALID_CURRENT_MEMORY }
+    let result = k.map(Block { from: address, to: address + size, state: STATE_SHARED, permission: host.READ_WRITE, attribute: 0 })
+    if result != SUCCESS { return result }
+    let _ = host.C.copy(address, k.shared[i].at, size)
+    k.shared[i].mapped = address
+    SUCCESS
+}
+
+pub fn Kernel.unmap_shared(mut k: Kernel, handle: u32, address: u64, size: u64) -> u32 needs { host.Native } {
+    let i = match k.shared_at(handle, address, size) {
+        .Ok(i) => i
+        .Err(e) => return e
+    }
+    if k.shared[i].mapped != address { return INVALID_CURRENT_MEMORY }
+    k.shared[i].mapped = 0
+    k.map(Block { from: address, to: address + size, state: STATE_FREE, permission: 0, attribute: 0 })
+}
+
+/// A handle to memory that the program lets a service use. No service here does, so the program
+/// keeps its access.
+pub fn Kernel.create_transfer(mut k: Kernel, address: u64, size: u64) -> Result<u32, u32> {
+    let problem = check_range(address, size)
+    if problem != SUCCESS { return .Err(problem) }
+    if !k.memory.allows(address, size, host.READ_WRITE) { return .Err(INVALID_CURRENT_MEMORY) }
+    let handle = k.open(KIND_TRANSFER, 0) ?? return .Err(OUT_OF_RESOURCE)
+    .Ok(handle)
+}

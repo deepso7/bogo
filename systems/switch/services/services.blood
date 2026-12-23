@@ -1,0 +1,376 @@
+/// Which session leads to which object, and the way from a message to the service it is for.
+///
+/// There is one `Services`, in raw memory, with a lock of its own. A thread only touches it inside the
+/// C functions `answer_step` and `tick_step`, holding that lock. No service waits for anything, so one
+/// lock is enough. The host's lock may be taken while holding this one, never the other way round.
+namespace switch.services
+
+pub const MAX_OBJECTS: u64 = 512
+priv const MAX_DOMAINS: u64 = 32
+
+/// What an object is. Its commands are in the file that the comment names.
+@derive(Copy, Eq, Show) @repr(u32)
+pub enum Kind {
+    Nothing
+    // system.blood
+    ServiceManager, SystemSettings, Performance, PerformanceSession
+    TimeServices, SystemClock, SteadyClock, TimeZone
+    // applet.blood
+    Applet, AppletProxy, ApplicationFunctions, LibraryAppletCreator, CommonState, SelfController
+    WindowController, AudioController, DisplayController, DebugFunctions
+    // files.blood
+    FileServices, FileSystem, File, Directory, Storage
+    // input.blood
+    Input, InputMemory
+    // display.blood
+    Display, DisplayApplication, DisplaySystem, DisplayManager, Binder, IndirectBinder
+    // nvidia.blood
+    Nvidia
+    // sound.blood
+    SoundOutputs, SoundOutput
+}
+
+@repr(C) @derive(Copy)
+priv struct Object {
+    kind: Kind
+    /// The domain it is in, or 0.
+    domain: u32
+    /// Sessions that lead to it, or 1 in a domain.
+    references: u32
+    /// How a file may be used.
+    mode: u32
+    /// A file's descriptor, or the address of a folder's list; see `open_listing`.
+    value: u64
+}
+
+priv const NO_OBJECT: Object = Object { kind: .Nothing, domain: 0, references: 0, mode: 0, value: 0 }
+
+/// `object` is a number + 1, or 0 when the session leads nowhere. In a domain it is what the session
+/// led to first, and messages say themselves which object they are for.
+@repr(C) @derive(Copy)
+priv struct Session { object: u32, domain: u32 }
+
+/// Numbers of events in the kernel.
+@repr(C) @derive(Copy)
+priv struct Events { message: u64, suspended: u64, vsync: u64, buffer: u64, sound: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Services {
+    /// Address of the mutex.
+    lock: u64
+    /// Address of the `host.Host`.
+    host: u64
+    /// Addresses of `answer_step` and `tick_step`.
+    step: u64
+    tick: u64
+    device: Device
+    /// Its own address.
+    at: u64
+    /// The program's own files in one piece, or -1.
+    files: i32
+    unused: u32
+    card: host.Root
+    /// 0 until the first message.
+    ready: u64
+    events: Events
+    sessions: [Session; 256]
+    objects: [Object; 512]
+    /// How many sessions lead to each domain. Number 0 isn't used.
+    domains: [u32; 32]
+    pads: Pads
+    maps: [Map; 64]
+    queue: Queue
+    sound: Sound
+}
+
+/// One message on its way through a service.
+pub struct Call {
+    h: host.Host
+    guest: u64
+    /// The session it came through, the object it is for, and the domain that new objects go to.
+    number: u64
+    at: u64
+    domain: u32
+    request: Request
+    reply: Reply
+}
+
+pub shareable extern service Entry {
+    @c_symbol("bogo_services_answer") fn answer() -> std.ffi.CFn<fn(u64, u64, u64, u64)>
+    @c_symbol("bogo_services_step") fn step() -> std.ffi.CFn<fn(u64, u64, u64, u64)>
+    @c_symbol("bogo_services_tick") fn tick() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_services_thread") fn thread() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+/// Calls to `answer_step` and `tick_step`, which must see raw memory as a value they alone may change.
+priv shareable extern service Records {
+    @indirect fn step(f: u64, services: u64, guest: u64, ctx: u64, message: u64)
+    @indirect fn tick(f: u64, services: u64)
+}
+
+/// What a service's command may use.
+pub bundle Native = { host.C, host.Call, std.Unsafe, switch.kernel.Entry, Entry, Outside }
+
+pub struct Options {
+    /// The folder with `romfs.bin`, if the program carries files. Empty for none.
+    pub rom: str = ""
+    /// The folder that is the SD card. Empty for none.
+    pub card: str = ""
+    pub device: Device
+}
+
+/// Answers the messages of a program that `s` will run. Call it before `host.run`.
+pub fn start(p: host.Program, s: host.System, o: Options) needs { host.Native, host.Entry, Entry } fails { host.Error } {
+    let shared = host.allocate(image.HOST_PAGE)?
+    let _ = host.C.mutex_init(shared, 0)
+    let at = host.allocate(std.mem.size_of<Services>())?
+    host.at<Services>(at).write(Services {
+        lock: shared, host: p.host, step: Entry.step().raw(), tick: Entry.tick().raw(), device: o.device, at
+        files: open_program_files(o.rom)?, unused: 0, card: if o.card.is_empty() { host.NO_ROOT } else { host.open_root(o.card)? }
+        ready: 0, events: Events { message: 0, suspended: 0, vsync: 0, buffer: 0, sound: 0 }
+        sessions: [Session { object: 0, domain: 0 }; 256], objects: [NO_OBJECT; 512], domains: [0; 32]
+        pads: Pads { memory: 0, samples: 0, scratch: shared + 256 }, maps: [NO_MAP; 64], queue: NO_QUEUE, sound: NO_SOUND
+    })
+    switch.kernel.set_services(s, at, Entry.answer().raw())
+}
+
+/// The first fields, which don't change. Reading them needs no lock.
+@repr(C) @derive(Copy)
+priv struct Fixed { lock: u64, host: u64, step: u64, tick: u64, device: Device }
+
+@c_fn("bogo_services_answer")
+priv fn answer(services: u64, guest: u64, ctx: u64, message: u64) {
+    provide { host.C, std.Unsafe } { provide { Records } {
+        let f = host.at<Fixed>(services).read()
+        let _ = host.C.mutex_lock(f.lock)
+        Records.step(f.step, services, guest, ctx, message)
+        let _ = host.C.mutex_unlock(f.lock)
+    } }
+}
+
+/// Lets time pass for the services with every picture that the display shows.
+@c_fn("bogo_services_thread")
+priv fn follow_display(services: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { Records, Outside } {
+        host.name_thread("bogo services")
+        let f = host.at<Fixed>(services).read()
+        while true {
+            f.device.wait()
+            let _ = host.C.mutex_lock(f.lock)
+            Records.tick(f.tick, services)
+            let _ = host.C.mutex_unlock(f.lock)
+        }
+    } }
+    0
+}
+
+@c_fn("bogo_services_step")
+priv fn answer_step(mut s: Services, guest: u64, ctx: u64, message: u64) {
+    provide { host.C, std.Unsafe, switch.kernel.Entry, Entry } { provide { host.Call, Outside } {
+        let h = host.host_of(guest)
+        try {
+            if s.ready == 0 { s.prepare(h)? }
+            let x = host.at<u64>(ctx)
+            if message == 0 { x.write_at(1, s.connect(h, guest, x.read_at(1))?.to_u64()) }
+            x.write((if message == 0 { SUCCESS } else { s.answer_message(h, guest, x.read().to_u32(), message)? }).to_u64())
+        } catch { Refused { why } => host.refuse(h, ctx, why) }
+    } }
+}
+
+@c_fn("bogo_services_tick")
+priv fn tick_step(mut s: Services) {
+    provide { host.C, std.Unsafe, switch.kernel.Entry } { provide { host.Call, Outside } {
+        let h = host.at<host.Host>(s.host).read()
+        s.refresh_pads(h)
+        s.show_next(h)
+        s.move_sound(h)
+        switch.kernel.set_event(h, s.events.vsync, true)
+    } }
+}
+
+/// What needs the kernel. The program runs by now.
+fn Services.prepare(mut s: Services, h: host.Host) needs { Native } fails { Refused } {
+    let full = refused("no room in the kernel for the services' events and memory")
+    s.events = Events {
+        message: switch.kernel.new_event(h) ?? fail full.clone(), suspended: switch.kernel.new_event(h) ?? fail full.clone()
+        vsync: switch.kernel.new_event(h) ?? fail full.clone(), buffer: switch.kernel.new_event(h) ?? fail full.clone()
+        sound: switch.kernel.new_event(h) ?? fail full.clone()
+    }
+    s.pads.memory = switch.kernel.new_shared(h, PAD_MEMORY) ?? fail full.clone()
+    s.refresh_pads(h)
+    let id: u64 = 0
+    if host.C.pthread_create(mut id, 0, Entry.thread(), s.at) != 0 { fail refused("can't create a thread for the services") }
+    s.ready = 1
+}
+
+/// A session with the service manager, the only one that programs find by name in the kernel.
+fn Services.connect(mut s: Services, h: host.Host, guest: u64, name: u64) -> u32 needs { Native } fails { Refused } {
+    let port = text_until_zero(read_memory(guest, Buffer { at: name, size: 12 })?)
+    if port != "sm:" { fail refused("the kernel has no port called '$port'") }
+    s.open_session(h, s.add(Object { kind: .ServiceManager, ..NO_OBJECT })?, 0)?
+}
+
+/// Answers the message at `message` and leaves the reply there.
+fn Services.answer_message(mut s: Services, h: host.Host, guest: u64, handle: u32, message: u64) -> u32 needs { Native } fails { Refused } {
+    let number = switch.kernel.session_of(h, handle) ?? return INVALID_HANDLE
+    let session = s.sessions[number]
+    if session.object == 0 { return SESSION_CLOSED }
+    let request = read_request(host.read_bytes(message, MESSAGE_BYTES), session.domain != 0, message)?
+    let c = Call { h, guest, number, domain: session.domain, at: session.object.to_u64() - 1, request, reply: Reply {} }
+    match c.request.action {
+        .CloseSession => {
+            s.leave(number)
+            return SESSION_CLOSED
+        }
+        .Control => s.control(mut c)?
+        .CloseObject => s.drop(s.named_object(c)?)
+        .Command => {
+            if c.domain != 0 { c.at = s.named_object(c)? }
+            let kind = s.objects[c.at].kind
+            let what = "command ${c.request.command} of the service ${"$kind"[5..]}"
+            let answer = s.run_command(kind, mut c) catch { Refused { why } => fail refused("$what: $why") }
+            c.reply.result = answer ?? fail refused("$what isn't implemented")
+        }
+    }
+    let reply = c.reply.bytes(session.domain != 0 && !(c.request.action is .Control))
+    if reply.len() > MESSAGE_BYTES { fail refused("a reply of ${reply.len()} bytes") }
+    let _ = host.C.copy_in(message, reply)
+    SUCCESS
+}
+
+/// The object of its domain that a message names.
+fn Services.named_object(s: Services, c: Call) -> u64 fails { Refused } {
+    let i = c.request.object.to_u64()
+    if i == 0 || i > MAX_OBJECTS || s.objects[i - 1].domain != c.domain { fail refused("a message to object $i, which its domain doesn't have") }
+    i - 1
+}
+
+/// Sessions can be copied, and can become a domain: then messages also say which object they are for,
+/// and no new sessions are needed for new objects.
+fn Services.control(mut s: Services, mut c: Call) needs { Native } fails { Refused } {
+    match c.request.command {
+        0 => {
+            if c.domain != 0 { fail refused("a domain that is to become a domain") }
+            let d = s.domains[1..].find_index { count => count == 0 } ?? fail refused("no room for another domain")
+            // Others that lead to the same object keep it.
+            let o = s.objects[c.at]
+            let made = s.add(Object { domain: (d + 1).to_u32(), references: 1, ..o })?
+            s.domains[d + 1] = 1
+            s.objects[c.at].references -= 1
+            if s.objects[c.at].references == 0 { s.objects[c.at] = NO_OBJECT }
+            s.sessions[c.number] = Session { object: made.to_u32() + 1, domain: (d + 1).to_u32() }
+            c.reply.data.push_u32_le(made.to_u32() + 1)
+        }
+        2 | 4 => c.reply.moves.push(s.open_session(c.h, c.at, c.domain)?)
+        // How much the service takes by pointer when the program leaves it to libnx. Nothing, so that
+        // large and small buffers come the same way.
+        3 => c.reply.data.push_u32_le(0)
+        n => fail refused("control $n of a session isn't implemented")
+    }
+}
+
+/// Another session that leads to `object`, or to its domain.
+fn Services.open_session(mut s: Services, h: host.Host, object: u64, domain: u32) -> u32 needs { Native } fails { Refused } {
+    let (handle, number) = switch.kernel.new_session(h) ?? fail refused("the program has too many sessions")
+    // The last session with this number may have ended without a message.
+    s.leave(number)
+    s.sessions[number] = Session { object: object.to_u32() + 1, domain }
+    if domain != 0 { s.domains[domain] += 1 } else { s.objects[object].references += 1 }
+    handle
+}
+
+fn Services.leave(mut s: Services, number: u64) needs { Native } {
+    let session = s.sessions[number]
+    s.sessions[number] = Session { object: 0, domain: 0 }
+    if session.object == 0 { return }
+    if session.domain != 0 {
+        s.domains[session.domain] -= 1
+        if s.domains[session.domain] > 0 { return }
+        for i in 0..MAX_OBJECTS { if s.objects[i].domain == session.domain { s.drop(i) } }
+        return
+    }
+    let i = session.object.to_u64() - 1
+    s.objects[i].references -= 1
+    if s.objects[i].references == 0 { s.drop(i) }
+}
+
+fn Services.drop(mut s: Services, i: u64) needs { Native } {
+    let o = s.objects[i]
+    s.objects[i] = NO_OBJECT
+    match o.kind {
+        .File => { let _ = host.C.close(o.value.to_i32()) }
+        .Directory => close_listing(o.value)
+        .SoundOutput => s.sound = NO_SOUND
+        _ => {}
+    }
+}
+
+fn Services.add(mut s: Services, o: Object) -> u64 fails { Refused } {
+    for i in 0..MAX_OBJECTS {
+        if s.objects[i].kind is .Nothing {
+            s.objects[i] = o
+            return i
+        }
+    }
+    fail refused("the program has too many objects of services")
+}
+
+/// Answers a new object: in the caller's domain, or with a session of its own.
+fn Services.give(mut s: Services, mut c: Call, kind: Kind, value: u64 = 0, mode: u32 = 0) -> Option<u32> needs { Native } fails { Refused } {
+    let o = Object { kind, domain: c.domain, references: if c.domain != 0 { 1 } else { 0 }, mode, value }
+    let i = s.add(o)?
+    if c.domain != 0 { c.reply.objects.push(i.to_u32() + 1) } else { c.reply.moves.push(s.open_session(c.h, i, 0)?) }
+    .Some(SUCCESS)
+}
+
+/// Answers a handle to one of the services' events.
+fn Call.give_event(mut c: Call, event: u64) -> Option<u32> needs { Native } fails { Refused } {
+    c.reply.copies.push(switch.kernel.open_event(c.h, event) ?? fail refused("the program has too many handles"))
+    .Some(SUCCESS)
+}
+
+/// `.None` for a command that isn't there.
+fn Services.run_command(mut s: Services, kind: Kind, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match kind {
+        .ServiceManager => s.service_manager(mut c)?
+        .SystemSettings => system_settings(mut c)?
+        .Performance | .PerformanceSession => s.performance(kind, mut c)?
+        .TimeServices | .SystemClock | .SteadyClock | .TimeZone => s.time(kind, mut c)?
+        .Applet | .AppletProxy => s.applet_proxy(kind, mut c)?
+        .CommonState => s.common_state(mut c)?
+        .SelfController => s.self_controller(mut c)?
+        .WindowController => window_controller(mut c)
+        .ApplicationFunctions => application_functions(mut c)
+        .FileServices => s.file_services(mut c)?
+        .FileSystem => s.file_system(mut c)?
+        .File => file(s.objects[c.at], mut c)?
+        .Directory => directory(s.objects[c.at], mut c)?
+        .Storage => storage(s.objects[c.at], mut c)?
+        .Input | .InputMemory => s.input(kind, mut c)?
+        .Display | .DisplayApplication => s.display(kind, mut c)?
+        .Binder => s.binder(mut c)?
+        .Nvidia => s.nvidia(mut c)?
+        .SoundOutputs => s.sound_outputs(mut c)?
+        .SoundOutput => s.sound_output(mut c)?
+        _ => .None
+    }
+}
+
+// Memory of the program
+
+priv fn read_memory(guest: u64, b: Buffer) -> Vec<u8> needs { host.Native } fails { Refused } {
+    if !host.can_read(guest, b.at, b.size) { fail refused("a message names ${b.size} bytes at ${host.hex(b.at)} that the program can't read") }
+    host.read_bytes(b.at, b.size)
+}
+
+/// Writes as much as the program has room for.
+priv fn write_memory(guest: u64, b: Buffer, bytes: [u8]) needs { host.Native } fails { Refused } {
+    let n = std.num.min(b.size, bytes.len())
+    if !host.can_write(guest, b.at, n) { fail refused("a message names memory at ${host.hex(b.at)} that the program can't write to") }
+    let _ = host.C.copy_in(b.at, bytes[..n])
+}
+
+priv fn text_until_zero(bytes: [u8]) -> str {
+    let end = bytes.find_byte(0, bytes.len(), 0)
+    std.text.from_utf8_lossy(bytes[..end])
+}

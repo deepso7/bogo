@@ -1,0 +1,73 @@
+/// The controller. The system writes its state into memory that programs read whenever they like. Ours is
+/// always the pair of controllers on a handheld's sides.
+namespace switch.services
+
+priv const PAD_MEMORY: u64 = 0x4_0000
+/// Of the handheld's controllers in that memory. See libnx's hid.h.
+priv const PAD_AT: u64 = 0x9A00 + 8 * 0x5000
+priv const PAD_STYLE: u64 = PAD_AT
+priv const PAD_STATES: u64 = PAD_AT + 0x378
+priv const PAD_DEVICES: u64 = PAD_AT + 0x4188
+priv const STATES: u64 = 17
+priv const STATE_BYTES: u64 = 0x30
+
+priv const HANDHELD: u32 = 2
+/// Left and right controller, both attached.
+priv const BOTH_DEVICES: u32 = 12
+/// Connected and wired, and the same for each side.
+priv const CONNECTED: u32 = 0x3F
+
+@repr(C) @derive(Copy)
+priv struct Pads {
+    /// The shared memory's number in the kernel.
+    memory: u64
+    samples: u64
+    /// Address of room to put a piece together.
+    scratch: u64
+}
+
+fn Services.input(mut s: Services, kind: Kind, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match (kind, c.request.command) {
+        (.Input, 0) => return s.give(mut c, .InputMemory)?
+        (.InputMemory, 0) => {
+            c.reply.copies.push(switch.kernel.open_shared(c.h, s.pads.memory) ?? fail refused("the program has too many handles"))
+            .Some(SUCCESS)
+        }
+        // Which controllers and players the program can handle. It gets the handheld's in any case.
+        (.Input, 100 | 102 | 103 | 109) => .Some(SUCCESS)
+        _ => .None
+    }
+}
+
+/// Adds the controller's state to the last 17.
+fn Services.refresh_pads(mut s: Services, h: host.Host) needs { host.Native, switch.kernel.Entry, Outside } {
+    Outside.input(s.device.input, s.device.data, s.pads.scratch)
+    let p = host.at<Pad>(s.pads.scratch).read()
+    s.pads.samples += 1
+    let n = s.pads.samples
+    let state = std.bytes.Bytes.new()
+    for v in [n, n, p.buttons.to_u64() | stick_buttons(p.left_x, p.left_y) << 16 | stick_buttons(p.right_x, p.right_y) << 20] { state.push_u64_le(v) }
+    for v in [p.left_x.to_u32(), p.left_y.to_u32(), p.right_x.to_u32(), p.right_y.to_u32(), CONNECTED, 0] { state.push_u32_le(v) }
+    s.write_pads(h, PAD_STATES + 32 + n % STATES * STATE_BYTES, state)
+    let header = std.bytes.Bytes.new()
+    for v in [0u64, STATES, n % STATES, std.num.min(n, STATES)] { header.push_u64_le(v) }
+    s.write_pads(h, PAD_STATES, header)
+    if n == 1 {
+        for (at, value) in [(PAD_STYLE, HANDHELD), (PAD_DEVICES, BOTH_DEVICES)] {
+            let word = std.bytes.Bytes.new()
+            word.push_u32_le(value)
+            s.write_pads(h, at, word)
+        }
+    }
+}
+
+fn Services.write_pads(s: Services, h: host.Host, at: u64, bytes: [u8]) needs { host.Native, switch.kernel.Entry } {
+    let _ = host.C.copy_in(s.pads.scratch, bytes)
+    switch.kernel.write_shared(h, s.pads.memory, at, s.pads.scratch, bytes.len())
+}
+
+/// A stick pushed far enough counts as a button too: left, up, right, down.
+fn stick_buttons(x: i32, y: i32) -> u64 {
+    let far: i32 = 16384
+    (if x < -far { 1 } else if x > far { 4 } else { 0 }) | (if y > far { 2 } else if y < -far { 8 } else { 0 })
+}

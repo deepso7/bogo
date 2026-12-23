@@ -1,0 +1,189 @@
+/// A screen, a controller and a loudspeaker for tests: pictures go to files, the controller follows a
+/// script, and sound goes to a file.
+///
+/// The controller changes only when a picture is shown. A program whose time goes by its pictures then
+/// does the same in every run.
+namespace switch.services
+
+pub struct RecorderOptions {
+    /// Numbers of the pictures to keep as `NUMBER.ppm` in the folder `pictures`. The first is 1.
+    pub keep: Vec<u64> = []
+    pub pictures: str = "."
+    /// Ends the run after this many pictures. 0 for never.
+    pub until: u64 = 0
+    /// What the controller does; see `read_script`.
+    pub script: str = ""
+    /// The file for the sound. Empty for none.
+    pub sound: str = ""
+}
+
+/// From picture `from` on the controller is like this.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Step { pub from: u64, pub pad: Pad, unused: u32 = 0 }
+
+priv const MAX_STEPS: u64 = 256
+priv const MAX_KEPT: u64 = 64
+
+@repr(C) @derive(Copy)
+priv struct Recorder {
+    shown: u64
+    until: u64
+    keep_count: u64
+    keep: [u64; 64]
+    step_count: u64
+    steps: [Step; 256]
+    folder: host.Root
+    /// A descriptor, or -1.
+    sound: i32
+    /// Since the first frame of sound, which is heard at `began`.
+    frames: u64
+    began: u64
+    next_wait: u64
+}
+
+pub shareable extern service Recording {
+    @c_symbol("bogo_services_record_picture") fn present() -> std.ffi.CFn<fn(u64, u64, u32, u32)>
+    @c_symbol("bogo_services_record_wait") fn wait() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_services_record_input") fn input() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_services_record_sound") fn play() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_services_record_queued") fn queued() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+pub fn new_recorder(o: RecorderOptions) -> Device needs { host.Native, host.Entry, Recording } fails { host.Error } {
+    let steps = read_script(o.script) catch { Refused { why } => fail host.bad(why) }
+    if steps.len() > MAX_STEPS || o.keep.len() > MAX_KEPT { fail host.bad("a recording has at most $MAX_STEPS steps and $MAX_KEPT pictures") }
+    let r = Recorder {
+        shown: 0, until: o.until, keep_count: o.keep.len(), keep: [0; 64], step_count: steps.len(), steps: [Step { from: 0, pad: STILL }; 256]
+        folder: if o.keep.len() > 0 { host.open_root(o.pictures)? } else { host.NO_ROOT }
+        sound: if o.sound.is_empty() { -1 } else { make_sound_file(o.sound)? }, frames: 0, began: 0, next_wait: host.monotonic()
+    }
+    for i in 0..o.keep.len() { r.keep[i] = o.keep[i] }
+    for i in 0..steps.len() { r.steps[i] = steps[i] }
+    let data = host.allocate(std.mem.size_of<Recorder>())?
+    host.at<Recorder>(data).write(r)
+    Device {
+        data, present: Recording.present().raw(), wait: Recording.wait().raw(), input: Recording.input().raw()
+        play: Recording.play().raw(), queued: Recording.queued().raw()
+    }
+}
+
+priv fn make_sound_file(path: str) -> i32 needs { host.C } fails { host.Error } {
+    provide { std.mem.Arena } {
+        // From the current folder; write only, create, start empty.
+        let fd = host.C.openat(-100, std.ffi.CStr.from_str(path) ?? fail host.bad("a file name with a zero byte in it"), 0x241, 0x180)
+        if fd < 0 { fail host.bad("can't write $path") }
+        fd
+    }
+}
+
+priv const STILL: Pad = Pad { buttons: 0, left_x: 0, left_y: 0, right_x: 0, right_y: 0 }
+
+priv const BUTTON_NAMES: [str; 16] = ["A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LEFT", "UP", "RIGHT", "DOWN"]
+
+/// A line for each change: the number of the picture after which it happens, then the buttons that are
+/// down, and `left=X,Y` or `right=X,Y` for a stick that isn't in the middle.
+fn read_script(text: str) -> Vec<Step> fails { Refused } {
+    let out: Vec<Step> = []
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() == 0 || words[0].starts_with("#") { continue }
+        let step = Step { from: std.num.parse_u64(words[0]) catch { _ => fail refused("'$line' doesn't start with the number of a picture") }, pad: STILL }
+        for w in words[1..] { hold(mut step.pad, w)? }
+        out.push(step)
+    }
+    out
+}
+
+priv fn hold(mut p: Pad, word: str) fails { Refused } {
+    if word.starts_with("left=") {
+        let (x, y) = read_stick(word[5..])?
+        p.left_x = x
+        p.left_y = y
+        return
+    }
+    if word.starts_with("right=") {
+        let (x, y) = read_stick(word[6..])?
+        p.right_x = x
+        p.right_y = y
+        return
+    }
+    let i = BUTTON_NAMES[..].find_index { n => n == word } ?? fail refused("the controller has no '$word'")
+    p.buttons |= 1u32 << i.to_u32()
+}
+
+priv fn read_stick(word: str) -> (i32, i32) fails { Refused } {
+    let parts = word.split(",")
+    if parts.len() != 2 { fail refused("'$word' isn't the place of a stick") }
+    let numbers: Vec<i32> = []
+    for p in parts {
+        let n = std.num.parse_i64(p) catch { _ => fail refused("'$word' isn't the place of a stick") }
+        if n < -32767 || n > 32767 { fail refused("'$word' isn't the place of a stick") }
+        numbers.push(n.to_i32())
+    }
+    (numbers[0], numbers[1])
+}
+
+/// Only the thread that sends a message to the display gets here, one at a time.
+@c_fn("bogo_services_record_picture")
+priv fn record_picture(mut r: Recorder, pixels: u64, width: u32, height: u32) {
+    provide { host.C } {
+        r.shown += 1
+        for i in 0..r.keep_count { if r.keep[i] == r.shown { write_picture(r.folder, r.shown, pixels, width, height) } }
+        if r.shown == r.until {
+            let _ = host.C.write(1, std.bytes.of_str("result: stopped after ${r.shown} pictures\n"))
+            host.C.exit_now(0)
+        }
+    }
+}
+
+priv fn write_picture(folder: host.Root, number: u64, pixels: u64, width: u32, height: u32) needs { host.C } {
+    let fd = folder.open(["$number.ppm"], .Replace)
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6 $width $height 255\n")
+    let from = host.read_bytes(pixels, width.to_u64() * height.to_u64() * 4)
+    for i in 0..width.to_u64() * height.to_u64() { out.push_bytes(from[i * 4..i * 4 + 3]) }
+    let _ = host.C.write(fd, out)
+    let _ = host.C.close(fd)
+}
+
+/// 60 times a second. Only the services' thread gets here, and only it uses `next_wait`.
+@c_fn("bogo_services_record_wait")
+priv fn record_wait(mut r: Recorder) {
+    provide { host.C } {
+        let now = host.monotonic()
+        r.next_wait = std.num.max(r.next_wait + 16_666_667, now)
+        if r.next_wait > now { let _ = host.C.nanosleep(host.timespec(r.next_wait - now), 0) }
+    }
+}
+
+@c_fn("bogo_services_record_input")
+priv fn record_input(r: Recorder, mut pad: Pad) {
+    pad = STILL
+    for i in 0..r.step_count { if r.steps[i].from <= r.shown { pad = r.steps[i].pad } }
+}
+
+@c_fn("bogo_services_record_sound")
+priv fn record_sound(mut r: Recorder, samples: u64, frames: u64) -> u64 {
+    provide { host.C } {
+        let n = std.num.min(frames, ROOM - unheard(r))
+        if r.frames == 0 || unheard(r) == 0 { r.began = host.monotonic() - heard_after(r.frames) }
+        if r.sound >= 0 { let _ = host.C.pwrite(r.sound, samples, n * FRAME_BYTES, (r.frames * FRAME_BYTES).to_i64()) }
+        r.frames += n
+        n
+    }
+}
+
+@c_fn("bogo_services_record_queued")
+priv fn record_queued(r: Recorder) -> u64 { provide { host.C } { unheard(r) } }
+
+/// Frames that wait to be heard at most.
+priv const ROOM: u64 = 8192
+
+/// Nanoseconds that `frames` take.
+priv fn heard_after(frames: u64) -> u64 { frames * 62_500 / 3 }
+
+priv fn unheard(r: Recorder) -> u64 needs { host.C } {
+    let heard = if r.frames == 0 { 0 } else { (host.monotonic() - r.began) * 3 / 62_500 }
+    r.frames - std.num.min(heard, r.frames)
+}

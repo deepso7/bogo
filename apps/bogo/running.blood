@@ -3,10 +3,10 @@ namespace bogo
 
 /// Answers what the program returned, or 255 if that doesn't fit an exit status. A program that
 /// ends any other way ends this process.
-priv fn run_pack(dir: str, rom: str, save: str, cache: str, argument: u64, strict: bool) -> u8 needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.nvn.Entry, switch.vulkan.Entry, switch.sdk.Entry, std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+priv fn run_pack(dir: str, rom: str, save: str, cache: str, argument: u64, strict: bool, recording: switch.services.RecorderOptions) -> u8 needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.nvn.Entry, switch.vulkan.Entry, switch.sdk.Entry, switch.services.Entry, switch.services.Recording, std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let sdk = new_sdk(rom, save)?
     let options = host.Options { functions: all_functions(cache, sdk)?, rom: rom.clone(), save: save.clone(), strict, argument }
-    let returned = start_and_wait(dir, options, sdk) catch { e => fail Failure { message: "$e" } }
+    let returned = start_and_wait(dir, options, sdk, recording) catch { e => fail Failure { message: "$e" } }
     std.sys.Stdio.write_out("result: returned $returned\n")?
     std.num.min(returned, 255).to_u8()
 }
@@ -34,8 +34,18 @@ priv fn all_functions(cache: str, sdk: switch.sdk.System) -> Vec<host.Function> 
 
 priv fn provided_names() -> Vec<str> needs { host.C, host.Functions, switch.graphics.Entry, switch.nvn.Entry, switch.vulkan.Entry, switch.sdk.Entry, std.Unsafe } fails { Failure } { [f.name.clone() for f in all_functions("", new_sdk("", "")?)?] }
 
-priv fn start_and_wait(dir: str, options: host.Options, sdk: switch.sdk.System) -> u64 needs { host.Native, host.Entry, switch.kernel.Entry, switch.sdk.Entry, std.sys.Fs } fails { host.Error } {
+/// What to keep of what the program shows and plays, and what the controller does.
+priv fn read_recording(keep: str, pictures: str, until: u64, input: str, sound: str) -> switch.services.RecorderOptions needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let numbers: Vec<u64> = []
+    for n in keep.split(",") { if !n.is_empty() { numbers.push(std.num.parse_u64(n) catch { _ => fail Failure { message: "'$n' isn't the number of a picture" } }) } }
+    let script = if input.is_empty() { "" } else { std.sys.Fs.read_text(input) catch { std.Malformed { .. } => fail Failure { message: "$input isn't text" }, _ => ? } }
+    switch.services.RecorderOptions { keep: numbers, pictures: pictures.clone(), until, script, sound: sound.clone() }
+}
+
+priv fn start_and_wait(dir: str, options: host.Options, sdk: switch.sdk.System, recording: switch.services.RecorderOptions) -> u64 needs { host.Native, host.Entry, switch.kernel.Entry, switch.sdk.Entry, switch.services.Entry, switch.services.Recording, std.sys.Fs } fails { host.Error } {
     let p = host.load(dir, options)?
     switch.sdk.connect(sdk, p)?
-    host.run(p, switch.kernel.start(p)?)?
+    let s = switch.kernel.start(p)?
+    switch.services.start(p, s, switch.services.Options { rom: options.rom.clone(), card: options.save.clone(), device: switch.services.new_recorder(recording)? })?
+    host.run(p, s)?
 }

@@ -1,0 +1,220 @@
+/// The display: one layer that fills it, and a queue of pictures for it. The program draws a picture into
+/// memory it has named to the graphics driver, puts it in the queue, and gets the memory back when the
+/// next picture has taken its place.
+namespace switch.services
+
+priv const MAX_SLOTS: u64 = 8
+priv const WIDTH: u32 = 1280
+priv const HEIGHT: u32 = 720
+/// Programs refer to the queue by this number.
+priv const QUEUE: u32 = 1
+
+// What a slot is doing. The program may only draw into it while it is `DRAWN`.
+priv const FREE: u32 = 0
+priv const DRAWN: u32 = 1
+priv const QUEUED: u32 = 2
+priv const SHOWN: u32 = 3
+
+/// Memory for a picture. `map` is its handle from the graphics driver, or 0 for no picture.
+@repr(C) @derive(Copy)
+struct Slot {
+    state: u32
+    map: u32
+    offset: u32
+    width: u32
+    height: u32
+    /// Bytes from one row to the next, before the rows are arranged in blocks.
+    pitch: u32
+    /// Blocks are 2 to the power of this many GOBs high.
+    block: u32
+    format: u32
+    /// Queued pictures are shown in this order.
+    order: u64
+}
+
+@repr(C) @derive(Copy)
+struct Queue { slots: [Slot; 8], next_order: u64 }
+
+priv const NO_SLOT: Slot = Slot { state: 0, map: 0, offset: 0, width: 0, height: 0, pitch: 0, block: 0, format: 0, order: 0 }
+priv const NO_QUEUE: Queue = Queue { slots: [NO_SLOT; 8], next_order: 0 }
+
+fn Services.display(mut s: Services, kind: Kind, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    if kind is .Display { return if c.request.command == 2 { s.give(mut c, .DisplayApplication)? } else { .None } }
+    match c.request.command {
+        100 => return s.give(mut c, .Binder)?
+        101 => return s.give(mut c, .DisplaySystem)?
+        102 => return s.give(mut c, .DisplayManager)?
+        103 => return s.give(mut c, .IndirectBinder)?
+        // There is one display, and it stays open.
+        1010 => c.reply.data.push_u64_le(1)
+        1020 | 2021 | 2101 => {}
+        2020 => {
+            let parcel = write_parcel([2, 0, QUEUE, 0, 0, 0, 0, 0])
+            write_memory(c.guest, c.request.output(0)?, parcel)?
+            c.reply.data.push_u64_le(parcel.len())
+        }
+        5202 => return c.give_event(s.events.vsync)?
+        _ => return .None
+    }
+    .Some(SUCCESS)
+}
+
+fn Services.binder(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    let n = c.request.command
+    if n < 1 || n > 3 { return .None }
+    if c.request.word(0)? != QUEUE { fail refused("a message for another queue of pictures") }
+    match n {
+        // The queue stays, whoever counts how often it is used.
+        1 => {}
+        2 => return c.give_event(s.events.buffer)?
+        _ => {
+            let payload = read_parcel(read_memory(c.guest, c.request.input(0)?)?)?
+            let answer = s.transact(c, c.request.word(4)?, payload[arguments_of(payload)?..])?
+            s.tell_free(c.h)
+            write_memory(c.guest, c.request.output(0)?, write_parcel(answer))?
+        }
+    }
+    .Some(SUCCESS)
+}
+
+/// The program waits for this event before it asks for a free slot.
+fn Services.tell_free(s: Services, h: host.Host) needs { host.Native, switch.kernel.Entry } {
+    switch.kernel.set_event(h, s.events.buffer, s.queue.free_slot() is .Some(_))
+}
+
+/// Android's codes for its problems.
+priv const WOULD_BLOCK: u32 = 0xFFFF_FFF5
+priv const BAD_VALUE: u32 = 0xFFFF_FFEA
+
+/// One call to Android's `IGraphicBufferProducer`. Most answers end with what went wrong, or 0.
+fn Services.transact(mut s: Services, c: Call, code: u32, arguments: [u8]) -> Vec<u32> needs { Native } fails { Refused } {
+    let first = word_at(arguments, 0)?
+    let slot = first.to_u64()
+    match code {
+        // The buffer itself isn't sent back: the program made it.
+        1 => [0, 0]
+        3 => {
+            let i = s.queue.free_slot() ?? return [0, 0, WOULD_BLOCK]
+            s.queue.slots[i].state = DRAWN
+            // With it goes a list of fences to wait for, which is empty: 0x24 bytes of zeros.
+            [i.to_u32(), 1, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        }
+        7 => {
+            if slot >= MAX_SLOTS || s.queue.slots[slot].state != DRAWN { return [WIDTH, HEIGHT, 0, 0, BAD_VALUE] }
+            s.show(c, s.queue.slots[slot])?
+            s.queue.slots[slot].state = QUEUED
+            s.queue.slots[slot].order = s.queue.next_order
+            s.queue.next_order += 1
+            s.refresh_pads(c.h)
+            [WIDTH, HEIGHT, 0, 0, 0]
+        }
+        8 => {
+            if slot < MAX_SLOTS && s.queue.slots[slot].state == DRAWN { s.queue.slots[slot].state = FREE }
+            []
+        }
+        0xA => [WIDTH, HEIGHT, 0, 0, 0]
+        0xB => {
+            s.queue = NO_QUEUE
+            [0]
+        }
+        0xE => {
+            if slot >= MAX_SLOTS { fail refused("a picture for slot $slot, but only $MAX_SLOTS are implemented") }
+            s.queue.slots[slot] = if word_at(arguments, 4)? == 0 || arguments.len() < 16 { NO_SLOT } else { read_slot(arguments[16..])? }
+            []
+        }
+        _ => fail refused("call $code to a queue of pictures isn't implemented")
+    }
+}
+
+/// The word at `at` in an `NvGraphicBuffer`, as libnx's graphic_buffer.h has it. Ten words of the
+/// `GraphicBuffer` that carries it come first, and its own first three are left out.
+priv fn field(b: [u8], at: u64) -> u32 fails { Refused } { word_at(b, 40 - 12 + at)? }
+
+/// Reads a flattened `GraphicBuffer`.
+fn read_slot(b: [u8]) -> Slot fails { Refused } {
+    if word_at(b, 0)? != 0x4742_4652 || field(b, 0x18)? != 0xDAFF_CAFF { fail refused("a picture that isn't in the graphics driver's memory") }
+    if field(b, 0x50)? != 3 { fail refused("pictures that aren't arranged in blocks aren't implemented") }
+    let out = Slot {
+        map: field(b, 0x10)?, width: field(b, 0x40)?, height: field(b, 0x44)?, pitch: field(b, 0x54)?
+        offset: field(b, 0x5C)?, block: field(b, 0x64)?, format: field(b, 0x28)?, ..NO_SLOT
+    }
+    if out.format != RGBA && out.format != RGB565 { fail refused("pictures of format ${out.format} aren't implemented") }
+    if out.width == 0 || out.height == 0 || out.width > MAX_SIDE || out.height > MAX_SIDE || out.pitch % 64 != 0 || out.pitch < out.width * out.pixel_bytes() || out.pitch > MAX_SIDE * 4 || out.block > 5 {
+        fail refused("a picture of ${out.width} by ${out.height} pixels with rows of ${out.pitch} bytes and blocks of 2^${out.block} GOBs")
+    }
+    out
+}
+
+priv const MAX_SIDE: u32 = 4096
+
+/// Android's numbers for 8 bits a colour with alpha, and for 5, 6 and 5 bits with red at the top.
+priv const RGBA: u32 = 1
+priv const RGB565: u32 = 4
+
+fn Slot.pixel_bytes(s: Slot) -> u32 { if s.format == RGB565 { 2 } else { 4 } }
+
+/// Shows a slot's picture at once. Only its memory stays in use until the display has moved on.
+fn Services.show(s: Services, c: Call, slot: Slot) needs { Native } fails { Refused } {
+    let map = s.maps[s.map_called(slot.map) ?? fail refused("a picture in memory that the graphics driver doesn't know")]
+    // Only bytes matter for where they are. Whole blocks, also at the bottom.
+    let block_rows = 8u32 << slot.block
+    let t = gfx.Texture {
+        at: 0, format: .R8, width: slot.pitch, height: (slot.height + block_rows - 1) / block_rows * block_rows
+        levels: 1, layers: 1, layout: textures.block_linear(slot.block)
+    }
+    provide { textures.BlockLinear } {
+        let level = (t.places() catch { gfx.Error { problem } => fail refused(problem) }).levels[0]
+        if slot.offset.to_u64() + level.bytes > map.size.to_u64() { fail refused("a picture that is larger than its memory") }
+        let blocks = read_memory(c.guest, Buffer { at: map.at + slot.offset.to_u64(), size: level.bytes })?
+        let rows = Vec.with_capacity<u8>(level.packed_bytes())
+        gfx.Tiling.untile(t, level, blocks, mut rows)
+        show_rows(s.device, rows, slot)
+    }
+}
+
+/// The device wants RGBA without what fills up each row.
+fn show_rows(d: Device, rows: [u8], slot: Slot) needs { Outside } {
+    let (row, pitch) = ((slot.width * slot.pixel_bytes()).to_u64(), slot.pitch.to_u64())
+    if slot.format == RGBA && row == pitch {
+        Outside.present(d.present, d.data, rows, slot.width, slot.height)
+        return
+    }
+    let pixels = std.bytes.Bytes.with_capacity(slot.width.to_u64() * slot.height.to_u64() * 4)
+    for y in 0..slot.height.to_u64() {
+        let line: [u8] = rows[y * pitch..y * pitch + row]
+        if slot.format == RGBA { pixels.push_bytes(line) } else { push_565(mut pixels, line) }
+    }
+    Outside.present(d.present, d.data, pixels, slot.width, slot.height)
+}
+
+fn push_565(mut to: std.bytes.Bytes, line: [u8]) {
+    for x in 0..line.len() / 2 {
+        let v = line[x * 2].to_u32() | line[x * 2 + 1].to_u32() << 8
+        let (r, g, b) = (v >> 11, v >> 5 & 63, v & 31)
+        to.push_u32_le((r << 3 | r >> 2) | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2) << 16 | 0xFF00_0000)
+    }
+}
+
+fn Queue.free_slot(q: Queue) -> Option<u64> {
+    for i in 0..MAX_SLOTS { if q.slots[i].map != 0 && q.slots[i].state == FREE { return .Some(i) } }
+    .None
+}
+
+/// The display moves on to the next picture in the queue, and the memory of the last one is free again.
+fn Queue.advance(mut q: Queue) -> bool {
+    let next: Option<u64> = .None
+    for i in 0..MAX_SLOTS {
+        let s = q.slots[i]
+        if s.state != QUEUED { continue }
+        if next is .Some(n) && q.slots[n].order < s.order { continue }
+        next = .Some(i)
+    }
+    let .Some(n) = next else { return false }
+    for i in 0..MAX_SLOTS { if q.slots[i].state == SHOWN { q.slots[i].state = FREE } }
+    q.slots[n].state = SHOWN
+    true
+}
+
+fn Services.show_next(mut s: Services, h: host.Host) needs { host.Native, switch.kernel.Entry } {
+    if s.queue.advance() { s.tell_free(h) }
+}

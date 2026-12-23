@@ -1,0 +1,114 @@
+/// Finding services, and the small ones: settings, performance and time.
+namespace switch.services
+
+fn Services.service_manager(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match c.request.command {
+        0 => .Some(SUCCESS)
+        1 => {
+            let _ = c.request.long(0)?
+            let name = text_until_zero(c.request.data[..8])
+            let kind = service_called(name) ?? fail refused("the service '$name' isn't implemented")
+            s.give(mut c, kind)?
+        }
+        _ => .None
+    }
+}
+
+fn service_called(name: str) -> Option<Kind> {
+    .Some(match name {
+        "set:sys" => .SystemSettings
+        "apm" => .Performance
+        "appletOE" => .Applet
+        "hid" => .Input
+        "time:u" => .TimeServices
+        "fsp-srv" => .FileServices
+        "vi:m" => .Display
+        "nvdrv" => .Nvidia
+        "audout:u" => .SoundOutputs
+        _ => return .None
+    })
+}
+
+/// The system we say we are: later ones add shared memory and new formats for what these services do.
+priv const VERSION: [u8; 3] = [5, 1, 0]
+
+priv fn system_settings(mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    // 3 is the same without the revision.
+    if c.request.command != 3 && c.request.command != 4 { return .None }
+    let out = Vec.zeroed_u8(0x100)
+    for i in 0..3u64 { out[i] = VERSION[i] }
+    for (at, text) in [(0x08u64, "NX"), (0x68, "5.1.0"), (0x80, "NintendoSDK Firmware for NX 5.1.0")] { put_text(mut out, at, text) }
+    write_memory(c.guest, c.request.output(0)?, out)?
+    .Some(SUCCESS)
+}
+
+priv fn put_text(mut to: Vec<u8>, at: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { to[at + i] = bytes[i] }
+}
+
+/// Handheld, and as fast as this machine is: what a program asks for is only taken note of.
+fn Services.performance(mut s: Services, kind: Kind, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match (kind, c.request.command) {
+        (.Performance, 0) => s.give(mut c, .PerformanceSession)?
+        (.Performance, 1) => {
+            c.reply.data.push_u32_le(0)
+            .Some(SUCCESS)
+        }
+        (.PerformanceSession, 0) => .Some(SUCCESS)
+        _ => .None
+    }
+}
+
+fn Services.time(mut s: Services, kind: Kind, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match (kind, c.request.command) {
+        (.TimeServices, 0 | 1 | 4) => s.give(mut c, .SystemClock)?
+        (.TimeServices, 2) => s.give(mut c, .SteadyClock)?
+        (.TimeServices, 3) => s.give(mut c, .TimeZone)?
+        (.SystemClock, 0) => {
+            let now: [i64; 2] = [0, 0]
+            let _ = host.C.clock_gettime(0, mut now)
+            c.reply.data.push_u64_le(now[0].to_u64())
+            .Some(SUCCESS)
+        }
+        (.TimeZone, 101) => {
+            let seconds = c.request.long(0)?
+            if seconds > LAST_SECOND { fail refused("the date after $seconds seconds") }
+            push_date(mut c.reply.data, seconds)
+            .Some(SUCCESS)
+        }
+        _ => .None
+    }
+}
+
+/// The end of the year 9999.
+priv const LAST_SECOND: u64 = 253_402_300_799
+
+/// The date and time in UTC, `seconds` after 1970 began: year, month, day, hour, minute and second, then
+/// the day of the week from Sunday, the day of the year, and the zone's name, summer time and offset.
+fn push_date(mut out: Vec<u8>, seconds: u64) {
+    let days = seconds / 86400
+    let year: u64 = 1970
+    let day = days
+    while day >= days_in(year) {
+        day -= days_in(year)
+        year += 1
+    }
+    let of_year = day
+    let month: u64 = 0
+    while day >= days_in_month(year, month) {
+        day -= days_in_month(year, month)
+        month += 1
+    }
+    out.push_u16_le(year.to_u16())
+    for v in [month + 1, day + 1, seconds / 3600 % 24, seconds / 60 % 60, seconds % 60, 0] { out.push(v.to_u8()) }
+    // 1970 began on a Thursday.
+    out.push_u32_le(((days + 4) % 7).to_u32())
+    out.push_u32_le(of_year.to_u32())
+    for b in b"UTC\0\0\0\0\0" { out.push(b) }
+    out.push_u64_le(0)
+}
+
+priv fn is_leap(year: u64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+priv fn days_in(year: u64) -> u64 { if is_leap(year) { 366 } else { 365 } }
+priv fn days_in_month(year: u64, month: u64) -> u64 { if month == 1 && is_leap(year) { 29 } else { [31u64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month] } }

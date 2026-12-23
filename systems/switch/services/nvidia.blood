@@ -1,0 +1,101 @@
+/// The graphics driver, as far as programs need it that draw with the processor: memory gets a number, by
+/// which the display knows it. The GPU itself isn't here; see docs/research/08-homebrew.md.
+namespace switch.services
+
+/// Handles and IDs are the place in `Services.maps` + 1.
+@repr(C) @derive(Copy)
+priv struct Map { references: u32, size: u32, at: u64 }
+
+priv const NO_MAP: Map = Map { references: 0, size: 0, at: 0 }
+priv const MAX_MAPS: u64 = 64
+
+/// Numbers of the open devices.
+priv const MEMORY_DEVICE: u32 = 1
+priv const CONTROL_DEVICE: u32 = 2
+
+/// The driver's own results.
+priv const BAD_PARAMETER: u32 = 4
+priv const NO_MEMORY: u32 = 6
+
+fn Services.nvidia(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match c.request.command {
+        0 => {
+            let name = std.text.from_utf8_lossy(read_memory(c.guest, c.request.input(0)?)?)
+            c.reply.data.push_u32_le(match name {
+                "/dev/nvmap" => MEMORY_DEVICE
+                "/dev/nvhost-ctrl" => CONTROL_DEVICE
+                _ => fail refused("the driver's device $name isn't implemented. Programs that draw with the GPU need more than this")
+            })
+            c.reply.data.push_u32_le(0)
+        }
+        1 => {
+            let (device, code) = (c.request.word(0)?, c.request.word(4)?)
+            if device != MEMORY_DEVICE { fail refused("request ${host.hex(code.to_u64())} to the driver's device $device isn't implemented") }
+            let words = read_words(read_memory(c.guest, c.request.input(0)?)?)
+            c.reply.data.push_u32_le(s.map_request(code, mut words)?)
+            let out = std.bytes.Bytes.new()
+            for w in words { out.push_u32_le(w) }
+            write_memory(c.guest, c.request.output(0)?, out)?
+        }
+        // Closing a device, giving the driver memory to work with, and whose program this is.
+        2 | 3 | 8 => c.reply.data.push_u32_le(0)
+        _ => return .None
+    }
+    .Some(SUCCESS)
+}
+
+priv fn read_words(bytes: [u8]) -> Vec<u32> {
+    let r = std.bytes.Reader.new(bytes)
+    let out: Vec<u32> = []
+    while r.u32_le() is .Some(w) { out.push(w) }
+    out
+}
+
+/// A request to `/dev/nvmap`. The arguments are replaced by the results.
+fn Services.map_request(mut s: Services, code: u32, mut words: Vec<u32>) -> u32 fails { Refused } {
+    let bytes = (code >> 16 & 0x3FFF).to_u64()
+    if words.len() * 4 != bytes || words.len() < 2 { return BAD_PARAMETER }
+    match code & 0xFFFF {
+        0x101 => {
+            if words[0] == 0 { return BAD_PARAMETER }
+            let i = s.maps[..].find_index { m => m.references == 0 } ?? return NO_MEMORY
+            s.maps[i] = Map { references: 1, size: words[0], at: 0 }
+            words[1] = i.to_u32() + 1
+        }
+        0x103 => {
+            let i = s.map_called(words[0]) ?? return BAD_PARAMETER
+            s.maps[i].references += 1
+            words[1] = words[0]
+        }
+        0x104 => {
+            if words.len() < 8 { return BAD_PARAMETER }
+            let i = s.map_called(words[0]) ?? return BAD_PARAMETER
+            let at = words[6].to_u64() | words[7].to_u64() << 32
+            if at >= host.ADDRESS_END { return BAD_PARAMETER }
+            s.maps[i].at = at
+        }
+        0x105 => {
+            if words.len() < 6 { return BAD_PARAMETER }
+            let i = s.map_called(words[0]) ?? return BAD_PARAMETER
+            let m = s.maps[i]
+            s.maps[i] = if m.references == 1 { NO_MAP } else { Map { references: m.references - 1, ..m } }
+            // Where the memory was, and its size. The last word says that others still use it.
+            let freed = m.references == 1
+            words[2] = if freed { (m.at & 0xFFFF_FFFF).to_u32() } else { 0 }
+            words[3] = if freed { (m.at >> 32).to_u32() } else { 0 }
+            words[4] = m.size
+            words[5] = if freed { 0 } else { 1 }
+        }
+        0x10E => {
+            let _ = s.map_called(words[1]) ?? return BAD_PARAMETER
+            words[0] = words[1]
+        }
+        _ => fail refused("request ${host.hex(code.to_u64())} to the driver's memory isn't implemented")
+    }
+    0
+}
+
+fn Services.map_called(s: Services, handle: u32) -> Option<u64> {
+    let i = handle.to_u64()
+    if i == 0 || i > MAX_MAPS || s.maps[i - 1].references == 0 { .None } else { .Some(i - 1) }
+}

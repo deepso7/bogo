@@ -30,39 +30,44 @@ priv fn present(mut ctx: image.Context, guest: u64, app: u64) {
         ctx.x[0] = FAILED
         if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || !host.can_read(guest, pixels, width * height * 4) { return }
         let p = Picture { pixels, width: width.to_u32(), height: height.to_u32() }
-        let a = app_at(app)
-        // The GPU keeps the window once the program has shown something with it.
-        if switch.graphics.picture_size(a.graphics).0 != 0 { return }
-        // Without a window the program is about to be paused, and the picture isn't missed.
-        let problem = ""
-        change_video(a, { v =>
-            if v.window == 0 { v } else {
-                v.display(a.graphics, p) catch { host.Error { problem: why } => {
-                    problem = why.clone()
-                    v
-                } }
-            }
-        })
-        if problem.is_empty() { ctx.x[0] = 0 } else { host.android_log("warning: pictures: $problem") }
+        if show_picture(app_at(app), p) { ctx.x[0] = 0 }
     } }
+}
+
+priv fn show_picture(a: App, p: Picture) -> bool needs { host.Native, gfx.C } {
+    // The GPU keeps the window once the program has shown something with it.
+    if switch.graphics.picture_size(a.graphics).0 != 0 { return false }
+    // Without a window the program is about to be paused, and the picture isn't missed.
+    let problem = ""
+    change_video(a, { v =>
+        if v.window == 0 { v } else {
+            v.display(a.graphics, p) catch { host.Error { problem: why } => {
+                problem = why.clone()
+                v
+            } }
+        }
+    })
+    if !problem.is_empty() { host.android_log("warning: pictures: $problem") }
+    problem.is_empty()
 }
 
 /// `bogo_video_wait() -> count`: waits for the display's next frame, and answers how many the
 /// program could have shown since it started.
 @c_fn("bogo_video_wait")
 priv fn wait_vsync(mut ctx: image.Context, guest: u64, app: u64) {
-    provide { host.C, std.Unsafe } {
-        let a = app_at(app)
-        let _ = host.C.mutex_lock(a.lock)
-        let seen = host.at<Shared>(a.shared).read().vsyncs
-        let count = seen
-        while count == seen {
-            let _ = host.C.cond_wait(a.vsync, a.lock)
-            count = host.at<Shared>(a.shared).read().vsyncs
-        }
-        let _ = host.C.mutex_unlock(a.lock)
-        ctx.x[0] = count
+    provide { host.C, std.Unsafe } { ctx.x[0] = next_vsync(app_at(app)) }
+}
+
+priv fn next_vsync(a: App) -> u64 needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(a.lock)
+    let seen = host.at<Shared>(a.shared).read().vsyncs
+    let count = seen
+    while count == seen {
+        let _ = host.C.cond_wait(a.vsync, a.lock)
+        count = host.at<Shared>(a.shared).read().vsyncs
     }
+    let _ = host.C.mutex_unlock(a.lock)
+    count
 }
 
 /// `bogo_input_state(out) -> 0`, or -1. Fills in a `struct input`.

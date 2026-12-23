@@ -1,0 +1,104 @@
+/// Sound: a queue of buffers that the program fills. It gets each one back when it has been heard.
+namespace switch.services
+
+priv const MAX_SOUND_BUFFERS: u64 = 32
+priv const FRAME_BYTES: u64 = 4
+priv const RATE: u32 = 48000
+
+/// `end` is how many frames had been given to the device after its last one.
+@repr(C) @derive(Copy)
+struct SoundBuffer { tag: u64, at: u64, frames: u64, taken: u64, end: u64 }
+
+/// The first `heard` of the `count` buffers wait for the program to take them back.
+@repr(C) @derive(Copy)
+struct Sound { is_open: u32, playing: u32, heard: u64, count: u64, given: u64, buffers: [SoundBuffer; 32] }
+
+priv const NO_SOUND: Sound = Sound { is_open: 0, playing: 0, heard: 0, count: 0, given: 0, buffers: [SoundBuffer { tag: 0, at: 0, frames: 0, taken: 0, end: 0 }; 32] }
+
+fn Services.sound_outputs(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    if c.request.command != 3 { return .None }
+    let (rate, channels) = (c.request.word(0)?, c.request.word(4)? & 0xFFFF)
+    if rate != 0 && rate != RATE || channels != 0 && channels != 2 { fail refused("sound with $channels channels at $rate Hz isn't implemented") }
+    if s.sound.is_open != 0 { fail refused("a second sound output isn't implemented") }
+    s.sound = Sound { is_open: 1, ..NO_SOUND }
+    write_memory(c.guest, c.request.output(0)?, b"DeviceOut\0")?
+    // Signed 16-bit samples, and not playing yet.
+    for v in [RATE, 2, 2, 1] { c.reply.data.push_u32_le(v) }
+    s.give(mut c, .SoundOutput)?
+}
+
+fn Services.sound_output(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+    match c.request.command {
+        0 => c.reply.data.push_u32_le(1 - s.sound.playing)
+        1 => {
+            s.sound.playing = 1
+            s.move_sound(c.h)
+        }
+        2 => s.sound = Sound { is_open: 1, ..NO_SOUND }
+        4 => return c.give_event(s.events.sound)?
+        7 => {
+            s.append_sound(c)?
+            s.move_sound(c.h)
+        }
+        8 => {
+            let out = c.request.output(0)?
+            let tags = s.sound.take_heard(out.size / 8)
+            c.reply.data.push_u32_le((tags.len() / 8).to_u32())
+            write_memory(c.guest, out, tags)?
+        }
+        _ => return .None
+    }
+    .Some(SUCCESS)
+}
+
+fn Services.append_sound(mut s: Services, c: Call) needs { Native } fails { Refused } {
+    let b = c.request.input(0)?
+    let words = std.bytes.Reader.new(read_memory(c.guest, b)?)
+    // The next buffer's address, the samples' address, room, bytes used and where they start.
+    let next = words.u64_le()
+    let .Some(at) = words.u64_le() else { fail refused("a sound buffer that is too small") }
+    let .Some(room) = words.u64_le() else { fail refused("a sound buffer that is too small") }
+    let .Some(used) = words.u64_le() else { fail refused("a sound buffer that is too small") }
+    let .Some(from) = words.u64_le() else { fail refused("a sound buffer that is too small") }
+    if next is .None || from > room || used > room - from || room >= host.ADDRESS_END || at >= host.ADDRESS_END { fail refused("a sound buffer whose sizes don't fit") }
+    if s.sound.count == MAX_SOUND_BUFFERS { fail refused("more than $MAX_SOUND_BUFFERS sound buffers at once") }
+    s.sound.buffers[s.sound.count] = SoundBuffer { tag: c.request.long(0)?, at: at + from, frames: used / FRAME_BYTES, taken: 0, end: 0 }
+    s.sound.count += 1
+}
+
+/// The numbers of up to `most` buffers that have been heard, which then leave the queue.
+fn Sound.take_heard(mut q: Sound, most: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(q.heard, most)
+    for i in 0..n { out.push_u64_le(q.buffers[i].tag) }
+    for i in n..q.count { q.buffers[i - n] = q.buffers[i] }
+    q.heard -= n
+    q.count -= n
+    out
+}
+
+/// Gives the device what it has room for, and the program what has been heard.
+fn Services.move_sound(mut s: Services, h: host.Host) needs { host.Native, switch.kernel.Entry, Outside } {
+    if s.sound.playing == 0 { return }
+    for i in s.sound.heard..s.sound.count {
+        let b = s.sound.buffers[i]
+        if b.taken == b.frames { continue }
+        // The program may have given the memory back since.
+        if !host.guest_allows(h, b.at, b.frames * FRAME_BYTES, host.READ) { b.taken = b.frames } else {
+            let n = std.num.min(Outside.play(s.device.play, s.device.data, b.at + b.taken * FRAME_BYTES, b.frames - b.taken), b.frames - b.taken)
+            b.taken += n
+            s.sound.given += n
+        }
+        b.end = s.sound.given
+        s.sound.buffers[i] = b
+        if b.taken < b.frames { break }
+    }
+    let heard = s.sound.given - std.num.min(Outside.queued(s.device.queued, s.device.data), s.sound.given)
+    let before = s.sound.heard
+    while s.sound.heard < s.sound.count {
+        let b = s.sound.buffers[s.sound.heard]
+        if b.taken < b.frames || b.end > heard { break }
+        s.sound.heard += 1
+    }
+    if s.sound.heard > before { switch.kernel.set_event(h, s.events.sound, true) }
+}

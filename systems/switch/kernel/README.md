@@ -11,13 +11,14 @@ What the Switch's system calls do, on top of `pkg/host`. `start` prepares a load
 | `waiting.blood` | Handles, locks, condition variables and address waits |
 | `memory.blood`, `blocks.blood` | Memory calls, and the map of memory behind them |
 | `yields.blood` | When a yield becomes a short sleep |
+| `objects.blood` | Sessions, events and shared memory for the services that answer messages, and transfer memory |
 | `results.blood` | Result codes |
 
 System calls hold the host's lock while they use the records, and each blocked thread waits on a condition variable of its own.
 
 Numbers, registers and results follow [switchbrew.org/wiki/SVC](https://switchbrew.org/wiki/SVC).
 
-Working: `01`-`12`, `16`-`1E`, `25`-`27`, `29`, `2C`, `2D`, `34`, `35`, `45`. All others stop a strict run.
+Working: `01`-`1E`, `25`-`27`, `29`, `2C`, `2D`, `34`, `35`, `45`. ConnectToNamedPort (`1F`) and SendSyncRequest (`21`) go to `systems/switch/services`, if a program was started with it. All others stop a strict run.
 
 These differ from a Switch:
 
@@ -26,8 +27,10 @@ These differ from a Switch:
 - **MapMemory and UnmapMemory copy.** The guest can't use the source while it is mapped, so it can't tell, but a large mapping costs time.
 - **Guard pages smaller than 16 KB may not guard.** Where the machine's pages are 16 KB, one page gets every permission that any 4 KB block in it has. System calls still check each block.
 - **Memory attributes** are remembered and reported, but change nothing. The one exception is attribute 4, set by `host.lend` for memory the GPU uses: system calls then refuse to unmap, protect or remap it.
-- **GetInfo** types 9, 10, 19 and 24 to 38 stop a strict run. The sizes of the address ranges are this host's own.
+- **GetInfo** types 9, 10, 19, 24 to 27 and 29 to 38 stop a strict run. The sizes of the address ranges are this host's own.
 - **MapPhysicalMemory** works as switchbrew describes it. The program's NPDM must reserve memory for it; Hades' doesn't.
+- **Shared memory is a copy.** The program picks any multiple of 4 KB for it, where a machine with larger pages can't show the same memory twice. A service's writes go to both. The program could write to its own, but nobody would see it.
+- **Transfer memory** stays usable for the program, because no service here uses it.
 - **Break** ends the run without waiting for a debugger.
 - **SleepThread** treats 0, -1 and -2 alike. A thread that has only yielded for 2 ms, with the same values in x19 to x28, sleeps between 10 and 250 µs at each further yield: on a Switch it would give up its core, but here it would only heat one. The idea and the numbers are nxnative's.
 

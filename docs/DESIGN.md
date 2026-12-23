@@ -8,6 +8,7 @@ Background and evidence: `docs/research/01` to `04`. Working prototypes: `spikes
 
 1. Blood first, and Rust where Blood can't do the job. Each use of Rust needs a test or a short repro showing what Blood can't do, and an entry under "Exceptions" below. Keep it small and behind a C interface, so it can move to Blood later. C, assembly or Java only where Rust can't do it either. Test programs in `tests/fixtures/` may be C or assembly, because they stand in for games.
 2. No code translated or copied from Peanuts Native, including its tables, comments and per-game data. Write from public format documentation, the Arm manual, and the research reports' description of the problem.
+   nxnative (https://github.com/seedds/nxnative, MIT, commit `90b7cef`) may be read and ported from. Name the file it came from, and add its notice to `NOTICE`. Per-game data is only used for facts about how a game behaves.
 3. No game data, keys, or anything extracted from a game, anywhere in this folder. No instructions for getting them.
 4. Fail closed. Anything the tool can't prove safe is an error naming the offset. An unknown system call or import stops the program in strict mode, which is the default.
 5. Same input, same output bytes. No timestamps, paths or usernames in packs.
@@ -54,6 +55,10 @@ Shared code may never depend on, name or special-case a system. A system may dep
 There is one system today, so this list is a direction, not an interface to build ahead of need. The second system decides the exact shape.
 
 Systems whose programs are ARM64 can reuse everything here. Programs for another processor, such as x86 PC games, would also need a real translator from that processor to ARM64 in place of `pkg/rewrite`. The loader, packs, graphics and app would still apply.
+
+### First game: Hades
+
+Chosen because, by nxnative's notes on build 1.0.38233 (SDK 9.3.0), it draws with Vulkan 1.1 and ships SPIR-V shaders. So it needs neither NVN nor the Maxwell translator. Only `main` and `sdk` are loaded; the host answers the SDK's and Vulkan's functions by name. Not yet checked against a real copy.
 
 ### Windows, later
 

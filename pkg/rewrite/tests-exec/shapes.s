@@ -243,3 +243,101 @@ function s_return                   // returns through x18
     mov x30, #0
     ret x18
     .size s_return, . - s_return
+
+.macro through_labels               // through one of three label addresses in memory
+    cmp x0, #2
+    b.hi 9f
+    sub sp, sp, #32
+    adr x3, 1f
+    adr x4, 2f
+    stp x3, x4, [sp]
+    adr x3, 3f
+    str x3, [sp, #16]
+    ldr x18, [sp, x0, lsl #3]
+    add sp, sp, #32
+    br x18
+.endm
+
+function s_labels_read_x17          // so the jump must use x16
+    keep
+    through_labels
+1:  add x0, x1, x17
+    ret
+2:  eor x0, x1, x17
+    ret
+3:  mvn x0, x17
+9:  ret
+    .size s_labels_read_x17, . - s_labels_read_x17
+
+function s_checked_byte             // the index comes from one table, is checked, and goes into another
+    keep
+    cmp w0, #5
+    b.hi 9f
+    adr x3, 8f
+    ldrb w4, [x3, w0, uxtw]
+    sub w4, w4, #65
+    cmp w4, #5
+    b.hi 9f
+    adr x3, 7f
+    ldrb w18, [x3, w4, uxtw]
+    adr x3, 6f
+    add x18, x3, w18, uxtb #2
+    br x18
+6:  bodies
+7:  .byte (5b - 6b) / 4, (4b - 6b) / 4, (3b - 6b) / 4, (2b - 6b) / 4, (1b - 6b) / 4, (0b - 6b) / 4
+8:  .byte 70, 66, 0, 65, 200, 68
+    .p2align 2
+    .size s_checked_byte, . - s_checked_byte
+
+function s_tail_chosen              // on to one of two functions
+    tst x1, #1
+    adr x3, s_return
+    adr x4, s_checked_byte
+    csel x18, x3, x4, eq
+    br x18
+    .size s_tail_chosen, . - s_tail_chosen
+
+function s_tail_paired              // the function's address is loaded together with its argument
+    add x3, x2, #64
+    ldp x18, x4, [x3]
+    br x18
+    .size s_tail_paired, . - s_tail_paired
+
+function s_switch_then_label        // the switch must keep x17 for a label that a case jumps on to
+    keep
+    adr x4, 5f
+    str x4, [x2]
+    ldr x5, [x2]
+    str xzr, [x2]
+    cmp x0, #3
+    b.hi 9f
+    adr x3, 7f
+    ldrb w18, [x3, x0]
+    adr x3, 6f
+    add x18, x3, x18, lsl #2
+    br x18
+6:  br x5
+    add x0, x1, #1
+    ret
+5:  add x0, x1, x17
+9:  ret
+7:  .byte 0, 1, 2, 0
+    .p2align 2
+    .size s_switch_then_label, . - s_switch_then_label
+
+function s_chosen_middle            // on to the start of a function or to the middle of one that reads x16 and x17
+    keep
+    tst x1, #1
+    adr x3, .Lmiddle
+    adr x4, s_return
+    csel x18, x3, x4, eq
+    br x18
+    .size s_chosen_middle, . - s_chosen_middle
+
+function s_with_middle
+    keep
+.Lmiddle:
+    add x0, x0, x16
+    add x0, x0, x17
+    ret
+    .size s_with_middle, . - s_with_middle

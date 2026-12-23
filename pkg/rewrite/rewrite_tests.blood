@@ -12,6 +12,8 @@ const CBNZ_W2_BACK_3: u32 = 0x35FF_FFA2
 const LDXR_X5_X0: u32 = 0xC85F_7C05
 const STXR_W6_X5_X0: u32 = 0xC806_7C05
 
+fn options(target: image.Target) -> rewrite.Options { rewrite.Options { target, counter_hz: 19_200_000 } }
+
 fn module(words: [u32]) -> image.Module {
     let b = std.bytes.Bytes.new()
     for w in words { b.push_u32_le(w) }
@@ -30,8 +32,8 @@ fn symbol(name: str, value: u64, defined: bool) -> image.Symbol {
 /// Rewrites and verifies, or says why not.
 fn outcome(m: image.Module) -> str {
     try {
-        let r = rewrite.rewrite(m, .Android)?
-        rewrite.verify(m, r)?
+        let r = rewrite.rewrite(m, options(.Android))?
+        rewrite.verify(m, r, options(r.target))?
         "${r.sites.len()} sites"
     } catch {
         rewrite.Fault.Range { what } => "range $what"
@@ -42,7 +44,7 @@ fn outcome(m: image.Module) -> str {
 
 fn damage(m: image.Module, r: image.Rewritten) -> str {
     try {
-        rewrite.verify(m, r)?
+        rewrite.verify(m, r, options(r.target))?
         "accepted"
     } catch { rewrite.Unsound { what, .. } => what }
 }
@@ -60,8 +62,8 @@ fn put(mut bytes: Vec<u8>, at: u64, w: u32) {
 test "each kind of site is found, changed and nothing else is" {
     // svc #0x27; mrs x3, tpidrro_el0; mrs x4, tpidr_el0; msr tpidr_el0, x5; mrs x6, cntvct_el0; add x18, x18, #1
     let m = module([NOP, 0xD400_04E1, 0xD53B_D063, 0xD53B_D044, 0xD51B_D045, 0xD53B_E046, ADD_X18, RET])
-    let r = rewrite.rewrite(m, .Android)?
-    rewrite.verify(m, r)?
+    let r = rewrite.rewrite(m, options(.Android))?
+    rewrite.verify(m, r, options(r.target))?
     let kinds: [image.SiteKind; 6] = [.Svc, .ReadTpidrro, .ReadTpidr, .WriteTpidr, .Counter, .X18]
     assert r.sites.len() == 6 && r.code_off == 0x4000
     for i in 0..6 {
@@ -74,7 +76,7 @@ test "each kind of site is found, changed and nothing else is" {
 test "a thread pointer read is four instructions, and the target sets the slot" {
     let m = module([0xD53B_D063, RET])
     for (target, load_block) in [(image.Target.Android, 0xF940_0863u32), (.LinuxTest, 0xF940_0463)] {
-        let r = rewrite.rewrite(m, target)?
+        let r = rewrite.rewrite(m, options(target))?
         let stub = words_of(r.code, r.sites[0].stub - r.code_off, 4)
         // mrs x3, tpidr_el0; ldr x3, [x3, #slot]; ldr x3, [x3, #8]; b
         assert stub[0] == 0xD53B_D043 && stub[1] == load_block && stub[2] == 0xF940_0463
@@ -84,7 +86,7 @@ test "a thread pointer read is four instructions, and the target sets the slot" 
 
 test "the same module gives the same bytes" {
     let m = module([LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, 0xD400_0001, RET])
-    let (a, b) = (rewrite.rewrite(m, .Android)?, rewrite.rewrite(m, .Android)?)
+    let (a, b) = (rewrite.rewrite(m, options(.Android))?, rewrite.rewrite(m, options(.Android))?)
     assert a.bytes == b.bytes && a.code == b.code && a.sites == b.sites
 }
 
@@ -101,8 +103,8 @@ test "declared data is left alone, and data that code loads must be declared" {
 
 test "a sequence with x18 is copied whole, once, and its middle is closed" {
     let m = module([NOP, LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET])
-    let r = rewrite.rewrite(m, .LinuxTest)?
-    rewrite.verify(m, r)?
+    let r = rewrite.rewrite(m, options(.LinuxTest))?
+    rewrite.verify(m, r, options(r.target))?
     assert r.sites.len() == 3
     for s in r.sites { assert s.kind == .Exclusive }
     assert r.sites[1].stub == r.sites[2].stub && std.bytes.load_u32_le(r.code, r.sites[1].stub - r.code_off) == a64.brk(rewrite.TRAP)
@@ -181,7 +183,7 @@ test "a jump goes through a register that no case reads, or compares when all ar
     // mrs x17, tpidr_el0; mrs x16, tpidr_el0; stp x16, x17, [sp, #-16]
     for (one, two, first) in [(NOP, NOP, 0xD53B_D051u32), (READS_X17, NOP, 0xD53B_D050), (NOP, READS_X17, 0xD53B_D050), (READS_X17, READS_X16, 0xA93F_47F0)] {
         let m = module(switch_words(one, two))
-        let r = rewrite.rewrite(m, .Android)?
+        let r = rewrite.rewrite(m, options(.Android))?
         assert damage(m, r) == "accepted"
         assert first_of(m, r, 24) == first
     }
@@ -189,20 +191,41 @@ test "a jump goes through a register that no case reads, or compares when all ar
 
 test "verify notices a jump that loses a register a case reads" {
     let m = module(switch_words(READS_X17, NOP))
-    let r = rewrite.rewrite(m, .Android)?
+    let r = rewrite.rewrite(m, options(.Android))?
     let at = r.sites[r.sites.len() - 1].stub - r.code_off
     // The same stub through x17 instead of x16.
     for (k, w) in [(0u64, a64.mrs(17, a64.TPIDR_EL0)), (1, a64.ldr_x(17, 17, image.block_slot(.Android))), (2, a64.ldr_x(17, 17, image.BLOCK_X18)), (3, a64.br(17))] { put(mut r.code, at + k * 4, w) }
     assert damage(m, r) == "a jump stub loses a register that may be needed"
 }
 
+test "a jump through a pointer keeps what the labels it may lead to read" {
+    // adr x3, #16; str x3, [x2]; ldr x18, [x2]; br x18
+    let by_code = module([0x1000_0083, 0xF900_0043, 0xF940_0052, BR_X18, READS_X17, RET])
+    let by_reloc = module([NOP, NOP, 0xF940_0052, BR_X18, READS_X17, RET])
+    by_reloc.relocs = [image.Reloc { at: 4096, kind: .Relative, symbol: 0, addend: 16 }]
+    for m in [by_code, by_reloc] {
+        let r = rewrite.rewrite(m, options(.Android))?
+        assert damage(m, r) == "accepted"
+        // mrs x16, tpidr_el0
+        assert first_of(m, r, 12) == 0xD53B_D050
+        let at = r.sites[r.sites.len() - 1].stub - r.code_off
+        for (k, w) in [(0u64, a64.mrs(17, a64.TPIDR_EL0)), (1, a64.ldr_x(17, 17, image.block_slot(.Android))), (2, a64.ldr_x(17, 17, image.BLOCK_X18)), (3, a64.br(17))] { put(mut r.code, at + k * 4, w) }
+        assert damage(m, r) == "a jump stub loses a register that may be needed"
+    }
+}
+
+test "a jump through a pointer needs every address taken nearby to be known" {
+    // adrp x3, #0; ldr x18, [x2]; br x18
+    assert outcome(module([0x9000_0003, 0xF940_0052, BR_X18, RET])) == "Reason.JumpTargetUnknown at 8"
+}
+
 test "verify notices the loss of any instruction in a jump stub" {
     for two in [NOP, READS_X16] {
         let m = module(switch_words(READS_X17, two))
-        let r = rewrite.rewrite(m, .Android)?
+        let r = rewrite.rewrite(m, options(.Android))?
         let from = (r.sites[r.sites.len() - 1].stub - r.code_off) / 4
         for i in from..r.code.len() / 4 {
-            let bad = rewrite.rewrite(m, .Android)?
+            let bad = rewrite.rewrite(m, options(.Android))?
             put(mut bad.code, i * 4, NOP)
             assert (i, damage(m, bad) != "accepted") == (i, true)
         }
@@ -246,7 +269,7 @@ test "a table may not lead into a copied sequence" {
 test "every refusal is listed, in order, with its reason" {
     // add x18, x0, #8; br x18; ret; casp x18, x19, x2, x3, [x0]; ret; blraa x18, x1; ret
     let m = module([0x9100_2012, BR_X18, RET, 0x4832_7C02, RET, 0xD73F_0A41, RET])
-    let all = rewrite.refusals(m, .Android)?
+    let all = rewrite.refusals(m, options(.Android))?
     let want: Vec<rewrite.Refusal> = [
         rewrite.Refusal { at: 4, reason: .JumpTargetUnknown },
         rewrite.Refusal { at: 12, reason: .X18InGroup },
@@ -255,19 +278,24 @@ test "every refusal is listed, in order, with its reason" {
     assert all == want
     assert outcome(m) == "Reason.JumpTargetUnknown at 4"
     assert all[0].reason.explain() == "it jumps to an address that can't be determined"
-    assert rewrite.refusals(module([NOP, ADD_X18, RET]), .Android)?.is_empty()
+    assert rewrite.refusals(module([NOP, ADD_X18, RET]), options(.Android))?.is_empty()
 }
 
-test "the counter's frequency is the Switch's" {
+test "the counter's frequency is the one asked for" {
     // mrs x5, cntfrq_el0; mrs x18, cntfrq_el0; mrs xzr, cntfrq_el0
     let m = module([0xD53B_E005, 0xD53B_E012, 0xD53B_E01F, RET])
-    let r = rewrite.rewrite(m, .Android)?
+    let r = rewrite.rewrite(m, options(.Android))?
     assert damage(m, r) == "accepted"
     let stub = r.sites[0].stub - r.code_off
     // mov w5, #0xf800; movk w5, #0x124, lsl #16
     assert r.sites[0].kind == .Counter && words_of(r.code, stub, 2) == [0x529F_0005, 0x72A0_2485]
     put(mut r.code, stub, 0x529F_0025)
     assert damage(m, r) == "a stub holds an unexpected instruction"
+    // The same module at another rate, checked against this one.
+    let other = rewrite.rewrite(m, rewrite.Options { target: .Android, counter_hz: 24_000_000 })?
+    assert damage(m, other) == "a stub holds an unexpected instruction"
+    // mov w5, #0x3600; movk w5, #0x16e, lsl #16
+    assert words_of(other.code, stub, 2) == [0x5286_C005, 0x72A0_2DC5]
 }
 
 test "a stub out of branch range is refused" {
@@ -300,8 +328,8 @@ test "every undefined symbol gets a stub, numbered in order" {
     let m = module([RET])
     m.symbols = [symbol("", 0, false), symbol("a", 0, false), symbol("own", 0, true), symbol("b", 0, false)]
     m.symbols[3].is_function = false
-    let r = rewrite.rewrite(m, .Android)?
-    rewrite.verify(m, r)?
+    let r = rewrite.rewrite(m, options(.Android))?
+    rewrite.verify(m, r, options(r.target))?
     assert r.imports.len() == 2 && r.imports[0].symbol == 1 && r.imports[1].symbol == 3
     // movz w16, #1; movk w16, #(1 << 8), lsl #16
     let stub = words_of(r.code, r.imports[1].stub - r.code_off, 4)
@@ -316,7 +344,7 @@ test "every undefined symbol gets a stub, numbered in order" {
 test "an import stub reports its own address, not its caller's" {
     let m = module([RET])
     m.symbols = [symbol("a", 0, false)]
-    let r = rewrite.rewrite(m, .Android)?
+    let r = rewrite.rewrite(m, options(.Android))?
     let from = r.imports[0].stub - r.code_off
     // adrp x17, 0 pages away; add x17, x17, #(stub within its page)
     let pc = words_of(r.code, from + 16, 2)
@@ -330,7 +358,7 @@ test "an import stub reports its own address, not its caller's" {
 fn sample() -> (image.Module, image.Rewritten) fails { rewrite.Fault } {
     let m = module([0xD400_04E1, 0xD53B_D063, ADD_X18, LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, 0xB400_0052, 0x9100_0421, 0xD63F_0240, RET])
     m.symbols = [symbol("a", 0, false)]
-    let r = rewrite.rewrite(m, .Android)?
+    let r = rewrite.rewrite(m, options(.Android))?
     (m, r)
 }
 

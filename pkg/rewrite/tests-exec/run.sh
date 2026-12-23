@@ -64,7 +64,7 @@ switches() {
     "$out/exec" switches "$out/refused.bin" "$out/refused.nm" "$out/refused.img" "$unwind" "$to" | sort -u > "$out/refusals"
     {
         sed -n 's|^function \(r_[a-z_]*\) *// |\1: |p' "$here/refused.s"
-        for f in s_no_default s_remainder s_labels; do echo "$f: it jumps to an address that can't be determined"; done
+        for f in s_no_default s_remainder; do echo "$f: it jumps to an address that can't be determined"; done
     } | sed 's/^/refused /' | sort -u > "$out/expected"
     diff "$out/expected" "$out/refusals" || { echo "FAILED: these refusals are not the expected ones"; exit 1; }
 }

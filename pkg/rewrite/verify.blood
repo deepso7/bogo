@@ -8,7 +8,9 @@ pub struct Unsound { pub at: u64, pub what: str }
 /// Longest stretch followed after a load-exclusive, in instructions.
 priv const WINDOW: u64 = 128
 
-pub fn verify(m: image.Module, r: image.Rewritten) fails { Unsound } {
+/// `options` are those the module was meant to be rewritten with.
+pub fn verify(m: image.Module, r: image.Rewritten, options: Options) fails { Unsound } {
+    if r.target != options.target { fail Unsound { at: 0, what: "the module was rewritten for another target" } }
     let code = code_spans(m) catch { Fault.Range { what } => fail Unsound { at: 0, what }, _ => fail Unsound { at: 0, what: "text" } }
     if r.bytes.len() != m.bytes.len() { fail Unsound { at: 0, what: "the module changed size" } }
     if r.code_off != image.code_offset(m) || r.code.len() % 4 != 0 { fail Unsound { at: r.code_off, what: "generated code is misplaced" } }
@@ -17,7 +19,7 @@ pub fn verify(m: image.Module, r: image.Rewritten) fails { Unsound } {
     check_generated(r)?
     let gate = r.code_off
     let facts = study_jumps(m, code, r)
-    for s in r.sites { check_site(m, r, s, gate, facts)? }
+    for s in r.sites { check_site(m, r, s, gate, facts, options.counter_hz)? }
     check_imports(m, r, gate)?
     check_windows(r, code)?
 }
@@ -96,17 +98,17 @@ priv fn check_generated(r: image.Rewritten) fails { Unsound } {
     }
 }
 
-priv fn check_site(m: image.Module, r: image.Rewritten, s: image.Site, gate: u64, facts: JumpFacts) fails { Unsound } {
+priv fn check_site(m: image.Module, r: image.Rewritten, s: image.Site, gate: u64, facts: JumpFacts, hz: u32) fails { Unsound } {
     let w = word_at(m.bytes, s.at)
     let i = a64.decode(w)
     match (s.kind, i.op) {
         (.Svc, .Svc(n)) => check_host_call(r, s.stub, image.code_of(image.CODE_SVC, n), .Some(s.at + 4), gate)?
-        (.Counter, .Mrs(a64.CNTFRQ_EL0)) => follow(m, r, s)?
+        (.Counter, .Mrs(a64.CNTFRQ_EL0)) => follow(m, r, s, hz)?
         (.Counter, .Mrs(_)) => check_host_call(r, s.stub, image.code_of(image.CODE_COUNTER, a64.field(w, 0)), .Some(s.at + 4), gate)?
-        (.ReadTpidrro, .Mrs(a64.TPIDRRO_EL0)) => follow(m, r, s)?
-        (.ReadTpidr, .Mrs(a64.TPIDR_EL0)) | (.WriteTpidr, .Msr(a64.TPIDR_EL0)) | (.Exclusive, .LoadExclusive) => follow(m, r, s)?
+        (.ReadTpidrro, .Mrs(a64.TPIDRRO_EL0)) => follow(m, r, s, hz)?
+        (.ReadTpidr, .Mrs(a64.TPIDR_EL0)) | (.WriteTpidr, .Msr(a64.TPIDR_EL0)) | (.Exclusive, .LoadExclusive) => follow(m, r, s, hz)?
         (.X18, _) if i.names(18) && is_jump(w) => check_jump(r, s, facts)?
-        (.X18, _) if i.names(18) => follow(m, r, s)?
+        (.X18, _) if i.names(18) => follow(m, r, s, hz)?
         // Reached only by a jump this tool could not see, so it must stop.
         (.Exclusive, _) => if new_word(r, s.stub)? != a64.brk(TRAP) { fail Unsound { at: s.at, what: "the middle of a copied sequence is not a trap" } }
         _ => fail Unsound { at: s.at, what: "a site's kind does not match its instruction" }
@@ -170,7 +172,7 @@ priv struct Step { old: u64, new: u64, ran: bool, holds: Holds }
 /// Walks the original code and its stub side by side, over every path. Each instruction the stub
 /// runs must be the original one on the same values, or a move of values it knows. Wherever the
 /// stub leaves, the original must have got to as well, with every guest register back in place.
-priv fn follow(m: image.Module, r: image.Rewritten, s: image.Site) fails { Unsound } {
+priv fn follow(m: image.Module, r: image.Rewritten, s: image.Site, hz: u32) fails { Unsound } {
     let start = Holds { regs: [OTHER; 32], stack: [OTHER; 4], scratch: [OTHER; 2], x18_stored: true }
     for n in 0..31u8 { if n != 18 { start.regs[n] = n } }
     start.regs[31] = ZERO
@@ -185,7 +187,7 @@ priv fn follow(m: image.Module, r: image.Rewritten, s: image.Site) fails { Unsou
             continue
         }
         if i > 4096 { fail Unsound { at: s.at, what: "a stub is too long to follow" } }
-        for n in advance(m, r, t)? { if !steps.contains(n) { steps.push(n) } }
+        for n in advance(m, r, t, hz)? { if !steps.contains(n) { steps.push(n) } }
     }
 }
 
@@ -212,7 +214,7 @@ priv fn settled(bytes: [u8], at: u64) -> u64 fails { Unsound } {
     n
 }
 
-priv fn advance(m: image.Module, r: image.Rewritten, t: Step) -> Vec<Step> fails { Unsound } {
+priv fn advance(m: image.Module, r: image.Rewritten, t: Step, hz: u32) -> Vec<Step> fails { Unsound } {
     let now = new_word(r, t.new)?
     let old = settled(m.bytes, t.old)?
     let was: u32 = if old + 4 <= m.bytes.len() { word_at(m.bytes, old) } else { 0 }
@@ -225,7 +227,7 @@ priv fn advance(m: image.Module, r: image.Rewritten, t: Step) -> Vec<Step> fails
         return []
     }
     let holds = t.holds
-    let size = same_effect(r, was, old, now, t.new, mut holds)?
+    let size = same_effect(r, was, old, now, t.new, hz, mut holds)?
     if size > 0 {
         let on = Step { old: old + 4, new: t.new + size, ran: true, holds }
         let (.Branch(from_old), .Branch(from_new)) = (op, a64.decode(now).op) else { return [on] }
@@ -245,7 +247,7 @@ priv fn check_call(r: image.Rewritten, t: Step, now: u32, back: u64) fails { Uns
 }
 
 /// How many bytes at `new` do what the word `was` did at `old`; 0 when they don't.
-priv fn same_effect(r: image.Rewritten, was: u32, old: u64, now: u32, new: u64, mut h: Holds) -> u64 fails { Unsound } {
+priv fn same_effect(r: image.Rewritten, was: u32, old: u64, now: u32, new: u64, hz: u32, mut h: Holds) -> u64 fails { Unsound } {
     let d = a64.field(now, 0)
     let size: u64 = match a64.decode(was).op {
         .Adr(delta) => if built_address(r, new, d)? == .Some(target_of(old, delta)?) { 8 } else { 0 }
@@ -260,8 +262,7 @@ priv fn same_effect(r: image.Rewritten, was: u32, old: u64, now: u32, new: u64, 
         }
         .Mrs(a64.TPIDRRO_EL0) => if takes(h, now, GUEST_TPIDRRO, image.BLOCK_TPIDRRO) { 4 } else { 0 }
         .Mrs(a64.TPIDR_EL0) => if takes(h, now, GUEST_TPIDR, image.BLOCK_TPIDR) { 4 } else { 0 }
-        // 0x124F800 is 19,200,000.
-        .Mrs(a64.CNTFRQ_EL0) => if now == a64.movz_w(d, 0xF800) && new_word(r, new + 4)? == a64.movk_w16(d, 0x124) { 8 } else { 0 }
+        .Mrs(a64.CNTFRQ_EL0) => if now == a64.movz_w(d, hz & 0xFFFF) && new_word(r, new + 4)? == a64.movk_w16(d, hz >> 16) { 8 } else { 0 }
         .Msr(a64.TPIDR_EL0) => {
             let from = a64.field(was, 0)
             let into_slot = (now & 0xFFFF_FC00) == a64.str_x(0, 0, image.BLOCK_TPIDR) && h.regs[a64.field(now, 5)] == BLOCK

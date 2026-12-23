@@ -75,11 +75,10 @@ priv fn follow_back(mut ts: Terms, f: Flow, bytes: [u8], k: Known, at: u64, reg:
             continue
         }
         let sources = before(bytes, f.text, t.at)
-        for from in sources {
-            // The word before leads here by falling through, unless it is a branch to here.
-            let next = step_back(mut ts, f, bytes, t, from, goal, mut out.used)
-            arrive(mut ts, next, goal, mut out, mut work)
-        }
+        for from in sources { for w in readings(word_at(bytes, from)) {
+            let next = step_back(mut ts, f, w, t, from, goal, mut out.used)
+            arrive(mut ts, f, next, goal, mut out, mut work)
+        } }
         let jumps = k.sources.get_cloned(t.at) ?? []
         for from in jumps { work.push(Track { at: from, ..t }) }
         if sources.is_empty() && jumps.is_empty() { out.orphan = true }
@@ -87,8 +86,16 @@ priv fn follow_back(mut ts: Terms, f: Flow, bytes: [u8], k: Known, at: u64, reg:
     out
 }
 
+/// The instructions that this one can turn out to be: `csel` is a move from one register or the
+/// other, and any other instruction is itself.
+priv fn readings(w: u32) -> Vec<u32> {
+    if (w & 0x7FE0_0C00) != 0x1A80_0000 { return [w] }
+    let move_to = 0x2A00_03E0 | (w & 0x8000_001F)
+    [move_to | a64.field(w, 5) << 16, move_to | a64.field(w, 16) << 16]
+}
+
 /// Files a new track under finished, failed or still to follow.
-priv fn arrive(mut ts: Terms, t: Track, goal: Goal, mut out: Trail, mut work: Vec<Track>) {
+priv fn arrive(mut ts: Terms, f: Flow, t: Track, goal: Goal, mut out: Trail, mut work: Vec<Track>) {
     match goal {
         .Constant { .. } => {
             if has_opaque(ts, t.term) || loads_through_load(ts, t.term) { out.failed = true } else if has_reg(ts, t.term) { work.push(t) } else if !out.ends.contains(t.term) { out.ends.push(t.term) }
@@ -96,15 +103,15 @@ priv fn arrive(mut ts: Terms, t: Track, goal: Goal, mut out: Trail, mut work: Ve
         .Pointer => match ts.all[t.term] {
             .Load { size: 8, .. } => {}
             .Reg(_) => work.push(t)
+            .Const(c) if is_start(f, c) => {}
             _ => out.failed = true
         }
         .AtEntry(_) => if has_opaque(ts, t.term) || loads_through_load(ts, t.term) { out.failed = true } else { work.push(t) }
     }
 }
 
-/// The track from before the instruction at `from`, which leads to `t.at`.
-priv fn step_back(mut ts: Terms, f: Flow, bytes: [u8], t: Track, from: u64, goal: Goal, mut used: Vec<u64>) -> Track {
-    let w = word_at(bytes, from)
+/// The track from before the instruction `w` at `from`, which leads to `t.at`.
+priv fn step_back(mut ts: Terms, f: Flow, w: u32, t: Track, from: u64, goal: Goal, mut used: Vec<u64>) -> Track {
     let op = a64.decode(w).op
     let out = Track { at: from, ..t }
     let bounding = goal is .Constant { .. } && !has_index(ts, t.term)

@@ -58,6 +58,14 @@ pub fn Reason.explain(r: Reason) -> str {
     }
 }
 
+/// What the rewriter has to be told, because the module doesn't say it.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub target: image.Target
+    /// How often the guest's counter ticks each second. The host must answer counter reads at this rate.
+    pub counter_hz: u32
+}
+
 pub enum Fault {
     /// A range of the module is malformed.
     Range { what: str }
@@ -82,20 +90,20 @@ priv struct Scan {
     jumps: Vec<u64>
 }
 
-pub fn rewrite(m: image.Module, target: image.Target) -> image.Rewritten fails { Fault } {
-    let (out, refused) = attempt(m, target)?
+pub fn rewrite(m: image.Module, options: Options) -> image.Rewritten fails { Fault } {
+    let (out, refused) = attempt(m, options)?
     if refused.len() > 0 { fail Fault.Refused { at: refused[0].at, reason: refused[0].reason } }
     out
 }
 
 /// Every instruction that `rewrite` would refuse, in order. When there is none, `rewrite` succeeds.
-pub fn refusals(m: image.Module, target: image.Target) -> Vec<Refusal> fails { Fault } {
-    let (_, refused) = attempt(m, target)?
+pub fn refusals(m: image.Module, options: Options) -> Vec<Refusal> fails { Fault } {
+    let (_, refused) = attempt(m, options)?
     refused
 }
 
 /// The rewritten module, which is only complete if nothing was refused.
-priv fn attempt(m: image.Module, target: image.Target) -> (image.Rewritten, Vec<Refusal>) fails { Fault } {
+priv fn attempt(m: image.Module, options: Options) -> (image.Rewritten, Vec<Refusal>) fails { Fault } {
     let code = code_spans(m)?
     let scan = scan_text(m.bytes, code)
     let refused: Vec<Refusal> = []
@@ -110,7 +118,7 @@ priv fn attempt(m: image.Module, target: image.Target) -> (image.Rewritten, Vec<
     for r in plans.refused { refused.push(r) }
 
     let code_off = image.code_offset(m)
-    let o = Out { code: std.bytes.Bytes.with_capacity(scan.sites.len() * 40 + 1024), base: code_off, slot: image.block_slot(target), site: 0 }
+    let o = Out { code: std.bytes.Bytes.with_capacity(scan.sites.len() * 40 + 1024), base: code_off, slot: image.block_slot(options.target), site: 0 }
     let gate = here(o)
     emit_gate(mut o)
     let trap = here(o)
@@ -131,7 +139,7 @@ priv fn attempt(m: image.Module, target: image.Target) -> (image.Rewritten, Vec<
             // Without a plan it is already among the refused.
             let .Some(plan) = plans.plans.get_view(f.at) else { continue }
             try { emit_jump(mut o, plan)? } catch { e => note(mut refused, e)? }
-        } else { try { emit_stub(mut o, w, f, gate)? } catch { e => note(mut refused, e)? } }
+        } else { try { emit_stub(mut o, w, f, gate, options.counter_hz)? } catch { e => note(mut refused, e)? } }
         sites.push(image.Site { at: f.at, stub, kind: f.kind })
     }
     let imports = emit_imports(mut o, m.symbols, gate)?
@@ -150,7 +158,7 @@ priv fn attempt(m: image.Module, target: image.Target) -> (image.Rewritten, Vec<
         } }
         bytes.put_u32_le(s.at, w)
     }
-    (image.Rewritten { target, bytes: bytes.into_vec(), code: o.code.into_vec(), code_off, sites, imports }, in_order(refused))
+    (image.Rewritten { target: options.target, bytes: bytes.into_vec(), code: o.code.into_vec(), code_off, sites, imports }, in_order(refused))
 }
 
 /// Files a refusal. Any other fault still ends the attempt.

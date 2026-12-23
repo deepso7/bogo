@@ -6,12 +6,3 @@ typedef unsigned long u64;
 u64 s_no_default(u64 x, u64 a, u64 *m) { u64 r = a * 3; switch (x) { CASES default: __builtin_unreachable(); } return r; }
 // The compiler knows the remainder is small and drops the check. The code alone doesn't show it.
 u64 s_remainder(u64 x, u64 a, u64 *m) { u64 r = a * 3; switch ((unsigned)x % 13) { CASES } return r; }
-u64 s_labels(u64 x, u64 a, u64 *m) {
-    void *const to[] = { &&one, &&two, &&three };
-    void *volatile *box = (void *volatile *)m;
-    box[0] = to[0]; box[1] = to[1]; box[2] = to[2];
-    goto *box[x % 3];
-one: return a + 1;
-two: return a * m[5];
-three: return a ^ m[6];
-}

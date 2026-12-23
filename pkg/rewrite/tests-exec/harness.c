@@ -434,7 +434,7 @@ static int thread_pointers(void) {
     return bad;
 }
 
-// The counter's rate is the Switch's, and reading it changes nothing else and asks no one.
+// The counter's rate is the one tool.blood asked for, and reading it changes nothing else and asks no one.
 static int frequency(void) {
     struct state s, want_state, out;
     prepare(&s, r_frequency);

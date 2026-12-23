@@ -197,3 +197,52 @@ function r_too_many                 // it jumps to many places that together nee
     add x0, x0, x1
 9:  ret
     .size r_too_many, . - r_too_many
+
+function r_labels_need_both         // it jumps to many places that together need every register
+    cmp x0, #1
+    b.hi 9f
+    sub sp, sp, #16
+    adr x3, 1f
+    adr x4, 2f
+    stp x3, x4, [sp]
+    ldr x18, [sp, x0, lsl #3]
+    add sp, sp, #16
+    br x18
+1:  add x0, x1, x17
+    ret
+2:  add x0, x1, x16
+9:  ret
+    .size r_labels_need_both, . - r_labels_need_both
+
+function r_first_choice_unknown     // it jumps to an address that can't be determined
+    cmp x0, #3
+    csel x18, x2, xzr, eq
+    adr x3, 1f
+    add x18, x18, x3
+    br x18
+1:  ret
+    .size r_first_choice_unknown, . - r_first_choice_unknown
+
+function r_second_choice_unknown    // it jumps to an address that can't be determined
+    cmp x0, #3
+    csel x18, xzr, x2, eq
+    adr x3, 1f
+    add x18, x18, x3
+    br x18
+1:  ret
+    .size r_second_choice_unknown, . - r_second_choice_unknown
+
+function r_chosen_middle            // it jumps to an address that can't be determined
+    cmp x0, #0
+    adr x3, plain + 4
+    ldr x4, [x2, #64]
+    csel x18, x3, x4, eq
+    br x18
+    .size r_chosen_middle, . - r_chosen_middle
+
+function plain
+    nop
+    add x0, x0, x16
+    add x0, x0, x17
+    ret
+    .size plain, . - plain

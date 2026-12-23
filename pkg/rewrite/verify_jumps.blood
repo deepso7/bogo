@@ -43,6 +43,8 @@ priv enum Reaches {
     Places(Vec<u64>)
     /// To another function, with everything the caller relies on in place or not.
     Leaves { restored: bool }
+    /// To another function or to one of these.
+    Pointer(Vec<u64>)
     Anywhere
 }
 
@@ -61,6 +63,10 @@ priv struct Study {
     states: Map<u64, State>
     changes: Map<u64, u64>
     leaders: Set<u64>
+    /// Every place a jump was ever seen to go. It only grows, so the search ends.
+    targets: Set<u64>
+    /// A place was found to be a target after other paths had run through it without merging there.
+    late: bool
     reached: Set<u64>
     work: Vec<u64>
     ways: Map<u64, Reaches>
@@ -79,7 +85,7 @@ priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) 
     if jumps.is_empty() { return out }
     let s = Study {
         f: find_flow(m, Text { code: code.clone(), branches: index_branches(m.bytes, code, m.text.to) }), area: no_region(), sets: [], states: Map.new(), changes: Map.new(),
-        leaders: Set.new(), reached: Set.new(), work: [], ways: Map.new(), stored: Set.new(),
+        leaders: Set.new(), targets: Set.new(), late: false, reached: Set.new(), work: [], ways: Map.new(), stored: Set.new(),
     }
     for at in jumps {
         if out.ways.contains(at) { continue }
@@ -92,6 +98,9 @@ priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) 
             if !sure { out.ways.insert(j, .Anywhere) } else if s.ways.get_view(j) is .Some(.Places(to)) {
                 for t in to { out.live.insert(t, live_at(s, live, t)) }
                 out.ways.insert(j, .Places(to.clone()))
+            } else if s.ways.get_view(j) is .Some(.Pointer(to)) {
+                for t in to { out.live.insert(t, live_at(s, live, t)) }
+                out.ways.insert(j, .Pointer(to.clone()))
             } else if s.ways.get_view(j) is .Some(.Leaves { restored }) { out.ways.insert(j, .Leaves { restored }) }
         }
     }
@@ -100,18 +109,19 @@ priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) 
 
 priv fn no_region() -> Region { Region { spans: [], bytes: 0, jumps: [], entries: Set.new() } }
 
-/// Runs to a fixed point, again from the start whenever a new place to enter the code turns up.
+/// Runs to a fixed point, again from the start when a place to enter the code turns up too late.
 priv fn study_function(mut s: Study, m: image.Module, at: u64) -> bool {
     if !grow(s.f, m.bytes, mut s.area, at) { return false }
-    let targets: Set<u64> = Set.new()
+    s.targets = Set.new()
     loop {
         s.states = Map.new()
         s.changes = Map.new()
         s.reached = Set.new()
         s.ways = Map.new()
         s.leaders = Set.new()
+        s.late = false
         s.sets = []
-        mark_leaders(mut s, m.bytes, targets)
+        mark_leaders(mut s, m.bytes)
         for p in s.area.spans { if is_start(s.f, p.from) { reach(mut s, p.from, first_state()) } }
         for e in s.area.entries.items_view() { reach(mut s, e, unknown_state()) }
         settle(mut s, m)
@@ -127,19 +137,15 @@ priv fn study_function(mut s: Study, m: image.Module, at: u64) -> bool {
                 here += 4
             }
         }
-        let (known, entries) = (targets.len(), s.area.entries.len())
-        for j in s.area.jumps.clone() {
-            let .Some(.Places(to)) = s.ways.get_view(j) else { continue }
-            for t in to { let _ = targets.insert(t) }
-        }
-        for t in targets.items_view() { if !is_start(s.f, t) && !grow(s.f, m.bytes, mut s.area, t) { return false } }
+        let (size, entries) = (s.area.bytes, s.area.entries.len())
+        for t in s.targets.items_view() { if !is_start(s.f, t) && !grow(s.f, m.bytes, mut s.area, t) { return false } }
         for e in s.stored.items_view() { let _ = s.area.entries.insert(e) }
-        if targets.len() == known && s.area.entries.len() == entries { return true }
+        if !s.late && s.area.bytes == size && s.area.entries.len() == entries { return true }
     }
 }
 
-priv fn mark_leaders(mut s: Study, bytes: [u8], targets: Set<u64>) {
-    for t in targets.items_view() { let _ = s.leaders.insert(t) }
+priv fn mark_leaders(mut s: Study, bytes: [u8]) {
+    for t in s.targets.items_view() { let _ = s.leaders.insert(t) }
     for e in s.area.entries.items_view() { let _ = s.leaders.insert(e) }
     for p in s.area.spans {
         let at = p.from
@@ -167,6 +173,7 @@ priv fn reach(mut s: Study, at: u64, new: State) {
         s.work.push(at)
         return
     }
+    if old == new { return }
     let changed = s.changes.lookup(at) ?? 0
     let merged = copy_of(old)
     for r in 0..32 { merged.regs[r] = either(mut s.sets, merged.regs[r], new.regs[r], changed >= PATIENCE) }
@@ -241,8 +248,10 @@ priv fn run_from(mut s: Study, m: image.Module, start: u64, move now: State) {
             .Jump(d) => return leave_for(mut s, wrapping_add(at, d.to_u64()), now)
             .Branch(d) => {
                 let to = wrapping_add(at, d.to_u64())
-                leave_for(mut s, to, if d == 4 { copy_of(now) } else { narrowed(mut s.sets, now, w, true) })
-                if d != 4 { now = narrowed(mut s.sets, now, w, false) }
+                if d == 4 || !tells(now, w) { leave_for(mut s, to, now) } else {
+                    leave_for(mut s, to, narrowed(mut s.sets, now, w, true))
+                    now = narrowed(mut s.sets, now, w, false)
+                }
             }
             .JumpRegister | .Return => {
                 if is_jump(w) { end_at_jump(mut s, m, at, w, now) }
@@ -262,13 +271,21 @@ priv fn end_at_jump(mut s: Study, m: image.Module, at: u64, w: u32, now: State) 
     let to = now.regs[a64.field(w, 5)]
     if plain && to is .Among(n) && s.sets[n].all({ t => t % 4 == 0 && is_code(s.f.text.code, t) }) {
         let places = s.sets[n].clone()
-        for t in places { leave_for(mut s, t, now) }
+        for t in places {
+            let _ = s.targets.insert(t)
+            if s.leaders.insert(t) && s.reached.contains(t) { s.late = true }
+            leave_for(mut s, t, now)
+        }
         s.ways.insert(at, .Places(places))
         return
     }
     let returns = is_entry(to, 30)
-    if !plain || !(returns || to is .Any { pointer: true, .. }) || !is_private(s.f, s.area) {
+    if !plain || !(returns || to is .Any { pointer: true, .. }) || !knows_entries(s.f, s.area) {
         s.ways.insert(at, .Anywhere)
+        return
+    }
+    if !s.area.entries.is_empty() {
+        s.ways.insert(at, .Pointer([e for e in s.area.entries.items_view()]))
         return
     }
     let restored = true
@@ -278,16 +295,24 @@ priv fn end_at_jump(mut s: Study, m: image.Module, at: u64, w: u32, now: State) 
 
 priv fn is_entry(v: Value, r: u32) -> bool { if v is .Entry { reg, plus } { reg == r && plus == 0 } else { false } }
 
-/// The state on one side of a conditional branch.
+/// Whether a conditional branch says how large a compared register is.
+priv fn tells(now: State, w: u32) -> bool { now.flags != .Nothing && (w & 0xFF00_0010) == 0x5400_0000 && ((w & 14) == 8 || (w & 14) == 2) }
+
+/// The state on one side of a conditional branch that `tells` something.
 priv fn narrowed(mut sets: Vec<Vec<u64>>, now: State, w: u32, taken: bool) -> State {
     let out = copy_of(now)
     let .With { reg, id, mask, wide, last } = now.flags else { return out }
     let holds = (w & 15) ^ (if taken { 0u32 } else { 1 })
-    if (w & 0xFF00_0010) != 0x5400_0000 || (holds != 9 && holds != 3) || (holds == 3 && last == 0) { return out }
+    if (holds != 9 && holds != 3) || (holds == 3 && last == 0) { return out }
     let most_now = if holds == 3 { last - 1 } else { last }
     // The comparison was of these bits of the value.
     let seen = if wide { mask } else { mask & LOW32 }
     if id != 0 && !out.shown.any({ x => x.id == id && x.mask == seen && x.most <= most_now }) { out.shown.push(Shown { id, mask: seen, most: most_now }) }
+    if reg < 31 && out.regs[reg] is .Among(n) {
+        let left = [x for x in sets[n] if (if wide { x } else { x & LOW32 }) <= most_now]
+        // With nothing left, control never comes this way, and the wider set does no harm.
+        if !left.is_empty() { out.regs[reg] = among(mut sets, left) }
+    }
     for r in 0..31u32 {
         let .Any { id: own, mask: bits, most, low, pointer } = out.regs[r] else { continue }
         let same = id != 0 && own == id
@@ -331,18 +356,19 @@ priv fn step(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) {
         now.flags = .Nothing
         return
     }
-    let old = now.regs
     let flags = compared(s, now, w)
+    // Before anything is written, since it reads the registers as they were.
+    let stack = if i.memory == .None { [] } else { through_stack(mut s, w, mut now) }
     let d = a64.field(w, 0)
     let one = one_result(mut s, bytes, at, w, mut now)
-    let stack = if i.memory == .None { [] } else { through_stack(mut s, w, mut now, old) }
     for k in 0..i.used {
         let u = i.slots[k]
         if !u.writes { continue }
         for r in u.reg.to_u32()..(u.reg + u.count).to_u32() {
             if r == 31 && !u.sp { continue }
             let known: Option<Value> = if stack.find_index({ x => x.0 == r }) is .Some(k) { .Some(stack[k].1) } else if r == d && u.at == 0 { one } else { .None }
-            let v: Value = if known is .Some(x) { x } else { .Any { id: fresh(mut now, at, r), mask: MAX64, most: if u.wide { MAX64 } else { LOW32 }, low: LOW32, pointer: false } }
+            let loaded = u.at != 5 && loads_pair(w)
+            let v: Value = if known is .Some(x) { x } else { .Any { id: fresh(mut now, at, r), mask: MAX64, most: if u.wide { MAX64 } else { LOW32 }, low: LOW32, pointer: loaded } }
             now.regs[r] = v
             if now.flags is .With { reg, id, mask, wide, last } && reg == r { now.flags = .With { reg: 31, id, mask, wide, last } }
         }
@@ -351,6 +377,9 @@ priv fn step(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) {
         now.flags = .With { reg: if i.writes() >> reg & 1 == 1 { 31 } else { reg }, id, mask, wide, last }
     } else if !a64.keeps_flags(w) { now.flags = .Nothing }
 }
+
+/// `ldp` of two whole registers.
+priv fn loads_pair(w: u32) -> bool { (w & 0xFE40_0000) == 0xA840_0000 }
 
 /// A new number for the value that the instruction at `at` writes to `r`. A register that still
 /// has the number from an earlier turn of a loop holds an older value, so it loses it.
@@ -370,8 +399,11 @@ priv fn compared(s: Study, now: State, w: u32) -> Compared {
         let .Some(limits) = numbers(s, now, a64.field(w, 16), wide, false) else { return .Nothing }
         limits[limits.len() - 1]
     } else { return .Nothing }
-    let .Any { id, mask, .. } = now.regs[reg] else { return .Nothing }
-    .With { reg, id, mask, wide, last }
+    match now.regs[reg] {
+        .Any { id, mask, .. } => .With { reg, id, mask, wide, last }
+        .Among(_) => .With { reg, id: 0, mask: MAX64, wide, last }
+        .Entry { .. } => .Nothing
+    }
 }
 
 /// The value the instruction gives the register in its lowest field, when it is worth knowing.
@@ -380,6 +412,7 @@ priv fn one_result(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) -
     let d = a64.field(w, 0)
     if d == 31 && !i.names(31) { return .None }
     if copied(mut now, at, w) is .Some(v) { return .Some(v) }
+    if (w & 0x7FE0_0C00) == 0x1A80_0000 { return chosen(mut s.sets, now, w) }
     if (w & 0x7F80_0000) == 0x5300_0000 && (w >> 10) & 63 >= (w >> 16) & 63 {
         if table_of(s, bytes, at, w, now) is .None {
             let most = low_bits(((w >> 10) & 63) - ((w >> 16) & 63) + 1)
@@ -394,6 +427,16 @@ priv fn one_result(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) -
         return .Some(.Any { id: fresh(mut now, at, d), mask: MAX64, most, low: std.num.min(most, LOW32), pointer: bits == 64 })
     }
     .None
+}
+
+/// `csel`: one register or the other.
+priv fn chosen(mut sets: Vec<Vec<u64>>, now: State, w: u32) -> Option<Value> {
+    let zero = among(mut sets, [0])
+    let (n, m) = (a64.field(w, 5), a64.field(w, 16))
+    let v = either(mut sets, if n == 31 { zero } else { now.regs[n] }, if m == 31 { zero } else { now.regs[m] }, false)
+    // The 32-bit form drops the high half, which must then be empty for the value to stay the same.
+    let fits = w >> 31 == 1 || (if loosely(sets, v) is .Any { most, .. } { most <= LOW32 } else { false })
+    if fits { .Some(v) } else { .None }
 }
 
 /// Moves, masks, and constant steps from a value known at entry.
@@ -533,20 +576,20 @@ priv fn run_load(f: Flow, bytes: [u8], w: u32, a: u64, b: u64) -> Option<u64> {
 
 /// Notes what a store saves on the stack. Answers the registers that a load puts back, and the
 /// base register if it moves.
-priv fn through_stack(mut s: Study, w: u32, mut now: State, old: [Value; 32]) -> Vec<(u32, Value)> {
+priv fn through_stack(mut s: Study, w: u32, mut now: State) -> Vec<(u32, Value)> {
     let out: Vec<(u32, Value)> = []
     let pair = (w & 0x3A00_0000) == 0x2800_0000
     let single = (w & 0x3A00_0000) == 0x3800_0000 && !((w >> 24) & 1 == 0 && (w >> 21) & 1 == 1)
     let (t, base) = (a64.field(w, 0), a64.field(w, 5))
     let vector = (w >> 26) & 1 == 1
     let load = (w >> 22) & 1 == 1
-    if !load { note_stored(mut s, old, w, pair) }
+    if !load { note_stored(mut s, now, w, pair) }
     if !pair && !single { return out }
     let size: i64 = if pair { if vector { 4i64 << (w >> 30).to_i64() } else { 4i64 << (w >> 31).to_i64() } } else if vector && (w >> 23) & 1 == 1 { 16 } else { 1i64 << (w >> 30).to_i64() }
     let whole = !vector && size == 8
     let offset: i64 = if pair { ((w << 10).to_i32() >> 25).to_i64() * size } else if (w >> 24) & 1 == 1 { ((w >> 10) & 0xFFF).to_i64() * size } else { ((w << 11).to_i32() >> 23).to_i64() }
     let mode = if pair { (w >> 23) & 3 } else if (w >> 24) & 1 == 1 { 0u32 } else { (w >> 10) & 3 }
-    let .Entry { reg, plus } = old[base] else { return out }
+    let .Entry { reg, plus } = now.regs[base] else { return out }
     if mode & 1 == 1 { out.push((base, .Entry { reg, plus: plus + offset })) }
     if reg != 31 { return out }
     let first = if mode == 1 { plus } else { plus + offset }
@@ -559,18 +602,23 @@ priv fn through_stack(mut s: Study, w: u32, mut now: State, old: [Value; 32]) ->
             continue
         }
         now.saved = [x for x in now.saved if x.0 + 8 <= place || x.0 >= place + size]
-        if whole && r < 31 && old[r] is .Entry { reg: x, plus: 0 } { now.saved.push((place, x)) }
+        if whole && r < 31 && now.regs[r] is .Entry { reg: x, plus: 0 } { now.saved.push((place, x)) }
     }
     out
 }
 
 /// An address inside the function that goes to memory can come back as a pointer.
-priv fn note_stored(mut s: Study, old: [Value; 32], w: u32, pair: bool) {
+priv fn note_stored(mut s: Study, now: State, w: u32, pair: bool) {
     for r in [a64.field(w, 0), if pair { a64.field(w, 10) } else { a64.field(w, 0) }] {
         if r == 31 || (w >> 26) & 1 == 1 { continue }
-        let .Among(n) = old[r] else { continue }
-        for v in s.sets[n] { if v % 4 == 0 && holds(s.area, v) && is_code(s.f.text.code, v) && !is_start(s.f, v) && s.f.labels.any({ l => l.to == v }) { let _ = s.stored.insert(v) } }
+        let .Among(n) = now.regs[r] else { continue }
+        for v in s.sets[n] { if v % 4 == 0 && holds(s.area, v) && is_code(s.f.text.code, v) && !is_start(s.f, v) && is_label(s.f, v) { let _ = s.stored.insert(v) } }
     }
+}
+
+priv fn is_label(f: Flow, at: u64) -> bool {
+    let k = std.slice.partition_point(f.labels, { l => l.to < at })
+    k < f.labels.len() && f.labels[k].to == at
 }
 
 /// The registers each word of the function may still need, worked out for all of them at once.
@@ -613,7 +661,10 @@ priv fn needed(s: Study, bytes: [u8], live: [Vec<u32>], at: u64) -> u32 {
         .Svc(_) => return 0xFFFF_FFFF
         .JumpRegister | .Return => {
             let all: u32 = 0
-            if s.ways.get_view(at) is .Some(.Places(to)) { for t in 0..to.len() { all |= live_at(s, live, to[t]) } } else { all = BETWEEN }
+            if s.ways.get_view(at) is .Some(.Places(to)) { for t in 0..to.len() { all |= live_at(s, live, to[t]) } } else {
+                all = BETWEEN
+                if s.ways.get_view(at) is .Some(.Pointer(to)) { for t in 0..to.len() { all |= live_at(s, live, to[t]) } }
+            }
             all
         }
         .Jump(d) => live_at(s, live, wrapping_add(at, d.to_u64()))
@@ -646,6 +697,7 @@ priv fn check_jump(r: image.Rewritten, s: image.Site, facts: JumpFacts) fails { 
     expect_words(r, s.stub, [a64.mrs(reg, a64.TPIDR_EL0), load_block, a64.ldr_x(reg, reg, image.BLOCK_X18), a64.br(reg)], "a jump stub is damaged")?
     let safe = match way {
         .Places(to) => to.all({ t => ((facts.live.lookup(t) ?? 0xFFFF_FFFF) >> reg) & 1 == 0 })
+        .Pointer(to) => reg >= 16 && to.all({ t => ((facts.live.lookup(t) ?? 0xFFFF_FFFF) >> reg) & 1 == 0 })
         .Leaves { restored } => restored && reg >= 16
         .Anywhere => false
     }

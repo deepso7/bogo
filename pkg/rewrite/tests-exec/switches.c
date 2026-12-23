@@ -101,3 +101,16 @@ u64 s_tail_or_switch(u64 x, u64 a, u64 *m) {
     switch (x) { SIX(0) SIX(1) SIX(2) default: return ((fn *)m[9])(r, a, m); }
     return ((fn *)m[8])(r, x, m);
 }
+
+// Jumps to labels whose addresses are kept in memory, as in an interpreter. The code computes the
+// addresses, because these test modules have no relocations for a constant table.
+#define LABEL(l) ({ void *p = &&l; __asm__("" : "+r"(p)); p; })
+u64 s_labels(u64 x, u64 a, u64 *m) {
+    void *volatile to[] = { LABEL(done), LABEL(add), LABEL(multiply), LABEL(mix) };
+    u64 r = a;
+    goto *to[x & 3];
+add: r += m[1]; x >>= 2; goto *to[x & 3];
+multiply: r *= m[5] | 1; x >>= 2; goto *to[x & 3];
+mix: r ^= r >> 7 ^ m[6]; x >>= 2; goto *to[x & 3];
+done: return r;
+}

@@ -40,8 +40,8 @@ priv struct Plans {
 /// Where a jump goes.
 priv enum Way {
     Table { to: Vec<u64>, read: Vec<Literal> }
-    /// To another function.
-    Away
+    /// Through a pointer: to another function, or to one of the region's entries if it has any.
+    Pointer
     Unknown(Reason)
 }
 
@@ -87,8 +87,8 @@ priv fn solve(mut ts: Terms, m: image.Module, f: Flow, mut k: Known, at: u64) ->
             k.sources = Map.new()
             continue
         }
-        if !is_private(f, k.area) {
-            for j in k.area.jumps { if ways.get_view(j) is .Some(.Away) { ways.insert(j, .Unknown(.JumpTargetUnknown)) } }
+        if !knows_entries(f, k.area) {
+            for j in k.area.jumps { if ways.get_view(j) is .Some(.Pointer) { ways.insert(j, .Unknown(.JumpTargetUnknown)) } }
         }
         return ways
     }
@@ -158,7 +158,7 @@ priv fn way_of(mut ts: Terms, m: image.Module, f: Flow, k: Known, j: u64, mut ex
     let reg = a64.field(w, 5)
     if table_at(mut ts, m, f, k, j, true, mut explained) is .Some((to, read)) { return .Table { to, read } }
     let p = follow_back(mut ts, f, m.bytes, k, j, reg, .Pointer)
-    if p.failed || p.orphan { .Unknown(.JumpTargetUnknown) } else { .Away }
+    if p.failed || p.orphan { .Unknown(.JumpTargetUnknown) } else { .Pointer }
 }
 
 priv fn plan_jump(mut ts: Terms, m: image.Module, f: Flow, k: Known, ways: Map<u64, Way>, j: u64) -> Result<Plan, Reason> {
@@ -168,6 +168,14 @@ priv fn plan_jump(mut ts: Terms, m: image.Module, f: Flow, k: Known, ways: Map<u
     if way is .Table { to, .. } {
         for r in [17u32, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0] { if is_dead(f, m.bytes, k, to, r) { return .Ok(.Through(r)) } }
         return if to.len() <= MAX_COMPARED { .Ok(.Compare(to.clone())) } else { .Err(.NoFreeRegister) }
+    }
+    if !k.area.entries.is_empty() {
+        // As in an interpreter that keeps the addresses of its labels in a table. It is only at
+        // these labels that anything could still be needed, since x16 and x17 carry nothing into
+        // another function.
+        let labels: Vec<u64> = [e for e in k.area.entries.items_view()]
+        for r in [17u32, 16] { if is_dead(f, m.bytes, k, labels, r) { return .Ok(.Through(r)) } }
+        return .Err(.NoFreeRegister)
     }
     if leaves_function(mut ts, m, f, k, j) { .Ok(.Through(17)) } else { .Err(.NotATailCall) }
 }
@@ -204,7 +212,7 @@ priv fn is_dead(f: Flow, bytes: [u8], k: Known, targets: [u64], r: u32) -> bool 
             .Trap | .Unknown => {}
             .Svc(_) => return false
             .Call(_) | .CallRegister | .JumpRegister | .Return => {
-                if k.targets.get_cloned(at) is .Some(to) { for t in to { work.push(t) } } else if !lost_in_calls { return false }
+                if k.targets.get_cloned(at) is .Some(to) { for t in to { work.push(t) } } else if !lost_in_calls { return false } else if i.op == .JumpRegister { for e in k.area.entries.items_view() { work.push(e) } }
             }
             .Jump(d) => work.push(wrapping_add(at, d.to_u64()))
             .Branch(d) => {

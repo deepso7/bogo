@@ -1,0 +1,117 @@
+/// The texture instructions that Mesa's sample shaders don't use, and what we refuse on purpose.
+namespace maxwell
+
+/// Floats of the pixel's texel plus 0.9, as texture coordinates, in r8 and r9.
+priv fn coordinates() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..2u32 {
+        out.push(ipa(8 + k, 0x70 + k * 4, 0))
+        out.push(encode(.Fadd, .Word, [set(.Dst, 8 + k), set(.A, 8 + k), set(.Word, 0.4f32.to_bits())]))
+        out.push(encode(.Fmul, .Word, [set(.Dst, 8 + k), set(.A, 8 + k), set(.Word, 0.0625f32.to_bits())]))
+    }
+    out
+}
+
+priv fn lookup(op: Op, more: [Fill]) -> u64 {
+    let all: Vec<Fill> = [set(.Dst, 0), set(.A, 8), set(.B, 12), set(.Shape, 1), set(.Handle, 8), set(.Mask, 15)]
+    for m in more { all.push(m) }
+    encode(op, .Register, all)
+}
+
+priv fn leave() -> u64 { encode(.Exit, .Register, []) }
+
+/// The colour that a texel's X or Y gives.
+priv fn fifteenth(v: u32) -> f32 { (v % 16).to_f32() / 15.0 }
+
+test "fetches, gathers, offsets and size queries of a texture" {
+    // Red is a texel's X and green its Y, both over 15.
+    let gather = coordinates()
+    gather.append_copy([lookup(.Tld4, [set(.Component, 1)]), leave()])
+
+    let offset = coordinates()
+    // Level 0, and an offset of 3 to the right and 2 up.
+    offset.append_copy([mov_imm(12, 0), mov_imm(13, 0xE3), lookup(.Tex, [set(.Level, 3), set(.Offsets, 1)]), leave()])
+
+    let fetch = pixel_number()
+    for k in 0..2u32 { fetch.push(encode(.Lop, .Int, [set(.Dst, 20 + k), set(.A, 20 + k), set(.Imm, 15), set(.P, PT)])) }
+    let short: Vec<Fill> = [set(.Dst, 0), set(.DstHigh, RZ), set(.A, 20), set(.B, 21), set(.Mask, 4), set(.Target, 2), set(.Handle, 8)]
+    fetch.append_copy([
+        encode(.Tlds, .Register, short), mov_imm(4, 0)
+        encode(.Txq, .Register, [set(.Dst, 2), set(.A, 4), set(.Kind, 1), set(.Mask, 3), set(.Handle, 8)]), leave()
+    ])
+
+    let texels: Vec<u8> = []
+    for y in 0..TEXTURE_SIDE { for x in 0..TEXTURE_SIDE { for v in [x * 17, y * 17, 0, 255] { texels.push(v.to_u8()) } } }
+    let scenes: Vec<Scene> = []
+    for flow in [Flow.Structured, Flow.Dispatched] {
+        for code in [gather.clone(), offset.clone(), fetch.clone()] {
+            let s = pair(whole_screen(), assemble(fragment_header(0), code), .Uint, flow)?
+            s.texels = texels.clone()
+            scenes.push(move s)
+        }
+    }
+    provide { std.Unsafe, C } { provide { Call } {
+        let images = draw(scenes)
+        for n in 0..images.len() {
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    let want: [f32; 4] = match n % 3 {
+                        0 => [fifteenth(y + 1), fifteenth(y + 1), fifteenth(y), fifteenth(y)]
+                        1 => [fifteenth(x + 3), fifteenth(y + 14), 0.0, 1.0]
+                        _ => [fifteenth(x), fifteenth(y), std.f32.from_bits(16), std.f32.from_bits(16)]
+                    }
+                    let at = ((y * SIDE + x) * 4).to_u64()
+                    for c in 0..4 { assert (std.f32.from_bits(images[n][at + c]) - want[c]).abs() < 0.000001 }
+                }
+            }
+        }
+    } }
+}
+
+test "forms we can't translate exactly are refused where they are" {
+    let forms: Vec<u64> = [
+        // Rounding to half precision towards zero, interpolating at an offset, and TXD of a volume.
+        encode(.F2f, .Register, [set(.Dst, 0), set(.B, 1), set(.SizeDst, 1), set(.Size, 2), set(.Round, 3)])
+        encode(.Ipa, .Register, [set(.Dst, 0), set(.Attribute, 0x80), set(.Kind, 0), set(.B, RZ), set(.Where, 2)])
+        encode(.Txd, .Register, [set(.Dst, 0), set(.A, 8), set(.B, 12), set(.Shape, 2), set(.Handle, 8), set(.Mask, 1)])
+        // An offset nobody knows, a cube fetch, a size query that says nothing of the shape.
+        lookup(.Tex, [set(.Offsets, 1)]), lookup(.Tld, [set(.Shape, 3)])
+        encode(.Txq, .Register, [set(.Dst, 2), set(.A, 4), set(.Kind, 1), set(.Mask, 3), set(.Handle, 9)])
+        // A handle that was computed.
+        encode(.Suld, .Register, [set(.Dst, 0), set(.A, 8), set(.C, 9), set(.Shape, 3), set(.Mask, 15)])
+        // An atomic increment, a 64-bit atomic, a 32-bit address, a barrier between pixels.
+        encode(.Atom, .Register, [set(.Dst, 0), set(.A, 8), set(.B, 4), set(.Wide), set(.Kind, 3)])
+        encode(.Atom, .Register, [set(.Dst, 0), set(.A, 8), set(.B, 4), set(.Wide), set(.Size, 2)])
+        encode(.LoadGlobal, .Register, [set(.Dst, 0), set(.A, 8), set(.Size, 4)]), encode(.Bar, .Register, [])
+        encode(.S2r, .Register, [set(.Dst, 0), set(.System, 0x60)])
+    ]
+    for f in forms {
+        // The second refusal shows that the first didn't end the search.
+        let code = coordinates()
+        let at = place(code.len()) + HEADER_BYTES
+        code.append_copy([f, encode(.Bar, .Register, []), leave()])
+        assert (try translate(assemble(fragment_header(0b1010), code), Options {})) is .Err(e)
+            && [p.at for p in e.problems] == [at, at + place(code.len() - 2) - place(code.len() - 3)]
+    }
+}
+
+test "damaged programs are refused or translated, never a trap" (seed: u64) {
+    let rng = seed * 2 + 1
+    let refused: u32 = 0
+    let misplaced: u32 = 0
+    for words in [MESA_VERTEX.to_vec(), MESA_FRAGMENT.to_vec()] {
+        for _ in 0..40 {
+            let bad = words.clone()
+            for _ in 0..3 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let at = 20 + (rng >> 33) % (bad.len() - 20)
+                bad[at] = bad[at] ^ (1u32 << ((rng >> 20) % 32).to_u32())
+            }
+            if (try translate(little_endian(bad), Options {})) is .Err(e) {
+                refused += 1
+                for p in e.problems { if p.at > bad.len().to_u32() * 4 { misplaced += 1 } }
+            }
+        }
+    }
+    assert refused > 0 && misplaced == 0
+}

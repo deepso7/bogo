@@ -1,0 +1,183 @@
+/// Runs compute shaders and compares the memory they leave, with and without the structurer.
+namespace maxwell
+
+/// Where the tests keep a pointer, its high word, and an image's handle.
+priv const POINTER: Word = Word { bank: 2, byte: 0x10 }
+priv const HANDLE: u32 = 0x40
+/// 16 bytes into what gets bound, and close enough to 4 GB that adding to it carries.
+priv const ADDRESS: u32 = 0xFFFF_FF10
+
+/// A program without a header.
+priv fn bare(code: [u64]) -> Vec<u8> { assemble([], code)[HEADER_BYTES.to_u64()..].to_vec() }
+
+priv fn options() -> Options {
+    Options { compute: .Some(Compute { size: [4, 1, 1], shared_bytes: 32, scratch_bytes: 32 }) }
+}
+
+/// Runs four threads and checks the 32 words from the pointer on. Also with the dispatcher, unless the
+/// code has a barrier.
+priv fn check_memory(code: [u64], options: Options, memory: [u32], want: [u32], dispatched: bool = true) needs { std.Unsafe, C, Call } fails { Refused } {
+    let bank: Vec<u32> = [0 for _ in 0..32]
+    bank[4] = ADDRESS
+    bank[5] = 7
+    let all: Vec<u32> = [99, 99, 99, 99]
+    for k in 0..32 { all.push(if k < memory.len() { memory[k] } else { 0 }) }
+    let jobs: Vec<Job> = []
+    for flow in if dispatched { [Flow.Structured, Flow.Dispatched] } else { [Flow.Structured, Flow.Structured] } {
+        let banks: Vec<(u32, Vec<u32>)> = [(2, bank.clone())]
+        for c in options.constants { banks.push((c.bank, c.words.clone())) }
+        jobs.push(Job { shader: convert(bare(code), options, flow)?, banks, memory: [(POINTER, all.clone())] })
+    }
+    for result in run(jobs) {
+        let got = result[0]
+        for k in 0..32 {
+            let expected = if k < want.len() { want[k] } else { 0 }
+            assert got[k + 4] == expected
+        }
+    }
+}
+
+priv fn ldc(dst: u32, bank: u32, byte: u32, index: u32 = RZ) -> u64 {
+    encode(.Ldc, .Register, [set(.Dst, dst), set(.A, index), set(.Bank, bank), set(.BankByte, byte), set(.Size, 4)])
+}
+
+/// `dst = pointer + index`, in two registers.
+priv fn point(dst: u32, index: u32) -> [u64; 2] {
+    [
+        encode(.Iadd, .Bank, [set(.Dst, dst), set(.A, index), set(.Bank, 2), set(.BankWord, 4), set(.CarryOut)])
+        encode(.Iadd, .Bank, [set(.Dst, dst + 1), set(.A, RZ), set(.Bank, 2), set(.BankWord, 5), set(.CarryIn)])
+    ]
+}
+
+priv fn move_word(op: Op, data: u32, a: u32, offset: u32, size: u32, more: [Fill]) -> u64 {
+    let all: Vec<Fill> = [set(.Dst, data), set(.A, a), set(.Offset, offset), set(.Size, size)]
+    for m in more { all.push(m) }
+    encode(op, .Register, all)
+}
+
+priv fn store(data: u32, a: u32, offset: u32) -> u64 { move_word(.StoreGlobal, data, a, offset, 4, [set(.Wide)]) }
+
+/// The thread's number in r0, four times that in r1, and `pointer + r1` in r2 and r3.
+priv fn start() -> Vec<u64> {
+    let p = point(2, 1)
+    [
+        encode(.S2r, .Register, [set(.Dst, 0), set(.System, 0x21)])
+        encode(.Shl, .Int, [set(.Dst, 1), set(.A, 0), set(.Imm, 2)]), p[0], p[1]
+    ]
+}
+
+priv fn exit() -> u64 { encode(.Exit, .Register, []) }
+
+priv fn plus(dst: u32, a: u32, v: u32) -> u64 { encode(.Iadd, .Int, [set(.Dst, dst), set(.A, a), set(.Imm, v)]) }
+
+test "global memory: loads, stores, bytes and atomics through a pointer in a constant buffer" {
+    let bytes = point(10, 0)
+    let code = start()
+    code.append_copy([
+        move_word(.LoadGlobal, 4, 2, 0, 4, [set(.Wide)]), plus(5, 4, 1), store(5, 2, 0x10)
+        // The pointer itself, and a sum of what the threads loaded.
+        ldc(8, 2, 0x10), ldc(9, 2, 0x14)
+        encode(.Atom, .Register, [set(.Dst, 6), set(.A, 8), set(.B, 4), set(.Offset, 0x20), set(.Wide)])
+        bytes[0], bytes[1], move_word(.StoreGlobal, 0, 10, 0x24, 0, [set(.Wide)])
+        move_word(.LoadGlobal, 7, 10, 0x28, 1, [set(.Wide)]), store(7, 2, 0x30)
+        encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 2), set(.Compare, 1), set(.PredC, PT)])
+        move_word(.StoreGlobal, 5, 2, 0x40, 4, [set(.Wide), set(.Guard, 0)])
+        encode(.Red, .Register, [set(.Dst, 5), set(.A, 8), set(.Offset, 0x2C), set(.Wide), set(.Kind, 2), set(.Guard, 0), set(.GuardNot)])
+        exit()
+    ])
+    provide { std.Unsafe, C } { provide { Call } {
+        check_memory(code, options(), [10, 20, 30, 40, 0, 0, 0, 0, 5, 0xAABB_CCDD, 0x7F80_FF01, 35], [
+            10, 20, 30, 40, 11, 21, 31, 41, 105, 0x0302_0100, 0x7F80_FF01, 41
+            1, 0xFFFF_FFFF, 0xFFFF_FF80, 0x7F, 11, 21
+        ])?
+    } }
+}
+
+test "shared memory, a barrier, private memory and a function called twice" {
+    let code = start()
+    let twice = 13u64
+    code.append_copy([
+        plus(4, 0, 50), move_word(.StoreShared, 4, 1, 0x10, 4, []), encode(.Bar, .Register, [])
+        encode(.Lop, .Int, [set(.Dst, 5), set(.A, 1), set(.Imm, 4), set(.Kind, 2), set(.P, PT)])
+        move_word(.LoadShared, 6, 5, 0x10, 4, [])
+        jump(.Cal, 9, twice, []), jump(.Cal, 10, twice, []), store(6, 2, 0), exit()
+        // The function: r6 = r6 * 2 + 1, through private memory.
+        move_word(.StoreLocal, 6, 1, 4, 4, []), move_word(.LoadLocal, 7, 1, 4, 4, [])
+        encode(.Iscadd, .Register, [set(.Dst, 6), set(.A, 7), set(.B, RZ), set(.Shift, 1)]), plus(6, 6, 1)
+        encode(.Ret, .Register, [])
+    ])
+    assert (try convert(bare(code), options(), .Dispatched)) is .Err(e) && [p.at for p in e.problems] == [place(6)]
+    provide { std.Unsafe, C } { provide { Call } {
+        check_memory(code, options(), [], [207, 203, 215, 211], false)?
+    } }
+}
+
+test "a jump through a table" {
+    let brx = 7u64
+    let code = start()
+    code.append_copy([
+        encode(.Imnmx, .Int, [set(.Dst, 4), set(.A, 0), set(.Imm, 2), set(.PredC, PT)])
+        encode(.Shl, .Int, [set(.Dst, 4), set(.A, 4), set(.Imm, 2)]), ldc(5, 3, 8, 4)
+        encode(.Brx, .Register, [set(.A, 5)])
+        mov_imm(6, 100), jump(.Bra, 9, 13, []), mov_imm(6, 200), jump(.Bra, 11, 13, []), mov_imm(6, 300)
+        store(6, 2, 0), exit()
+    ])
+    let table: Vec<u32> = [0, 0]
+    for to in [10u64, 8, 12] { table.push(place(to) - place(brx) - 8) }
+    let o = options()
+    assert (try convert(bare(code), o, .Structured)) is .Err(e) && e.problems[0].at == place(brx)
+    o.constants = [Constants { bank: 3, words: table }]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [200, 100, 300, 300])? } }
+}
+
+test "a storage image" {
+    let at = [set(.Shape, 3), set(.Mask, 15), set(.C, 12)]
+    let texel: Vec<Fill> = [set(.Dst, 4), set(.A, 0)]
+    let back: Vec<Fill> = [set(.Dst, 8), set(.A, 0)]
+    for f in at {
+        texel.push(f)
+        back.push(f)
+    }
+    let code = start()
+    code.append_copy([
+        // Each thread writes texel (thread, 4 * thread) and reads it back.
+        ldc(12, 2, HANDLE), plus(4, 0, 7), mov_imm(5, 0xFFFF_FFFF), mov_imm(6, 3), mov_imm(7, 4)
+        encode(.Sust, .Register, texel), encode(.Suld, .Register, back)
+        store(8, 2, 0), store(9, 2, 0x10), store(11, 2, 0x20), exit()
+    ])
+    let o = options()
+    let handle: Handle = .Loaded(Word { bank: 2, byte: HANDLE })
+    o.images = [ImageFact { handle, number: .Uint }]
+    provide { std.Unsafe, C } { provide { Call } {
+        check_memory(code, o, [], [7, 8, 9, 10, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 4, 4, 4, 4])?
+    } }
+}
+
+test "every problem in a shader is listed, in order" {
+    let code: Vec<u64> = [
+        0x1234_5678_9ABC_DEF0
+        // An address that comes from nowhere, and one with a pointer's low word only.
+        move_word(.LoadGlobal, 4, 2, 0, 4, [set(.Wide)]), ldc(2, 2, 0x10), move_word(.LoadGlobal, 4, 2, 0, 4, [set(.Wide)])
+        encode(.S2r, .Register, [set(.Dst, 0), set(.System, 0x50)]), plus(1, 1, 1), encode(.Kil, .Register, []), exit()
+    ]
+    let places = [place(0), place(1), place(3), place(4), place(6)]
+    assert (try translate(bare(code), options())) is .Err(e) && [p.at for p in e.problems] == places
+}
+
+test "an unknown instruction alone is enough to refuse a shader" {
+    let code: Vec<u64> = [plus(1, 1, 1), 0x1234_5678_9ABC_DEF0, exit()]
+    assert (try translate(bare(code), options())) is .Err(e) && [p.at for p in e.problems] == [place(1)]
+}
+
+test "two pointers meeting in one register are refused" {
+    let other = [
+        encode(.Mov, .Bank, [set(.Dst, 2), set(.Bank, 2), set(.BankWord, 8), set(.Guard, 0)])
+        encode(.Mov, .Bank, [set(.Dst, 3), set(.Bank, 2), set(.BankWord, 9), set(.Guard, 0)])
+    ]
+    let code = start()
+    code.append_copy([
+        encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 2), set(.Compare, 1), set(.PredC, PT)])
+        other[0], other[1], store(0, 2, 0), exit()
+    ])
+    assert (try translate(bare(code), options())) is .Err(e) && e.problems.len() == 1 && e.problems[0].at == place(7)
+}

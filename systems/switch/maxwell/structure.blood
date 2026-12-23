@@ -1,8 +1,9 @@
 /// Turns a graph into nested ifs and loops, which is all SPIR-V accepts.
 ///
 /// Every step is correct by itself: a jump becomes a fall-through, a `Next`, a `Leave`, or a copy of
-/// the code it goes to. Choosing good merge points only keeps the copies rare. If there would be too
-/// many, or a jump goes to an outer loop, `structure` gives up and the caller uses a dispatch loop.
+/// the code it goes to. A jump out of several loops marks where it goes and leaves the innermost one;
+/// after that loop the mark is tested. Choosing good merge points only keeps the copies rare. If
+/// there would be too many, `structure` gives up and the caller uses a dispatch loop.
 namespace maxwell
 
 pub enum Step {
@@ -13,6 +14,8 @@ pub enum Step {
     Next
     /// Leave the innermost loop.
     Leave
+    /// Remember a block to go to, or that there's none, for `Condition.Marked`.
+    Mark { block: Option<u32> }
     Exit
 }
 
@@ -40,8 +43,10 @@ priv struct Structurer {
     /// Each block's place in reverse postorder.
     order: Vec<u32>
     header: Vec<bool>
-    /// Headers of the loops being written, outermost first.
-    active: Vec<u32>
+    /// Blocks outside the innermost loop that code after it knows how to go to.
+    outer: Vec<u32>
+    /// For each loop being written, outermost first, which of those it marked.
+    marked: Vec<Vec<u32>>
     /// Instructions that may still be written.
     budget: u64
 }
@@ -49,7 +54,7 @@ priv struct Structurer {
 pub fn structure(g: Graph) -> Option<Vec<Step>> {
     let size: u64 = 0
     for b in g.blocks { size += b.code.len() + 1 }
-    let s = Structurer { graph: g, order: [], header: [], active: [], budget: size * 2 + 64 }
+    let s = Structurer { graph: g, order: [], header: [], outer: [], marked: [], budget: size * 2 + 64 }
     s.number()
     let out: Vec<Step> = []
     try { s.sequence(0, false, OUTSIDE, mut out)? } catch {
@@ -100,7 +105,7 @@ priv fn Structurer.reach(s: Structurer, from: u32, around: Around) -> Vec<bool> 
     let seen = [false for _ in 0..s.graph.blocks.len()]
     let todo: Vec<u32> = [from]
     while (try todo.pop()).ok() is .Some(b) {
-        if around.header == .Some(b) || around.exit == .Some(b) || seen[b] { continue }
+        if around.header == .Some(b) || around.exit == .Some(b) || s.outer.contains(b) || seen[b] { continue }
         seen[b] = true
         if around.follow == .Some(b) { continue }
         for to in successors(s.graph.blocks[b].end) { todo.push(to) }
@@ -127,8 +132,8 @@ priv fn Structurer.merge(s: Structurer, yes: u32, no: u32, around: Around) -> Op
 }
 
 /// The blocks of the loop at `header`: those that can get back to it.
-priv fn Structurer.members(s: Structurer, header: u32) -> Vec<bool> {
-    let forward = s.reach(header, OUTSIDE)
+priv fn Structurer.members(s: Structurer, header: u32, around: Around) -> Vec<bool> {
+    let forward = s.reach(header, around)
     let inside = [false for _ in 0..forward.len()]
     inside[header] = true
     let grew = true
@@ -149,14 +154,12 @@ priv fn Structurer.members(s: Structurer, header: u32) -> Vec<bool> {
 
 /// The best block to put after the loop at `header`.
 priv fn Structurer.loop_exit(s: Structurer, header: u32, around: Around) -> Option<u32> {
-    let inside = s.members(header)
+    let inside = s.members(header, around)
     let ways: Vec<u32> = []
     for i in 0..inside.len() {
         if !inside[i] { continue }
         for to in successors(s.graph.blocks[i].end) { if !inside[to] && !ways.contains(to) { ways.push(to) } }
     }
-    // Inside the inner loop there is no other way to say "next round of the outer one".
-    if around.header is .Some(h) && ways.contains(h) { return .Some(h) }
     if s.busiest(ways, inside, around) is .Some(b) { return .Some(b) }
     if ways.is_empty() { .None } else { .Some(ways[0]) }
 }
@@ -200,13 +203,27 @@ priv fn Structurer.sequence(mut s: Structurer, from: u32, entering: bool, around
                 out.push(.Leave)
                 return
             }
-            if s.active.contains(at) { fail Unstructured {} }
+            if s.outer.contains(at) {
+                out.push(.Mark(.Some(at)))
+                out.push(.Leave)
+                let last = s.marked.len() - 1
+                if !s.marked[last].contains(at) { s.marked[last].push(at) }
+                return
+            }
             if s.header[at] {
                 let exit = s.loop_exit(at, around)
-                out.push(.Loop(s.loop_body(at, exit, around.depth + 1)?))
-                let .Some(next) = exit else { return }
-                at = next
-                continue
+                let body: Vec<Step> = []
+                let marked = s.loop_body(at, exit, around, mut body)?
+                if marked.is_empty() {
+                    out.push(.Loop(body))
+                    let .Some(next) = exit else { return }
+                    at = next
+                    continue
+                }
+                out.push(.Mark(.None))
+                out.push(.Loop(body))
+                s.after_marks(marked, exit, around, mut out)?
+                return
             }
         }
         first = false
@@ -233,12 +250,28 @@ priv fn Structurer.sequence(mut s: Structurer, from: u32, entering: bool, around
     }
 }
 
-priv fn Structurer.loop_body(mut s: Structurer, header: u32, exit: Option<u32>, depth: u32) -> Vec<Step> fails { Unstructured } {
-    s.active.push(header)
-    let body: Vec<Step> = []
-    s.sequence(header, true, Around { header: .Some(header), exit, follow: .None, depth }, mut body)?
-    s.active.truncate(s.active.len() - 1)
-    body
+/// Writes the body of a loop. Returns the blocks further out that it marked.
+priv fn Structurer.loop_body(mut s: Structurer, header: u32, exit: Option<u32>, around: Around, mut body: Vec<Step>) -> Vec<u32> fails { Unstructured } {
+    let known = s.outer.len()
+    for b in [around.header, around.exit, around.follow] {
+        if b is .Some(to) && exit != b { s.outer.push(to) }
+    }
+    s.marked.push([])
+    s.sequence(header, true, Around { header: .Some(header), exit, follow: .None, depth: around.depth + 1 }, mut body)?
+    s.outer.truncate(known)
+    (try s.marked.pop()).ok() ?? []
+}
+
+/// Writes what comes after a loop: goes to the block it marked, or else on from `exit`.
+priv fn Structurer.after_marks(mut s: Structurer, marked: Vec<u32>, exit: Option<u32>, around: Around, mut out: Vec<Step>) fails { Unstructured } {
+    let rest: Vec<Step> = []
+    if exit is .Some(next) { s.sequence(next, false, Around { depth: around.depth + 1, ..around }, mut rest)? }
+    for to in marked {
+        let there: Vec<Step> = []
+        s.sequence(to, false, around, mut there)?
+        rest = [.If { on: .Marked(to), yes: there, no: rest }]
+    }
+    out.append_move(move rest)
 }
 
 priv fn Structurer.run(mut s: Structurer, block: u32, mut out: Vec<Step>) fails { Unstructured } {

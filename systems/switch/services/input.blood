@@ -24,6 +24,44 @@ priv struct Pads {
     samples: u64
     /// Address of room to put a piece together.
     scratch: u64
+    presses: Presses
+}
+
+/// Programs read the memory without telling us. So a press, however short, stays there until two more
+/// pictures have come, because a program that looks once a picture has then looked. One that shows no
+/// pictures has `PRESS_NS`.
+@repr(C) @derive(Copy)
+struct Presses {
+    /// What the device said last, and what the program was told.
+    held: u32
+    told: u32
+    /// For each button, when it was last pressed and how many pictures there had been.
+    times: [u64; 16]
+    pictures: [u64; 16]
+}
+
+const NO_PRESSES: Presses = Presses { held: 0, told: 0, times: [0; 16], pictures: [0; 16] }
+priv const PRESS_NS: u64 = 100_000_000
+
+/// Whether the program may not have looked since a press at `then`, when there had been `before` pictures.
+fn is_new(then: u64, before: u64, time: u64, pictures: u64) -> bool {
+    pictures - before < 2 && std.u64.saturating_sub(time, then) < PRESS_NS
+}
+
+/// What to tell the program when `held` is what is down now.
+fn Presses.follow(mut p: Presses, held: u32, time: u64, pictures: u64) -> u32 {
+    let told = held
+    for i in 0..16u64 {
+        let button = 1u32 << i.to_u32()
+        if held & button != 0 {
+            if p.held & button != 0 { continue }
+            p.times[i] = time
+            p.pictures[i] = pictures
+        } else if p.told & button != 0 && is_new(p.times[i], p.pictures[i], time, pictures) { told |= button }
+    }
+    p.held = held
+    p.told = told
+    told
 }
 
 fn Services.input(mut s: Services, kind: Kind, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
@@ -33,25 +71,30 @@ fn Services.input(mut s: Services, kind: Kind, mut c: Call) -> Option<u32> needs
             c.reply.copies.push(switch.kernel.open_shared(c.h, s.pads.memory) ?? fail refused("the program has too many handles"))
             .Some(SUCCESS)
         }
-        // Which controllers and players the program can handle. It gets the handheld's in any case.
-        (.Input, 100 | 102 | 103 | 109) => .Some(SUCCESS)
+        // Whether the program wants touches, and which controllers and players it can handle. It gets touches
+        // and the handheld's controllers in any case.
+        (.Input, 11 | 100 | 102 | 103 | 109) => .Some(SUCCESS)
         _ => .None
     }
+}
+
+fn Services.refresh_input(mut s: Services, h: host.Host) needs { host.Native, switch.kernel.Entry, Outside } {
+    s.refresh_pads(h)
+    s.refresh_touches(h)
 }
 
 /// Adds the controller's state to the last 17.
 fn Services.refresh_pads(mut s: Services, h: host.Host) needs { host.Native, switch.kernel.Entry, Outside } {
     Outside.input(s.device.input, s.device.data, s.pads.scratch)
     let p = host.at<Pad>(s.pads.scratch).read()
+    let buttons = s.pads.presses.follow(p.buttons, host.clock_time(h.clock), s.queue.next_order)
     s.pads.samples += 1
     let n = s.pads.samples
     let state = std.bytes.Bytes.new()
-    for v in [n, n, p.buttons.to_u64() | stick_buttons(p.left_x, p.left_y) << 16 | stick_buttons(p.right_x, p.right_y) << 20] { state.push_u64_le(v) }
+    for v in [n, n, buttons.to_u64() | stick_buttons(p.left_x, p.left_y) << 16 | stick_buttons(p.right_x, p.right_y) << 20] { state.push_u64_le(v) }
     for v in [p.left_x.to_u32(), p.left_y.to_u32(), p.right_x.to_u32(), p.right_y.to_u32(), CONNECTED, 0] { state.push_u32_le(v) }
     s.write_pads(h, PAD_STATES + 32 + n % STATES * STATE_BYTES, state)
-    let header = std.bytes.Bytes.new()
-    for v in [0u64, STATES, n % STATES, std.num.min(n, STATES)] { header.push_u64_le(v) }
-    s.write_pads(h, PAD_STATES, header)
+    s.write_pads(h, PAD_STATES, states_header(n))
     if n == 1 {
         for (at, value) in [(PAD_STYLE, HANDHELD), (PAD_DEVICES, BOTH_DEVICES)] {
             let word = std.bytes.Bytes.new()
@@ -59,6 +102,13 @@ fn Services.refresh_pads(mut s: Services, h: host.Host) needs { host.Native, swi
             s.write_pads(h, at, word)
         }
     }
+}
+
+/// Says that the last of the 17 states is number `n`.
+fn states_header(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for v in [0u64, STATES, n % STATES, std.num.min(n, STATES)] { out.push_u64_le(v) }
+    out
 }
 
 fn Services.write_pads(s: Services, h: host.Host, at: u64, bytes: [u8]) needs { host.Native, switch.kernel.Entry } {

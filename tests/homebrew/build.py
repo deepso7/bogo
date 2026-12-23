@@ -18,6 +18,8 @@ EXAMPLES = {
     "simplegfx": "graphics/simplegfx",
     "read-controls": "hid/read-controls",
     "playtone": "audio/playtone",
+    "touch-screen": "hid/touch-screen",
+    "barrier": "misc/barrier",
 }
 
 
@@ -53,12 +55,18 @@ def build_izdoom():
     spec.loader.exec_module(script)
     folder, romfs = script.prepare(work), work / "izdoom.romfs"
     run(DEVKITPRO / "tools/bin/build_romfs", folder, romfs)
+    # The game closes its RomFS with the WAD file in it still open. When the C library then closes all
+    # files at the end, it calls through a null pointer, on a Switch too. The system closes both anyway.
+    source = (root / "native/switch.c").read_text()
+    close = "    if (mounted_romfs) romfsExit();\n"
+    assert source.count(close) == 1
+    (work / "switch.c").write_text(source.replace(close, ""))
     libnx = DEVKITPRO / "libnx"
     elf, nro = work / "izdoom.elf", work / "izdoom.nro"
     run(DEVKITPRO / "devkitA64/bin/aarch64-none-elf-gcc", *script.COMMON_FLAGS, "-march=armv8-a+crc+crypto",
-        "-mtune=cortex-a57", "-mtp=soft", "-fPIE", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__", "-I", work,
+        "-mtune=cortex-a57", "-mtp=soft", "-fPIE", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__", "-I", work, "-I", root / "native",
         "-isystem", libnx / "include", f"-specs={libnx / 'switch.specs'}", f"-L{libnx / 'lib'}", *script.CORE,
-        root / "native/switch.c", "-lnx", "-lm", "-o", elf)
+        work / "switch.c", "-lnx", "-lm", "-o", elf)
     run(DEVKITPRO / "tools/bin/elf2nro", elf, nro, f"--romfs={romfs}")
     keep("izdoom", nro)
 

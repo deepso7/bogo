@@ -15,6 +15,10 @@ struct Controllers {
     pad: Pad
     /// Pressed since the program last looked, so that a quick tap isn't lost.
     fresh: u32
+    /// What was fresh when the program looked, for all who look within the same `tap_sample`.
+    tap: u32
+    unused: u32
+    tap_sample: u64
     /// The styles the program supports, as bits.
     styles: u32
     hold: u32
@@ -25,7 +29,7 @@ struct Controllers {
     events: [u32; 9]
 }
 
-const NEW_CONTROLLERS: Controllers = Controllers { pad: NO_PAD, fresh: 0, styles: 0, hold: 0, low: 0, high: 0, events: [0; 9] }
+const NEW_CONTROLLERS: Controllers = Controllers { pad: NO_PAD, fresh: 0, tap: 0, unused: 0, tap_sample: 0, styles: 0, hold: 0, low: 0, high: 0, events: [0; 9] }
 
 /// Bits of `nn::hid::NpadStyleSet`, by switchbrew.org/wiki/HID_services.
 const STYLE_FULL: u32 = 1
@@ -152,6 +156,18 @@ pub fn pad_changed(s: System, pad: Pad) needs { host.C, std.Unsafe } {
     })
 }
 
+/// The buttons for a look at `sample`. A tap that has ended is there for every look at the first sample
+/// that has it: a game may ask in several places for each of its pictures.
+fn Controllers.look(mut k: Controllers, sample: u64) -> u32 {
+    if sample != k.tap_sample { k.tap = 0 }
+    if k.fresh != 0 {
+        k.tap |= k.fresh
+        k.tap_sample = sample
+        k.fresh = 0
+    }
+    k.pad.buttons | k.tap
+}
+
 /// Fills in the state of the controller whose number is at `id_at`, in the style the program asks for.
 priv fn Call.give_states(c: Call, _count: u64, style: u32, id_at: u64) -> u64 needs { host.Native } {
     let .Some(id) = c.get<u32>(id_at) else { return c.bad_pointer() }
@@ -160,13 +176,13 @@ priv fn Call.give_states(c: Call, _count: u64, style: u32, id_at: u64) -> u64 ne
         let k = s.controllers
         if style_of(k.styles, id) != style { return s }
         let p = k.pad
-        out.buttons = (p.buttons | k.fresh).to_u64() | stick_buttons(p.left_x, p.left_y) << 16 | stick_buttons(p.right_x, p.right_y) << 20
+        out.buttons = k.look(out.sample).to_u64() | stick_buttons(p.left_x, p.left_y) << 16 | stick_buttons(p.right_x, p.right_y) << 20
         out.left_x = p.left_x
         out.left_y = p.left_y
         out.right_x = p.right_x
         out.right_y = p.right_y
         out.attributes = CONNECTED | if style == STYLE_FULL { 0 } else { BOTH_HALVES }
-        State { controllers: Controllers { fresh: 0, ..k }, ..s }
+        State { controllers: k, ..s }
     })
     c.give(0, out)
 }

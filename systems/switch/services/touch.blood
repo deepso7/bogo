@@ -1,0 +1,79 @@
+/// The touch screen, in the same shared memory as the controller.
+namespace switch.services
+
+/// See libnx's hid.h.
+priv const TOUCH_STATES: u64 = 0x400
+priv const TOUCH_STATE_BYTES: u64 = 0x298
+priv const MAX_FINGERS: u64 = 10
+
+/// A finger on the picture, in its pixels, or beside it.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Finger { pub id: i32, pub x: i32, pub y: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Touches { pub count: u32, pub fingers: [Finger; 10] }
+
+pub const NO_TOUCHES: Touches = Touches { count: 0, fingers: [Finger { id: 0, x: 0, y: 0 }; 10] }
+
+/// `time` and `pictures` are from when it came down.
+@repr(C) @derive(Copy)
+struct KnownFinger { finger: Finger, is_down: u32, time: u64, pictures: u64 }
+
+@repr(C) @derive(Copy)
+struct Fingers { samples: u64, count: u64, known: [KnownFinger; 10] }
+
+const NO_FINGERS: Fingers = Fingers { samples: 0, count: 0, known: [KnownFinger { finger: Finger { id: 0, x: 0, y: 0 }, is_down: 0, time: 0, pictures: 0 }; 10] }
+
+/// A quick tap stays as long as a quick press of a button.
+fn Fingers.follow(mut f: Fingers, now: Touches, time: u64, pictures: u64) {
+    let before = f.known[..f.count].to_vec()
+    f.count = 0
+    for t in now.fingers[..std.num.min(now.count.to_u64(), MAX_FINGERS)] {
+        let k = KnownFinger { finger: t, is_down: 1, time, pictures }
+        for b in before { if b.finger.id == t.id && b.is_down != 0 { k = KnownFinger { finger: t, ..b } } }
+        f.add(k)
+    }
+    for b in before {
+        if f.known[..f.count].any({ k => k.finger.id == b.finger.id }) || !is_new(b.time, b.pictures, time, pictures) { continue }
+        f.add(KnownFinger { is_down: 0, ..b })
+    }
+}
+
+priv fn Fingers.add(mut f: Fingers, k: KnownFinger) {
+    if f.count == MAX_FINGERS { return }
+    f.known[f.count] = k
+    f.count += 1
+}
+
+/// Adds the fingers to the last 17 states. The Switch counts 1280 by 720 points, whatever the size of the
+/// picture.
+fn Services.refresh_touches(mut s: Services, h: host.Host) needs { host.Native, switch.kernel.Entry, Outside } {
+    Outside.touch(s.device.touch, s.device.data, s.pads.scratch)
+    s.fingers.follow(host.at<Touches>(s.pads.scratch).read(), host.clock_time(h.clock), s.queue.next_order)
+    s.fingers.samples += 1
+    let n = s.fingers.samples
+    let places: Vec<(u32, u32, u32)> = []
+    for k in s.fingers.known[..s.fingers.count] {
+        let (x, y) = (to_points(k.finger.x, s.queue.width, WIDTH), to_points(k.finger.y, s.queue.height, HEIGHT))
+        if x is .Some(px) && y is .Some(py) { places.push((k.finger.id.to_u32(), px, py)) }
+    }
+    s.write_pads(h, TOUCH_STATES + 32 + n % STATES * TOUCH_STATE_BYTES, touch_state(n, places))
+    s.write_pads(h, TOUCH_STATES, states_header(n))
+}
+
+/// `.None` beside the picture.
+fn to_points(at: i32, size: u32, points: u32) -> Option<u32> {
+    if at < 0 || at.to_u32() >= size { return .None }
+    .Some((at.to_u64() * points.to_u64() / size.to_u64()).to_u32())
+}
+
+/// `HidTouchScreenStateAtomicStorage`, for fingers without a size.
+priv fn touch_state(n: u64, places: [(u32, u32, u32)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(n)
+    out.push_u64_le(n)
+    out.push_u64_le(places.len())
+    for (id, x, y) in places { for v in [0u32, 0, 0, id, x, y, 0, 0, 0, 0] { out.push_u32_le(v) } }
+    out.resize(TOUCH_STATE_BYTES, 0)
+    out
+}

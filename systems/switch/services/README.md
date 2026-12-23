@@ -2,7 +2,7 @@
 
 Answers the messages that a program sends to the Switch's system services. Homebrew made with libnx reaches the screen, controller, loudspeaker and SD card only this way.
 
-Call `start` between `switch.kernel.start` and `host.run`, with a folder for the SD card, the folder with the program's `romfs.bin` and a `Device`: the addresses of five functions that show a picture, wait for the display, read the controller and take sound. `recorder.blood` is a device for tests. It keeps chosen pictures and all sound in files, and plays the controller from a script; `bogo run` uses it with `--keep`, `--pictures`, `--until`, `--input` and `--sound`. The app's own device is `apps/android/services.blood`.
+Call `start` between `switch.kernel.start` and `host.run`, with a folder for the SD card, the folder with the program's `romfs.bin` and a `Device`: the addresses of six functions that show a picture, wait for the display, read the controller and the touch screen, and take sound. `recorder.blood` is a device for tests. It keeps chosen pictures and all sound in files, and plays the controller from a script; `bogo run` uses it with `--keep`, `--pictures`, `--until`, `--input` and `--sound`. The app's own device is `apps/android/services.blood`.
 
 | File | Job |
 |---|---|
@@ -10,7 +10,7 @@ Call `start` between `switch.kernel.start` and `host.run`, with a folder for the
 | `message.blood` | Reading a message and writing the reply |
 | `system.blood` | `sm:`, `set:sys`, `apm`, `time:u` |
 | `applet.blood` | `appletOE`: focus and leaving |
-| `input.blood` | `hid`: the shared memory with the controller |
+| `input.blood`, `touch.blood` | `hid`: the shared memory with the controller and the touch screen |
 | `files.blood` | `fsp-srv`: the SD card and the program's own files |
 | `nvidia.blood` | `nvdrv`: only numbers for picture memory, no GPU |
 | `parcel.blood`, `display.blood` | `vi:m` and the queue of pictures, RGBA or RGB565, block-linear |
@@ -32,10 +32,12 @@ There is one lock. No command waits for anything, so nobody holds it for long. T
 - **System version 5.1.0.** libnx then uses the older, simpler commands. Newer ones do the same in other ways.
 - **Pictures are shown when the program queues them**, not when the display asks. The device gets each picture once and in order, which makes runs with a script repeat bit for bit. A program that queues faster than the display still waits, because memory comes back once per display picture.
 - **The controller is read after each picture and for each display picture.** The first makes scripts exact, the second serves programs that don't draw.
+- **A press or a touch stays until two more pictures were queued**, or for 100 ms if none are. Programs read the memory without telling us, most of them once a picture, so a shorter one could come and go unseen. The price is that a quick tap seems up to two pictures long. Keeping it for a fixed time would be simpler, but too short for a slow program or too long for a fast one.
 
 ## Unlike a Switch
 
-- The controller is always the handheld's own pair, without motion, touch or vibration. A press that is let go at once can be missed; one of 100 ms never was.
+- The controller is always the handheld's own pair, without motion or vibration.
+- Touches have a place but no size, angle or time.
 - The program is always in front and never gets a message. The app stops the whole program while it is in the background.
 - Dates are in UTC. A file's dates are answered as unknown.
 - Names on the card differ by case.

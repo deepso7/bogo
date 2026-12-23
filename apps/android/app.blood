@@ -63,6 +63,8 @@ shareable extern service Android {
     fn pointer_x(event: u64, pointer: u64) -> f32 = "AMotionEvent_getX"
     fn pointer_y(event: u64, pointer: u64) -> f32 = "AMotionEvent_getY"
     fn axis(event: u64, axis: i32, pointer: u64) -> f32 = "AMotionEvent_getAxisValue"
+    fn past_count(event: u64) -> u64 = "AMotionEvent_getHistorySize"
+    fn past_axis(event: u64, axis: i32, pointer: u64, past: u64) -> f32 = "AMotionEvent_getHistoricalAxisValue"
     fn dup2(from: i32, to: i32) -> i32 = "dup2"
     fn strdup(text: u64) -> u64 = "strdup"
     fn new_configuration() -> u64 = "AConfiguration_new"
@@ -178,6 +180,8 @@ priv fn locale_of(activity: u64) -> str needs { Android, std.Unsafe } {
 }
 
 priv fn image_page() -> u64 { 0x4000 }
+/// Where the `PictureTimes` are in that page.
+priv const PICTURE_TIMES: u64 = 0x1000
 
 /// In the order of `ANativeActivityCallbacks`. 0 leaves a callback out.
 priv fn set_callbacks(table: u64) needs { Callbacks, std.Unsafe } {
@@ -453,12 +457,9 @@ priv const FROM_JOYSTICK: i32 = 0x0100_0010
 priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gfx.C, Android } {
     let source = Android.event_source(event)
     if source & FROM_JOYSTICK == FROM_JOYSTICK {
-        let p = read_axes(event)
-        change_input(a, { before =>
-            let i = before
-            move_axes(mut i, p)
-            i
-        })
+        // Android puts movements together, and a tap on the direction pad may have come and gone in one.
+        for n in 0..Android.past_count(event) { follow_axes(a, read_axes({ axis => Android.past_axis(event, axis, 0, n) })) }
+        follow_axes(a, read_axes({ axis => Android.axis(event, axis, 0) }))
         return true
     }
     if source & FROM_POINTER == 0 { return false }
@@ -486,6 +487,14 @@ priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gf
     true
 }
 
+priv fn follow_axes(a: App, p: PadAxes) needs { host.C, std.Unsafe } {
+    change_input(a, { before =>
+        let i = before
+        move_axes(mut i, p)
+        i
+    })
+}
+
 /// Where the program's picture is in the window, whoever draws it, and the window's size.
 priv fn layout_now(a: App) -> (Layout, u32, u32) needs { host.C, std.Unsafe, gfx.C } {
     let shown = switch.vulkan.shown_sizes(a.vulkan)
@@ -507,8 +516,8 @@ priv fn touch_place(place: (Layout, u32, u32), event: u64, pointer: u64) -> (i32
 }
 
 /// Gamepads differ in the axes they use for triggers.
-priv fn read_axes(event: u64) -> PadAxes needs { Android } {
-    let v: Vec<f32> = [Android.axis(event, axis, 0) for axis in 0..24i32]
+priv fn read_axes(value: |i32| -> f32) -> PadAxes {
+    let v: Vec<f32> = [value(axis) for axis in 0..24i32]
     PadAxes { left: (v[0], v[1]), right: (v[11], v[14]), triggers: (std.num.max(v[17], v[23]), std.num.max(v[18], v[22])), hat: (v[15], v[16]) }
 }
 

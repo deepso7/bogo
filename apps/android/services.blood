@@ -5,6 +5,7 @@ shareable extern service DeviceCalls {
     @c_symbol("bogo_device_present") fn present() -> std.ffi.CFn<fn(u64, u64, u32, u32)>
     @c_symbol("bogo_device_wait") fn wait() -> std.ffi.CFn<fn(u64)>
     @c_symbol("bogo_device_input") fn input() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_device_touch") fn touch() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("bogo_device_play") fn play() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_device_queued") fn queued() -> std.ffi.CFn<fn(u64) -> u64>
 }
@@ -12,14 +13,45 @@ shareable extern service DeviceCalls {
 /// `app` is the address of the `App`.
 priv fn service_device(app: u64) -> switch.services.Device needs { DeviceCalls } {
     switch.services.Device {
-        data: app, present: DeviceCalls.present().raw(), wait: DeviceCalls.wait().raw(), input: DeviceCalls.input().raw()
+        data: app, present: DeviceCalls.present().raw(), wait: DeviceCalls.wait().raw(), input: DeviceCalls.input().raw(), touch: DeviceCalls.touch().raw()
         play: DeviceCalls.play().raw(), queued: DeviceCalls.queued().raw()
     }
 }
 
+/// When the program's pictures came, for the log. Like `host.Pace`, but in raw memory.
+@repr(C) @derive(Copy)
+struct PictureTimes { last: u64, start: u64, worked: u64, count: u64, times: [u64; 1024] }
+
+priv const TIMES_NS: u64 = 5_000_000_000
+
+/// Answers a line every few seconds. `work` is how long the thread that shows them has worked.
+fn PictureTimes.add(mut t: PictureTimes, now: u64, work: u64) -> Option<str> {
+    let first = t.last == 0
+    if !first {
+        t.times[t.count] = std.u64.saturating_sub(now, t.last)
+        t.count += 1
+    }
+    t.last = now
+    if !first && t.count < 1024 && now - t.start < TIMES_NS { return .None }
+    let line: Option<str> = if first { .None } else { .Some(host.pace_line(t.times[..t.count], now - t.start, std.u64.saturating_sub(work, t.worked))) }
+    t.start = now
+    t.worked = work
+    t.count = 0
+    line
+}
+
+/// Only one thread at a time shows a picture: it holds the services' lock.
 @c_fn("bogo_device_present")
 priv fn device_present(app: u64, pixels: u64, width: u32, height: u32) {
-    provide { host.C, std.Unsafe, gfx.C } { provide { host.Call } { let _ = show_picture(app_at(app), Picture { pixels, width, height }) } }
+    provide { host.C, std.Unsafe, gfx.C } { provide { host.Call } {
+        let a = app_at(app)
+        let _ = show_picture(a, Picture { pixels, width, height })
+        let place = host.at<PictureTimes>(app + PICTURE_TIMES)
+        let t = place.read()
+        let line = t.add(host.clock_time(a.clock), host.thread_time())
+        place.write(t)
+        if line is .Some(l) { host.android_log(l) }
+    } }
 }
 
 @c_fn("bogo_device_wait")
@@ -33,6 +65,19 @@ priv fn device_input(app: u64, mut pad: switch.services.Pad) {
             let p = pad_of(Input { keys: s.input.keys | s.input.fresh, ..s.input }, s.nintendo_layout != 0)
             pad = switch.services.Pad { buttons: p.buttons, left_x: p.left_x, left_y: p.left_y, right_x: p.right_x, right_y: p.right_y }
             Shared { input: Input { fresh: 0, ..s.input }, ..s }
+        })
+    }
+}
+
+@c_fn("bogo_device_touch")
+priv fn device_touch(app: u64, mut touches: switch.services.Touches) {
+    provide { host.C, std.Unsafe } {
+        change(app_at(app), { s =>
+            let input = s.input
+            let (count, places) = take_touches(mut input)
+            touches.count = count
+            for n in 0..count.to_u64() { touches.fingers[n] = switch.services.Finger { id: places[n].id, x: places[n].x, y: places[n].y } }
+            Shared { input, ..s }
         })
     }
 }

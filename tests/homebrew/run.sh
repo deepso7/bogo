@@ -7,17 +7,19 @@
 #
 # usage: run.sh FOLDER [qemu] [app]        both by default. FOLDER is where fetch.sh and build.sh worked
 #
-# Variables are those of tests/common.sh. PROGRAMS="izdoom" runs only that one in the app. SAVE=1 makes the pictures from qemu the expected ones, after
-# looking at them in $WORK/pictures. KEEP_APP=1 leaves the app on the device, with Doom in it.
+# Variables are those of tests/common.sh. PROGRAMS="izdoom" runs only that one in the app. SAVE=1 makes
+# the pictures from qemu the expected ones, after looking at them in $WORK/pictures. KEEP_APP=1 leaves
+# the app on the device.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 folder=$(cd "$1" && pwd)
 shift
 . "$here/../common.sh"
+. "$here/app.sh"
 root=$(cd "$here/../.." && pwd)
 mkdir -p "$WORK/pictures" "$WORK/files"
 places=${*:-qemu app}
-programs="hello-world simplegfx read-controls playtone izdoom"
+programs="hello-world simplegfx read-controls playtone touch-screen barrier izdoom"
 expected=$here/pictures.txt
 
 # run NAME INPUT PICTURES UNTIL PATTERN: PICTURES are numbers with commas. Saves stay between runs.
@@ -47,19 +49,21 @@ test_qemu() {
     for name in hello-world simplegfx read-controls playtone; do run "$name" plus 1,20 0 "result: exited"; done
     run simplegfx plus 7 7 "result: stopped after 7 pictures"
     run read-controls hold-a 30 30 "result: stopped after 30 pictures"
+    run touch-screen touch 20,30,40 50 "result: stopped after 50 pictures"
+    # Four threads that wait for each other twice. Their order isn't fixed, so only the end is checked.
+    run barrier plus "" 0 "result: exited"
     run playtone hold-a 30 60 "result: stopped after 60 pictures"
     python3 "$here/sound.py" tone "$WORK/playtone.raw" 220 || fail "qemu playtone" "not the tone of button A"
     # A new game in the wide picture, some steps and shots, and a saved game. Then that game goes on.
     run izdoom izdoom 15,78,170,265,350,420,500 510 "result: stopped after 510 pictures"
     python3 "$here/sound.py" loud "$WORK/izdoom.raw" || fail "qemu izdoom" "no sound"
     run izdoom izdoom-again 38,110,155 160 "result: stopped after 160 pictures"
+    run izdoom izdoom-quit 60 0 "result: exited"
     echo "qemu: $matched pictures match, $failures failures"
 }
 
 test_app() {
-    app=dev.bogo.homebrew
-    app_files=/sdcard/Android/data/$app/files
-    build_app
+    build_app dev.bogo.homebrew homebrew
     # Folders that the app made can't be deleted over adb, only with the app.
     "$ADB" uninstall "$app" >/dev/null 2>&1 || true
     "$ADB" install "$WORK/homebrew.apk" >/dev/null
@@ -68,37 +72,24 @@ test_app() {
     echo "app: $failures failures"
 }
 
-# The ordinary app under another name, so that a program of somebody else in it is left alone.
-build_app() {
-    android_flags="--sysroot='$llvm/sysroot' -resource-dir='$(newest "$llvm/lib/clang")' --rtlib=compiler-rt --unwindlib=none"
-    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio"
-    BLOOD_CC=$WORK/cc-app build android.main --target android-arm64 -o "$WORK/libbogo.so"
-    mkdir -p "$WORK/lib/lib/arm64-v8a" && cp "$WORK/libbogo.so" "$WORK/lib/lib/arm64-v8a/"
-    "$BUILD_TOOLS/aapt2" compile -o "$WORK/resources.zip" --dir "$root/apps/android/res"
-    "$BUILD_TOOLS/aapt2" link "$WORK/resources.zip" --manifest "$root/apps/android/AndroidManifest.xml" --rename-manifest-package dev.bogo.homebrew -I "$PLATFORM_JAR" -o "$WORK/base.apk"
-    (cd "$WORK/lib" && python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "a").write("lib/arm64-v8a/libbogo.so")' "$WORK/base.apk")
-    "$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/base.apk" "$WORK/homebrew.apk"
-    mkdir -p "$(dirname "$KEY")"
-    [ -f "$KEY" ] || keytool -genkeypair -keystore "$KEY" -storepass android -alias bogo -dname CN=bogo -keyalg RSA -validity 10000 2>/dev/null
-    "$BUILD_TOOLS/apksigner" sign --ks "$KEY" --ks-pass pass:android "$WORK/homebrew.apk"
-}
-
 # Picture 20 is what the program shows while nobody touches anything: in Doom the title.
 run_app() {
-    name=$1 on_device=/data/local/tmp/bogo-homebrew
-    "$ADB" shell "am force-stop $app; rm -rf $on_device && mkdir -p $on_device/rom"
-    "$ADB" push "$WORK/homebrew-android/$name" "$on_device/pack" >/dev/null
-    [ ! -e "$folder/nro/$name.romfs" ] || "$ADB" push "$folder/nro/$name.romfs" "$on_device/rom/romfs.bin" >/dev/null
-    "$ADB" shell "am start -W -n $app/android.app.NativeActivity" >/dev/null
-    "$ADB" shell "am force-stop $app; rm -rf $app_files/pack $app_files/rom $app_files/save && cp -r $on_device/* $app_files/ && mkdir $app_files/save && rm -rf $on_device"
+    name=$1
+    put_program "$name"
+    "$ADB" shell "rm -rf $app_files/save && mkdir $app_files/save"
     since=$("$ADB" shell "date +'%m-%d %H:%M:%S.%3N'")
     "$ADB" shell am start -W -n "$app/android.app.NativeActivity" >/dev/null
     sleep 4
     "$ADB" shell screencap >"$WORK/pictures/app-$name.raw"
-    if [ "$name" != simplegfx ]; then
-        still=$WORK/pictures/plus-$name-20.ppm
-        [ "$name" != izdoom ] || still=$WORK/pictures/izdoom-izdoom-15.ppm
-        python3 "$here/screen.py" "$WORK/pictures/app-$name.raw" "$still" || fail "app $name" "the screen shows something else than in qemu"
+    case $name in
+    # These don't look the same every time.
+    simplegfx | barrier) still= ;;
+    izdoom) still=izdoom-izdoom-15 ;;
+    touch-screen) still=touch-touch-screen-40 ;;
+    *) still=plus-$name-20 ;;
+    esac
+    if [ -n "$still" ]; then
+        python3 "$here/screen.py" "$WORK/pictures/app-$name.raw" "$WORK/pictures/$still.ppm" || fail "app $name" "the screen shows something else than in qemu"
     fi
     if [ "$name" != izdoom ]; then
         "$ADB" shell input keyevent --duration 100 BUTTON_START

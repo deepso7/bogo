@@ -90,7 +90,7 @@ From GitHub searches for libnx programs with `framebufferCreate`, read one by on
 
 | Program | Licence | Draws with | Sound | Data | |
 | --- | --- | --- | --- | --- | --- |
-| [switch-examples](https://github.com/switchbrew/switch-examples) `6697868`: `hello-world`, `simplegfx`, `read-controls`, `playtone` | none given | console, framebuffer | `audout` | none | **chosen** |
+| [switch-examples](https://github.com/switchbrew/switch-examples) `6697868`: `hello-world`, `simplegfx`, `read-controls`, `playtone`, `touch-screen`, `barrier` | none given | console, framebuffer | `audout` | none | **chosen** |
 | [IZDOOM](https://github.com/byizmysh/IZDOOM) `6ff8dbc` | GPL-2.0 | 1280×720 framebuffer, widescreen | effects and OPL music through `audout` | Doom's shareware episode | **chosen** |
 | [nxquake](https://github.com/fgsfdsfgs/nxquake) `fb7287f` | GPL-2.0 | OpenGL; the software renderer has no video file | `audout` | LibreQuake would do | needs the GPU |
 | [doomswitch](https://github.com/samar-01/doomswitch) `177af05` | GPL-2.0 | framebuffer | none | any WAD | needs sockets, no sound |
@@ -104,10 +104,41 @@ includes John Carmack's mail about that in `LICENSES/DOOM1-SHAREWARE.txt`. The p
 Switch 2 with another library, libounce. Our recipe takes its sources and its preparation of the data
 unchanged, and builds them with libnx for the first Switch's processor. `native/switch.c` still supports that.
 
-`tests/homebrew` fetches and builds all five at these commits. Neither sources nor programs are kept here.
+`tests/homebrew` fetches and builds all seven at these commits. Neither sources nor programs are kept here.
 
-All five run, in `bogo run` under qemu and in the app:
+All seven run, in `bogo run` under qemu and in the app:
 
     tests/homebrew/fetch.sh FOLDER && tests/homebrew/build.sh FOLDER && tests/homebrew/run.sh FOLDER
+
+`tests/homebrew/doom.sh SERIAL FOLDER` installs Doom on a device as an app of its own, to be played.
+
+### IZDOOM's crash at the end
+
+Leaving IZDOOM by its menu crashed in `_lseek_r`, at address `0x30`. That is the game's bug. It calls
+`romfsExit()` while its WAD file is still open. That takes the RomFS out of newlib's table of devices. `exit`
+then closes all open files, and newlib calls through the empty place in the table. The same steps in a program
+of 30 lines crash in bogo at the same address, and don't if the file is closed first. They do exactly the same
+in a plain arm64 Linux program with devkitPro's newlib under qemu, with nothing of bogo in it. So `build.py`
+leaves that one call out: the system closes everything anyway.
+
+### The other examples
+
+We also tried the rest of switch-examples that don't need the GPU, once each. `barrier`, `user_events`,
+`user_timers`, `sdmc`, `time` and `vt52-demo` run and show the right thing. `romfs` was
+tried only without its files, and `exception-handler` crashes on purpose, but bogo doesn't call its handler. The
+others stop with the name of what is missing:
+
+| Missing | Example |
+| --- | --- |
+| `audren:u`, the sound mixer | `audren-simple` |
+| `audin:u`, `hwopus` | `echo`, `hwopus-decoder` |
+| `hid` 66 and 203: motion, vibration | `sixaxis`, `vibration` |
+| `hid:dbg` | `abstracted-pad` |
+| `acc:u0`, `set`, `pl:u`, `psm`, `ns:am2`, `pctl:a` | accounts, language, shared font, battery and others |
+| `fsp-srv` 61 | `save` |
+| system call `0x4B` | `jit` |
+| commands of the applet services | `light-sensor`, `lockexit`, `recording`, `screenshot-overlay` |
+
+`audren` is the one most ports would need, but nearly all of those need the GPU too.
 
 ![Doom in bogo](../../tests/homebrew/doom.png)

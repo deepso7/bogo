@@ -2,13 +2,15 @@
 
 The app, without Java or C, and the runner for `adb shell`: one program, linked as a library or as an executable. `tests/run.sh` shows how both are built.
 
-The app runs the pack in `files/pack` in its external files folder, with `files/rom`, `files/save` and the number in `files/argument`. Translated shaders are kept in `files/cache`. Everything it reports goes to the log under `bogo`.
+The app runs the pack in `files/pack` in its external files folder, with `files/rom`, `files/save` and the number in `files/argument`. Translated shaders are kept in `files/cache`. Everything it reports goes to the log under `bogo` (`adb logcat -s bogo`). While a program draws with the GPU, that has a line about its frame times every five seconds. `tests/device.sh SERIAL` tries all of it on a real device.
 
 | File | Job |
 |---|---|
 | `main.blood` | The runner, and starting a program for both |
 | `app.blood` | Android's callbacks, input events and frames |
 | `life.blood` | Decides from the activity's events when the program may run |
+| `device.blood`, `gpu.blood`, `gpu_report.blood` | Say at every start what the device and its Vulkan driver are and can do |
+| `measure.blood` | With `measure` in `files/argument`, measures full-screen copies and lists all the driver has, instead of running a program |
 | `video.blood`, `layout.blood` | Pictures that the program draws itself, shown by `gfx.Screen`, and where they are in the window |
 | `input.blood` | What is held down, as one plain record |
 | `sound.blood` | The queue of samples, and the stream that plays it |

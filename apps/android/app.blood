@@ -460,7 +460,8 @@ priv fn read_axes(event: u64) -> PadAxes needs { Android } {
 
 @c_fn("bogo_app_thread")
 priv fn run_thread(page: u64) -> u64 {
-    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, std.Unsafe, Android, Callbacks } { provide { host.Call } {
+    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, std.Unsafe, Android, Callbacks, gfx.C, Properties } { provide { host.Call, vk.Calls } {
+        host.name_thread("bogo start")
         let a = host.at<App>(page).read()
         provide { std.sys.Host } { run_folder(a, if a.folder == 0 { "" } else { host.read_c_text(a.folder) }, page) }
         leave(a, ENDED)
@@ -469,18 +470,40 @@ priv fn run_thread(page: u64) -> u64 {
 }
 
 /// `folder` holds `pack`, and maybe `rom`, `save` and a file called `argument`.
-priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, Android, Callbacks, std.sys.Fs } {
+priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, Android, Callbacks, gfx.Native, Properties, std.sys.Fs } {
     keep_errors("$folder/errors.txt")
     if !(std.sys.Fs.exists("$folder/cache") ?? false) { let _ = try std.sys.Fs.create_dir("$folder/cache") }
+    log_device()
+    let argument = (std.sys.Fs.read_text("$folder/argument") ?? "0").trim().clone()
+    if argument == "measure" {
+        log_measured()
+        return
+    }
     let functions = app_functions(page)
     for f in switch.graphics.functions(a.graphics) { functions.push(f.clone()) }
     let options = host.Options {
         functions, android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock
     }
-    let argument = std.sys.Fs.read_text("$folder/argument") ?? "0"
-    options.argument = std.num.parse_u64(argument.trim()) ?? 0
+    options.argument = std.num.parse_u64(argument) ?? 0
     let line = try { "result: returned ${run_pack("$folder/pack", options)?}" } catch { host.Error { problem } => "bogo: $problem" }
     host.android_log(line)
+}
+
+/// Says what the device and its GPU are, before anything can go wrong.
+priv fn log_device() needs { host.Native, gfx.Native, Properties, std.sys.Fs } {
+    for l in describe_device(gfx.C.calloc(PROPERTY_BYTES, 1)) { host.android_log(l) }
+    try {
+        let p = open_probe()?
+        for l in describe_gpu(p.facts(), p.extensions()) { host.android_log(l) }
+        p.close()
+    } catch { host.Error { problem } => host.android_log("vulkan: $problem") }
+}
+
+priv fn log_measured() needs { host.Native, gfx.Native } {
+    try {
+        for l in measure()? { host.android_log(l) }
+        host.android_log("result: measured")
+    } catch { host.Error { problem } => host.android_log("bogo: $problem") }
 }
 
 /// Blood reports its own failures on standard error, which an app doesn't have, and then ends the

@@ -1,0 +1,168 @@
+/// Asks the Vulkan driver what it is and what it can do, and measures what showing a picture costs.
+/// This has an instance and a device of its own, so that nothing here depends on the program's.
+namespace android
+
+bundle Driver = { host.C, gfx.C, std.Unsafe, vk.Calls }
+
+/// `VkPhysicalDeviceDriverProperties`
+@repr(C) @derive(Copy)
+priv struct DriverProperties {
+    s_type: u32 = 1_000_196_000
+    p_next: u64 = 0
+    id: u32 = 0
+    name: [u8; 256] = [0; 256]
+    info: [u8; 256] = [0; 256]
+    conformance: u32 = 0
+}
+
+struct Probe {
+    f: vk.Functions
+    get: u64
+    instance: u64
+    physical: u64
+    /// Memory for structs, and how much of it is used. Nothing is given back before `close`.
+    room: u64
+    used: u64
+}
+
+priv const ROOM: u64 = 0x10_0000
+priv const VULKAN_1_1: u32 = 0x40_1000
+priv const VULKAN_1_3: u32 = 0x40_3000
+
+fn Probe.take(mut p: Probe, bytes: u64) -> u64 needs { std.Unsafe } {
+    let at = p.room + p.used
+    p.used = image.align_up(p.used + bytes, 16)
+    assert p.used <= ROOM
+    at
+}
+
+fn Probe.put<T: std.Copy>(mut p: Probe, move value: T) -> u64 needs { std.Unsafe } {
+    let at = p.take(std.mem.size_of<T>())
+    host.at<T>(at).write(move value)
+    at
+}
+
+fn good(result: i32, doing: str) fails { host.Error } { if result != 0 { fail host.bad("$doing: Vulkan error $result") } }
+
+fn open_probe() -> Probe needs { Driver } fails { host.Error } {
+    let library = host.C.dlopen(c"libvulkan.so", 2)
+    if library == 0 { fail host.bad("this device has no Vulkan") }
+    let p = Probe { f: vk.Functions {}, get: host.C.dlsym(library, c"vkGetInstanceProcAddr"), instance: 0, physical: 0, room: gfx.C.calloc(ROOM, 1), used: 0 }
+    if p.room == 0 { fail host.bad("no memory") }
+    p.f.load_global(p.get, 0)
+    let app = p.put(vk.ApplicationInfo { api_version: VULKAN_1_3 })
+    let info = p.put(vk.InstanceCreateInfo { p_application_info: app })
+    let out = p.take(8)
+    let result = p.f.create_instance(info, 0, out)
+    if result != 0 {
+        gfx.C.free(p.room)
+        good(result, "starting Vulkan")?
+    }
+    p.instance = host.at<u64>(out).read()
+    p.f.load_instance(p.get, p.instance)
+    let count = p.put(1u32)
+    result = p.f.enumerate_physical_devices(p.instance, count, out)
+    // 5: there are more.
+    if result != 0 && result != 5 || host.at<u32>(count).read() == 0 {
+        p.close()
+        fail host.bad("Vulkan has no GPU")
+    }
+    p.physical = host.at<u64>(out).read()
+    p
+}
+
+fn Probe.close(mut p: Probe) needs { Driver } {
+    p.f.destroy_instance(p.instance, 0)
+    gfx.C.free(p.room)
+}
+
+fn Probe.extensions(mut p: Probe) -> Vec<str> needs { Driver } {
+    let before = p.used
+    let count = p.put(0u32)
+    if p.f.enumerate_device_extension_properties(p.physical, 0, count, 0) != 0 { return [] }
+    let size = std.mem.size_of<vk.ExtensionProperties>()
+    let most = (ROOM - p.used - 64) / size
+    host.at<u32>(count).write(std.num.min(host.at<u32>(count).read(), most.to_u32()))
+    let list = p.take(host.at<u32>(count).read().to_u64() * size)
+    let result = p.f.enumerate_device_extension_properties(p.physical, 0, count, list)
+    let names: Vec<str> = if result != 0 && result != 5 { [] } else {
+        [host.read_c_text(list + k * size) for k in 0..host.at<u32>(count).read().to_u64()]
+    }
+    p.used = before
+    names.sort()
+    names
+}
+
+/// `VkPhysicalDeviceSubgroupProperties`
+@repr(C) @derive(Copy)
+priv struct SubgroupProperties { s_type: u32 = 1_000_094_000, p_next: u64 = 0, size: u32 = 0, stages: u32 = 0, operations: u32 = 0, quads: u32 = 0 }
+
+priv const VULKAN_1_2: u32 = 0x40_2000
+
+struct Facts {
+    properties: vk.PhysicalDeviceProperties
+    driver: DriverProperties
+    features: vk.PhysicalDeviceFeatures
+    shaders: ShaderFacts
+    /// For each of `BC_FORMATS`.
+    bc: Vec<u32>
+}
+
+/// A driver only fills in the structs that its version of Vulkan has.
+fn Probe.facts(mut p: Probe) -> Facts needs { Driver } {
+    let plain = p.put(vk.PhysicalDeviceProperties {})
+    p.f.get_physical_device_properties(p.physical, plain)
+    let api = host.at<vk.PhysicalDeviceProperties>(plain).read().api_version
+    let floats = p.put(vk.PhysicalDeviceFloatControlsProperties {})
+    let driver = p.put(DriverProperties { p_next: floats })
+    let subgroups = p.put(SubgroupProperties { p_next: if api >= VULKAN_1_2 { driver } else { 0 } })
+    let demote = p.put(vk.PhysicalDeviceShaderDemoteToHelperInvocationFeatures {})
+    let parameters = p.put(vk.PhysicalDeviceShaderDrawParametersFeatures { p_next: if api >= VULKAN_1_3 { demote } else { 0 } })
+    let (properties, features) = (p.put(vk.PhysicalDeviceProperties2 { p_next: subgroups }), p.put(vk.PhysicalDeviceFeatures2 { p_next: parameters }))
+    if api >= VULKAN_1_1 {
+        p.f.get_physical_device_properties2(p.physical, properties)
+        p.f.get_physical_device_features2(p.physical, features)
+    }
+    let can = host.at<vk.PhysicalDeviceFeatures2>(features).read().features
+    let format = p.put(vk.FormatProperties {})
+    let bc: Vec<u32> = []
+    for k in 0..BC_FORMATS.len() {
+        p.f.get_physical_device_format_properties(p.physical, vk.FORMAT_BC1_RGB_UNORM_BLOCK + k.to_u32(), format)
+        bc.push(host.at<vk.FormatProperties>(format).read().optimal_tiling_features)
+    }
+    Facts {
+        properties: host.at<vk.PhysicalDeviceProperties>(plain).read(), driver: host.at<DriverProperties>(driver).read(), features: can, bc
+        shaders: ShaderFacts {
+            api, features: can, demote: host.at<vk.PhysicalDeviceShaderDemoteToHelperInvocationFeatures>(demote).read().shader_demote_to_helper_invocation == 1
+            draw_parameters: host.at<vk.PhysicalDeviceShaderDrawParametersFeatures>(parameters).read().shader_draw_parameters == 1
+            floats: host.at<vk.PhysicalDeviceFloatControlsProperties>(floats).read(), subgroup_operations: host.at<SubgroupProperties>(subgroups).read().operations
+        }
+    }
+}
+
+/// Lines for the log.
+fn describe_gpu(f: Facts, extensions: [str]) -> Vec<str> {
+    let robust = extensions.any { e => e == "VK_EXT_robustness2" }
+    let missing: Vec<str> = [
+        w.1.clone() for w in [
+            (robust, "VK_EXT_robustness2"), (f.features.geometry_shader == 1, "geometry shaders"), (f.features.tessellation_shader == 1, "tessellation")
+            (f.features.depth_clamp == 1, "depth clamp"), (f.features.fill_mode_non_solid == 1, "wireframe"), (f.features.texture_compression_astc_ldr == 1, "ASTC")
+        ] if !w.0
+    ]
+    let version = f.properties.driver_version
+    [
+        "vulkan: ${c_bytes(f.properties.device_name)}, Vulkan ${version_text(f.properties.api_version)}, driver version ${version_text(version)} (${host.hex(version.to_u64())}), ${c_bytes(f.driver.name)} ${c_bytes(f.driver.info)}"
+        "vulkan: ${extensions.len()} extensions, without ${if missing.is_empty() { "nothing we look for" } else { joined(missing, ", ") }}"
+        bc_summary(f.features.texture_compression_bc == 1, f.bc)
+        shader_summary(f.shaders)
+    ]
+}
+
+fn version_text(v: u32) -> str { "${v >> 22}.${v >> 12 & 0x3FF}.${v & 0xFFF}" }
+
+/// Text in a fixed number of bytes.
+priv fn c_bytes(bytes: [u8]) -> str {
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(bytes[..n])
+}

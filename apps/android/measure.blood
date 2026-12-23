@@ -1,0 +1,215 @@
+/// What the GPU needs to copy a picture to one of the window's size: the price of showing pictures from
+/// a thread of our own instead of drawing into the window. Then everything the driver offers.
+namespace android
+
+priv const COPIES: u64 = 32
+priv const ROUNDS: u64 = 15
+priv const WINDOW: (u32, u32) = (1920, 1080)
+priv const SMALL: (u32, u32) = (1280, 720)
+priv const TRANSFER: u32 = 0x1000
+priv const WAIT_NS: u64 = 60_000_000_000
+
+/// A device, with one of everything needed to run commands.
+priv struct Bench { p: Probe, device: u64, queue: u64, pool: u64, commands: u64, fence: u64 }
+
+/// Lines for the log. Run by the app if its `argument` is `measure`.
+fn measure() -> Vec<str> needs { Driver } fails { host.Error } {
+    let b = open_bench(open_probe()?)?
+    let result = try b.measure_copies()
+    let lines = bc_formats(b.p.facts().bc)
+    if result is .Ok(more) { for l in more { lines.push(l.clone()) } }
+    lines.push(b.p.memory_line())
+    for l in wrapped(b.p.extensions(), 700) { lines.push("extensions: $l") }
+    b.p.f.destroy_device(b.device, 0)
+    b.p.close()
+    let _ = result?
+    lines
+}
+
+/// The probe is closed if this fails.
+priv fn open_bench(move p: Probe) -> Bench needs { Driver } fails { host.Error } {
+    let b = Bench { p, device: 0, queue: 0, pool: 0, commands: 0, fence: 0 }
+    b.open() catch { host.Error { problem } => {
+        if b.device != 0 { b.p.f.destroy_device(b.device, 0) }
+        b.p.close()
+        fail host.bad(problem)
+    } }
+    b
+}
+
+priv fn Bench.open(mut b: Bench) needs { Driver } fails { host.Error } {
+    // On every phone the first family does everything.
+    let priority = b.p.put(1.0f32)
+    let queue = b.p.put(vk.DeviceQueueCreateInfo { queue_count: 1, p_queue_priorities: priority })
+    let info = b.p.put(vk.DeviceCreateInfo { queue_create_info_count: 1, p_queue_create_infos: queue })
+    let out = b.p.take(8)
+    good(b.p.f.create_device(b.p.physical, info, 0, out), "opening the GPU")?
+    b.device = host.at<u64>(out).read()
+    b.p.f.load_device(b.p.f.get_device_proc_addr_at, b.device)
+    b.p.f.get_device_queue(b.device, 0, 0, out)
+    b.queue = host.at<u64>(out).read()
+    // The commands are recorded again for each test.
+    let pool = b.p.put(vk.CommandPoolCreateInfo { flags: 2 })
+    good(b.p.f.create_command_pool(b.device, pool, 0, out), "making a command pool")?
+    b.pool = host.at<u64>(out).read()
+    let some = b.p.put(vk.CommandBufferAllocateInfo { command_pool: b.pool, command_buffer_count: 1 })
+    good(b.p.f.allocate_command_buffers(b.device, some, out), "making a command buffer")?
+    b.commands = host.at<u64>(out).read()
+    let fence = b.p.put(vk.FenceCreateInfo {})
+    good(b.p.f.create_fence(b.device, fence, 0, out), "making a fence")?
+    b.fence = host.at<u64>(out).read()
+}
+
+priv fn Bench.measure_copies(mut b: Bench) -> Vec<str> needs { Driver } fails { host.Error } {
+    let (window, same, small) = (b.make_image(WINDOW)?, b.make_image(WINDOW)?, b.make_image(SMALL)?)
+    b.begin()?
+    for i in [window, same, small] { b.prepare_image(i) }
+    b.end()?
+    let _ = b.run()?
+    b.begin()?
+    b.end()?
+    let empty = b.middle()?
+    let whole = b.p.put(vk.ImageCopy { src_subresource: COLOR, dst_subresource: COLOR, extent: vk.Extent3D { width: WINDOW.0, height: WINDOW.1, depth: 1 } })
+    b.begin()?
+    for _ in 0..COPIES {
+        b.p.f.cmd_copy_image(b.commands, same.handle, GENERAL, window.handle, GENERAL, 1, whole)
+        b.wait_for_copy()
+    }
+    b.end()?
+    let copied = b.middle()?
+    let grown = b.p.put(vk.ImageBlit { src_subresource: COLOR, src_offsets: corners_of(SMALL), dst_subresource: COLOR, dst_offsets: corners_of(WINDOW) })
+    b.begin()?
+    for _ in 0..COPIES {
+        b.p.f.cmd_blit_image(b.commands, small.handle, GENERAL, window.handle, GENERAL, 1, grown, vk.FILTER_LINEAR)
+        b.wait_for_copy()
+    }
+    b.end()?
+    let blitted = b.middle()?
+    for i in [window, same, small] {
+        b.p.f.destroy_image(b.device, i.handle, 0)
+        b.p.f.free_memory(b.device, i.memory, 0)
+    }
+    [
+        "measured: copying 1920 by 1080 takes ${each(copied, empty)} us, and enlarging 1280 by 720 to it ${each(blitted, empty)} us"
+        "measured: an empty submission and its fence take ${empty / 1000} us"
+    ]
+}
+
+/// Microseconds for one copy, without what the submission costs by itself.
+priv fn each(all: u64, empty: u64) -> str { host.tenths(std.u64.saturating_sub(all, empty) / COPIES / 100) }
+
+@derive(Copy)
+priv struct BenchImage { handle: u64, memory: u64 }
+
+priv const GENERAL: u32 = vk.IMAGE_LAYOUT_GENERAL
+priv const COLOR: vk.ImageSubresourceLayers = vk.ImageSubresourceLayers { aspect_mask: 1, layer_count: 1 }
+
+priv fn corners_of(size: (u32, u32)) -> [vk.Offset3D; 2] {
+    [vk.Offset3D {}, vk.Offset3D { x: size.0.to_i32(), y: size.1.to_i32(), z: 1 }]
+}
+
+/// Like the pictures games draw: also for drawing to, which decides how the GPU packs them.
+priv fn Bench.make_image(mut b: Bench, size: (u32, u32)) -> BenchImage needs { Driver } fails { host.Error } {
+    let info = b.p.put(vk.ImageCreateInfo {
+        image_type: vk.IMAGE_TYPE_2D, format: vk.FORMAT_R8G8B8A8_UNORM, extent: vk.Extent3D { width: size.0, height: size.1, depth: 1 }
+        mip_levels: 1, array_layers: 1, samples: 1, usage: vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+    })
+    let out = b.p.take(8)
+    good(b.p.f.create_image(b.device, info, 0, out), "making an image")?
+    let handle = host.at<u64>(out).read()
+    let needs_ = b.p.put(vk.MemoryRequirements {})
+    b.p.f.get_image_memory_requirements(b.device, handle, needs_)
+    let r = host.at<vk.MemoryRequirements>(needs_).read()
+    let memory_info = b.p.put(vk.MemoryAllocateInfo { allocation_size: r.size, memory_type_index: b.p.memory_type(r.memory_type_bits)? })
+    good(b.p.f.allocate_memory(b.device, memory_info, 0, out), "getting memory for an image")?
+    let memory = host.at<u64>(out).read()
+    good(b.p.f.bind_image_memory(b.device, handle, memory, 0), "getting memory for an image")?
+    BenchImage { handle, memory }
+}
+
+priv fn Probe.memories(mut p: Probe) -> vk.PhysicalDeviceMemoryProperties needs { Driver } {
+    let at = p.put(vk.PhysicalDeviceMemoryProperties {})
+    p.f.get_physical_device_memory_properties(p.physical, at)
+    host.at<vk.PhysicalDeviceMemoryProperties>(at).read()
+}
+
+/// The first type of the GPU's own memory among `allowed`.
+priv fn Probe.memory_type(mut p: Probe, allowed: u32) -> u32 needs { Driver } fails { host.Error } {
+    let all = p.memories()
+    for k in 0..std.num.min(all.memory_type_count, 32) {
+        if allowed >> k & 1 == 1 && all.memory_types[k.to_u64()].property_flags & vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 { return k }
+    }
+    fail host.bad("no memory for images")
+}
+
+priv fn Probe.memory_line(mut p: Probe) -> str needs { Driver } {
+    let all = p.memories()
+    let types = [
+        "${all.memory_types[k].heap_index}:${host.hex(all.memory_types[k].property_flags.to_u64())}"
+        for k in 0..std.num.min(all.memory_type_count, 32).to_u64()
+    ]
+    let heaps = ["${all.memory_heaps[k].size / 1_048_576} MB" for k in 0..std.num.min(all.memory_heap_count, 16).to_u64()]
+    "memory: heaps of ${joined(heaps, ", ")}; types by heap and properties ${joined(types, ", ")}"
+}
+
+priv fn Bench.begin(mut b: Bench) needs { Driver } fails { host.Error } {
+    let info = b.p.put(vk.CommandBufferBeginInfo {})
+    good(b.p.f.begin_command_buffer(b.commands, info), "recording")?
+}
+
+priv fn Bench.end(mut b: Bench) needs { Driver } fails { host.Error } { good(b.p.f.end_command_buffer(b.commands), "recording")? }
+
+/// Runs what was recorded, and answers how many nanoseconds that took.
+priv fn Bench.run(mut b: Bench) -> u64 needs { Driver } fails { host.Error } {
+    let before = b.p.used
+    let list = b.p.put(b.commands)
+    let fence = b.p.put(b.fence)
+    let submit = b.p.put(vk.SubmitInfo { command_buffer_count: 1, p_command_buffers: list })
+    let start = host.monotonic()
+    good(b.p.f.queue_submit(b.queue, 1, submit, b.fence), "sending work")?
+    good(b.p.f.wait_for_fences(b.device, 1, fence, 1, WAIT_NS), "waiting for the GPU")?
+    let took = host.monotonic() - start
+    good(b.p.f.reset_fences(b.device, 1, fence), "waiting for the GPU")?
+    b.p.used = before
+    took
+}
+
+/// The middle of many rounds, which also gives the GPU time to speed up.
+priv fn Bench.middle(mut b: Bench) -> u64 needs { Driver } fails { host.Error } {
+    let times: Vec<u64> = []
+    for _ in 0..ROUNDS { times.push(b.run()?) }
+    times.sort()
+    times[ROUNDS / 2]
+}
+
+priv fn Bench.prepare_image(mut b: Bench, i: BenchImage) needs { Driver } {
+    let range = vk.ImageSubresourceRange { aspect_mask: 1, level_count: 1, layer_count: 1 }
+    let barrier = b.p.put(vk.ImageMemoryBarrier {
+        dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, new_layout: GENERAL
+        src_queue_family_index: 0xFFFF_FFFF, dst_queue_family_index: 0xFFFF_FFFF, image: i.handle, subresource_range: range
+    })
+    b.p.f.cmd_pipeline_barrier(b.commands, 1, TRANSFER, 0, 0, 0, 0, 0, 1, barrier)
+    let (color, part) = (b.p.put([0.2f32, 0.4, 0.6, 1.0]), b.p.put(range))
+    b.p.f.cmd_clear_color_image(b.commands, i.handle, GENERAL, color, 1, part)
+    b.wait_for_copy()
+}
+
+/// So that copies run one after another, as in frames.
+priv fn Bench.wait_for_copy(mut b: Bench) needs { Driver } {
+    let access = vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_TRANSFER_READ_BIT
+    let barrier = b.p.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: access })
+    b.p.f.cmd_pipeline_barrier(b.commands, TRANSFER, TRANSFER, 0, 1, barrier, 0, 0, 0, 0)
+}
+
+/// Joins words to lines of at most about `most` bytes, because Android's log cuts long ones off.
+fn wrapped(words: [str], most: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for w in words {
+        if !line.is_empty() && line.len() + w.len() >= most { lines.push(std.mem.take(mut line)) }
+        if !line.is_empty() { line.push(" ") }
+        line.push(w)
+    }
+    if !line.is_empty() { lines.push(line) }
+    lines
+}

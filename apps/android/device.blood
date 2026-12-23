@@ -1,0 +1,68 @@
+/// What this device is, for the log: whoever reads a report from it has nothing else to go by.
+namespace android
+
+shareable extern service Properties {
+    fn get(name: std.ffi.CStr, value: u64) -> i32 = "__system_property_get"
+}
+
+const PROPERTY_BYTES: u64 = 92
+
+priv fn property(name: std.ffi.CStr, room: u64) -> str needs { std.Unsafe, Properties } {
+    host.at<u8>(room).write(0)
+    let _ = Properties.get(name, room)
+    let text = host.read_c_text(room)
+    if text.is_empty() { "unknown" } else { text }
+}
+
+/// Lines for the log. `room` is memory for `PROPERTY_BYTES`.
+fn describe_device(room: u64) -> Vec<str> needs { host.C, std.Unsafe, Properties, std.sys.Fs } {
+    let (maker, model) = (property(c"ro.product.manufacturer", room), property(c"ro.product.model", room))
+    let (chip_maker, chip) = (property(c"ro.soc.manufacturer", room), property(c"ro.soc.model", room))
+    let (version, api, build) = (property(c"ro.build.version.release", room), property(c"ro.build.version.sdk", room), property(c"ro.build.display.id", room))
+    let speeds: Vec<u64> = []
+    for n in 0..64u32 {
+        let text = std.sys.Fs.read_text("/sys/devices/system/cpu/cpu$n/cpufreq/cpuinfo_max_freq") ?? break
+        speeds.push(std.num.parse_u64(text.trim()) ?? 0)
+    }
+    let memory = total_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
+    [
+        "device: $maker $model, chip $chip_maker $chip (${property(c"ro.board.platform", room)}), Android $version (API $api), build $build"
+        "device: processors ${describe_speeds(speeds)}, memory ${host.tenths(memory * 10 / 1_048_576)} GB, pages of ${host.C.page_size() / 1024} KB"
+    ]
+}
+
+/// Kilobytes, from the first line of `/proc/meminfo`.
+fn total_memory(text: str) -> u64 {
+    for line in text.split("\n") {
+        if !line.starts_with("MemTotal:") { continue }
+        for word in line.split(" ") {
+            let n: Option<u64> = try std.num.parse_u64(word)
+            if n.is_some() { return n ?? 0 }
+        }
+    }
+    0
+}
+
+/// Emulators claim a few kHz.
+priv const SLOWEST: u64 = 100_000
+
+/// Groups processors of the same speed, given in kHz and in the order of their numbers.
+fn describe_speeds(speeds: [u64]) -> str {
+    let groups: Vec<(u64, u64)> = []
+    for s in speeds {
+        let last = groups.len()
+        if last > 0 && groups[last - 1].1 == s { groups[last - 1].0 += 1 } else { groups.push((1, s)) }
+    }
+    if groups.is_empty() || groups[0].1 < SLOWEST { return "${speeds.len()} of unknown speed" }
+    let words: Vec<str> = ["${g.0} of ${host.tenths((g.1 + 50_000) / 100_000)} GHz" for g in groups]
+    joined(words, ", ")
+}
+
+fn joined(words: [str], between: str) -> str {
+    let out = ""
+    for k in 0..words.len() {
+        if k > 0 { out.push(between) }
+        out.push(words[k])
+    }
+    out
+}

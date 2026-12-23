@@ -16,16 +16,18 @@ Written 2026-12-23, without a copy of the game. The facts about the game come fr
 
 ## The target
 
-AYANEO KONKR Pocket FIT, 1920x1080, 144 Hz, 8 to 24 GB, built-in controls. It comes in two versions.
+AYANEO KONKR Pocket FIT with the **Snapdragon G3 Gen 3**, confirmed by its owner. 1920x1080, 144 Hz, 8 to 24 GB, built-in controls.
 
-| | Snapdragon 8 Elite | Snapdragon G3 Gen 3 |
+| | The target | The other version, Snapdragon 8 Elite, for comparison |
 |---|---|---|
-| Cores | 2 + 6, all large | 1 + 5 + 2, the last two small |
-| Android | 16 | 14 |
-| GPU | Adreno 830 | Adreno A33 (some sources say A32) |
-| Vulkan | 1.3.284 [S] | probably 1.3.128, as on the Adreno 750 [G] |
-| BC textures | Pass, on a report from this very device [S] | Probably: all 13 stock Adreno 750 drivers with a report pass [S], and AYANEO says its compatibility equals the 8 Gen 3 [S]. No report from an A33 found |
-| `robustBufferAccess2`, `synchronization2`, `dynamicRendering`, geometry shaders | Yes [S] | Yes on the Adreno 750 [S] |
+| Cores | 1 + 5 + 2, the last two small | 2 + 6, all large |
+| Android | 14 as shipped | 16 |
+| GPU | Adreno A33 (some sources say A32) | Adreno 830 |
+| Vulkan | probably 1.3.128, as on the Adreno 750 [G] | 1.3.284 [S] |
+| BC textures | **Not confirmed.** Probably: all 13 stock Adreno 750 drivers with a report pass [S], and AYANEO says its compatibility equals the 8 Gen 3 [S]. No report from an A33 found | Pass, on a report from this very device [S] |
+| `robustBufferAccess2`, `synchronization2`, `dynamicRendering`, geometry shaders | Yes on the Adreno 750 [S] | Yes [S] |
+
+`tests/device.sh SERIAL` settles the guesses: it reports `textureCompressionBC` and what each format from BC1 to BC7 can do, the versions of Vulkan and the driver, the page size, which cores our threads ran on, and what our shaders need that the driver lacks. They are SPIR-V 1.6, so they need Vulkan 1.3. [M]
 
 Every stock Adreno 750 driver with a report, and the Pocket FIT Elite's own, **fails one check: copying from a buffer with a very wide row length** (`copy_wide_row_length`). [S] Hades makes such copies all the time (8,614 in the run), but whether any has wide rows is unknown. The layer should be ready to split them.
 
@@ -149,7 +151,7 @@ Hades' locks and events run inside `sdk` and reach us as system calls, about 94 
 
 **Choice: as now, one Linux thread each.** Add three things:
 
-- **Hints, not pinning.** Android's documentation advises against choosing cores, because devices ignore it and heat changes the best answer. [S] `APerformanceHint` (Android 13 and newer, so both versions) tells the system the frame's goal and its threads, which keeps them off the two small cores of the G3 when it matters.
+- **Hints, not pinning.** Android's documentation advises against choosing cores, because devices ignore it and heat changes the best answer. [S] `APerformanceHint` (Android 13 and newer, so also here) tells the system the frame's goal and its threads, which keeps them off the two small cores when it matters.
 - **Yields that repeat without progress sleep briefly**, longer each time.
 - **Priorities** become Linux's nice values, as far as an app may set them.
 

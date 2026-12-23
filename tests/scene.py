@@ -102,7 +102,7 @@ def is_focused():
 
 def start(argument, pack=None):
     global since
-    shell(f"am force-stop {APP}; rm -rf {FILES}/pack; cp -r {FILES}/packs/{pack or fixture} {FILES}/pack; echo {argument} >{FILES}/argument")
+    shell(f"am force-stop {APP}; rm -rf {FILES}/pack; cp -r {FILES}/packs/{pack or fixture} {FILES}/pack; touch {FILES}/pack/from-tests; echo {argument} >{FILES}/argument")
     since = shell("date +'%m-%d %H:%M:%S.%3N'").strip()
     open_app()
     wait("focus", is_focused)

@@ -1,0 +1,83 @@
+/// Draws the program's finished pictures into the window, with the processor.
+///
+/// This file is what pkg/gfx replaces. The app calls these four functions and nothing else, never
+/// two at once:
+///
+/// - `open_surface` when there is a window. It is this file's to use until `close_surface`.
+/// - `surface_resized` when the window's size may have changed.
+/// - `draw` with each picture. Any thread may call it.
+/// - `close_surface` before Android takes the window away. When it returns, nothing may use the
+///   window any more, so a Vulkan version must wait for its device and destroy its surface here.
+namespace android
+
+/// `window` is an `ANativeWindow`, or 0. The size is the window's own, before scaling.
+@repr(C) @derive(Copy)
+priv struct Surface { window: u64, width: u32, height: u32, layout: Layout }
+
+priv const NO_SURFACE: Surface = Surface { window: 0, width: 0, height: 0, layout: Layout { width: 0, height: 0, x: 0, y: 0 } }
+
+/// Checked memory in the program: `width * height` pixels, a byte each of red, green, blue and an
+/// unused one, without gaps.
+priv struct Picture { pixels: u64, width: u32, height: u32 }
+
+shareable extern service Window {
+    fn acquire(window: u64) = "ANativeWindow_acquire"
+    fn release(window: u64) = "ANativeWindow_release"
+    fn width(window: u64) -> i32 = "ANativeWindow_getWidth"
+    fn height(window: u64) -> i32 = "ANativeWindow_getHeight"
+    fn set_geometry(window: u64, width: i32, height: i32, format: i32) -> i32 = "ANativeWindow_setBuffersGeometry"
+    fn lock(window: u64, mut buffer: WindowBuffer, dirty: u64) -> i32 = "ANativeWindow_lock"
+    fn unlock_and_post(window: u64) -> i32 = "ANativeWindow_unlockAndPost"
+}
+
+/// `ANativeWindow_Buffer`. `stride` is in pixels.
+@repr(C) @derive(Copy)
+priv struct WindowBuffer { width: i32, height: i32, stride: i32, format: i32, bits: u64, reserved: [u32; 6] }
+
+/// `WINDOW_FORMAT_RGBX_8888`
+priv const RGBX: i32 = 2
+
+priv fn open_surface(window: u64) -> Surface needs { Window } {
+    Window.acquire(window)
+    surface_resized(Surface { window, ..NO_SURFACE })
+}
+
+priv fn surface_resized(s: Surface) -> Surface needs { Window } {
+    // Without a size of its own, the window tells its real one.
+    let _ = Window.set_geometry(s.window, 0, 0, RGBX)
+    let (width, height) = (Window.width(s.window), Window.height(s.window))
+    Surface { window: s.window, width: std.num.max(width, 0).to_u32(), height: std.num.max(height, 0).to_u32(), layout: NO_SURFACE.layout }
+}
+
+priv fn close_surface(s: Surface) needs { Window } { Window.release(s.window) }
+
+/// Answers the surface with the layout it used.
+priv fn draw(s: Surface, p: Picture) -> Surface needs { Window, host.C, std.Unsafe } {
+    let layout = fit(p.width, p.height, s.width, s.height)
+    if layout != s.layout { let _ = Window.set_geometry(s.window, layout.width.to_i32(), layout.height.to_i32(), RGBX) }
+    let out = Surface { layout, ..s }
+    let b = WindowBuffer { width: 0, height: 0, stride: 0, format: 0, bits: 0, reserved: [0; 6] }
+    if Window.lock(s.window, mut b, 0) != 0 { return out }
+    copy_picture(b, layout, p)
+    let _ = Window.unlock_and_post(s.window)
+    out
+}
+
+/// Black around the picture. The buffer can still have its old size, so its own counts.
+priv fn copy_picture(b: WindowBuffer, l: Layout, p: Picture) needs { host.C } {
+    if b.width <= 0 || b.height <= 0 || b.stride < b.width { return }
+    let line = b.stride.to_u64() * 4
+    let width = b.width.to_u64()
+    let left = std.num.min(l.x.to_u64(), width)
+    let shown = std.num.min(p.width.to_u64(), width - left)
+    for y in 0..b.height.to_u64() {
+        let to = b.bits + y * line
+        if y < l.y.to_u64() || y >= (l.y + p.height).to_u64() {
+            let _ = host.C.set(to, 0, width * 4)
+            continue
+        }
+        let _ = host.C.set(to, 0, left * 4)
+        let _ = host.C.copy(to + left * 4, p.pixels + (y - l.y.to_u64()) * p.width.to_u64() * 4, shown * 4)
+        let _ = host.C.set(to + (left + shown) * 4, 0, (width - left - shown) * 4)
+    }
+}

@@ -1,0 +1,100 @@
+/// What the program can call in an app: pictures, input and sound. tests/fixtures/app.h declares
+/// these for C.
+namespace android
+
+priv fn app_functions() -> Vec<host.Function> needs { host.Functions, Callbacks } {
+    let out = host.test_functions()
+    for f in [
+        host.Function { name: "bogo_video_present", address: Callbacks.present().raw() }
+        host.Function { name: "bogo_video_wait", address: Callbacks.wait_vsync().raw() }
+        host.Function { name: "bogo_input_state", address: Callbacks.input_state().raw() }
+        host.Function { name: "bogo_audio_play", address: Callbacks.play().raw() }
+        host.Function { name: "bogo_audio_queued", address: Callbacks.queued().raw() }
+        host.Function { name: "bogo_audio_underruns", address: Callbacks.count_underruns().raw() }
+    ] { out.push(f.clone()) }
+    out
+}
+
+priv const FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const MAX_SIDE: u64 = 4096
+
+priv fn app_for(guest: u64) -> App needs { std.Unsafe } { host.at<App>(host.user_of(guest)).read() }
+
+/// `bogo_video_present(pixels, width, height) -> 0`, or -1 for a picture that can't be shown. The
+/// program may change the pixels again when this returns.
+@c_fn("bogo_video_present")
+priv fn present(mut ctx: image.Context, guest: u64) {
+    provide { host.C, std.Unsafe, Window } { provide { host.Call } {
+        let (pixels, width, height) = (ctx.x[0], ctx.x[1] & 0xFFFF_FFFF, ctx.x[2] & 0xFFFF_FFFF)
+        ctx.x[0] = FAILED
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || !host.can_read(guest, pixels, width * height * 4) { return }
+        let p = Picture { pixels, width: width.to_u32(), height: height.to_u32() }
+        // Without a window the program is about to be paused, and the picture isn't missed.
+        change_surface(app_for(guest), { s => if s.window == 0 { s } else { draw(s, p) } })
+        ctx.x[0] = 0
+    } }
+}
+
+/// `bogo_video_wait() -> count`: waits for the display's next frame, and answers how many the
+/// program could have shown since it started.
+@c_fn("bogo_video_wait")
+priv fn wait_vsync(mut ctx: image.Context, guest: u64) {
+    provide { host.C, std.Unsafe } {
+        let a = app_for(guest)
+        let _ = host.C.mutex_lock(a.lock)
+        let seen = host.at<Shared>(a.shared).read().vsyncs
+        let count = seen
+        while count == seen {
+            let _ = host.C.cond_wait(a.vsync, a.lock)
+            count = host.at<Shared>(a.shared).read().vsyncs
+        }
+        let _ = host.C.mutex_unlock(a.lock)
+        ctx.x[0] = count
+    }
+}
+
+/// `bogo_input_state(out) -> 0`, or -1. Fills in a `struct input`.
+@c_fn("bogo_input_state")
+priv fn input_state(mut ctx: image.Context, guest: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let to = ctx.x[0]
+        ctx.x[0] = FAILED
+        if to % 4 != 0 || !host.can_write(guest, to, std.mem.size_of<Snapshot>()) { return }
+        let a = app_for(guest)
+        let _ = host.C.mutex_lock(a.lock)
+        let s = host.at<Shared>(a.shared).read()
+        host.at<Snapshot>(to).write(take_snapshot(mut s.input))
+        host.at<Shared>(a.shared).write(s)
+        let _ = host.C.mutex_unlock(a.lock)
+        ctx.x[0] = 0
+    } }
+}
+
+/// `bogo_audio_play(samples, frames) -> frames taken`, or -1. A frame is two signed 16-bit samples,
+/// left and right. Doesn't wait: what doesn't fit isn't taken.
+@c_fn("bogo_audio_play")
+priv fn audio_play(mut ctx: image.Context, guest: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let (samples, count) = (ctx.x[0], std.num.min(ctx.x[1], RING_FRAMES))
+        ctx.x[0] = FAILED
+        if !host.can_read(guest, samples, count * FRAME_BYTES) { return }
+        let sound = app_for(guest).sound
+        let s = host.at<Sound>(sound).read()
+        let _ = host.C.mutex_lock(s.writer_lock)
+        ctx.x[0] = put_frames(sound, samples, count)
+        let _ = host.C.mutex_unlock(s.writer_lock)
+        if s.used == 0 { change_sound(sound, { s => Sound { used: 1, ..s } }) }
+    } }
+}
+
+/// `bogo_audio_queued() -> frames` that haven't been played yet, of at most 8192.
+@c_fn("bogo_audio_queued")
+priv fn audio_queued(mut ctx: image.Context, guest: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } { ctx.x[0] = queued_frames(app_for(guest).sound) } }
+}
+
+/// `bogo_audio_underruns() -> count` of times the sound stopped for want of frames.
+@c_fn("bogo_audio_underruns")
+priv fn audio_underruns(mut ctx: image.Context, guest: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } { ctx.x[0] = underruns(app_for(guest).sound) } }
+}

@@ -24,6 +24,8 @@
 #                  libgcc-*-dev-arm64-cross. / by default; unpacked packages do as well
 #   ROUNDS         how often to repeat the threaded fixtures in qemu and shell, 20
 #   APP_ROUNDS     the same for the app, 5
+#   APP_TIMES      how often the app goes home and back, is rotated, and is left and reopened, 20
+#   SCREENSHOT     file for a picture of the `scene` fixture in the app
 #   WORK           where to build, $HOME/tmp/bogo-test. Kept, because it holds the signing key
 set -eu
 
@@ -42,10 +44,12 @@ QEMU=${QEMU:-qemu-aarch64}
 SYSROOT=${SYSROOT:-/}
 ROUNDS=${ROUNDS:-20}
 APP_ROUNDS=${APP_ROUNDS:-5}
+APP_TIMES=${APP_TIMES:-20}
+SCREENSHOT=${SCREENSHOT:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 
 places=${*:-qemu shell app}
-fixtures="threads memory functions endings missing bench"
+fixtures="threads memory functions endings missing bench scene"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -80,7 +84,8 @@ pack() {
 }
 
 build_apk() {
-    "$BUILD_TOOLS/aapt2" link --manifest "$root/apps/android/AndroidManifest.xml" -I "$PLATFORM_JAR" -o "$WORK/base.apk"
+    "$BUILD_TOOLS/aapt2" compile -o "$WORK/resources.zip" --dir "$root/apps/android/res"
+    "$BUILD_TOOLS/aapt2" link "$WORK/resources.zip" --manifest "$root/apps/android/AndroidManifest.xml" -I "$PLATFORM_JAR" -o "$WORK/base.apk"
     # Not compressed, so that Android maps the library straight from the APK.
     python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "a").write(sys.argv[2], "lib/arm64-v8a/libbogo.so")' "$WORK/base.apk" "$WORK/libbogo.so"
     "$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/base.apk" "$WORK/bogo.apk"
@@ -113,6 +118,8 @@ start_app() {
         output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V | sed '/^--------- beginning of/d')
         case $output in *"result: "* | *"bogo: "*) return ;; esac
     done
+    output="$output
+(no result. In front: $("$ADB" shell "dumpsys window | grep mCurrentFocus"))"
 }
 
 # Only `bogo run` has --lenient, so this is tested here.
@@ -203,6 +210,9 @@ test_place() {
     repeat "$place" threads "$rounds"
     repeat "$place" functions "$rounds"
     expect "$place" bench 0 0 '*result: returned 0' && echo "$output" | grep ' ns' | sed "s/^/$place ($(processor "$place")): /"
+    if [ "$place" = app ]; then
+        ADB=$ADB python3 "$root/tests/scene.py" "$APP_TIMES" ${SCREENSHOT:+"$SCREENSHOT"} </dev/null || fail "app scene" "see above"
+    fi
     echo "$place: $((failures - before)) failures"
 }
 
@@ -222,9 +232,14 @@ esac
 case " $places " in *" shell "* | *" app "*)
     # Clang's own runtime library and headers come from the NDK too: a distribution's clang has none
     # for Android.
-    write_compiler cc-android "--sysroot='$llvm/sysroot' -resource-dir='$(newest "$llvm/lib/clang")' --rtlib=compiler-rt --unwindlib=none"
+    android_flags="--sysroot='$llvm/sysroot' -resource-dir='$(newest "$llvm/lib/clang")' --rtlib=compiler-rt --unwindlib=none"
+    write_compiler cc-android "$android_flags -landroid -laaudio"
     BLOOD_CC=$WORK/cc-android build android.main --target android-arm64 -o "$WORK/runner"
-    BLOOD_CC=$WORK/cc-android build android --emit cdylib --target android-arm64 -o "$WORK/libbogo.so"
+    # The same program again, linked as a library. Not with `--emit cdylib`: there Blood wraps each
+    # function that C calls so that a failure inside returns 0, and the program would go on as if
+    # nothing had happened. The wrapper also makes every system call slower.
+    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio"
+    BLOOD_CC=$WORK/cc-app build android.main --target android-arm64 -o "$WORK/libbogo.so"
     build_apk
     pack android
     ;;

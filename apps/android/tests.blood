@@ -1,0 +1,117 @@
+namespace android
+
+test "the program runs only in front and with a window" {
+    let l = Life {}
+    for (event, runs) in [
+        (Event.Start, false), (.Resume, false), (.WindowCreated, true), (.FocusGained, true), (.FocusLost, true)
+        (.Pause, false), (.Resume, true), (.WindowDestroyed, false), (.WindowCreated, true)
+        // Home, and back: Android may take the window before or after the other steps.
+        (.Pause, false), (.WindowDestroyed, false), (.Stop, false), (.Start, false), (.WindowCreated, false), (.Resume, true)
+        (.Destroy, false)
+    ] {
+        l = life_after(l, event)
+        assert can_run(l) == runs
+    }
+    assert l.destroyed
+}
+
+test "a press between two looks is seen once" {
+    let i = NO_INPUT
+    hold_button(mut i, A, true)
+    hold_button(mut i, A, false)
+    assert take_snapshot(mut i).buttons == A && take_snapshot(mut i).buttons == 0
+    hold_button(mut i, B, true)
+    assert take_snapshot(mut i).buttons == B && take_snapshot(mut i).buttons == B
+    hold_button(mut i, B, false)
+    assert take_snapshot(mut i).buttons == 0
+}
+
+test "axes, triggers and the direction pad" {
+    let i = NO_INPUT
+    move_axes(mut i, PadAxes { left: (1.0, -1.0), right: (-0.5, 0.0), triggers: (0.75, -1.0), hat: (-1.0, 1.0) })
+    let s = take_snapshot(mut i)
+    assert s.axes == Axes { left_x: 32767, left_y: 32767, right_x: -16383, right_y: 0, left_trigger: 24575, right_trigger: 0 }
+    assert s.buttons == L2 | LEFT | DOWN
+    move_axes(mut i, PadAxes { left: (0.0, 0.0), right: (0.0, 0.0), triggers: (0.0, 0.0), hat: (0.0, 0.0) })
+    assert take_snapshot(mut i).buttons == 0
+    let zero: f32 = 0.0
+    assert to_axis(zero / zero) == 0 && to_axis(1.0e30) == 32767 && to_axis(-1.0e30) == -32767
+}
+
+test "touches keep their place and a quick tap is seen once" {
+    let i = NO_INPUT
+    hold_touch(mut i, 5, 10, 20, true)
+    hold_touch(mut i, 7, 30, 40, true)
+    hold_touch(mut i, 5, 11, 21, false)
+    let s = take_snapshot(mut i)
+    assert s.touch_count == 2 && s.touches[0] == Place { id: 5, x: 11, y: 21 } && s.touches[1] == Place { id: 7, x: 30, y: 40 }
+    lift_touch(mut i, 5)
+    assert take_snapshot(mut i).touch_count == 1
+    hold_touch(mut i, 5, 1, 2, true)
+    lift_touch(mut i, 5)
+    // The same finger again before the program looks is a second touch.
+    hold_touch(mut i, 5, 3, 4, true)
+    assert take_snapshot(mut i).touch_count == 3 && take_snapshot(mut i).touch_count == 2
+    hold_touch(mut i, 9, 0, 0, false)
+    assert take_snapshot(mut i).touch_count == 2
+    for id in 20..40i32 { hold_touch(mut i, id, 0, 0, true) }
+    assert take_snapshot(mut i).touch_count == 10
+}
+
+test "the picture fills one side and is in the middle" {
+    assert fit(640, 360, 1920, 1080) == Layout { width: 640, height: 360, x: 0, y: 0 }
+    assert fit(640, 360, 2424, 1080) == Layout { width: 808, height: 360, x: 84, y: 0 }
+    assert fit(640, 360, 1080, 2424) == Layout { width: 640, height: 1436, x: 0, y: 538 }
+    let l = fit(640, 360, 2424, 1080)
+    assert pixel_at(l, 1212.0, 540.0, 2424, 1080) == (320, 180)
+    assert pixel_at(l, 0.0, 0.0, 2424, 1080) == (-84, 0) && pixel_at(l, 2423.0, 1079.0, 2424, 1080) == (723, 359)
+    assert pixel_at(l, 5.0, 5.0, 0, 0) == (0, 0)
+}
+
+test "the audio ring keeps the order, wraps, and counts gaps once" {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+        let clock = host.new_clock()?
+        let r = host.routines_of(clock)
+        let sound = host.allocate(SOUND_SIZE)?
+        let samples = host.allocate(4 * RING_FRAMES)?
+        let out = host.allocate(4 * RING_FRAMES)?
+        host.at<Sound>(sound).write(Sound { routines: r, ..NO_SOUND })
+        let next: u32 = 1
+        let expected: u32 = 1
+        for round in 0..100u64 {
+            let n = 1000 + round * 37
+            for i in 0..n {
+                host.at<u32>(samples).write_at(i, next)
+                next += 1
+            }
+            assert put_frames(sound, samples, n) == n
+            // One read across what was just written, in two uneven parts.
+            for part in [n / 3, n - n / 3] {
+                fill(sound, out, part)
+                for i in 0..part {
+                    assert host.at<u32>(out).read_at(i) == expected
+                    expected += 1
+                }
+            }
+        }
+        assert underruns(sound) == 0 && queued_frames(sound) == 0
+        // Too much is refused, not overwritten.
+        assert put_frames(sound, samples, RING_FRAMES) == RING_FRAMES && put_frames(sound, samples, 1) == 0
+        fill(sound, out, RING_FRAMES)
+        fill(sound, out, 10)
+        fill(sound, out, 10)
+        assert underruns(sound) == 1 && host.at<u32>(out).read_at(9) == 0
+        assert put_frames(sound, samples, 5) == 5
+        fill(sound, out, 10)
+        assert underruns(sound) == 2 && host.at<u32>(out).read_at(4) != 0 && host.at<u32>(out).read_at(5) == 0
+        // A pause is silent, keeps what is queued and isn't a gap.
+        assert put_frames(sound, samples, 20) == 20
+        fill(sound, out, 5)
+        host.Call.store(r.store, sound + SOUND_MUTED, 1)
+        fill(sound, out, 10)
+        assert host.at<u32>(out).read() == 0 && queued_frames(sound) == 15 && underruns(sound) == 2
+        host.Call.store(r.store, sound + SOUND_MUTED, 0)
+        fill(sound, out, 15)
+        assert queued_frames(sound) == 0 && underruns(sound) == 2
+    } } 
+}

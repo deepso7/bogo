@@ -35,6 +35,8 @@ priv struct Host {
     block_slot: u64
     strict: u64
     argument: u64
+    clock: u64
+    user: u64
 }
 
 @repr(C) @derive(Copy)
@@ -68,7 +70,8 @@ priv const HOST_STACK: u64 = 0x8_0000
 pub const EXIT_STOPPED: i32 = 70
 pub const EXIT_CRASHED: i32 = 71
 
-priv fn at<T>(address: u64) -> std.ffi.MutPtr<T> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(address) }
+/// Raw memory at `address`.
+pub fn at<T>(address: u64) -> std.ffi.MutPtr<T> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(address) }
 
 priv fn empty_context() -> image.Context { image.Context { x: [0; 31], sp: 0, pc: 0, nzcv: 0, fpcr: 0, fpsr: 0, q: [0; 64] } }
 
@@ -153,32 +156,33 @@ priv fn dispatch(ctx: u64, code: u32, guest: u64) {
         let g = at<Guest>(guest).read()
         let h = at<Host>(g.host).read()
         at<Guest>(guest).write(Guest { context: ctx, ..g })
+        wait_while_paused(h.clock)
         let value = code & 0xFF_FFFF
         match code >> 24 {
             image.CODE_SVC => system_call(h, guest, ctx, value)
             image.CODE_IMPORT => call_import(h, guest, ctx, value.to_u64())
-            image.CODE_COUNTER => if value < 31 { at<u64>(ctx).write_at(value.to_u64(), system_tick()) }
+            image.CODE_COUNTER => if value < 31 { at<u64>(ctx).write_at(value.to_u64(), system_tick(h)) }
             _ => end_run(h, EXIT_STOPPED, "result: stopped: the gate passed an unknown code, $code")
         }
     } }
 }
 
 /// The Switch's counter runs at 19.2 MHz.
-priv fn system_tick() -> u64 needs { C } { now(CLOCK_MONOTONIC) / 625 * 12 }
+priv fn system_tick(h: Host) -> u64 needs { Native } { clock_time(h.clock) / 625 * 12 }
 
 priv fn system_call(h: Host, guest: u64, ctx: u64, number: u32) needs { Native } {
     let x = at<u64>(ctx)
     match number {
-        0x0B => sleep(x.read().to_i64())
-        0x1E => x.write(system_tick())
+        0x0B => sleep(h, x.read().to_i64())
+        0x1E => x.write(system_tick(h))
         0x27 => x.write(output_debug_string(h, x.read(), x.read_at(1)).to_u64())
         _ => locked_call(h, guest, ctx, number)
     }
 }
 
-priv fn sleep(ns: i64) needs { C } {
+priv fn sleep(h: Host, ns: i64) needs { Native } {
     // 0, -1 and -2 yield in ways that only differ in which cores take part.
-    let _ = if ns > 0 { C.nanosleep(timespec(ns.to_u64()), 0) } else { C.sched_yield() }
+    if ns > 0 { sleep_on(h.clock, ns.to_u64()) } else { let _ = C.sched_yield() }
 }
 
 priv fn output_debug_string(h: Host, text: u64, size: u64) -> u32 needs { Native } {
@@ -191,7 +195,7 @@ priv fn output_debug_string(h: Host, text: u64, size: u64) -> u32 needs { Native
 priv fn locked_call(h: Host, guest: u64, ctx: u64, number: u32) needs { Native } {
     let index = at<Guest>(guest).read().index
     let _ = C.mutex_lock(h.lock)
-    let next = Call.step(h.step, h.kernel, ctx, index.to_u32(), number, now(CLOCK_MONOTONIC))
+    let next = Call.step(h.step, h.kernel, ctx, index.to_u32(), number, clock_time(h.clock))
     while next & 0xFF == BLOCK { next = wait_once(h, ctx, index, next >> 8) }
     let started = next & 0xFF != START_THREAD || launch(h, next >> 8)
     let _ = C.mutex_unlock(h.lock)
@@ -213,8 +217,10 @@ priv fn locked_call(h: Host, guest: u64, ctx: u64, number: u32) needs { Native }
 /// Blocks thread `index` once. The caller holds the lock.
 priv fn wait_once(h: Host, ctx: u64, index: u64, until: u64) -> u64 needs { Native } {
     let condition = h.conditions + index * CONDITION_SIZE
-    let failed = if until == FOREVER { C.cond_wait(condition, h.lock) } else { C.cond_timedwait(condition, h.lock, timespec(until)) }
-    let timed_out: u32 = if failed != 0 && until != FOREVER { 1 } else { 0 }
+    let failed = if until == FOREVER { C.cond_wait(condition, h.lock) } else { C.cond_timedwait(condition, h.lock, timespec(machine_time(h.clock, until))) }
+    // Holding the lock here is fine: a paused program has nobody else who should take it.
+    if failed != 0 { wait_while_paused(h.clock) }
+    let timed_out: u32 = if until != FOREVER && clock_time(h.clock) >= until { 1 } else { 0 }
     Call.step(h.resume, h.kernel, ctx, index.to_u32(), timed_out, until)
 }
 
@@ -261,6 +267,9 @@ pub fn can_read(guest: u64, address: u64, size: u64) -> bool needs { Native } { 
 pub fn can_write(guest: u64, address: u64, size: u64) -> bool needs { Native } { guest_allows(host_of(guest), address, size, READ_WRITE) }
 
 priv fn host_of(guest: u64) -> Host needs { std.Unsafe } { at<Host>(at<Guest>(guest).read().host).read() }
+
+/// `Options.user`, for host functions that need more than the guest's registers.
+pub fn user_of(guest: u64) -> u64 needs { std.Unsafe } { host_of(guest).user }
 
 /// Calls a guest function from a host function, on the guest's own stack, and answers its `x0`.
 /// Doesn't return if the guest ends the thread. The caller must hold nothing that needs releasing.

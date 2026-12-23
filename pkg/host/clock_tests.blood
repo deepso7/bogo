@@ -1,0 +1,58 @@
+namespace host
+
+/// One of two threads that check the clock while the test keeps pausing it. `state` holds the
+/// clock's address, then how many checks failed, then whether to stop.
+@c_fn("bogo_test_clock")
+priv fn watch_clock(state: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { Call } {
+        let clock = at<u64>(state).read()
+        let r = routines_of(clock)
+        let last: u64 = 0
+        while Call.load(r.load, state + 16) == 0 {
+            let time = clock_time(clock)
+            if time < last { store_long(r, state + 8, 1) }
+            last = time
+        }
+        Call.store(r.store, state + 16, 2)
+    } }
+    0
+}
+
+shareable extern service Watch { @c_symbol("bogo_test_clock") fn entry() -> std.ffi.CFn<fn(u64) -> u64> }
+
+test "time stands still during a pause and goes on where it stopped" {
+    provide { std.Unsafe, C, Entry } { provide { Call } {
+        let clock = new_clock()?
+        let before = clock_time(clock)
+        pause(clock)
+        pause(clock)
+        let stopped = clock_time(clock)
+        let _ = C.nanosleep(timespec(30_000_000), 0)
+        assert clock_time(clock) == stopped && stopped >= before
+        resume(clock)
+        resume(clock)
+        let after = clock_time(clock)
+        assert after >= stopped && after - stopped < 20_000_000
+        wait_while_paused(clock)
+        sleep_on(clock, 5_000_000)
+        assert clock_time(clock) - after >= 5_000_000
+    } }
+}
+
+test "time never goes back, whoever pauses" {
+    provide { std.Unsafe, C, Entry, Watch } { provide { Call } {
+        let clock = new_clock()?
+        let r = routines_of(clock)
+        let state = allocate(image.HOST_PAGE)?
+        store_long(r, state, clock)
+        let id: u64 = 0
+        assert C.pthread_create(mut id, 0, Watch.entry(), state) == 0
+        for _ in 0..200_000u64 {
+            pause(clock)
+            resume(clock)
+        }
+        Call.store(r.store, state + 16, 1)
+        while Call.load(r.load, state + 16) == 1 { let _ = C.sched_yield() }
+        assert load_long(r, state + 8) == 0
+    } }
+}

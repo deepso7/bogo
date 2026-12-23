@@ -1,0 +1,224 @@
+/// Sound from the program to Android: 48 kHz, stereo, 16 bits.
+///
+/// The program puts frames in a ring and Android's audio thread takes them out. That thread must
+/// never wait, so the ring has no lock. A thread of our own opens, pauses and replaces the stream,
+/// because those calls can take long and the stream's own callbacks may not make them.
+namespace android
+
+/// A power of two. About a sixth of a second.
+priv const RING_FRAMES: u64 = 8192
+priv const FRAME_BYTES: u64 = 4
+priv const SOUND_SIZE: u64 = 0x1000 + RING_FRAMES * FRAME_BYTES
+
+/// The start of the sound's memory. The ring's frames follow at `SOUND_FRAMES`.
+@repr(C) @derive(Copy)
+priv struct Sound {
+    /// Frames ever put in, and ever taken out. Only one side writes each.
+    written: u64
+    taken: u64
+    underruns: u64
+    /// Whether the last callback got all it asked for. Only the audio thread uses it.
+    flowing: u32
+    /// The app is paused: play silence and leave the ring alone.
+    muted: u32
+    routines: host.Routines
+    // The rest is guarded by `lock`.
+    /// The program has played something.
+    used: u32
+    /// The app is in front.
+    active: u32
+    /// The stream's device went away.
+    broken: u32
+    unused: u32
+    lock: u64
+    condition: u64
+    /// Guards `written` against two of the program's threads playing at once.
+    writer_lock: u64
+}
+
+priv const SOUND_WRITTEN: u64 = 0
+priv const SOUND_TAKEN: u64 = 8
+priv const SOUND_UNDERRUNS: u64 = 16
+priv const SOUND_FLOWING: u64 = 24
+priv const SOUND_MUTED: u64 = 28
+priv const SOUND_LOCKS: u64 = 0x800
+priv const SOUND_FRAMES: u64 = 0x1000
+
+priv const NO_SOUND: Sound = Sound {
+    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0
+}
+
+shareable extern service Audio {
+    fn create_builder(mut builder: u64) -> i32 = "AAudio_createStreamBuilder"
+    fn set_rate(builder: u64, rate: i32) = "AAudioStreamBuilder_setSampleRate"
+    fn set_channels(builder: u64, count: i32) = "AAudioStreamBuilder_setChannelCount"
+    fn set_format(builder: u64, format: i32) = "AAudioStreamBuilder_setFormat"
+    fn set_mode(builder: u64, mode: i32) = "AAudioStreamBuilder_setPerformanceMode"
+    fn set_usage(builder: u64, usage: i32) = "AAudioStreamBuilder_setUsage"
+    fn set_data_callback(builder: u64, f: std.ffi.CFn<fn(u64, u64, u64, i32) -> i32>, user: u64) = "AAudioStreamBuilder_setDataCallback"
+    fn set_error_callback(builder: u64, f: std.ffi.CFn<fn(u64, u64, i32)>, user: u64) = "AAudioStreamBuilder_setErrorCallback"
+    fn open(builder: u64, mut stream: u64) -> i32 = "AAudioStreamBuilder_openStream"
+    fn delete_builder(builder: u64) -> i32 = "AAudioStreamBuilder_delete"
+    fn start(stream: u64) -> i32 = "AAudioStream_requestStart"
+    fn pause(stream: u64) -> i32 = "AAudioStream_requestPause"
+    fn close(stream: u64) -> i32 = "AAudioStream_close"
+    @c_symbol("bogo_audio_fill") fn on_data() -> std.ffi.CFn<fn(u64, u64, u64, i32) -> i32>
+    @c_symbol("bogo_audio_error") fn on_error() -> std.ffi.CFn<fn(u64, u64, i32)>
+}
+
+priv fn new_sound(routines: host.Routines) -> u64 needs { host.Native } fails { host.Error } {
+    let sound = host.allocate(SOUND_SIZE)?
+    let locks = sound + SOUND_LOCKS
+    let _ = host.C.mutex_init(locks, 0)
+    let _ = host.C.mutex_init(locks + 64, 0)
+    let _ = host.C.cond_init(locks + 128, 0)
+    host.at<Sound>(sound).write(Sound { routines, lock: locks, writer_lock: locks + 64, condition: locks + 128, ..NO_SOUND })
+    sound
+}
+
+// The ring
+
+priv fn routines_in(sound: u64) -> host.Routines needs { std.Unsafe } { host.at<Sound>(sound).read().routines }
+
+priv fn queued_frames(sound: u64) -> u64 needs { host.Native } {
+    let r = routines_in(sound)
+    // In this order, so that the difference can't be negative.
+    let taken = host.load_long(r, sound + SOUND_TAKEN)
+    std.num.min(host.load_long(r, sound + SOUND_WRITTEN) - taken, RING_FRAMES)
+}
+
+priv fn underruns(sound: u64) -> u64 needs { host.Native } { host.load_long(routines_in(sound), sound + SOUND_UNDERRUNS) }
+
+/// Puts in as many of `count` frames as there is room for, and answers how many.
+priv fn put_frames(sound: u64, from: u64, count: u64) -> u64 needs { host.Native } {
+    let r = routines_in(sound)
+    let written = host.load_long(r, sound + SOUND_WRITTEN)
+    let n = std.num.min(count, RING_FRAMES - (written - host.load_long(r, sound + SOUND_TAKEN)))
+    copy_frames(sound, written, n, { place, done, size => host.C.copy(place, from + done, size) })
+    host.store_long(r, sound + SOUND_WRITTEN, written + n)
+    n
+}
+
+/// Fills `to` with `count` frames, silent where the ring has none.
+priv fn fill(sound: u64, to: u64, count: u64) needs { host.Native } {
+    let r = routines_in(sound)
+    let taken = host.load_long(r, sound + SOUND_TAKEN)
+    let muted = host.Call.load(r.load, sound + SOUND_MUTED) != 0
+    let n = if muted { 0u64 } else { std.num.min(count, host.load_long(r, sound + SOUND_WRITTEN) - taken) }
+    copy_frames(sound, taken, n, { place, done, size => host.C.copy(to + done, place, size) })
+    let _ = host.C.set(to + n * FRAME_BYTES, 0, (count - n) * FRAME_BYTES)
+    if muted { return }
+    host.store_long(r, sound + SOUND_TAKEN, taken + n)
+    // A program that stops playing leaves one gap, not one for every callback from then on.
+    let was_flowing = host.Call.load(r.load, sound + SOUND_FLOWING) != 0
+    if n < count && (was_flowing || n > 0) { host.store_long(r, sound + SOUND_UNDERRUNS, host.load_long(r, sound + SOUND_UNDERRUNS) + 1) }
+    host.Call.store(r.store, sound + SOUND_FLOWING, if n == count { 1 } else { 0 })
+}
+
+/// Calls `copy(place, done, size)` for the one or two stretches of the ring that hold `count`
+/// frames from number `first` on. All in bytes.
+priv fn copy_frames(sound: u64, first: u64, count: u64, copy: |u64, u64, u64| -> u64) {
+    let start = first % RING_FRAMES
+    let before_end = std.num.min(count, RING_FRAMES - start)
+    let frames = sound + SOUND_FRAMES
+    let _ = copy(frames + start * FRAME_BYTES, 0, before_end * FRAME_BYTES)
+    if count > before_end { let _ = copy(frames, before_end * FRAME_BYTES, (count - before_end) * FRAME_BYTES) }
+}
+
+/// Runs on Android's audio thread.
+@c_fn("bogo_audio_fill")
+priv fn on_audio_data(_stream: u64, sound: u64, to: u64, count: i32) -> i32 {
+    provide { host.C, std.Unsafe } { provide { host.Call } { if count > 0 { fill(sound, to, count.to_u64()) } } }
+    0
+}
+
+// The stream
+
+/// Runs on a thread of Android's when the device goes away, as when headphones are pulled out.
+@c_fn("bogo_audio_error")
+priv fn on_audio_error(_stream: u64, sound: u64, _error: i32) {
+    provide { host.C, std.Unsafe } { change_sound(sound, { s => Sound { broken: 1, ..s } }) }
+}
+
+/// Tells the sound thread what is wanted now. Doesn't wait for it.
+priv fn change_sound(sound: u64, change: Sound -> Sound) needs { host.C, std.Unsafe } {
+    let lock = host.at<Sound>(sound).read().lock
+    let _ = host.C.mutex_lock(lock)
+    let s = host.at<Sound>(sound).read()
+    let new = change(s)
+    // Not the whole record: the ring's counters change without the lock.
+    let words = host.at<u32>(sound + SOUND_WANTED)
+    for (i, v) in [(0u64, new.used), (1, new.active), (2, new.broken)] { words.write_at(i, v) }
+    let _ = host.C.cond_signal(s.condition)
+    let _ = host.C.mutex_unlock(lock)
+}
+
+/// Where `used`, `active` and `broken` are.
+priv const SOUND_WANTED: u64 = 32 + 80
+
+priv fn set_active(sound: u64, active: bool) needs { host.Native } {
+    // The callback goes silent at once. The stream follows when its thread gets to it.
+    host.Call.store(routines_in(sound).store, sound + SOUND_MUTED, if active { 0 } else { 1 })
+    change_sound(sound, { s => Sound { active: if active { 1 } else { 0 }, ..s } })
+}
+
+/// Looks after the stream for as long as the process lives.
+@c_fn("bogo_sound_thread")
+priv fn sound_thread(sound: u64) -> u64 {
+    provide { host.C, std.Unsafe, Audio } { provide { host.Call } { keep_stream(sound) } }
+    0
+}
+
+priv fn keep_stream(sound: u64) needs { host.Native, Audio } {
+    let stream: u64 = 0
+    let playing = false
+    let lock = host.at<Sound>(sound).read().lock
+    while true {
+        let _ = host.C.mutex_lock(lock)
+        let s = host.at<Sound>(sound).read()
+        while s.broken == 0 && (s.used != 0 && s.active != 0) == playing {
+            let _ = host.C.cond_wait(s.condition, lock)
+            s = host.at<Sound>(sound).read()
+        }
+        host.at<u32>(sound + SOUND_WANTED).write_at(2, 0)
+        let _ = host.C.mutex_unlock(lock)
+
+        if s.broken != 0 && stream != 0 {
+            let _ = Audio.close(stream)
+            stream = 0
+            host.android_log("sound: the device went away")
+        }
+        playing = s.used != 0 && s.active != 0
+        if !playing {
+            if stream != 0 { let _ = Audio.pause(stream) }
+            continue
+        }
+        if stream == 0 { stream = open_stream(sound) }
+        if stream == 0 || Audio.start(stream) != 0 {
+            // No device, or one that is just going away. Try again with a new stream, but not at once.
+            if stream != 0 { let _ = Audio.close(stream) }
+            stream = 0
+            playing = false
+            let _ = host.C.nanosleep([1, 0], 0)
+        }
+    }
+}
+
+/// 0 if there is no device.
+priv fn open_stream(sound: u64) -> u64 needs { host.Native, Audio } {
+    let builder: u64 = 0
+    if Audio.create_builder(mut builder) != 0 { return 0 }
+    Audio.set_rate(builder, 48000)
+    Audio.set_channels(builder, 2)
+    // 16-bit samples, low latency, for a game.
+    Audio.set_format(builder, 1)
+    Audio.set_mode(builder, 12)
+    Audio.set_usage(builder, 14)
+    Audio.set_data_callback(builder, Audio.on_data(), sound)
+    Audio.set_error_callback(builder, Audio.on_error(), sound)
+    let stream: u64 = 0
+    let result = Audio.open(builder, mut stream)
+    let _ = Audio.delete_builder(builder)
+    host.android_log(if result == 0 { "sound: opened a stream" } else { "sound: can't open a stream, error $result" })
+    if result == 0 { stream } else { 0 }
+}

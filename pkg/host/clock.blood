@@ -1,0 +1,112 @@
+/// The program's time, which stands still while the program is paused.
+///
+/// Pausing can't stop a host thread, so a guest thread stops the next time it calls the host. Code
+/// that never calls the host runs on, but sees no time pass.
+namespace host
+
+/// In raw memory. Only `pause` and `resume` write to it, holding the lock behind it.
+@repr(C) @derive(Copy)
+priv struct Clock {
+    /// Odd while the rest changes.
+    generation: u32
+    paused: u32
+    /// What the program's clock shows while it is paused.
+    stopped_at: u64
+    /// How far the program's clock is behind the machine's.
+    behind: u64
+    routines: Routines
+}
+
+priv const CLOCK_PAUSED: u64 = 4
+priv const CLOCK_STOPPED_AT: u64 = 8
+priv const CLOCK_BEHIND: u64 = 16
+priv const CLOCK_LOCK: u64 = 256
+priv const CLOCK_CONDITION: u64 = 320
+
+/// The address of a new clock, for `Options.clock`, `pause` and `resume`.
+pub fn new_clock() -> u64 needs { Native, Entry } fails { Error } {
+    let clock = allocate(image.HOST_PAGE)?
+    let routines = install_routines(is_arm64(), if is_bionic() { .Android } else { .LinuxTest })?
+    at<Clock>(clock).write(Clock { generation: 0, paused: 0, stopped_at: 0, behind: 0, routines })
+    let _ = C.mutex_init(clock + CLOCK_LOCK, 0)
+    let _ = C.cond_init(clock + CLOCK_CONDITION, 0)
+    clock
+}
+
+pub fn routines_of(clock: u64) -> Routines needs { std.Unsafe } { at<Clock>(clock).read().routines }
+
+/// Nanoseconds. Never goes back.
+pub fn clock_time(clock: u64) -> u64 needs { Native } {
+    let r = routines_of(clock)
+    while true {
+        let generation = Call.load(r.load, clock)
+        if generation % 2 == 1 {
+            let _ = C.sched_yield()
+            continue
+        }
+        let time = if Call.load(r.load, clock + CLOCK_PAUSED) != 0 { load_long(r, clock + CLOCK_STOPPED_AT) } else {
+            let behind = load_long(r, clock + CLOCK_BEHIND)
+            now(CLOCK_MONOTONIC) - behind
+        }
+        if Call.load(r.load, clock) == generation { return time }
+    }
+    0
+}
+
+/// Returns at once. Calls that change nothing are fine.
+pub fn pause(clock: u64) needs { Native } {
+    let _ = C.mutex_lock(clock + CLOCK_LOCK)
+    let c = at<Clock>(clock).read()
+    if c.paused == 0 {
+        begin_change(c, clock)
+        store_long(c.routines, clock + CLOCK_STOPPED_AT, now(CLOCK_MONOTONIC) - c.behind)
+        Call.store(c.routines.store, clock + CLOCK_PAUSED, 1)
+        Call.store(c.routines.store, clock, std.u32.wrapping_add(c.generation, 2))
+    }
+    let _ = C.mutex_unlock(clock + CLOCK_LOCK)
+}
+
+pub fn resume(clock: u64) needs { Native } {
+    let _ = C.mutex_lock(clock + CLOCK_LOCK)
+    let c = at<Clock>(clock).read()
+    if c.paused != 0 {
+        begin_change(c, clock)
+        store_long(c.routines, clock + CLOCK_BEHIND, now(CLOCK_MONOTONIC) - c.stopped_at)
+        Call.store(c.routines.store, clock + CLOCK_PAUSED, 0)
+        Call.store(c.routines.store, clock, std.u32.wrapping_add(c.generation, 2))
+        let _ = C.cond_broadcast(clock + CLOCK_CONDITION)
+    }
+    let _ = C.mutex_unlock(clock + CLOCK_LOCK)
+}
+
+/// The machine's clock is read after this, and must not be read before others can see the change:
+/// they could have seen a later time.
+priv fn begin_change(c: Clock, clock: u64) needs { Call } {
+    Call.store(c.routines.store, clock, std.u32.wrapping_add(c.generation, 1))
+    let _ = Call.call(c.routines.fence, 0, 0, 0)
+}
+
+/// Blocks while the program is paused.
+pub fn wait_while_paused(clock: u64) needs { Native } {
+    if Call.load(routines_of(clock).load, clock + CLOCK_PAUSED) == 0 { return }
+    let _ = C.mutex_lock(clock + CLOCK_LOCK)
+    while at<Clock>(clock).read().paused != 0 { let _ = C.cond_wait(clock + CLOCK_CONDITION, clock + CLOCK_LOCK) }
+    let _ = C.mutex_unlock(clock + CLOCK_LOCK)
+}
+
+/// When the machine's clock shows what the program's clock will show at `time`, if nothing pauses
+/// it before then.
+priv fn machine_time(clock: u64, time: u64) -> u64 needs { Native } {
+    std.u64.saturating_add(time, load_long(routines_of(clock), clock + CLOCK_BEHIND))
+}
+
+/// Sleeps for `ns` of the program's time.
+priv fn sleep_on(clock: u64, ns: u64) needs { Native } {
+    let until = std.u64.saturating_add(clock_time(clock), ns)
+    while true {
+        wait_while_paused(clock)
+        let time = clock_time(clock)
+        if time >= until { return }
+        let _ = C.nanosleep(timespec(until - time), 0)
+    }
+}

@@ -1,8 +1,10 @@
-// Prints what one trip into the host costs.
+// Prints what one trip into the host costs: the fastest of many short batches, because other programs
+// on the machine only ever make a batch slower.
 #define MEMORY_FUNCTIONS
 #include "calls.h"
 
-#define TRIPS 200000u
+#define BATCHES 400u
+#define TRIPS 500u
 
 static void print_cost(const char *name, u64 nanoseconds) {
     char out[96];
@@ -25,9 +27,14 @@ static NOINLINE u64 plain(u64 a, u64 b) {
 
 #define MEASURE(name, body)                                                                        \
     do {                                                                                           \
-        u64 before = bogo_host_time();                                                             \
-        for (u32 i = 0; i < TRIPS; i++) body;                                                      \
-        print_cost(name, bogo_host_time() - before);                                               \
+        u64 best = -1ul;                                                                           \
+        for (u32 batch = 0; batch < BATCHES; batch++) {                                            \
+            u64 before = bogo_host_time();                                                         \
+            for (u32 i = 0; i < TRIPS; i++) body;                                                  \
+            u64 cost = bogo_host_time() - before;                                                  \
+            if (cost < best) best = cost;                                                          \
+        }                                                                                          \
+        print_cost(name, best);                                                                    \
     } while (0)
 
 HIDDEN int fixture_entry(void) {

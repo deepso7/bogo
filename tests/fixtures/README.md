@@ -47,5 +47,6 @@ The host must provide:
 | `endings` | Every way to end other than returning. The host's argument picks one |
 | `missing` | An import nobody provides, and an unknown system call |
 | `bench` | The cost of one system call and one import call |
+| `scene` | The Android app: pictures, touch, keys, a gamepad, sound and pausing. A small game by itself; with 1 or 2 as the host's argument it follows the steps in `tests/scene.py`, 2 with a gamepad |
 
-`calls.h` wraps the system calls, and `sync.h` declares a mutex and condition variable made from them.
+`app.h` declares what the app adds: the picture, input and sound. `calls.h` wraps the system calls, and `sync.h` declares a mutex and condition variable made from them.

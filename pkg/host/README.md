@@ -52,6 +52,10 @@ A host function is a `@c_fn` that takes the guest's registers and the address of
 - A callback may end the thread, and then `call_guest` doesn't return. Hold nothing that needs releasing.
 - `overrides` works only on calls between modules. A call inside one module doesn't pass through an import.
 
+## Time and pausing
+
+`Options.clock` holds the program's time, which can stand still. `pause` stops it and each guest thread at its next call to the host; `resume` goes on from the same moment, so waits don't run out while the program is paused. A thread that never calls the host runs on.
+
 ## Files
 
 `rom:/` can only be read. `save:/` can be read, or written from empty. Names are opened one folder at a time without following links, so nothing outside the two folders can be reached.

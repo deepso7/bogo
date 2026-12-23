@@ -1,50 +1,482 @@
-/// The app. Android calls `ANativeActivity_onCreate` in this library; a thread then runs the pack in
-/// the app's external files folder and writes to the log under the tag `bogo`.
+/// The app. Android calls `ANativeActivity_onCreate` and then the callbacks below, all on the app's
+/// main thread, which never waits for the program: it changes the records here, holding a lock for
+/// a moment, and the program's threads act on them.
 namespace android
 
-shareable extern service System {
-    fn pthread_create(mut id: u64, attributes: u64, entry: std.ffi.CFn<fn(u64) -> u64>, argument: u64) -> i32 = "pthread_create"
-    fn strdup(text: u64) -> u64 = "strdup"
-    fn exit_now(code: i32) = "_exit"
-    @c_symbol("bogo_app_thread") fn app_thread() -> std.ffi.CFn<fn(u64) -> u64>
+/// Written once, before any other thread exists. Everything it points to stays where it is.
+@repr(C) @derive(Copy)
+priv struct App {
+    activity: u64
+    clock: u64
+    /// C text: the app's external files folder.
+    folder: u64
+    /// Address of the `Life`, which only the main thread uses.
+    life: u64
+    /// Address of the `Surface`. `drawing` guards it and everything done with the window.
+    surface: u64
+    drawing: u64
+    /// Address of the `Shared`, guarded by `lock`. Nobody holds that one for long.
+    shared: u64
+    lock: u64
+    vsync: u64
+    sound: u64
 }
 
-/// Where `ANativeActivity` holds `externalDataPath`, from android/native_activity.h.
-priv const EXTERNAL_DATA_PATH: u64 = 40
+@repr(C) @derive(Copy)
+priv struct Shared {
+    input: Input
+    vsyncs: u64
+    /// Whether a frame callback is on its way.
+    asked: u32
+    running: u32
+    /// The activity is finishing: `CLOSED`, or `ENDED` if the program ended first.
+    leaving: u32
+    unused: u32
+    window_width: u32
+    window_height: u32
+    layout: Layout
+}
+
+shareable extern service Android {
+    fn finish(activity: u64) = "ANativeActivity_finish"
+    fn set_window_flags(activity: u64, add: u32, remove: u32) = "ANativeActivity_setWindowFlags"
+    fn choreographer() -> u64 = "AChoreographer_getInstance"
+    fn ask_for_frame(choreographer: u64, f: std.ffi.CFn<fn(i64, u64)>, data: u64) = "AChoreographer_postFrameCallback"
+    fn looper() -> u64 = "ALooper_forThread"
+    fn attach_queue(queue: u64, looper: u64, ident: i32, f: std.ffi.CFn<fn(i32, i32, u64) -> i32>, data: u64) = "AInputQueue_attachLooper"
+    fn detach_queue(queue: u64) = "AInputQueue_detachLooper"
+    fn next_event(queue: u64, mut event: u64) -> i32 = "AInputQueue_getEvent"
+    fn pre_dispatch(queue: u64, event: u64) -> i32 = "AInputQueue_preDispatchEvent"
+    fn finish_event(queue: u64, event: u64, handled: i32) = "AInputQueue_finishEvent"
+    fn event_type(event: u64) -> i32 = "AInputEvent_getType"
+    fn event_source(event: u64) -> i32 = "AInputEvent_getSource"
+    fn key_action(event: u64) -> i32 = "AKeyEvent_getAction"
+    fn key_code(event: u64) -> i32 = "AKeyEvent_getKeyCode"
+    fn motion_action(event: u64) -> i32 = "AMotionEvent_getAction"
+    fn pointer_count(event: u64) -> u64 = "AMotionEvent_getPointerCount"
+    fn pointer_id(event: u64, pointer: u64) -> i32 = "AMotionEvent_getPointerId"
+    fn pointer_x(event: u64, pointer: u64) -> f32 = "AMotionEvent_getX"
+    fn pointer_y(event: u64, pointer: u64) -> f32 = "AMotionEvent_getY"
+    fn axis(event: u64, axis: i32, pointer: u64) -> f32 = "AMotionEvent_getAxisValue"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn strdup(text: u64) -> u64 = "strdup"
+}
+
+/// Addresses of this package's functions that Android or the program calls.
+shareable extern service Callbacks {
+    @c_symbol("bogo_app_thread") fn run() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_sound_thread") fn sound() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_app_frame") fn frame() -> std.ffi.CFn<fn(i64, u64)>
+    @c_symbol("bogo_app_input") fn input() -> std.ffi.CFn<fn(i32, i32, u64) -> i32>
+    @c_symbol("bogo_app_start") fn start() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_app_resume") fn resume() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_app_pause") fn pause() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_app_stop") fn stop() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_app_destroy") fn destroy() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_app_focus") fn focus() -> std.ffi.CFn<fn(u64, i32)>
+    @c_symbol("bogo_app_window_created") fn window_created() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_app_window_resized") fn window_resized() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_app_window_destroyed") fn window_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_app_queue_created") fn queue_created() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_app_queue_destroyed") fn queue_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_app_configuration") fn configuration() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_app_low_memory") fn low_memory() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("bogo_video_present") fn present() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_video_wait") fn wait_vsync() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_input_state") fn input_state() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_audio_play") fn play() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_audio_queued") fn queued() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_audio_underruns") fn count_underruns() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+// `ANativeActivity`, from android/native_activity.h.
+priv const ACTIVITY_CALLBACKS: u64 = 0
+priv const ACTIVITY_ENVIRONMENT: u64 = 16
+priv const ACTIVITY_OBJECT: u64 = 24
+priv const ACTIVITY_EXTERNAL_FILES: u64 = 40
+priv const ACTIVITY_INSTANCE: u64 = 56
+
+priv const KEEP_SCREEN_ON: u32 = 0x80
+
+bundle Main = { host.Native, Android, Window }
 
 @export("ANativeActivity_onCreate")
 pub fn on_create(activity: u64, _saved: u64, _size: u64) {
-    provide { System, std.Unsafe } {
-        let path = System.strdup(std.ffi.Ptr.from_raw<u64>(activity + EXTERNAL_DATA_PATH).read())
-        let id: u64 = 0
-        let _ = System.pthread_create(mut id, 0, System.app_thread(), path)
+    provide { host.C, host.Entry, std.Unsafe, Android, Callbacks } { provide { host.Call } {
+        create(activity) catch { host.Error { problem } => {
+            host.android_log("bogo: $problem")
+            Android.finish(activity)
+        } }
+    } }
+}
+
+priv fn create(activity: u64) needs { host.Native, host.Entry, Android, Callbacks } fails { host.Error } {
+    let clock = host.new_clock()?
+    // Until the app is in front.
+    host.pause(clock)
+    let page = host.allocate(image_page())?
+    let locks = page + 0x800
+    for at in [locks, locks + 64] { let _ = host.C.mutex_init(at, 0) }
+    let _ = host.C.cond_init(locks + 128, 0)
+    let sound = new_sound(host.routines_of(clock))?
+    set_active(sound, false)
+    let a = App {
+        activity, clock, folder: Android.strdup(host.at<u64>(activity + ACTIVITY_EXTERNAL_FILES).read()), life: page + 0x100
+        surface: page + 0x140, drawing: locks, shared: page + 0x200, lock: locks + 64, vsync: locks + 128, sound
+    }
+    host.at<App>(page).write(a)
+    host.at<Life>(a.life).write(Life {})
+    host.at<Surface>(a.surface).write(NO_SURFACE)
+    host.at<Shared>(a.shared).write(Shared { input: NO_INPUT, vsyncs: 0, asked: 0, running: 0, leaving: 0, unused: 0, window_width: 0, window_height: 0, layout: NO_SURFACE.layout })
+    host.at<u64>(activity + ACTIVITY_INSTANCE).write(page)
+    Android.set_window_flags(activity, KEEP_SCREEN_ON, 0)
+    set_callbacks(host.at<u64>(activity + ACTIVITY_CALLBACKS).read())
+    let id: u64 = 0
+    if host.C.pthread_create(mut id, 0, Callbacks.sound(), sound) != 0 || host.C.pthread_create(mut id, 0, Callbacks.run(), page) != 0 {
+        fail host.Error { problem: "can't create a thread" }
     }
 }
 
-/// `path` is the C text naming the folder that holds `pack`, and maybe `rom`, `save` and a file
-/// called `argument`.
-@export("bogo_app_thread")
-pub fn app_thread(path: u64) -> u64 {
-    provide { System, std.Unsafe, host.C, host.Entry, host.Functions } { provide { host.Call } {
-        provide { std.sys.Host } { run_folder(read_text(path)) }
-        System.exit_now(0)
+priv fn image_page() -> u64 { 0x4000 }
+
+/// In the order of `ANativeActivityCallbacks`. 0 leaves a callback out.
+priv fn set_callbacks(table: u64) needs { Callbacks, std.Unsafe } {
+    let all: [u64; 16] = [
+        Callbacks.start().raw(), Callbacks.resume().raw(), 0, Callbacks.pause().raw(), Callbacks.stop().raw(), Callbacks.destroy().raw()
+        Callbacks.focus().raw(), Callbacks.window_created().raw(), Callbacks.window_resized().raw(), 0, Callbacks.window_destroyed().raw()
+        Callbacks.queue_created().raw(), Callbacks.queue_destroyed().raw(), 0, Callbacks.configuration().raw(), Callbacks.low_memory().raw()
+    ]
+    for i in 0..16u64 { host.at<u64>(table).write_at(i, all[i]) }
+}
+
+priv fn app_of(activity: u64) -> App needs { std.Unsafe } { host.at<App>(host.at<u64>(activity + ACTIVITY_INSTANCE).read()).read() }
+
+/// Applies an event, and starts or stops the program's time, sound and frames if that changes
+/// whether it runs. Nothing here waits for the program.
+priv fn happened(a: App, e: Event) needs { host.Native, Android, Callbacks } {
+    let before = host.at<Life>(a.life).read()
+    let after = life_after(before, e)
+    host.at<Life>(a.life).write(after)
+    if after.has_focus != before.has_focus || !can_run(after) {
+        // Whatever is held down may be let go while we aren't told.
+        change(a, { s => Shared { input: Input { fresh: s.input.fresh, ..NO_INPUT }, ..s } })
+    }
+    if can_run(after) == can_run(before) { return }
+    if can_run(after) {
+        host.resume(a.clock)
+        change(a, { s => Shared { running: 1, ..s } })
+        next_frame(a)
+    } else {
+        host.pause(a.clock)
+        change(a, { s => Shared { running: 0, ..s } })
+    }
+    set_active(a.sound, can_run(after))
+}
+
+priv fn change(a: App, f: Shared -> Shared) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(a.lock)
+    host.at<Shared>(a.shared).write(f(host.at<Shared>(a.shared).read()))
+    let _ = host.C.mutex_unlock(a.lock)
+}
+
+priv fn shared_of(a: App) -> Shared needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(a.lock)
+    let s = host.at<Shared>(a.shared).read()
+    let _ = host.C.mutex_unlock(a.lock)
+    s
+}
+
+// Frames
+
+priv fn next_frame(a: App) needs { host.C, std.Unsafe, Android, Callbacks } {
+    if shared_of(a).asked != 0 { return }
+    change(a, { s => Shared { asked: 1, ..s } })
+    Android.ask_for_frame(Android.choreographer(), Callbacks.frame(), a.activity)
+}
+
+@c_fn("bogo_app_frame")
+priv fn on_frame(_time: i64, activity: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks } {
+        let a = app_of(activity)
+        change(a, { s => Shared { asked: 0, vsyncs: s.vsyncs + s.running.to_u64(), ..s } })
+        let _ = host.C.cond_broadcast(a.vsync)
+        if shared_of(a).running != 0 { next_frame(a) }
+    }
+}
+
+// Life
+
+@c_fn("bogo_app_start")
+priv fn on_start(activity: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks } { provide { host.Call } { happened(app_of(activity), .Start) } }
+}
+
+@c_fn("bogo_app_resume")
+priv fn on_resume(activity: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks } { provide { host.Call } { happened(app_of(activity), .Resume) } }
+}
+
+@c_fn("bogo_app_pause")
+priv fn on_pause(activity: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks } { provide { host.Call } {
+        let a = app_of(activity)
+        happened(a, .Pause)
+        end_if_leaving(a)
+    } }
+}
+
+@c_fn("bogo_app_stop")
+priv fn on_stop(activity: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks } { provide { host.Call } { happened(app_of(activity), .Stop) } }
+}
+
+/// Android destroys a finished activity seconds later, and would start a new one in this process if
+/// the user opened the app again before that. The program's threads can't be stopped one by one, so
+/// the process ends instead, as soon as the activity is no longer in front.
+priv fn end_if_leaving(a: App) needs { host.Native } {
+    let why = shared_of(a).leaving
+    if why == 0 { return }
+    // A program that ended has already said how.
+    if why == CLOSED { host.android_log("result: closed") }
+    host.C.exit_now(0)
+}
+
+priv const CLOSED: u32 = 1
+priv const ENDED: u32 = 2
+
+priv fn leave(a: App, why: u32) needs { host.C, std.Unsafe, Android } {
+    set_leaving(a, why)
+    Android.finish(a.activity)
+}
+
+/// The first reason counts.
+priv fn set_leaving(a: App, why: u32) needs { host.C, std.Unsafe } {
+    change(a, { s => Shared { leaving: if s.leaving == 0 { why } else { s.leaving }, ..s } })
+}
+
+@c_fn("bogo_app_destroy")
+priv fn on_destroy(activity: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks } { provide { host.Call } {
+        let a = app_of(activity)
+        happened(a, .Destroy)
+        set_leaving(a, CLOSED)
+        end_if_leaving(a)
+    } }
+}
+
+@c_fn("bogo_app_focus")
+priv fn on_focus(activity: u64, has_focus: i32) {
+    provide { host.C, std.Unsafe, Android, Callbacks } { provide { host.Call, Java } {
+        happened(app_of(activity), if has_focus != 0 { .FocusGained } else { .FocusLost })
+        if has_focus != 0 { hide_bars(host.at<u64>(activity + ACTIVITY_ENVIRONMENT).read(), host.at<u64>(activity + ACTIVITY_OBJECT).read()) }
+    } }
+}
+
+@c_fn("bogo_app_configuration")
+priv fn on_configuration(activity: u64) {
+    provide { host.C, std.Unsafe, Window } {
+        let a = app_of(activity)
+        change_surface(a, { s => if s.window == 0 { s } else { surface_resized(s) } })
+    }
+}
+
+/// Nothing to give back: the memory is the program's.
+@c_fn("bogo_app_low_memory")
+priv fn on_low_memory(_activity: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } { host.android_log("warning: Android is short of memory") } }
+}
+
+// The window
+
+/// Waits for a picture that is being drawn, and for nothing else.
+priv fn change_surface(a: App, f: |Surface| -> Surface) needs { host.C, std.Unsafe, Window } {
+    let _ = host.C.mutex_lock(a.drawing)
+    let new = f(host.at<Surface>(a.surface).read())
+    host.at<Surface>(a.surface).write(new)
+    let _ = host.C.mutex_unlock(a.drawing)
+    change(a, { s => Shared { window_width: new.width, window_height: new.height, layout: new.layout, ..s } })
+}
+
+@c_fn("bogo_app_window_created")
+priv fn on_window_created(activity: u64, window: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks, Window } { provide { host.Call } {
+        let a = app_of(activity)
+        change_surface(a, { _s => open_surface(window) })
+        happened(a, .WindowCreated)
+    } }
+}
+
+@c_fn("bogo_app_window_resized")
+priv fn on_window_resized(activity: u64, _window: u64) {
+    provide { host.C, std.Unsafe, Window } {
+        let a = app_of(activity)
+        change_surface(a, { s => if s.window == 0 { s } else { surface_resized(s) } })
+    }
+}
+
+/// Nobody uses the window once this returns.
+@c_fn("bogo_app_window_destroyed")
+priv fn on_window_destroyed(activity: u64, _window: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks, Window } { provide { host.Call } {
+        let a = app_of(activity)
+        happened(a, .WindowDestroyed)
+        change_surface(a, { s =>
+            if s.window != 0 { close_surface(s) }
+            NO_SURFACE
+        })
+    } }
+}
+
+// Events
+
+/// `ALOOPER_POLL_CALLBACK`
+priv const WITH_CALLBACK: i32 = -2
+
+@c_fn("bogo_app_queue_created")
+priv fn on_queue_created(activity: u64, queue: u64) {
+    provide { host.C, std.Unsafe, Android, Callbacks } {
+        let a = app_of(activity)
+        host.at<u64>(queue_place(a)).write(queue)
+        Android.attach_queue(queue, Android.looper(), WITH_CALLBACK, Callbacks.input(), activity)
+    }
+}
+
+@c_fn("bogo_app_queue_destroyed")
+priv fn on_queue_destroyed(activity: u64, queue: u64) {
+    provide { std.Unsafe, Android } {
+        host.at<u64>(queue_place(app_of(activity))).write(0)
+        Android.detach_queue(queue)
+    }
+}
+
+/// Where the input queue is kept, for the main thread.
+priv fn queue_place(a: App) -> u64 { a.life + 32 }
+
+@c_fn("bogo_app_input")
+priv fn on_input(_fd: i32, _events: i32, activity: u64) -> i32 {
+    provide { host.C, std.Unsafe, Android } {
+        let a = app_of(activity)
+        let queue = host.at<u64>(queue_place(a)).read()
+        let event: u64 = 0
+        while queue != 0 && Android.next_event(queue, mut event) >= 0 {
+            if Android.pre_dispatch(queue, event) != 0 { continue }
+            Android.finish_event(queue, event, if handle_event(a, event) { 1 } else { 0 })
+        }
+    }
+    1
+}
+
+/// Whether the event was ours. Android acts on the others, such as the volume keys.
+priv fn handle_event(a: App, event: u64) -> bool needs { host.C, std.Unsafe, Android } {
+    match Android.event_type(event) {
+        1 => handle_key(a, event)
+        2 => handle_motion(a, event)
+        _ => false
+    }
+}
+
+priv fn handle_key(a: App, event: u64) -> bool needs { host.C, std.Unsafe, Android } {
+    let (key, action) = (Android.key_code(event), Android.key_action(event))
+    if key == KEY_BACK {
+        if action == 1 { leave(a, CLOSED) }
+        return true
+    }
+    let button = button_of(key)
+    if button == 0 { return false }
+    if action <= 1 {
+        change(a, { s =>
+            let input = s.input
+            hold_button(mut input, button, action == 0)
+            Shared { input, ..s }
+        })
+    }
+    true
+}
+
+priv const FROM_POINTER: i32 = 2
+priv const FROM_JOYSTICK: i32 = 0x0100_0010
+
+priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, Android } {
+    let source = Android.event_source(event)
+    if source & FROM_JOYSTICK == FROM_JOYSTICK {
+        let p = read_axes(event)
+        change(a, { s =>
+            let input = s.input
+            move_axes(mut input, p)
+            Shared { input, ..s }
+        })
+        return true
+    }
+    if source & FROM_POINTER == 0 { return false }
+    let action = Android.motion_action(event)
+    let pointer = ((action >> 8) & 0xFF).to_u64()
+    let count = Android.pointer_count(event)
+    let now = shared_of(a)
+    let input = now.input
+    match action & 0xFF {
+        // The first finger, or another one.
+        0 | 5 => {
+            let (x, y) = touch_place(now, event, pointer)
+            hold_touch(mut input, Android.pointer_id(event, pointer), x, y, true)
+        }
+        1 | 6 => lift_touch(mut input, Android.pointer_id(event, pointer))
+        2 => for n in 0..count {
+            let (x, y) = touch_place(now, event, n)
+            hold_touch(mut input, Android.pointer_id(event, n), x, y, false)
+        }
+        // Android took the gesture for itself.
+        3 => for n in 0..count { lift_touch(mut input, Android.pointer_id(event, n)) }
+        _ => return false
+    }
+    change(a, { s => Shared { input, ..s } })
+    true
+}
+
+priv fn touch_place(s: Shared, event: u64, pointer: u64) -> (i32, i32) needs { Android } {
+    pixel_at(s.layout, Android.pointer_x(event, pointer), Android.pointer_y(event, pointer), s.window_width, s.window_height)
+}
+
+/// Gamepads differ in the axes they use for triggers.
+priv fn read_axes(event: u64) -> PadAxes needs { Android } {
+    let v: Vec<f32> = [Android.axis(event, axis, 0) for axis in 0..24i32]
+    PadAxes { left: (v[0], v[1]), right: (v[11], v[14]), triggers: (std.num.max(v[17], v[23]), std.num.max(v[18], v[22])), hat: (v[15], v[16]) }
+}
+
+// The program
+
+@c_fn("bogo_app_thread")
+priv fn run_thread(page: u64) -> u64 {
+    provide { host.C, host.Entry, host.Functions, std.Unsafe, Android, Callbacks } { provide { host.Call } {
+        let a = host.at<App>(page).read()
+        provide { std.sys.Host } { run_folder(a, if a.folder == 0 { "" } else { host.read_c_text(a.folder) }, page) }
+        leave(a, ENDED)
     } }
     0
 }
 
-priv fn read_text(at: u64) -> str needs { std.Unsafe } {
-    let out = std.bytes.Bytes.new()
-    let p = std.ffi.Ptr.from_raw<u8>(at)
-    while p.read_at(out.len()) != 0 { out.push_byte(p.read_at(out.len())) }
-    out.to_str() ?? ""
-}
-
-priv fn run_folder(folder: str) needs { host.Native, host.Entry, host.Functions, std.sys.Fs } {
-    let options = host.Options { functions: host.test_functions(), android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save") }
+/// `folder` holds `pack`, and maybe `rom`, `save` and a file called `argument`.
+priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, Android, Callbacks, std.sys.Fs } {
+    keep_errors("$folder/errors.txt")
+    let options = host.Options {
+        functions: app_functions(), android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock, user: page
+    }
     let argument = std.sys.Fs.read_text("$folder/argument") ?? "0"
     options.argument = std.num.parse_u64(argument.trim()) ?? 0
     let line = try { "result: returned ${host.run("$folder/pack", options)?}" } catch { host.Error { problem } => "bogo: $problem" }
     host.android_log(line)
+}
+
+/// Blood reports its own failures on standard error, which an app doesn't have, and then ends the
+/// process. So they go to a file, and the next run logs what is in it.
+priv fn keep_errors(path: str) needs { host.Native, Android, std.sys.Fs } {
+    let last = std.sys.Fs.read_text(path) ?? ""
+    if !last.is_empty() { host.android_log("warning: the last run ended with: $last") }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) ?? return
+        // Write only, create, start empty.
+        let fd = host.C.openat(-100, c, 0x241, 0x180)
+        if fd >= 0 { let _ = Android.dup2(fd, 2) }
+    }
 }
 
 priv fn if_present(folder: str) -> str needs { std.sys.Fs } { if std.sys.Fs.exists(folder) ?? false { folder.clone() } else { "" } }

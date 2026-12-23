@@ -1,27 +1,41 @@
 /// Machine code the host needs and Blood can't express. It is made here rather than in an assembly
-/// file. The three memory operations also exist for x86-64, where the unit tests run.
+/// file. The memory operations also exist for x86-64, where the unit tests run.
 namespace host
 
 /// Where the installed pieces are.
 @repr(C) @derive(Copy)
-priv struct Routines {
+pub struct Routines {
     enter: u64
     enter_return: u64
     leave: u64
     /// `() -> tpidr_el0`
     thread_pointer: u64
     /// `(at) -> u32`, acquire
-    load: u64
+    pub load: u64
     /// `(at, value)`, release
-    store: u64
+    pub store: u64
     /// `(at, expected, new) -> what was there`, acquire and release
     swap: u64
+    /// The same as `load` and `store` for 64 bits.
+    pub load_long: u64
+    pub store_long: u64
+    /// A full barrier.
+    fence: u64
 }
+
+pub const NO_ROUTINES: Routines = Routines { enter: 0, enter_return: 0, leave: 0, thread_pointer: 0, load: 0, store: 0, swap: 0, load_long: 0, store_long: 0, fence: 0 }
+
+pub fn load_long(r: Routines, at: u64) -> u64 needs { Call } { Call.call(r.load_long, at, 0, 0) }
+pub fn store_long(r: Routines, at: u64, value: u64) needs { Call } { let _ = Call.call(r.store_long, at, value, 0) }
 
 priv const LOAD_ARM64: [u32; 2] = [0x88DF_FC00, 0xD65F_03C0]
 priv const STORE_ARM64: [u32; 2] = [0x889F_FC01, 0xD65F_03C0]
 /// A load-exclusive loop, because older phones lack the single-instruction form.
 priv const SWAP_ARM64: [u32; 7] = [0x885F_FC08, 0x6B01_011F, 0x5400_0061, 0x8809_FC02, 0x35FF_FF89, 0x2A08_03E0, 0xD65F_03C0]
+priv const LOAD_LONG_ARM64: [u32; 2] = [0xC8DF_FC00, 0xD65F_03C0]
+priv const STORE_LONG_ARM64: [u32; 2] = [0xC89F_FC01, 0xD65F_03C0]
+/// `dmb ish; ret`
+priv const FENCE_ARM64: [u32; 2] = [0xD503_3BBF, 0xD65F_03C0]
 /// `mrs x0, tpidr_el0; ret`
 priv const THREAD_POINTER_ARM64: [u32; 2] = [0xD53B_D040, 0xD65F_03C0]
 
@@ -57,22 +71,29 @@ priv fn install(p: CodePage) -> u64 needs { C } fails { Error } {
 
 priv fn install_routines(arm: bool, target: image.Target) -> Routines needs { C } fails { Error } {
     let p = CodePage { bytes: std.bytes.Bytes.new() }
-    let r = Routines { enter: 0, enter_return: rewrite.ENTER_RETURN, leave: rewrite.ENTER_LEAVE, thread_pointer: 0, load: 0, store: 0, swap: 0 }
+    let r = Routines { enter_return: rewrite.ENTER_RETURN, leave: rewrite.ENTER_LEAVE, ..NO_ROUTINES }
     if arm {
         r.enter = add_bytes(mut p, rewrite.enter_guest_code(target))
         r.thread_pointer = add_words(mut p, THREAD_POINTER_ARM64)
         r.load = add_words(mut p, LOAD_ARM64)
         r.store = add_words(mut p, STORE_ARM64)
         r.swap = add_words(mut p, SWAP_ARM64)
+        r.load_long = add_words(mut p, LOAD_LONG_ARM64)
+        r.store_long = add_words(mut p, STORE_LONG_ARM64)
+        r.fence = add_words(mut p, FENCE_ARM64)
     } else {
         r.load = add_bytes(mut p, b"\x8B\x07\xC3")
         r.store = add_bytes(mut p, b"\x89\xF0\x87\x07\xC3")
         r.swap = add_bytes(mut p, b"\x89\xF0\xF0\x0F\xB1\x17\xC3")
+        r.load_long = add_bytes(mut p, b"\x48\x8B\x07\xC3")
+        r.store_long = add_bytes(mut p, b"\x48\x89\xF0\x48\x87\x07\xC3")
+        r.fence = add_bytes(mut p, b"\x0F\xAE\xF0\xC3")
     }
     let at = install(p)?
     Routines {
         enter: at + r.enter, enter_return: at + r.enter + r.enter_return, leave: at + r.enter + r.leave,
         thread_pointer: at + r.thread_pointer, load: at + r.load, store: at + r.store, swap: at + r.swap,
+        load_long: at + r.load_long, store_long: at + r.store_long, fence: at + r.fence,
     }
 }
 

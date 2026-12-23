@@ -1,0 +1,147 @@
+/// Buttons, sticks and touches, as the program sees them.
+namespace android
+
+priv const A: u32 = 1
+priv const B: u32 = 1 << 1
+priv const X: u32 = 1 << 2
+priv const Y: u32 = 1 << 3
+priv const LEFT_STICK: u32 = 1 << 4
+priv const RIGHT_STICK: u32 = 1 << 5
+priv const L1: u32 = 1 << 6
+priv const R1: u32 = 1 << 7
+priv const L2: u32 = 1 << 8
+priv const R2: u32 = 1 << 9
+priv const START: u32 = 1 << 10
+priv const SELECT: u32 = 1 << 11
+priv const LEFT: u32 = 1 << 12
+priv const UP: u32 = 1 << 13
+priv const RIGHT: u32 = 1 << 14
+priv const DOWN: u32 = 1 << 15
+
+priv const KEY_BACK: i32 = 4
+
+/// The button for an Android key code. Letters are the ones Android gives, which name the lowest
+/// button A. Keyboard arrows, Enter, Space and Escape work too. 0 for keys that aren't ours.
+priv fn button_of(key: i32) -> u32 {
+    match key {
+        96 | 23 | 66 | 62 => A
+        97 | 111 => B
+        99 => X
+        100 => Y
+        102 => L1
+        103 => R1
+        104 => L2
+        105 => R2
+        106 => LEFT_STICK
+        107 => RIGHT_STICK
+        108 => START
+        109 => SELECT
+        19 => UP
+        20 => DOWN
+        21 => LEFT
+        22 => RIGHT
+        _ => 0
+    }
+}
+
+priv const MAX_TOUCHES: u64 = 10
+
+/// `lifted` and not yet `seen` means that the touch ended before the program looked.
+@repr(C) @derive(Copy)
+priv struct Touch { used: u32, seen: u32, lifted: u32, id: i32, x: i32, y: i32 }
+
+@repr(C) @derive(Copy)
+priv struct Input {
+    keys: u32
+    /// From the direction pad's axes and the triggers.
+    from_axes: u32
+    /// Pressed since the program last looked.
+    fresh: u32
+    unused: u32
+    axes: Axes
+    touches: [Touch; 10]
+}
+
+/// -32767 to 32767, right and up positive. Triggers are 0 to 32767.
+@repr(C) @derive(Copy, Eq, Show)
+priv struct Axes { left_x: i32, left_y: i32, right_x: i32, right_y: i32, left_trigger: i32, right_trigger: i32 }
+
+priv const NO_TOUCH: Touch = Touch { used: 0, seen: 0, lifted: 0, id: 0, x: 0, y: 0 }
+priv const NO_AXES: Axes = Axes { left_x: 0, left_y: 0, right_x: 0, right_y: 0, left_trigger: 0, right_trigger: 0 }
+priv const NO_INPUT: Input = Input { keys: 0, from_axes: 0, fresh: 0, unused: 0, axes: NO_AXES, touches: [NO_TOUCH; 10] }
+
+/// What the program gets: `struct input` in tests/fixtures/app.h.
+@repr(C) @derive(Copy)
+priv struct Snapshot { buttons: u32, axes: Axes, touch_count: u32, touches: [Place; 10] }
+
+@repr(C) @derive(Copy, Eq, Show)
+priv struct Place { id: i32, x: i32, y: i32 }
+
+priv fn hold_button(mut i: Input, button: u32, down: bool) {
+    if down {
+        i.fresh |= button & ~i.keys
+        i.keys |= button
+    } else { i.keys &= ~button }
+}
+
+priv fn to_axis(v: f32) -> i32 {
+    if !(v > -1.0) { return if v <= -1.0 { -32767 } else { 0 } }
+    if v > 1.0 { 32767 } else { (v * 32767.0).to_i32() }
+}
+
+/// What a gamepad's axes say. `hat` is the direction pad on most gamepads.
+priv struct PadAxes { left: (f32, f32), right: (f32, f32), triggers: (f32, f32), hat: (f32, f32) }
+
+priv fn move_axes(mut i: Input, p: PadAxes) {
+    i.axes = Axes {
+        left_x: to_axis(p.left.0), left_y: -to_axis(p.left.1), right_x: to_axis(p.right.0), right_y: -to_axis(p.right.1)
+        left_trigger: std.num.max(to_axis(p.triggers.0), 0), right_trigger: std.num.max(to_axis(p.triggers.1), 0)
+    }
+    let now: u32 = 0
+    if p.hat.0 < -0.5 { now |= LEFT }
+    if p.hat.0 > 0.5 { now |= RIGHT }
+    if p.hat.1 < -0.5 { now |= UP }
+    if p.hat.1 > 0.5 { now |= DOWN }
+    if i.axes.left_trigger > 16383 { now |= L2 }
+    if i.axes.right_trigger > 16383 { now |= R2 }
+    i.fresh |= now & ~i.from_axes
+    i.from_axes = now
+}
+
+priv fn hold_touch(mut i: Input, id: i32, x: i32, y: i32, begins: bool) {
+    for n in 0..MAX_TOUCHES {
+        let t = i.touches[n]
+        if t.used == 0 || t.lifted != 0 || t.id != id { continue }
+        i.touches[n] = Touch { x, y, ..t }
+        return
+    }
+    if !begins { return }
+    for n in 0..MAX_TOUCHES {
+        if i.touches[n].used != 0 { continue }
+        i.touches[n] = Touch { used: 1, seen: 0, lifted: 0, id, x, y }
+        return
+    }
+}
+
+priv fn lift_touch(mut i: Input, id: i32) {
+    for n in 0..MAX_TOUCHES {
+        let t = i.touches[n]
+        if t.used == 0 || t.lifted != 0 || t.id != id { continue }
+        i.touches[n] = if t.seen != 0 { NO_TOUCH } else { Touch { lifted: 1, ..t } }
+    }
+}
+
+/// What is held down now, and anything that was pressed and let go again since the last look, so a
+/// quick tap isn't lost.
+priv fn take_snapshot(mut i: Input) -> Snapshot {
+    let out = Snapshot { buttons: i.keys | i.from_axes | i.fresh, axes: i.axes, touch_count: 0, touches: [Place { id: 0, x: 0, y: 0 }; 10] }
+    i.fresh = 0
+    for n in 0..MAX_TOUCHES {
+        let t = i.touches[n]
+        if t.used == 0 { continue }
+        out.touches[out.touch_count] = Place { id: t.id, x: t.x, y: t.y }
+        out.touch_count += 1
+        i.touches[n] = if t.lifted != 0 { NO_TOUCH } else { Touch { seen: 1, ..t } }
+    }
+    out
+}

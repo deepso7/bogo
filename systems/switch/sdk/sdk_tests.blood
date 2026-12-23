@@ -1,0 +1,164 @@
+namespace switch.sdk
+
+test "paths can't leave their mount" {
+    assert path_of("save:/Profile1.sav") == .Some(Path { mount: "save", parts: ["Profile1.sav"] })
+    assert path_of("rom:/a/./b//c/../d/") == .Some(Path { mount: "rom", parts: ["a", "b", "d"] })
+    assert path_of("rom:a\\b") == .Some(Path { mount: "rom", parts: ["a", "b"] }) && path_of("rom:") == .Some(Path { mount: "rom", parts: [] })
+    for bad in ["", "rom", ":/a", "rom:/..", "rom:/a/../../b", "rom:/a\\..\\..\\b", "a/b:/c", "0123456789abcdef:/a"] { assert path_of(bad) is .None }
+    assert parse_path([0x61, 0x3A, 0xFF]) is .None
+}
+
+priv fn path_of(text: str) -> Option<Path> { parse_path(std.bytes.of_str(text)) }
+
+test "every language of Android's has one of the Switch's" {
+    for (android, ours) in [
+        ("en-US", "en-US"), ("en", "en-US"), ("en-IN", "en-GB"), ("de-AT", "de"), ("fr-CA", "fr-CA"), ("fr-BE", "fr"), ("es-ES", "es"), ("es-MX", "es-419")
+        ("pt-BR", "pt-BR"), ("pt-PT", "pt"), ("zh-CN", "zh-Hans"), ("zh_TW", "zh-Hant"), ("zh-Hant-HK", "zh-Hant"), ("ja-JP", "ja"), ("tlh", "en-US"), ("", "en-US")
+    ] { assert language_for(android) == ours }
+}
+
+test "every function has one name and an answer of its own" {
+    provide { host.C, Entry, std.Unsafe } {
+        let s = new_sdk(Options {})?
+        let seen: Set<str> = Set.new()
+        let places: Set<u64> = Set.new()
+        for f in functions(s) {
+            assert seen.insert(f.name.clone()) && places.insert(f.data)
+            assert f.overrides && host.align_down(f.data, image.HOST_PAGE) == s.address
+        }
+        for name in ["_ZN2nn2fs8MountRomEPKcPvm", "_ZN2nn4nifm18IsNetworkAvailableEv", "_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE"] { assert seen.contains(name) }
+    }
+}
+
+// Saves
+
+/// Runs `f` with a save in a new folder.
+priv fn with_new_save(f: |Save, str| -> ()) needs { host.C, host.Entry, std.Unsafe, std.sys.Env, std.sys.Fs } fails { host.Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("bogo-saves")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.path().clone()
+    let r = host.open_root(path)?
+    f(Save { beside: r, name: "save" }, path)
+    r.close()
+}
+
+priv fn fill_folder(path: str, text: str) needs { std.sys.Fs } {
+    try std.sys.Fs.create_dir(path)
+    std.sys.Fs.write("$path/file", std.bytes.of_str(text)) catch { _ => assert false }
+}
+
+priv fn text_in(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$path/file") ?? "" }
+
+test "only what is committed stays" {
+    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+        with_new_save({ s, path =>
+            assert s.begin() && s.beside.list(s.work()) == .Some([])
+            fill_folder("$path/save.work", "one")
+            assert s.begin() && s.beside.list(s.work()) == .Some([])
+            fill_folder("$path/save.work", "one")
+            assert s.commit() && text_in("$path/save") == "one"
+            fill_folder("$path/save.work", "two")
+            assert s.begin() && text_in("$path/save.work") == "one"
+            assert (s.beside.list([]) ?? []).len() == 2
+        })?
+    }
+}
+
+test "a commit that stopped anywhere leaves the old save or the new one" {
+    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+        // The folders that are there when the process dies, and which of the two saves counts.
+        for (folders, expected) in [
+            ([("save", "old"), ("save.work", "new")], "old")
+            ([("save", "old"), ("save.part", "half")], "old")
+            ([("save", "old"), ("save.next", "new")], "new")
+            ([("save.old", "old"), ("save.next", "new")], "new")
+            ([("save", "new"), ("save.old", "old")], "new")
+        ] {
+            with_new_save({ s, path =>
+                for (name, text) in folders { fill_folder("$path/$name", text) }
+                assert s.begin()
+                assert text_in("$path/save") == expected && text_in("$path/save.work") == expected
+                assert (s.beside.list([]) ?? []).len() == 2
+            })?
+        }
+    }
+}
+
+test "a commit that can't be stored keeps the last one" {
+    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+        with_new_save({ s, path =>
+            assert s.begin()
+            fill_folder("$path/save.work", "one")
+            assert s.commit()
+            assert s.beside.remove_all(s.work()) && !s.commit() && text_in("$path/save") == "one"
+        })?
+    }
+}
+
+// The rest
+
+test "news about the focus comes once, and only when it is wanted" {
+    let a = after_focus(after_focus(Applet { wants_resume: 1, focus_mode: 1, ..NEW_APPLET }, false), true)
+    assert a.focus == 1 && a.news_count == 2 && a.news[0] == 15 && a.news[1] == 16 && a.untold == 1
+    let same = after_focus(a, true)
+    assert same.news_count == 2
+    for mode in [0u32, 3] { assert after_focus(Applet { focus_mode: mode, ..NEW_APPLET }, false).news_count == 0 }
+    let full = NEW_APPLET
+    for n in 0..20u32 { add_news(mut full, n) }
+    assert full.news_count.to_u64() == MAX_NEWS && full.news[0] == 0
+}
+
+test "the one controller takes the style that the program likes best" {
+    assert style_of(7, 0) == STYLE_FULL && style_of(7, 0x20) == 0 && style_of(7, 1) == 0
+    assert style_of(6, 0) == STYLE_DUAL && style_of(2, 0) == 0 && style_of(2, 0x20) == STYLE_HANDHELD && style_of(0, 0) == 0
+    assert stick_buttons(0, 0) == 0 && stick_buttons(-32767, 32767) == 3 && stick_buttons(32767, -32767) == 12 && stick_buttons(0x4000, 0) == 0
+    let zero: f32 = 0.0
+    assert thousandths(zero / zero) == 0 && thousandths(-1.0) == 0 && thousandths(0.25) == 250 && thousandths(1.0e30) == 1000
+}
+
+test "a quick tap is seen once" {
+    provide { host.C, std.Unsafe } {
+        let s = new_sdk(Options {})?
+        pad_changed(s, Pad { buttons: 5, ..NO_PAD })
+        pad_changed(s, Pad { buttons: 1, ..NO_PAD })
+        pad_changed(s, NO_PAD)
+        assert state_of(fixed_at(s.address)).controllers.fresh == 5
+    }
+}
+
+test "only a thread that asks all the time has to rest" {
+    let p = Poll { since: 0, count: 0 }
+    let rested: u64 = 0
+    // Twelve questions in each picture, 60 pictures a second.
+    for picture in 1..200u64 {
+        for _ in 0..12u64 {
+            let (after, too_often) = count_poll(p, picture * 16_666_667)
+            p = after
+            if too_often { rested += 1 }
+        }
+    }
+    assert rested == 0
+    for n in 0..1000u64 {
+        let (after, too_often) = count_poll(p, 4_000_000_000 + n * 1000)
+        p = after
+        if too_often { rested += 1 }
+    }
+    assert rested > 900
+}
+
+test "one, two and six channels become two" {
+    provide { std.Unsafe, host.C } {
+        let (from, to) = (host.allocate(0x1000)?, host.allocate(0x1000)?)
+        for (i, v) in [(0u64, 1000i16), (1, -2000), (2, 100), (3, 7000), (4, 32767), (5, -32768), (6, 32767)] { host.at<i16>(from).write_at(i, v) }
+        mix(1, 1.0, from, 2, to)
+        assert samples_at(to, 4) == [1000, 1000, -2000, -2000]
+        mix(2, 0.5, from, 2, to)
+        assert samples_at(to, 4) == [500, -1000, 50, 3500]
+        mix(6, 1.0, from, 1, to)
+        assert samples_at(to, 2) == [24240, -25099]
+        mix(2, 100.0, from + 8, 1, to)
+        assert samples_at(to, 2) == [32767, -32768]
+    }
+}
+
+priv fn samples_at(at: u64, count: u64) -> Vec<i16> needs { std.Unsafe } { [host.at<i16>(at).read_at(i) for i in 0..count] }

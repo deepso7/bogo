@@ -44,6 +44,7 @@ Shared code may never depend on, name or special-case a system. A system may dep
 | `systems/switch/textures` | Block-linear layout, as a `Tiling` for `pkg/gfx` |
 | `systems/switch/graphics` | What programs call to draw, run-time shader translation and its cache, fences and frame pacing |
 | `systems/switch/vulkan` | Vulkan for programs that bring the Switch's driver: passed on to the machine's, with a swapchain and pipeline cache of ours |
+| `systems/switch/sdk` | The functions of a program's own SDK that need a service: files, saves, controllers, sound, user, time, network. Replaced by name |
 | `systems/switch/kernel` | System calls, kernel objects, memory states, waiting rules, result codes, the counter and start-up |
 
 ### What a system provides

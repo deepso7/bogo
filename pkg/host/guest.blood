@@ -35,6 +35,8 @@ pub struct Host {
     strict: u64
     argument: u64
     pub clock: u64
+    /// Address of the `Hints`, or 0.
+    hints: u64
 }
 
 /// What runs the program's system calls: a package under systems/. Most of it is addresses of C
@@ -54,6 +56,9 @@ pub struct System {
     /// `(data, address, size | on << 56) -> 0 or 1`: from now on the program may read and write this
     /// memory of the host's, or no longer. The caller holds the host's lock.
     pub share: u64
+    /// `(data, handle) -> 0 or 1`: signals one of the program's own events, from any thread. The
+    /// caller holds the host's lock.
+    pub signal: u64
     /// `(data, thread) -> how many threads still run`: thread `thread` has ended, and its number
     /// can be used again. The caller holds the host's lock.
     pub ended: u64
@@ -61,7 +66,7 @@ pub struct System {
     pub refusal: u64
 }
 
-priv const NO_SYSTEM: System = System { data: 0, enter: 0, allows: 0, lend: 0, share: 0, ended: 0, refusal: 0 }
+priv const NO_SYSTEM: System = System { data: 0, enter: 0, allows: 0, lend: 0, share: 0, signal: 0, ended: 0, refusal: 0 }
 
 @repr(C) @derive(Copy)
 priv struct Ending { done: u64, result: u64 }
@@ -188,12 +193,14 @@ priv fn run_guest(guest: u64) needs { Native } {
     }
     let _ = C.sigaltstack([h.alternate_stacks + g.index * ALTERNATE_STACK, 0, ALTERNATE_STACK], 0)
     slot.write(g.block)
+    note_thread(h, g.index, C.gettid())
     let result = Call.call(h.routines.enter, g.block, g.block + SLOT_CONTEXTS, 0)
     if g.is_first != 0 && h.call_count > 0 { result = make_calls(h, guest) }
     slot.write(0)
     let _ = C.sigaltstack([0, 2, 0], 0)
 
     let returned = at<Guest>(guest).read().leaving == 0
+    note_thread(h, g.index, 0)
     let _ = C.mutex_lock(h.lock)
     // From here another thread may take over this one's slot.
     let running = Call.call(h.system.ended, h.system.data, g.index, 0)
@@ -250,10 +257,16 @@ pub fn call_place(h: Host, c: image.Context) -> str needs { C, std.Unsafe } { de
 
 /// Ends the run, or in lenient mode tells the guest that the call failed.
 pub fn refuse(h: Host, ctx: u64, what: str) needs { Native } {
-    if h.strict != 0 { end_run(h, EXIT_STOPPED, "result: stopped: $what") } else {
+    if h.strict != 0 { stop(h, ctx, what) } else {
         say(h, "warning: $what")
         at<u64>(ctx).write(h.system.refusal)
     }
+}
+
+/// Ends the run, saying which calls led there.
+pub fn stop(h: Host, ctx: u64, what: str) needs { Native } {
+    let trace = callers(h, at<image.Context>(ctx).read())
+    end_run(h, EXIT_STOPPED, "${trace}result: stopped: $what")
 }
 
 /// Ends this thread. A callback inside a host function ends first, then what called it.
@@ -317,6 +330,33 @@ pub fn share(h: Host, address: u64, size: u64, on: bool) -> bool needs { Native 
     let length = image.align_up(address + size, image.GUEST_PAGE) - from
     let _ = C.mutex_lock(h.lock)
     let done = Call.call(h.system.share, h.system.data, from, length | (if on { 1u64 << 56 } else { 0 }))
+    let _ = C.mutex_unlock(h.lock)
+    done != 0
+}
+
+/// Text that ends with a zero byte, of at most `most` bytes, if the guest can read all of it.
+pub fn guest_text(guest: u64, address: u64, most: u64) -> Option<std.bytes.Bytes> needs { Native } {
+    let out = std.bytes.Bytes.new()
+    let checked: u64 = 0
+    while out.len() <= most && address < ADDRESS_END {
+        let next = address + out.len()
+        if out.len() == checked {
+            // What is left of the page: its permission is the same all over.
+            checked += image.GUEST_PAGE - next % image.GUEST_PAGE
+            if !can_read(guest, next, address + checked - next) { return .None }
+        }
+        let b = at<u8>(next).read()
+        if b == 0 { return .Some(out) }
+        out.push_byte(b)
+    }
+    .None
+}
+
+/// Signals one of the program's events by its handle. Any thread of the host may call this. False if
+/// the program has closed it.
+pub fn signal(h: Host, handle: u32) -> bool needs { Native } {
+    let _ = C.mutex_lock(h.lock)
+    let done = Call.call(h.system.signal, h.system.data, handle.to_u64(), 0)
     let _ = C.mutex_unlock(h.lock)
     done != 0
 }

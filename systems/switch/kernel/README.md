@@ -10,6 +10,7 @@ What the Switch's system calls do, on top of `pkg/host`. `start` prepares a load
 | `kernel.blood` | Threads, events, handles and thread-local regions |
 | `waiting.blood` | Handles, locks, condition variables and address waits |
 | `memory.blood`, `blocks.blood` | Memory calls, and the map of memory behind them |
+| `yields.blood` | When a yield becomes a short sleep |
 | `results.blood` | Result codes |
 
 System calls hold the host's lock while they use the records, and each blocked thread waits on a condition variable of its own.
@@ -28,7 +29,7 @@ These differ from a Switch:
 - **GetInfo** types 9, 10, 19 and 24 to 38 stop a strict run. The sizes of the address ranges are this host's own.
 - **MapPhysicalMemory** works as switchbrew describes it. The program's NPDM must reserve memory for it; Hades' doesn't.
 - **Break** ends the run without waiting for a debugger.
-- **SleepThread** treats 0, -1 and -2 alike.
+- **SleepThread** treats 0, -1 and -2 alike. A thread that has only yielded for 2 ms, with the same values in x19 to x28, sleeps between 10 and 250 µs at each further yield: on a Switch it would give up its core, but here it would only heat one. The idea and the numbers are nxnative's.
 
 For locks, condition variables and address waits the wiki lists only arguments. These rules are our own reading of what programs need, and no real program has confirmed them yet:
 

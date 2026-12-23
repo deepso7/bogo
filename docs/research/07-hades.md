@@ -8,7 +8,7 @@ Written 2026-12-23, without a copy of the game. The facts about the game come fr
 
 - **Most of the work is one layer: about 100 Vulkan functions, 72 of which the run used.** [N] Android's Vulkan can answer nearly all of them directly.
 - **Our kernel answers all 19 system calls the run made.** [N, M]
-- **71 other functions were answered by nxnative's host in that run.** [N] We have none of them. Most are small.
+- **71 other functions were answered by nxnative's host in that run.** [N] `systems/switch/sdk` now answers all but one, which nxnative only watches, and about 110 neighbours that a slightly different build may call. A test program calls most of the ones from the run. No game has.
 - **The target device reads the game's textures itself.** Its driver samples, filters and copies to all of BC1 to BC7, so no converter is needed. [M]
 - **Two things can't be settled yet:** the exact import list, and whether 1080p at 60 frames per second holds.
 
@@ -41,7 +41,7 @@ The panel is built upright, 1080 by 1920, and Android runs the display at 60 Hz 
 
 **Heat.** After some minutes of the demo Android reports status 3, "severe". [M] The device has a single threshold, 46.5 °C at its skin sensor, so its status jumps from 0 to 3. Nothing was slowed down: the processors were at 50 to 54 °C, with a threshold of 95, and no cooling was active. The device had its processors on the `performance` governor, which holds all eight at their highest speed while 91% of their time was idle, and it was charging. We used 0.35 of one processor, 0.27 of it the drawing thread, and none of our threads spins.
 
-Every stock Adreno 750 driver with a report, and the Pocket FIT Elite's own, **fails one check: copying from a buffer with a very wide row length** (`copy_wide_row_length`). [S] Hades makes such copies all the time (8,614 in the run), but whether any has wide rows is unknown. The layer should be ready to split them.
+Every stock Adreno 750 driver with a report, and the Pocket FIT Elite's own, **fails one check: copying from a buffer with a very wide row length** (`copy_wide_row_length`). [S] So does this one: at 16 bytes a pixel, rows of 131,072 pixels (2 MB) came out wrong and rows of 65,536 (1 MB) right. [M] An image is at most 16,384 pixels wide, so a row that long is mostly padding, and a game has little reason to ask for one. Hades makes 8,614 copies in the run, with row lengths we don't know. **Choice: don't split them.** The layer logs the first copy with rows of 2 MB or more, and we act if a game ever makes that line appear. `tests/device.sh` now looks for the shortest row that fails; that has not run on the device yet, nor has anything of `systems/switch/sdk`.
 
 ## What the game needs
 
@@ -64,14 +64,14 @@ Every stock Adreno 750 driver with a report, and the Pocket FIT Elite's own, **f
 |---|---|---|
 | 1 | `_init_libc0`, `nnosInitialize(main thread, 0)`, `_init_libc1`, `nninitInitializeSdkModule` | Have |
 | 2 | `SetHostArgc`, `SetHostArgv`, `nninitStartup`, `_init_libc2`, each module's initialisers, `nnMain` | Have |
-| 3 | `nndiagStartup`, `diag::InitializeApplicationAbortObserver`, `oe::Initialize`, `fs::InitializeForApplication`, `aoc::Initialize`, `pctl::Initialize` | Missing |
-| 4 | `account::Initialize`, `TryOpenPreselectedUser`, `GetLastOpenedUser` | Missing |
-| 5 | `fs::QueryMountRomCacheSize`, `MountRom`, `EnsureSaveData`, `MountSaveData`, then files | Missing by these names; the files behind them work |
-| 6 | `oe`: language, notifications, performance and boost mode | Missing |
-| 7 | `ro::Initialize`, `RegisterModuleInfo` for the online library, which may be refused | Missing |
-| 8 | `nv::SetGraphicsAllocator`, `InitializeGraphics`, `vi::OpenDefaultDisplay`, `CreateLayer`, `GetNativeWindow` | Missing |
+| 3 | `nndiagStartup`, `diag::InitializeApplicationAbortObserver`, `oe::Initialize`, `fs::InitializeForApplication`, `aoc::Initialize`, `pctl::Initialize` | Have |
+| 4 | `account::Initialize`, `TryOpenPreselectedUser`, `GetLastOpenedUser` | Have |
+| 5 | `fs::QueryMountRomCacheSize`, `MountRom`, `EnsureSaveData`, `MountSaveData`, then files | Have |
+| 6 | `oe`: language, notifications, performance and boost mode | Have |
+| 7 | `ro::Initialize`, `RegisterModuleInfo` for the online library, which may be refused | Have, and it is refused |
+| 8 | `nv::SetGraphicsAllocator`, `InitializeGraphics`, `vi::OpenDefaultDisplay`, `CreateLayer`, `GetNativeWindow` | Have, as names only |
 | 9 | `vkCreateInstance` to `vkCreateSwapchainKHR` | Have |
-| 10 | `hid` set-up, `audio` output, `time`, `socket::Initialize`, `nifm::Initialize` | Missing |
+| 10 | `hid` set-up, `audio` output, `time`, `socket::Initialize`, `nifm::Initialize` | Have |
 
 Steps 1 and 2 are known; the order from 3 on is a guess, since the run only recorded counts. [G]
 
@@ -87,17 +87,17 @@ The run showed 3,525 frames, so on average: [N]
 
 **At 60 frames per second a frame has 16.7 ms, so entering the host costs about 0.3% of it** on a fast core, and 2% on a small one.
 
-One thread breaks this picture. `NetworkPollThread` asked 952 million times in a minute whether its network request was still on hold. [N] Answering "on hold" once and then "finished" is enough to calm it. [N]
+One thread breaks this picture. `NetworkPollThread` asked 952 million times in a minute whether its network request was still on hold. [N] Answering "on hold" once and then "finished" is enough to calm it. [N] Its loop has nothing else to wait for, so ours also makes a thread that asks this often sleep 10 ms at a time.
 
 ### By subject
 
 | Subject | What is known | State |
 |---|---|---|
 | Threads | 16 created; `nn::os` runs inside `sdk` on system calls | Have |
-| Files | 1,625 opened and 86,909 reads a minute, folders listed 42 times | Have the operations except folders and sizes by path |
-| Saves | Write, flush, `Commit`; three files in the run | Missing: `Commit` as one step that a crash can't tear |
-| Input | `GetNpadState` and styles each frame, vibration often | Have the controller; missing by these names, and vibration |
-| Audio | FMOD mixes in the game and fills four buffers through `AudioOut`, 45 a second | Have the output; missing by these names |
+| Files | 1,625 opened and 86,909 reads a minute, folders listed 42 times | Have |
+| Saves | Write, flush, `Commit`; three files in the run | Have: a commit is whole or not there |
+| Input | `GetNpadState` and styles each frame, vibration often | Have |
+| Audio | FMOD mixes in the game and fills four buffers through `AudioOut`, 45 a second | Have |
 | Video | `.bik` and `.bik_atlas` files. The decoder seems to be inside `main` | Probably nothing to do [G] |
 | Online | Epic's login and cross-save (`EOS_*`) | Stays offline |
 | Shaders | 74 SPIR-V files, given to `vkCreateShaderModule` as they are | Nothing to translate |
@@ -165,7 +165,7 @@ Hades' locks and events run inside `sdk` and reach us as system calls, about 94 
 
 - **Hints, not pinning.** Android's documentation advises against choosing cores, because devices ignore it and heat changes the best answer. [S] `APerformanceHint` (Android 13 and newer, so also here) tells the system the frame's goal and its threads, which keeps them off the two small cores when it matters.
 - **Yields that repeat without progress sleep briefly**, longer each time.
-- **Priorities** become Linux's nice values, as far as an app may set them.
+- **Priorities** become Linux's nice values, as far as an app may set them. Not done yet.
 
 **Changes our mind:** a hang or a race on the device. nxnative found games that rely on a more important thread on the same core running first, so waiting for that hand-over is the first thing to add. [N]
 
@@ -210,8 +210,8 @@ The game makes 1,856 pipelines in a minute, and the usage list shows no pipeline
 
 1. Done: start `main` and `sdk` without `rtld`; choose the modules in `bogo pack`; replace functions inside the module that exports them; `MapPhysicalMemory`.
 2. Done: `systems/switch/vulkan` with the pipeline cache, our own test program and the validation layer.
-3. `systems/switch/sdk`: start-up and `diag`, files and saves, `oe`, account, `vi` and `nv`, `hid`, audio, time, then offline `nifm`, `socket`, `ro`, `aoc`, `pctl`.
-4. Performance hints and quiet yields.
+3. Done: `systems/switch/sdk`: start-up and `diag`, files and saves, `oe`, account, `vi` and `nv`, `hid`, audio, time, then offline `nifm`, `socket`, `ro`, `aoc`, `pctl`.
+4. Done: performance hints and quiet yields. Left: priorities.
 5. With a copy: `bogo inspect`, compare with this file, and fill the gaps in the order the game meets them.
 
 **Risks:** drivers compile pipelines on the calling thread. Our host threads have 1 MB of stack for that, a guess at what is enough.

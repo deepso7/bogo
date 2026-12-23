@@ -8,6 +8,7 @@ pub shareable extern service Entry {
     @c_symbol("bogo_kernel_allows") fn allows() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_lend") fn lend() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_share") fn share() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_kernel_signal") fn signal() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_finish") fn finish() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_step") fn step() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
     @c_symbol("bogo_kernel_resume") fn resume() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
@@ -41,7 +42,7 @@ pub fn start(p: host.Program) -> host.System needs { host.Native, Entry } fails 
     let data = host.allocate(std.mem.size_of<Kernel>())?
     host.at<Kernel>(data).write(k)
     host.System {
-        data, enter: Entry.enter().raw(), allows: Entry.allows().raw(), lend: Entry.lend().raw(), share: Entry.share().raw()
+        data, enter: Entry.enter().raw(), allows: Entry.allows().raw(), lend: Entry.lend().raw(), share: Entry.share().raw(), signal: Entry.signal().raw()
         ended: Entry.finish().raw(), refusal: NOT_HANDLED.to_u64()
     }
 }
@@ -58,6 +59,7 @@ priv fn new_kernel(program: Option<pack.ProgramInfo>, memory_limit: u64, host_at
     k.page = host.C.page_size().to_u64()
     k.fixed = Fixed {
         host: host_at, conditions: host.new_conditions(host.MAX_THREADS)?, step: Entry.step().raw(), resume: Entry.resume().raw()
+        yields: host.allocate(host.MAX_THREADS * std.mem.size_of<Yields>())?
     }
     k.routines = host.at<host.Host>(host_at).read().routines
     if program is .Some(i) {
@@ -113,7 +115,7 @@ priv fn enter(ctx: u64, code: u32, guest: u64) {
 priv fn system_call(h: host.Host, ctx: u64, guest: u64, number: u32) needs { host.Native, Records } {
     let x = host.at<u64>(ctx)
     match number {
-        0x0B => sleep(h, x.read().to_i64())
+        0x0B => sleep(h, guest, x)
         0x1E => x.write(counter_at(host.clock_time(h.clock)))
         0x27 => x.write((if host.print_text(h, x.read(), x.read_at(1)) { SUCCESS } else { INVALID_POINTER }).to_u64())
         _ => locked_call(h, guest, ctx, number)
@@ -136,6 +138,12 @@ priv fn lend(mut k: Kernel, at: u64, size: u64) -> u64 { if k.lend_memory(at, si
 @c_fn("bogo_kernel_share")
 priv fn share(mut k: Kernel, at: u64, size: u64) -> u64 { if k.share_memory(at, size & 0xFF_FFFF_FFFF_FFFF, size >> 56 != 0) { 1 } else { 0 } }
 
+/// `handle` is the writing end of an event.
+@c_fn("bogo_kernel_signal")
+priv fn signal(mut k: Kernel, handle: u64, _unused: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } { if k.signal_event(handle.to_u32()) == SUCCESS { 1 } else { 0 } } }
+}
+
 /// Thread `me` has left the guest. Answers how many are still running.
 @c_fn("bogo_kernel_finish")
 priv fn finish(mut k: Kernel, me: u64, _unused: u64) -> u64 {
@@ -143,9 +151,22 @@ priv fn finish(mut k: Kernel, me: u64, _unused: u64) -> u64 {
     k.running.to_u64()
 }
 
-priv fn sleep(h: host.Host, ns: i64) needs { host.Native } {
+priv fn sleep(h: host.Host, guest: u64, x: std.ffi.MutPtr<u64>) needs { host.Native } {
+    let ns = x.read().to_i64()
+    let yields = yields_of(h.system.data, host.thread_of(guest))
+    if ns > 0 {
+        yields.write(NO_YIELDS)
+        host.sleep_on(h.clock, ns.to_u64())
+        return
+    }
     // 0, -1 and -2 yield in ways that only differ in which cores take part.
-    if ns > 0 { host.sleep_on(h.clock, ns.to_u64()) } else { let _ = host.C.sched_yield() }
+    let (after, rest) = after_yield(yields.read(), mark_of(x), host.clock_time(h.clock))
+    yields.write(after)
+    if rest > 0 { host.sleep_on(h.clock, rest) } else { let _ = host.C.sched_yield() }
+}
+
+priv fn yields_of(kernel: u64, thread: u64) -> std.ffi.MutPtr<Yields> needs { std.Unsafe } {
+    host.at<Yields>(host.at<Fixed>(kernel).read().yields + thread * std.mem.size_of<Yields>())
 }
 
 /// Runs a system call that needs the records, and waits for as long as it says.
@@ -154,6 +175,7 @@ priv fn locked_call(h: host.Host, guest: u64, ctx: u64, number: u32) needs { hos
     let kernel = h.system.data
     let index = host.thread_of(guest)
     let f = host.at<Fixed>(kernel).read()
+    host.at<Yields>(f.yields + index * std.mem.size_of<Yields>()).write(NO_YIELDS)
     let _ = host.C.mutex_lock(h.lock)
     let next = Records.step(f.step, kernel, ctx, index.to_u32(), number, host.clock_time(h.clock))
     while next & 0xFF == BLOCK { next = wait_once(h, f, kernel, ctx, index, next >> 8) }
@@ -168,7 +190,7 @@ priv fn locked_call(h: host.Host, guest: u64, ctx: u64, number: u32) needs { hos
     match next & 0xFF {
         EXIT_THREAD => host.leave_guest(h, guest)
         EXIT_PROCESS => host.end_run(h, 0, "result: exited")
-        BREAK => host.end_run(h, host.EXIT_STOPPED, "result: stopped: the program called Break at ${host.call_place(h, c)}, reason ${host.hex(c.x[0])}, with ${host.hex(c.x[1])} and ${host.hex(c.x[2])}")
+        BREAK => host.stop(h, ctx, "the program called Break at ${host.call_place(h, c)}, reason ${host.hex(c.x[0])}, with ${host.hex(c.x[1])} and ${host.hex(c.x[2])}")
         UNKNOWN => host.refuse(h, ctx, "system call ${host.hex(number.to_u64())} at ${host.call_place(h, c)} isn't implemented")
         UNKNOWN_INFO => host.refuse(h, ctx, "GetInfo type ${next >> 8} at ${host.call_place(h, c)} isn't implemented")
         _ => {}

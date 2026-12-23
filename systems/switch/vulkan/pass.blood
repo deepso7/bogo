@@ -14,6 +14,9 @@ struct Passed {
     /// Which argument is the program's allocator. The driver doesn't get it: it would call the
     /// program's functions from its own, on a thread and a stack that program code can't run on.
     allocator: u32
+    /// Whether `bogo_vulkan_copy` has said something about this function.
+    told: u32
+    unused: u32
 }
 
 shareable extern service Any {
@@ -42,6 +45,34 @@ priv fn pass(ctx: u64, guest: u64, record: u64) {
         x.write(Any.call(p.function, x.read(), x.read_at(1), x.read_at(2), x.read_at(3), x.read_at(4), x.read_at(5), x.read_at(6), x.read_at(7), q.read(), q.read_at(4), q.read_at(8), s[0], s[1], s[2]))
     } }
 }
+
+/// Rows this long, in bytes, come out wrong on the Adreno 750's driver (docs/research/07-hades.md).
+priv const LONG_ROW: u64 = 0x20_0000
+/// The most bytes that the row length counts for each pixel.
+priv const MOST_PIXEL_BYTES: u64 = 16
+
+/// A copy between a buffer and an image. Says once if a row may be too long for the driver: only the
+/// program knows the format, so this counts the largest one.
+@c_fn("bogo_vulkan_copy")
+priv fn copy(ctx: u64, guest: u64, record: u64) {
+    provide { std.Unsafe } {
+        let x = host.at<u64>(ctx)
+        let p = host.at<Passed>(record).read()
+        if p.told == 0 {
+            for n in 0..x.read_at(4) & 0xFFFF_FFFF {
+                let row = host.at<u32>(x.read_at(5) + n * COPY_REGION).read_at(2).to_u64()
+                if row * MOST_PIXEL_BYTES < LONG_ROW { continue }
+                host.at<Passed>(record).write(Passed { told: 1, ..p })
+                provide { host.C } { provide { host.Call } { host.say(host.host_of(guest), "warning: vulkan: ${host.read_c_text(p.name)} has rows of $row pixels, which some drivers copy wrongly") } }
+                break
+            }
+        }
+    }
+    pass(ctx, guest, record)
+}
+
+/// Bytes in a `VkBufferImageCopy`. Its row length is after an 8-byte offset.
+priv const COPY_REGION: u64 = 56
 
 /// Loads the driver the first time, and answers its `vkGetInstanceProcAddr`, or 0.
 fn open_driver(l: Layer) -> u64 needs { host.C, std.Unsafe } {

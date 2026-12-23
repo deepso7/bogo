@@ -17,7 +17,13 @@ priv struct Module {
     /// Address of an array of `ImportPlace`, in the gate's order.
     imports: u64
     import_count: u64
+    /// Address of an array of `FunctionPlace`: the functions the module exports, ordered by address.
+    functions: u64
+    function_count: u64
 }
+
+@repr(C) @derive(Copy)
+priv struct FunctionPlace { address: u64, name: Text }
 
 @repr(C) @derive(Copy)
 priv struct Text { at: u64, size: u64 }
@@ -42,7 +48,7 @@ priv fn call_import(h: Host, guest: u64, ctx: u64, index: u64) needs { Native } 
     }
     let i = at<ImportPlace>(m.imports + index * std.mem.size_of<ImportPlace>()).read()
     if i.function.address != 0 { let _ = Call.call(i.function.address, ctx, guest, i.function.data) } else {
-        refuse(h, ctx, "${i.name.read()} was called at ${describe(h, std.u64.wrapping_sub(at<u64>(ctx).read_at(30), 4))}, but nothing provides it")
+        refuse(h, ctx, "${readable_name(i.name.read())} was called at ${describe(h, std.u64.wrapping_sub(at<u64>(ctx).read_at(30), 4))}, but nothing provides it")
     }
 }
 
@@ -69,6 +75,47 @@ priv fn describe(h: Host, address: u64) -> str needs { C, std.Unsafe } {
     let s = site ?? return "$place (generated code: the gate)"
     "$place (generated code for ${m.name.read()}+${hex(s.site - m.base)})"
 }
+
+/// At most this many callers are listed.
+priv const MAX_CALLERS: u64 = 12
+
+/// Where the calls that led to `c` came from, one line each, starting with the closest. Follows the
+/// frame records that the Arm calling convention leaves on the stack.
+pub fn callers(h: Host, c: image.Context) -> str needs { Native } {
+    let out = ""
+    let frame = c.x[29]
+    let back = c.x[30]
+    for _ in 0..MAX_CALLERS {
+        if module_at(h, back) is .None { break }
+        out.push("  called by ${describe(h, std.u64.wrapping_sub(back, 4))}${after_function(h, back)}\n")
+        if frame % 8 != 0 || !guest_allows(h, frame, 16, READ) { break }
+        let next = at<u64>(frame).read()
+        back = at<u64>(frame).read_at(1)
+        // Callers are further up the stack.
+        if next <= frame { break }
+        frame = next
+    }
+    out
+}
+
+/// Names the last exported function that starts before `address`. Functions that aren't exported have
+/// no name, so this is a hint and says so.
+priv fn after_function(h: Host, address: u64) -> str needs { C, std.Unsafe } {
+    let m = module_at(h, address) ?? return ""
+    if address >= m.text_to { return "" }
+    let low: u64 = 0
+    let high = m.function_count
+    while low < high {
+        let middle = (low + high) / 2
+        if at<FunctionPlace>(m.functions).read_at(middle).address < address { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return "" }
+    let f = at<FunctionPlace>(m.functions).read_at(low - 1)
+    ", ${address - f.address} bytes into ${readable_name(f.name.read())} or a function after it"
+}
+
+/// The name as the source has it, if it is a C++ name that can be read.
+pub fn readable_name(symbol: str) -> str { if demangle.demangle(symbol) is .Some(n) { n.text } else { symbol.clone() } }
 
 /// The last import whose stub isn't after `address`.
 priv fn last_import(m: Module, address: u64) -> Option<ImportPlace> needs { std.Unsafe } {
@@ -97,9 +144,12 @@ priv fn describe_host(address: u64) -> str needs { C, std.Unsafe } {
     "${std.path.file_name_in(std.path.host_flavor(), path) ?? path}+${hex(address - info[1])} (host code)"
 }
 
-pub fn read_c_text(address: u64) -> str needs { std.Unsafe } {
+pub fn read_c_text(address: u64) -> str needs { std.Unsafe } { std.text.from_utf8_lossy(c_bytes(address)) }
+
+/// What is before the first zero byte, or 4096 bytes.
+priv fn c_bytes(address: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     let out = std.bytes.Bytes.new()
     let p = at<u8>(address)
     while p.read_at(out.len()) != 0 && out.len() < 4096 { out.push_byte(p.read_at(out.len())) }
-    std.text.from_utf8_lossy(out)
+    out
 }

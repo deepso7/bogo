@@ -1,0 +1,300 @@
+/// The records of the package, how a program's call gets to the function that answers it, and what
+/// those functions share. See README.md.
+namespace switch.sdk
+
+/// The functions that C code calls.
+pub shareable extern service Entry {
+    @c_symbol("bogo_sdk_call") fn call() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_sdk_signals") fn signals() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+/// What this machine has for sound and vibration: addresses of C functions that take `data` first, or
+/// 0. Without them time passes as if sound played.
+@repr(C) @derive(Copy)
+pub struct Devices {
+    pub data: u64
+    /// `(data, samples, frames) -> frames taken`. A frame is two signed 16-bit samples, at 48 kHz.
+    pub play: u64
+    /// `(data, _, _) -> frames` that were taken and not played yet.
+    pub queued: u64
+    /// `(data, low, high)`: how strongly to shake, from 0 to 1000, until the next call.
+    pub vibrate: u64
+}
+
+pub const NO_DEVICES: Devices = Devices { data: 0, play: 0, queued: 0, vibrate: 0 }
+
+pub struct Options {
+    /// The program's files, and its saves. Empty for none. They are opened when the program asks.
+    pub rom: str = ""
+    pub save: str = ""
+    /// One of the Switch's names for a language; see `language_for`.
+    pub language: str = "en-US"
+    pub devices: Devices = NO_DEVICES
+}
+
+/// The functions of one program, by the address of their records.
+@derive(Copy)
+pub struct System { address: u64 }
+
+/// What doesn't change once the program runs.
+@repr(C) @derive(Copy)
+struct Fixed {
+    /// Guards the `State`. Nobody holds it for long, so the app's main thread may take it.
+    lock: u64
+    /// Guards the `Files`, but not reading and writing.
+    files_lock: u64
+    /// Held while a save changes, so that a commit copies whole writes. Before `files_lock`.
+    save_lock: u64
+    /// Guards the `Sound`.
+    sound_lock: u64
+    state: u64
+    files: u64
+    sound: u64
+    /// Wakes the thread that signals events for other threads; see signals.blood.
+    bell: u64
+    polls: u64
+    /// A page that the program can use too.
+    page: u64
+    /// One byte for each function that has said something about itself.
+    told: u64
+    /// C text.
+    rom: u64
+    save: u64
+    language: u64
+    devices: Devices
+    // From `connect`.
+    host: u64
+    create_event: u64
+    writing_end: u64
+}
+
+@repr(C) @derive(Copy)
+struct State {
+    applet: Applet
+    controllers: Controllers
+    /// The program has the shared page.
+    shared: u32
+    /// The next question about the network request is the first since it was made.
+    on_hold: u32
+}
+
+/// Prepares the records. The program's folders aren't touched before it asks for them.
+pub fn new_sdk(o: Options) -> System needs { host.C, std.Unsafe } fails { host.Error } {
+    // The low bits of the address say which function was called; see `functions`.
+    let page = image.align_up(host.allocate(image.HOST_PAGE * 4)?, image.HOST_PAGE)
+    let locks = page + 0x800
+    for n in 0..4u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
+    let bell = locks + 0x200
+    let _ = host.C.sem_init(bell, 0, 0)
+    let s = Fixed {
+        lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, bell
+        state: page + 0x1000, files: host.allocate(std.mem.size_of<Files>())?, sound: host.allocate(SOUND_BYTES)?
+        polls: host.allocate(host.MAX_THREADS * std.mem.size_of<Poll>())?
+        page: image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE), told: page + image.HOST_PAGE
+        rom: store_text(o.rom)?, save: store_text(o.save)?, language: store_text(o.language)?, devices: o.devices
+        host: 0, create_event: 0, writing_end: 0
+    }
+    host.at<Fixed>(page).write(s)
+    host.at<State>(s.state).write(State { applet: NEW_APPLET, controllers: NEW_CONTROLLERS, shared: 0, on_hold: 0 })
+    set_up_files(s)
+    System { address: page }
+}
+
+priv fn store_text(text: str) -> u64 needs { host.C } fails { host.Error } {
+    let at = host.allocate(text.len() + 1)?
+    let _ = host.C.copy_in(at, std.bytes.of_str(text))
+    at
+}
+
+/// Finds what the functions need of the program itself, once it is loaded. Call it before the program
+/// runs.
+pub fn connect(s: System, p: host.Program) needs { host.C, std.Unsafe, Entry } fails { host.Error } {
+    host.at<Fixed>(s.address).write(Fixed {
+        host: p.host, create_event: p.exports.lookup(CREATE_EVENT) ?? 0, writing_end: p.exports.lookup(WRITING_END) ?? 0
+        ..fixed_at(s.address)
+    })
+    start_signals(s)?
+}
+
+fn fixed_at(address: u64) -> Fixed needs { std.Unsafe } { host.at<Fixed>(address).read() }
+
+/// More than one thread changes it, so every change goes through here.
+fn change_state(s: Fixed, f: State -> State) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(s.lock)
+    host.at<State>(s.state).write(f(host.at<State>(s.state).read()))
+    let _ = host.C.mutex_unlock(s.lock)
+}
+
+fn state_of(s: Fixed) -> State needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(s.lock)
+    let out = host.at<State>(s.state).read()
+    let _ = host.C.mutex_unlock(s.lock)
+    out
+}
+
+// Which function is which. Each area has a table of linker names and what they mean, and a `match`
+// on that, so a name without an answer doesn't compile.
+
+priv const AREA_APPLET: u64 = 0
+priv const AREA_FILES: u64 = 1
+priv const AREA_CONTROLLERS: u64 = 2
+priv const AREA_SOUND: u64 = 3
+priv const AREA_SYSTEM: u64 = 4
+priv const AREA_STAND_INS: u64 = 5
+
+/// What the program can call.
+pub fn functions(s: System) -> Vec<host.Function> needs { Entry } {
+    let out: Vec<host.Function> = []
+    add_names(mut out, s, AREA_APPLET, [c.0.clone() for c in APPLET_CALLS])
+    add_names(mut out, s, AREA_FILES, [c.0.clone() for c in FILE_CALLS])
+    add_names(mut out, s, AREA_CONTROLLERS, [c.0.clone() for c in CONTROLLER_CALLS])
+    add_names(mut out, s, AREA_SOUND, [c.0.clone() for c in SOUND_CALLS])
+    add_names(mut out, s, AREA_SYSTEM, [c.0.clone() for c in SYSTEM_CALLS])
+    add_names(mut out, s, AREA_STAND_INS, [c.0.clone() for c in STAND_INS])
+    out
+}
+
+priv fn add_names(mut out: Vec<host.Function>, s: System, area: u64, names: Vec<str>) needs { Entry } {
+    for n in 0..names.len() { out.push(host.Function { name: names[n].clone(), address: Entry.call().raw(), data: s.address + (area << 8 | n), overrides: true }) }
+}
+
+/// A call by the program. `x` is the address of its registers.
+@derive(Copy)
+struct Call { s: Fixed, guest: u64, host: host.Host, x: u64, function: u64 }
+
+/// `data` is the address of the `Fixed`, plus the area and the number of the function in its table.
+@c_fn("bogo_sdk_call")
+priv fn call(ctx: u64, guest: u64, data: u64) {
+    provide { host.C, host.Entry, std.Unsafe, Entry, Clocks } { provide { host.Call } {
+        let address = host.align_down(data, image.HOST_PAGE)
+        let c = Call { s: fixed_at(address), guest, host: host.host_of(guest), x: ctx, function: data - address }
+        let n = c.function & 0xFF
+        let answer = match c.function >> 8 {
+            AREA_APPLET => c.applet(APPLET_CALLS[n].1)
+            AREA_FILES => c.files(FILE_CALLS[n].1)
+            AREA_CONTROLLERS => c.controllers(CONTROLLER_CALLS[n].1)
+            AREA_SOUND => c.sound(SOUND_CALLS[n].1)
+            AREA_SYSTEM => c.system(SYSTEM_CALLS[n].1)
+            _ => c.stand_in(STAND_INS[n].1, STAND_INS[n].2)
+        }
+        host.at<u64>(ctx).write(answer)
+    } }
+}
+
+/// The program goes on as if it had worked, and the log says that nothing happened.
+priv fn Call.stand_in(c: Call, answer: u64, why: str) -> u64 needs { host.Native } {
+    c.once(why)
+    answer
+}
+
+// What the functions share
+
+fn Call.arg(c: Call, n: u64) -> u64 needs { std.Unsafe } { host.at<u64>(c.x).read_at(n) }
+fn Call.arg32(c: Call, n: u64) -> u32 needs { std.Unsafe } { (c.arg(n) & 0xFFFF_FFFF).to_u32() }
+
+fn Call.log(c: Call, text: str) needs { host.Native } { host.say(c.host, "sdk: $text") }
+
+/// Says something about the function that was called, the first time only.
+fn Call.once(c: Call, text: str) needs { host.Native } {
+    let told = host.at<u8>(c.s.told + c.function)
+    if told.read() != 0 { return }
+    told.write(1)
+    c.log("${c.name()}: $text")
+}
+
+priv fn Call.name(c: Call) -> str {
+    let n = c.function & 0xFF
+    host.readable_name(match c.function >> 8 {
+        AREA_APPLET => APPLET_CALLS[n].0.clone()
+        AREA_FILES => FILE_CALLS[n].0.clone()
+        AREA_CONTROLLERS => CONTROLLER_CALLS[n].0.clone()
+        AREA_SOUND => SOUND_CALLS[n].0.clone()
+        AREA_SYSTEM => SYSTEM_CALLS[n].0.clone()
+        _ => STAND_INS[n].0.clone()
+    })
+}
+
+/// What is at `at`, if the program itself can read it.
+fn Call.get<T: std.Copy>(c: Call, at: u64) -> Option<T> needs { host.Native } {
+    if at % std.mem.align_of<T>() != 0 || !host.can_read(c.guest, at, std.mem.size_of<T>()) { return .None }
+    .Some(host.at<T>(at).read())
+}
+
+/// Answers whether the program itself could write there.
+fn Call.put<T: std.Copy>(c: Call, at: u64, move value: T) -> bool needs { host.Native } {
+    if at % std.mem.align_of<T>() != 0 || !host.can_write(c.guest, at, std.mem.size_of<T>()) { return false }
+    host.at<T>(at).write(move value)
+    true
+}
+
+/// The result of a function that answers through the pointer in register `n`.
+fn Call.give<T: std.Copy>(c: Call, n: u64, move value: T) -> u64 needs { host.Native } { if c.put(c.arg(n), move value) { SUCCESS } else { c.bad_pointer() } }
+
+/// The longest text a program passes: a path.
+const MAX_TEXT: u64 = 0x300
+
+/// The text at the pointer in register `n`.
+fn Call.text(c: Call, n: u64) -> Option<std.bytes.Bytes> needs { host.Native } { host.guest_text(c.guest, c.arg(n), MAX_TEXT) }
+
+/// Says so once for each function, since a program may go on trying.
+fn Call.bad_pointer(c: Call) -> u64 needs { host.Native } {
+    // x30 is where the program goes on.
+    let back = image.Context { pc: c.arg(30), ..host.at<image.Context>(c.x).read() }
+    c.once("a pointer the program passed can't be used, at ${host.call_place(c.host, back)}")
+    BAD_POINTER
+}
+
+fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+/// The address of the page that the program can use too, or 0.
+fn Call.shared_page(c: Call) -> u64 needs { host.Native } {
+    let works = false
+    change_state(c.s, { s =>
+        works = s.shared != 0 || host.share(c.host, c.s.page, image.GUEST_PAGE, true)
+        State { shared: if works { 1 } else { 0 }, ..s }
+    })
+    if works { c.s.page } else { 0 }
+}
+
+/// What is where in the shared page.
+const SHARED_EVENT: u64 = 0
+const SHARED_ZONE: u64 = 0x100
+const SHARED_TIME: u64 = 0x140
+const SHARED_NAME: u64 = 0x180
+/// Zeroes, for objects that only have an address.
+const SHARED_OBJECT: u64 = 0x200
+
+// Events that the program waits for and this package signals
+
+priv const CREATE_EVENT: str = "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"
+priv const WRITING_END: str = "_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"
+/// The least an event object can take.
+priv const EVENT_BYTES: u64 = 0x28
+
+/// Makes `object`, in the program's memory, an event with a kernel event behind it, and answers the
+/// handle that signals it, or 0. The program's own SDK does it, because only that knows its layout.
+///
+/// Doesn't return if the program ends the thread, so the caller must hold no lock.
+fn Call.make_event(c: Call, object: u64, clears_itself: bool) -> u32 needs { host.Native } {
+    if c.s.create_event == 0 || c.s.writing_end == 0 {
+        c.once("the program has no SDK that can make an event")
+        return 0
+    }
+    if object % 8 != 0 || !host.can_write(c.guest, object, EVENT_BYTES) {
+        let _ = c.bad_pointer()
+        return 0
+    }
+    let ctx = host.at<image.Context>(c.x).read()
+    let result = host.call_guest(c.guest, ctx, c.s.create_event, [object, flag(clears_itself), 1])
+    if result & 0xFFFF_FFFF != SUCCESS {
+        c.once("the program's SDK can't make an event: ${host.hex(result & 0xFFFF_FFFF)}")
+        return 0
+    }
+    (host.call_guest(c.guest, ctx, c.s.writing_end, [object]) & 0xFFFF_FFFF).to_u32()
+}
+
+/// Any thread may call this, holding none of this package's locks. Nothing happens for 0 or for an
+/// event the program has closed.
+fn signal(s: Fixed, handle: u32) needs { host.Native } {
+    if handle != 0 && s.host != 0 { let _ = host.signal(host.at<host.Host>(s.host).read(), handle) }
+}

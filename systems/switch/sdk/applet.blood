@@ -1,0 +1,158 @@
+/// What the system tells a program about itself: `nn::oe`. The program always hears that it is on a
+/// television, at 1920x1080, in the mode for more performance.
+namespace switch.sdk
+
+const MAX_NEWS: u64 = 8
+
+@repr(C) @derive(Copy)
+struct Applet {
+    /// `nn::oe::FocusState`.
+    focus: u32
+    /// `nn::oe::FocusHandlingMode`, or `NO_MODE`.
+    focus_mode: u32
+    wants_resume: u32
+    /// The handle that signals the event for news, or 0.
+    news_event: u32
+    /// There is news since the event was last signalled.
+    untold: u32
+    news_count: u32
+    news: [u32; 8]
+}
+
+priv const IN_FOCUS: u32 = 1
+priv const OUT_OF_FOCUS: u32 = 2
+priv const NO_MODE: u32 = 0xFFFF_FFFF
+
+/// `nn::oe::Message`, by switchbrew.org/wiki/Applet_Manager_services.
+priv const NEWS_FOCUS: u32 = 15
+priv const NEWS_RESUME: u32 = 16
+
+const NEW_APPLET: Applet = Applet { focus: IN_FOCUS, focus_mode: NO_MODE, wants_resume: 0, news_event: 0, untold: 0, news_count: 0, news: [0; 8] }
+
+@derive(Copy)
+enum AppletCall { Event, TryPop, SetFocusMode, Focus, SetResume, SetNews, OperationMode, PerformanceMode, Language, Resolution, SetPerformance, Performance, Version }
+
+const APPLET_CALLS: [(str, AppletCall); 14] = [
+    ("_ZN2nn2oe27GetNotificationMessageEventEv", .Event), ("_ZN2nn2oe25TryPopNotificationMessageEPj", .TryPop)
+    ("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", .SetFocusMode), ("_ZN2nn2oe20GetCurrentFocusStateEv", .Focus)
+    ("_ZN2nn2oe28SetResumeNotificationEnabledEb", .SetResume)
+    ("_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb", .SetNews), ("_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb", .SetNews)
+    ("_ZN2nn2oe16GetOperationModeEv", .OperationMode), ("_ZN2nn2oe18GetPerformanceModeEv", .PerformanceMode)
+    ("_ZN2nn2oe18GetDesiredLanguageEv", .Language), ("_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_", .Resolution)
+    ("_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi", .SetPerformance)
+    ("_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE", .Performance)
+    ("_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", .Version)
+]
+
+fn Call.applet(c: Call, what: AppletCall) -> u64 needs { host.Native } {
+    match what {
+        .Event => c.news_event()
+        .TryPop => c.pop_news()
+        .SetFocusMode => {
+            change_state(c.s, { s => State { applet: Applet { focus_mode: c.arg32(0), ..s.applet }, ..s } })
+            SUCCESS
+        }
+        .Focus => state_of(c.s).applet.focus.to_u64()
+        .SetResume => {
+            change_state(c.s, { s => State { applet: Applet { wants_resume: c.arg32(0) & 1, ..s.applet }, ..s } })
+            SUCCESS
+        }
+        // Neither mode ever changes here, so there is no news to hold back.
+        .SetNews => SUCCESS
+        // On a television, with more performance.
+        .OperationMode => 1
+        .PerformanceMode => 1
+        .Language => c.language()
+        .Resolution => if c.put(c.arg(0), 1920u32) && c.put(c.arg(1), 1080u32) { SUCCESS } else { c.bad_pointer() }
+        .SetPerformance => {
+            c.once("Android sets the speed of the processors, so ${host.hex(c.arg32(1).to_u64())} changes nothing")
+            SUCCESS
+        }
+        .Performance => if c.arg32(0) == 1 { DOCKED_SPEEDS } else { HANDHELD_SPEEDS }
+        .Version => c.give(0, [0x302E_302Eu64 << 8 | 0x31, 0])
+    }
+}
+
+/// The usual `nn::oe::PerformanceConfiguration` for each mode, by switchbrew.org/wiki/PTM_services.
+priv const DOCKED_SPEEDS: u64 = 0x1_0001
+priv const HANDHELD_SPEEDS: u64 = 0x2_0003
+
+/// The event object itself is in the shared page. It is made the first time.
+priv fn Call.news_event(c: Call) -> u64 needs { host.Native } {
+    let page = c.shared_page()
+    if page == 0 { return 0 }
+    if state_of(c.s).applet.news_event == 0 {
+        let handle = c.make_event(page + SHARED_EVENT, true)
+        change_state(c.s, { s => State { applet: Applet { news_event: handle, ..s.applet }, ..s } })
+        // Something may have happened before anyone could be told.
+        if state_of(c.s).applet.news_count > 0 { signal(c.s, handle) }
+    }
+    page + SHARED_EVENT
+}
+
+priv fn Call.pop_news(c: Call) -> u64 needs { host.Native } {
+    if !host.can_write(c.guest, c.arg(0), 4) {
+        let _ = c.bad_pointer()
+        return 0
+    }
+    let first: Option<u32> = .None
+    let left: u32 = 0
+    change_state(c.s, { s =>
+        let a = s.applet
+        if a.news_count == 0 { return s }
+        first = .Some(a.news[0])
+        a.news_count -= 1
+        for i in 0..a.news_count { a.news[i] = a.news[i + 1] }
+        left = a.news_count
+        State { applet: a, ..s }
+    })
+    // The event clears itself, but a program may take only one message each time it is woken.
+    if left > 0 { signal(c.s, state_of(c.s).applet.news_event) }
+    let .Some(message) = first else { return 0 }
+    flag(c.put(c.arg(0), message))
+}
+
+/// Queues a message unless it is queued already: every message only says to look again.
+fn add_news(mut a: Applet, message: u32) {
+    for i in 0..a.news_count { if a.news[i] == message { return } }
+    if a.news_count.to_u64() == MAX_NEWS { return }
+    a.news[a.news_count] = message
+    a.news_count += 1
+    a.untold = 1
+}
+
+/// Tells the program whether the app is in front. It stands still while it isn't, so it hears of both
+/// changes when it goes on. The app's main thread may call this.
+pub fn focus_changed(s: System, in_front: bool) needs { host.C, std.Unsafe } {
+    let f = fixed_at(s.address)
+    change_state(f, { s => State { applet: after_focus(s.applet, in_front), ..s } })
+    let _ = host.C.sem_post(f.bell)
+}
+
+/// Signals the event for news if there is some that wasn't signalled yet.
+fn tell_news(s: Fixed) needs { host.Native } {
+    let event: u32 = 0
+    change_state(s, { s =>
+        if s.applet.untold != 0 && s.applet.news_count > 0 { event = s.applet.news_event }
+        State { applet: Applet { untold: 0, ..s.applet }, ..s }
+    })
+    signal(s, event)
+}
+
+/// `nn::oe` only sends news about focus if the program asked not to be suspended (modes 1 and 2), or
+/// never said.
+fn after_focus(before: Applet, in_front: bool) -> Applet {
+    let a = Applet { focus: if in_front { IN_FOCUS } else { OUT_OF_FOCUS }, ..before }
+    if a.focus == before.focus { return before }
+    if in_front && a.wants_resume != 0 { add_news(mut a, NEWS_RESUME) }
+    if a.focus_mode != 0 && a.focus_mode != 3 { add_news(mut a, NEWS_FOCUS) }
+    a
+}
+
+/// `nn::settings::LanguageCode`: 8 bytes of text, in a register.
+priv fn Call.language(c: Call) -> u64 needs { std.Unsafe } {
+    let text = host.read_c_text(c.s.language)
+    let out: u64 = 0
+    for i in 0..std.num.min(text.len(), 7) { out |= text.byte(i).to_u64() << (i * 8) }
+    out
+}

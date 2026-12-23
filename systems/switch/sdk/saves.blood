@@ -1,0 +1,55 @@
+/// Saves that are always whole.
+///
+/// On a Switch nothing a program writes counts until it calls `Commit`, and then everything does at
+/// once. Here the folder `save` holds the last commit and the program works in a copy beside it,
+/// `save.work`. A commit copies that into `save.part`, and renames it to `save.next` once every byte
+/// is on the disk. From that moment the new save counts: whatever stops the process, the next start
+/// finds `save.next` and finishes the two renames that put it in place of `save`.
+namespace switch.sdk
+
+/// Where a save is: a name in an open folder.
+struct Save { beside: host.Root, name: str }
+
+priv fn Save.place(s: Save, ending: str) -> Vec<str> { ["${s.name}$ending"] }
+
+/// The folder the program works in.
+fn Save.work(s: Save) -> Vec<str> { s.place(".work") }
+
+/// Finishes a commit that something stopped. Call this before anything looks at the save. False if the
+/// disk refuses.
+fn Save.recover(s: Save) -> bool needs { host.C, std.Unsafe } {
+    let r = s.beside
+    if r.look(s.place(".next")) == .Folder {
+        // A half-removed `.old` is of no use any more. `save` itself is, until `.next` takes its place.
+        if !r.remove_all(s.place(".old")) { return false }
+        if r.look(s.place("")) == .Folder && !r.rename(s.place(""), s.place(".old")) { return false }
+        if !r.rename(s.place(".next"), s.place("")) { return false }
+        let _ = r.keep_folder([])
+    }
+    r.remove_all(s.place(".old")) && r.remove_all(s.place(".part"))
+}
+
+/// Gives the program a fresh copy of the last commit, and forgets what it hadn't committed. A save
+/// that doesn't exist yet starts empty.
+fn Save.begin(s: Save) -> bool needs { host.C, std.Unsafe } {
+    let r = s.beside
+    if !s.recover() { return false }
+    if r.look(s.place("")) != .Folder && !r.make_folder(s.place("")) { return false }
+    r.remove_all(s.work()) && r.copy_all(s.place(""), s.work(), false)
+}
+
+/// Makes what the program wrote count. If this fails, the last commit still does.
+fn Save.commit(s: Save) -> bool needs { host.C, std.Unsafe } {
+    let r = s.beside
+    if !s.recover() { return false }
+    if !r.copy_all(s.work(), s.place(".part"), true) {
+        // Gives the space back that may have run out.
+        let _ = r.remove_all(s.place(".part"))
+        return false
+    }
+    if !r.rename(s.place(".part"), s.place(".next")) { return false }
+    let _ = r.keep_folder([])
+    // The commit counts already. If this fails, the next one or the next start does it.
+    let _ = s.recover()
+    true
+}

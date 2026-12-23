@@ -29,7 +29,7 @@ let p = host.load(dir, options)?
 let returned = host.run(p, the_system.start(p)?)?
 ```
 
-`host.System` is everything the host asks of a system: four C functions, the address of its records, and what an unknown call returns. `enter` is what the gate calls; it hands everything to `host.dispatch`, along with what to do for a system call and what the counter shows. `allows` says whether the program may use some memory, `lend` keeps some in place for good, and `share` lets the program use memory of the host's, such as what a driver mapped. `ended` notes that a thread has ended.
+`host.System` is everything the host asks of a system: five C functions, the address of its records, and what an unknown call returns. `enter` is what the gate calls; it hands everything to `host.dispatch`, along with what to do for a system call and what the counter shows. `allows` says whether the program may use some memory, `lend` keeps some in place for good, and `share` lets the program use memory of the host's, such as what a driver mapped. `signal` signals one of the program's events by its handle, from any thread. `ended` notes that a thread has ended.
 
 In return, `start` gives each part of the modules its permission, and calls `prepare_thread` for thread 0. For later threads the system also calls `launch`. One lock, `Host.lock`, guards the system's records and the host's.
 
@@ -49,4 +49,12 @@ A host function is a `@c_fn` that takes the guest's registers, the address of it
 
 ## Files
 
-`rom:/` can only be read. `save:/` can be read, or written from empty. Names are opened one folder at a time without following links, so nothing outside the two folders can be reached.
+`rom:/` can only be read. `save:/` can be read, or written from empty. Names are opened one folder at a time without following links, so nothing outside the two folders can be reached. `folders.blood` has these operations for other packages (`Root`).
+
+## Hints about speed
+
+In an app, `picture_done` tells Android how long the program's busiest thread worked for each picture, through `APerformanceHint`. The goal is 60 pictures a second. It measures processor time, which leaves out waiting. A device without these hints is noted in the log.
+
+## How a run that stops explains itself
+
+A stop and a crash list the calls that led there, each with the nearest exported name.

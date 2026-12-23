@@ -15,7 +15,13 @@ The app runs the pack in `files/pack` in its external files folder, with `files/
 | `input.blood` | What is held down, as one plain record |
 | `sound.blood` | The queue of samples, and the stream that plays it |
 | `functions.blood` | What programs can call: `tests/fixtures/app.h` |
-| `bars.blood` | Hides the system bars, through JNI |
+| `bars.blood` | Calls Java's methods, and hides the system bars |
+| `motor.blood` | Vibration, on a thread of its own |
+| `settings.blood` | What the user can choose, in `files/settings.json` |
+
+`files/settings.json` may hold `{ "nintendo_layout": true }`. The right button is then A and the upper one X, as on Nintendo's controllers. Without it the buttons are what Android calls them, which is what is printed on most devices.
+
+Sound goes out in the device's own bursts, with an exclusive stream where the device allows one. Its buffer starts at two bursts and grows by one whenever it runs empty. The log says how large it is.
 
 Programs that draw with the GPU use `systems/switch/graphics` instead, which has the window from their first `bogo_gfx_present` on. `bogo_video_present` then answers -1.
 

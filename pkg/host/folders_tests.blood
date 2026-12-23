@@ -1,0 +1,70 @@
+namespace host
+
+/// Runs `f` with a new folder on the disk, and its path.
+priv fn in_folder(f: |Root, str| -> ()) needs { C, Entry, std.Unsafe, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("bogo-folders")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.join("root")?
+    std.sys.Fs.create_dir(path)?
+    let r = open_root(path)?
+    f(r, path)
+    r.close()
+}
+
+test "files and folders below a folder" {
+    provide { std.Unsafe, C, Entry, std.sys.Host } {
+        in_folder({ r, _ =>
+            assert r.make_folder(["a"]) && !r.make_folder(["a"]) && !r.make_folder(["x", "y"])
+            assert r.make_file(["a", "f"], 5) && !r.make_file(["a", "f"], 5)
+            assert r.look([]) == .Folder && r.look(["a"]) == .Folder && r.look(["a", "f"]) == .File(5)
+            assert r.look(["b"]) == .Nothing && r.look(["a", "f", "g"]) == .Nothing
+            assert r.open(["a"], .Read) < 0 && r.open(["b"], .Change) < 0
+            assert r.make_folder(["a", "c"]) && r.make_file(["a", "c", "é"], 0)
+            assert r.list(["a"]) == .Some([Item { name: "c", found: .Folder }, Item { name: "f", found: .File(5) }])
+            assert r.list(["a", "f"]) is .None && r.list(["b"]) is .None
+            assert !r.remove(["a"])
+            assert r.copy_all(["a"], ["b"], true) && r.look(["b", "c", "é"]) == .File(0) && r.look(["b", "f"]) == .File(5)
+            assert r.rename(["b", "f"], ["b", "c", "h"]) && r.look(["b", "f"]) == .Nothing && r.look(["b", "c", "h"]) == .File(5)
+            assert r.remove_all(["a"]) && r.look(["a"]) == .Nothing && r.remove_all(["a"])
+        })?
+    }
+}
+
+test "copies keep the bytes of files of any size" {
+    provide { std.Unsafe, C, Entry, std.sys.Host } {
+        in_folder({ r, path =>
+            for size in [0u64, 1, COPY_SIZE, COPY_SIZE + 1, COPY_SIZE * 3 + 7] {
+                let bytes = Vec.zeroed_u8(size)
+                for i in 0..size { bytes[i] = (i * 7 + i / 251 & 0xFF).to_u8() }
+                let _ = r.remove_all(["from"])
+                let _ = r.remove_all(["to"])
+                assert r.make_folder(["from"])
+                std.sys.Fs.write("$path/from/f", bytes) catch { _ => assert false }
+                assert r.copy_all(["from"], ["to"], false)
+                assert (std.sys.Fs.read("$path/to/f") ?? []) == bytes
+            }
+        })?
+    }
+}
+
+test "no name or link leads out of the folder" {
+    provide { std.Unsafe, C, Entry, Links, std.sys.Host } {
+        in_folder({ r, path =>
+            std.sys.Fs.write("$path/../secret", b"secret") catch { _ => assert false }
+            provide { std.mem.Arena } {
+                assert Links.symlink(std.ffi.CStr.from_str("..") ?? c"", std.ffi.CStr.from_str("$path/up") ?? c"") == 0
+                assert Links.symlink(std.ffi.CStr.from_str("../secret") ?? c"", std.ffi.CStr.from_str("$path/file") ?? c"") == 0
+            }
+            assert r.open(["file"], .Read) < 0 && r.open(["file"], .Replace) < 0 && r.open(["up", "secret"], .Read) < 0
+            assert r.look(["file"]) == .Nothing && r.look(["up", "secret"]) == .Nothing && r.list(["up"]) is .None
+            assert !r.make_folder(["up", "x"]) && !r.make_file(["up", "x"], 0) && !r.remove(["up", "secret"])
+            assert r.make_file(["f"], 0) && !r.rename(["f"], ["up", "secret"])
+            assert r.list([]) == .Some([Item { name: "f", found: .File(0) }])
+            // The links go, what they lead to stays.
+            assert r.remove_all(["up"]) && r.remove_all(["file"])
+            assert (std.sys.Fs.read_text("$path/../secret") ?? "") == "secret"
+        })?
+    }
+}
+
+shareable extern service Links { fn symlink(to: std.ffi.CStr, at: std.ffi.CStr) -> i32 = "symlink" }

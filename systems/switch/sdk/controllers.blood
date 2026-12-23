@@ -1,0 +1,224 @@
+/// Controllers: `nn::hid`. There is one, the machine's own, as controller 1 or in handheld style,
+/// whichever the program supports.
+namespace switch.sdk
+
+/// Buttons and sticks as the app sees them. The bits are in the Switch's order: A, B, X, Y, the
+/// sticks, L, R, ZL, ZR, plus, minus, left, up, right, down. Sticks go from -32767 to 32767, right and
+/// up positive.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Pad { pub buttons: u32, pub left_x: i32, pub left_y: i32, pub right_x: i32, pub right_y: i32 }
+
+pub const NO_PAD: Pad = Pad { buttons: 0, left_x: 0, left_y: 0, right_x: 0, right_y: 0 }
+
+@repr(C) @derive(Copy)
+struct Controllers {
+    pad: Pad
+    /// Pressed since the program last looked, so that a quick tap isn't lost.
+    fresh: u32
+    /// The styles the program supports, as bits.
+    styles: u32
+    hold: u32
+    /// What the motors do, from 0 to 1000.
+    low: u32
+    high: u32
+    /// The handles of the events for a change of style, by controller.
+    events: [u32; 9]
+}
+
+const NEW_CONTROLLERS: Controllers = Controllers { pad: NO_PAD, fresh: 0, styles: 0, hold: 0, low: 0, high: 0, events: [0; 9] }
+
+/// Bits of `nn::hid::NpadStyleSet`, by switchbrew.org/wiki/HID_services.
+const STYLE_FULL: u32 = 1
+const STYLE_HANDHELD: u32 = 2
+const STYLE_DUAL: u32 = 4
+
+priv const FIRST: u32 = 0
+priv const HANDHELD: u32 = 0x20
+
+/// `nn::hid::NpadFullKeyState`, which the other styles share.
+@repr(C) @derive(Copy)
+priv struct PadState { sample: u64, buttons: u64, left_x: i32, left_y: i32, right_x: i32, right_y: i32, attributes: u32, unused: u32 }
+
+@repr(C) @derive(Copy)
+priv struct Shake { low: f32, low_frequency: f32, high: f32, high_frequency: f32 }
+
+@derive(Copy)
+enum ControllerCall {
+    SetStyles, Styles, Style, State(u32), States(u32), BindEvent, SetHold, Hold
+    Motors, MotorInfo, MotorReady, Shake, ShakeMany, Shaking, Allowed
+}
+
+const CONTROLLER_CALLS: [(str, ControllerCall); 21] = [
+    ("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", .SetStyles)
+    ("_ZN2nn3hid24GetSupportedNpadStyleSetEv", .Styles), ("_ZN2nn3hid15GetNpadStyleSetERKj", .Style)
+    ("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", .State(1)), ("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", .State(2))
+    ("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", .State(4))
+    ("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", .State(8)), ("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", .State(16))
+    ("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", .States(1)), ("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", .States(2))
+    ("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", .States(4))
+    ("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE", .BindEvent)
+    ("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", .SetHold), ("_ZN2nn3hid18GetNpadJoyHoldTypeEv", .Hold)
+    ("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", .Motors)
+    ("_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", .MotorInfo)
+    ("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", .MotorReady)
+    ("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", .Shake)
+    ("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", .ShakeMany)
+    ("_ZN2nn3hid23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21VibrationDeviceHandleE", .Shaking)
+    ("_ZN2nn3hid20IsVibrationPermittedEv", .Allowed)
+]
+
+fn Call.controllers(c: Call, what: ControllerCall) -> u64 needs { host.Native } {
+    match what {
+        .SetStyles => c.set_styles(c.arg32(0))
+        .Styles => state_of(c.s).controllers.styles.to_u64()
+        .Style => if c.get<u32>(c.arg(0)) is .Some(id) { style_of(state_of(c.s).controllers.styles, id).to_u64() } else {
+            let _ = c.bad_pointer()
+            0
+        }
+        .State(style) => c.give_states(1, style, c.arg(1))
+        .States(style) => {
+            let wanted = c.arg32(1).to_i32()
+            // One is the latest there is, and all that a program can rely on.
+            if wanted <= 0 { 0 } else if c.give_states(1, style, c.arg(2)) == SUCCESS { 1 } else { 0 }
+        }
+        .BindEvent => c.bind_style_event()
+        .SetHold => {
+            change_state(c.s, { s => State { controllers: Controllers { hold: c.arg32(0), ..s.controllers }, ..s } })
+            SUCCESS
+        }
+        .Hold => state_of(c.s).controllers.hold.to_u64()
+        .Motors => c.motors()
+        .MotorInfo => {
+            // A linear motor, in the left half or the right one.
+            let .Some(motor) = c.get<u32>(c.arg(1)) else { return c.bad_pointer() }
+            c.give(0, [1u32, if motor >> 16 & 1 == 0 { 1 } else { 2 }])
+        }
+        .MotorReady => {
+            if c.s.devices.vibrate == 0 { c.once("nothing here can vibrate") }
+            SUCCESS
+        }
+        .Shake => c.shake(c.arg(0), c.arg(1), 1)
+        .ShakeMany => c.shake(c.arg(0), c.arg(1), std.num.min(c.arg32(2), 16).to_u64())
+        .Shaking => c.give(0, idle_shake())
+        .Allowed => 1
+    }
+}
+
+priv fn idle_shake() -> Shake { Shake { low: 0.0, low_frequency: 160.0, high: 0.0, high_frequency: 320.0 } }
+
+/// The style in which controller `id` is there for a program that supports `styles`, or 0. The one
+/// controller is a whole one if the program allows that, then a pair, then the console itself.
+fn style_of(styles: u32, id: u32) -> u32 {
+    let first = if styles & STYLE_FULL != 0 { STYLE_FULL } else { styles & STYLE_DUAL }
+    if id == FIRST { return first }
+    if id == HANDHELD && first == 0 { styles & STYLE_HANDHELD } else { 0 }
+}
+
+priv fn Call.set_styles(c: Call, styles: u32) -> u64 needs { host.Native } {
+    let events: [u32; 9] = [0; 9]
+    change_state(c.s, { s =>
+        events = s.controllers.events
+        State { controllers: Controllers { styles, ..s.controllers }, ..s }
+    })
+    if styles & (STYLE_FULL | STYLE_DUAL | STYLE_HANDHELD) == 0 { c.once("the program only takes styles of controller that aren't here: ${host.hex(styles.to_u64())}") }
+    for e in events { signal(c.s, e) }
+    SUCCESS
+}
+
+/// Which of the 9 controllers a number means.
+priv fn place_of(id: u32) -> Option<u64> { if id < 8 { .Some(id.to_u64()) } else if id == HANDHELD { .Some(8) } else { .None } }
+
+/// Signals the event at once if the controller is there, as the system does.
+priv fn Call.bind_style_event(c: Call) -> u64 needs { host.Native } {
+    let .Some(id) = c.get<u32>(c.arg(0)) else { return c.bad_pointer() }
+    let .Some(place) = place_of(id) else { return SUCCESS }
+    let handle = c.make_event(c.arg(1), c.arg32(2) == 1)
+    let there = false
+    change_state(c.s, { s =>
+        let k = s.controllers
+        k.events[place] = handle
+        there = style_of(k.styles, id) != 0
+        State { controllers: k, ..s }
+    })
+    if there { signal(c.s, handle) }
+    SUCCESS
+}
+
+/// What the app's own events say. Its main thread calls this.
+pub fn pad_changed(s: System, pad: Pad) needs { host.C, std.Unsafe } {
+    change_state(fixed_at(s.address), { s =>
+        let k = s.controllers
+        State { controllers: Controllers { pad, fresh: k.fresh | pad.buttons & ~k.pad.buttons, ..k }, ..s }
+    })
+}
+
+/// Fills in the state of the controller whose number is at `id_at`, in the style the program asks for.
+priv fn Call.give_states(c: Call, _count: u64, style: u32, id_at: u64) -> u64 needs { host.Native } {
+    let .Some(id) = c.get<u32>(id_at) else { return c.bad_pointer() }
+    let out = PadState { sample: host.clock_time(c.host.clock) / SAMPLE_NS, buttons: 0, left_x: 0, left_y: 0, right_x: 0, right_y: 0, attributes: 0, unused: 0 }
+    change_state(c.s, { s =>
+        let k = s.controllers
+        if style_of(k.styles, id) != style { return s }
+        let p = k.pad
+        out.buttons = (p.buttons | k.fresh).to_u64() | stick_buttons(p.left_x, p.left_y) << 16 | stick_buttons(p.right_x, p.right_y) << 20
+        out.left_x = p.left_x
+        out.left_y = p.left_y
+        out.right_x = p.right_x
+        out.right_y = p.right_y
+        out.attributes = CONNECTED | if style == STYLE_FULL { 0 } else { BOTH_HALVES }
+        State { controllers: Controllers { fresh: 0, ..k }, ..s }
+    })
+    c.give(0, out)
+}
+
+/// The system looks at controllers this often.
+priv const SAMPLE_NS: u64 = 5_000_000
+priv const CONNECTED: u32 = 1
+/// The left and the right half are connected.
+priv const BOTH_HALVES: u32 = 0x14
+
+/// A stick pushed more than half of the way also counts as buttons: left, up, right and down.
+fn stick_buttons(x: i32, y: i32) -> u64 { flag(x < -HALF_WAY) | flag(y > HALF_WAY) << 1 | flag(x > HALF_WAY) << 2 | flag(y < -HALF_WAY) << 3 }
+
+priv const HALF_WAY: i32 = 0x4000
+
+// Vibration
+
+/// The handles of the two motors: the style, the controller, and which half.
+priv fn Call.motors(c: Call) -> u64 needs { host.Native } {
+    let .Some(id) = c.get<u32>(c.arg(2)) else {
+        let _ = c.bad_pointer()
+        return 0
+    }
+    let style = style_of(state_of(c.s).controllers.styles, id) & c.arg32(3)
+    if c.s.devices.vibrate == 0 || style == 0 { return 0 }
+    let kind: u32 = match style {
+        STYLE_FULL => 3
+        STYLE_HANDHELD => 4
+        _ => 5
+    }
+    let n: u64 = 0
+    while n < 2 && (n.to_i32()) < c.arg32(1).to_i32() && c.put(c.arg(0) + n * 4, id << 8 | kind | n.to_u32() << 16) { n += 1 }
+    n
+}
+
+/// Android shakes the whole machine, so both halves add up to the stronger one.
+priv fn Call.shake(c: Call, motors: u64, values: u64, count: u64) -> u64 needs { host.Native } {
+    if c.s.devices.vibrate == 0 { return SUCCESS }
+    let (low, high) = (0u32, 0u32)
+    for i in 0..count {
+        let .Some(v) = c.get<Shake>(values + i * std.mem.size_of<Shake>()) else { return c.bad_pointer() }
+        low = std.num.max(low, thousandths(v.low))
+        high = std.num.max(high, thousandths(v.high))
+    }
+    let changed = false
+    change_state(c.s, { s =>
+        changed = s.controllers.low != low || s.controllers.high != high
+        State { controllers: Controllers { low, high, ..s.controllers }, ..s }
+    })
+    if changed { let _ = host.Call.call(c.s.devices.vibrate, c.s.devices.data, low.to_u64(), high.to_u64()) }
+    SUCCESS
+}
+
+/// The program's number may be anything, also none.
+fn thousandths(v: f32) -> u32 { if !(v > 0.0) { 0 } else if v >= 1.0 { 1000 } else { (v * 1000.0).to_u32() } }

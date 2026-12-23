@@ -5,8 +5,10 @@
 /// because those calls can take long and the stream's own callbacks may not make them.
 namespace android
 
-/// A power of two. About a sixth of a second.
-priv const RING_FRAMES: u64 = 8192
+/// A power of two. Two thirds of a second, because a game may hand over its sound in large pieces.
+priv const RING_FRAMES: u64 = 32768
+/// What `bogo_audio_play` fills of it: about a sixth of a second.
+priv const PLAY_FRAMES: u64 = 8192
 priv const FRAME_BYTES: u64 = 4
 priv const SOUND_SIZE: u64 = 0x1000 + RING_FRAMES * FRAME_BYTES
 
@@ -21,6 +23,14 @@ priv struct Sound {
     flowing: u32
     /// The app is paused: play silence and leave the ring alone.
     muted: u32
+    /// Address of a semaphore to post when frames were taken, or 0.
+    bell: u64
+    /// Frames that the device takes at once, how many wait in its own buffer, and how often that ran
+    /// empty. Written by the audio thread once the stream runs.
+    burst: u32
+    buffer: u32
+    gaps: u32
+    unused_too: u32
     routines: host.Routines
     // The rest is guarded by `lock`.
     /// The program has played something.
@@ -41,11 +51,13 @@ priv const SOUND_TAKEN: u64 = 8
 priv const SOUND_UNDERRUNS: u64 = 16
 priv const SOUND_FLOWING: u64 = 24
 priv const SOUND_MUTED: u64 = 28
+priv const SOUND_BELL: u64 = 32
+priv const SOUND_STREAM: u64 = 40
 priv const SOUND_LOCKS: u64 = 0x800
 priv const SOUND_FRAMES: u64 = 0x1000
 
 priv const NO_SOUND: Sound = Sound {
-    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0
+    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, unused_too: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0
 }
 
 shareable extern service Audio {
@@ -59,6 +71,11 @@ shareable extern service Audio {
     fn set_error_callback(builder: u64, f: std.ffi.CFn<fn(u64, u64, i32)>, user: u64) = "AAudioStreamBuilder_setErrorCallback"
     fn open(builder: u64, mut stream: u64) -> i32 = "AAudioStreamBuilder_openStream"
     fn delete_builder(builder: u64) -> i32 = "AAudioStreamBuilder_delete"
+    fn set_sharing(builder: u64, mode: i32) = "AAudioStreamBuilder_setSharingMode"
+    fn burst(stream: u64) -> i32 = "AAudioStream_getFramesPerBurst"
+    fn sharing(stream: u64) -> i32 = "AAudioStream_getSharingMode"
+    fn set_buffer(stream: u64, frames: i32) -> i32 = "AAudioStream_setBufferSizeInFrames"
+    fn gaps(stream: u64) -> i32 = "AAudioStream_getXRunCount"
     fn start(stream: u64) -> i32 = "AAudioStream_requestStart"
     fn pause(stream: u64) -> i32 = "AAudioStream_requestPause"
     fn close(stream: u64) -> i32 = "AAudioStream_close"
@@ -89,11 +106,12 @@ priv fn queued_frames(sound: u64) -> u64 needs { host.Native } {
 
 priv fn underruns(sound: u64) -> u64 needs { host.Native } { host.load_long(routines_in(sound), sound + SOUND_UNDERRUNS) }
 
-/// Puts in as many of `count` frames as there is room for, and answers how many.
-priv fn put_frames(sound: u64, from: u64, count: u64) -> u64 needs { host.Native } {
+/// Puts in as many of `count` frames as there is room for while no more than `most` wait, and answers
+/// how many.
+priv fn put_frames(sound: u64, from: u64, count: u64, most: u64) -> u64 needs { host.Native } {
     let r = routines_in(sound)
     let written = host.load_long(r, sound + SOUND_WRITTEN)
-    let n = std.num.min(count, RING_FRAMES - (written - host.load_long(r, sound + SOUND_TAKEN)))
+    let n = std.num.min(count, std.u64.saturating_sub(most, written - host.load_long(r, sound + SOUND_TAKEN)))
     copy_frames(sound, written, n, { place, done, size => host.C.copy(place, from + done, size) })
     host.store_long(r, sound + SOUND_WRITTEN, written + n)
     n
@@ -115,6 +133,16 @@ priv fn fill(sound: u64, to: u64, count: u64) needs { host.Native } {
     host.Call.store(r.store, sound + SOUND_FLOWING, if n == count { 1 } else { 0 })
 }
 
+/// Plays frames for one of the program's threads.
+priv fn play_frames(sound: u64, from: u64, count: u64, most: u64) -> u64 needs { host.Native } {
+    let s = host.at<Sound>(sound).read()
+    let _ = host.C.mutex_lock(s.writer_lock)
+    let n = put_frames(sound, from, count, most)
+    let _ = host.C.mutex_unlock(s.writer_lock)
+    if s.used == 0 { change_sound(sound, { s => Sound { used: 1, ..s } }) }
+    n
+}
+
 /// Calls `copy(place, done, size)` for the one or two stretches of the ring that hold `count`
 /// frames from number `first` on. All in bytes.
 priv fn copy_frames(sound: u64, first: u64, count: u64, copy: |u64, u64, u64| -> u64) {
@@ -127,9 +155,24 @@ priv fn copy_frames(sound: u64, first: u64, count: u64, copy: |u64, u64, u64| ->
 
 /// Runs on Android's audio thread.
 @c_fn("bogo_audio_fill")
-priv fn on_audio_data(_stream: u64, sound: u64, to: u64, count: i32) -> i32 {
-    provide { host.C, std.Unsafe } { provide { host.Call } { if count > 0 { fill(sound, to, count.to_u64()) } } }
+priv fn on_audio_data(stream: u64, sound: u64, to: u64, count: i32) -> i32 {
+    provide { host.C, std.Unsafe, Audio } { provide { host.Call } {
+        if count > 0 { fill(sound, to, count.to_u64()) }
+        let bell = host.at<u64>(sound + SOUND_BELL).read()
+        if bell != 0 { let _ = host.C.sem_post(bell) }
+        grow_buffer(sound, stream)
+    } }
     0
+}
+
+/// Gives the device one more burst whenever it ran out, as Android advises: the shortest delay that
+/// this device manages without gaps.
+priv fn grow_buffer(sound: u64, stream: u64) needs { std.Unsafe, Audio } {
+    let numbers = host.at<u32>(sound + SOUND_STREAM)
+    let gaps = std.num.max(Audio.gaps(stream), 0).to_u32()
+    if gaps == numbers.read_at(2) { return }
+    numbers.write_at(2, gaps)
+    numbers.write_at(1, std.num.max(Audio.set_buffer(stream, (numbers.read_at(1) + numbers.read()).to_i32()), 0).to_u32())
 }
 
 // The stream
@@ -154,7 +197,7 @@ priv fn change_sound(sound: u64, change: Sound -> Sound) needs { host.C, std.Uns
 }
 
 /// Where `used`, `active` and `broken` are.
-priv const SOUND_WANTED: u64 = 32 + 80
+priv const SOUND_WANTED: u64 = 56 + 80
 
 priv fn set_active(sound: u64, active: bool) needs { host.Native } {
     // The callback goes silent at once. The stream follows when its thread gets to it.
@@ -193,7 +236,10 @@ priv fn keep_stream(sound: u64) needs { host.Native, Audio } {
         }
         playing = s.used != 0 && s.active != 0
         if !playing {
-            if stream != 0 { let _ = Audio.pause(stream) }
+            if stream != 0 {
+                let _ = Audio.pause(stream)
+                host.android_log("sound: the device ran out ${s.gaps} times, and its buffer is ${s.buffer} frames now")
+            }
             continue
         }
         if stream == 0 { stream = open_stream(sound) }
@@ -216,12 +262,22 @@ priv fn open_stream(sound: u64) -> u64 needs { host.Native, Audio } {
     // 16-bit samples, low latency, for a game.
     Audio.set_format(builder, 1)
     Audio.set_mode(builder, 12)
+    // Nobody else on the device's output, if it allows that.
+    Audio.set_sharing(builder, 0)
     Audio.set_usage(builder, 14)
     Audio.set_data_callback(builder, Audio.on_data(), sound)
     Audio.set_error_callback(builder, Audio.on_error(), sound)
     let stream: u64 = 0
     let result = Audio.open(builder, mut stream)
     let _ = Audio.delete_builder(builder)
-    host.android_log(if result == 0 { "sound: opened a stream" } else { "sound: can't open a stream, error $result" })
-    if result == 0 { stream } else { 0 }
+    if result != 0 {
+        host.android_log("sound: can't open a stream, error $result")
+        return 0
+    }
+    let burst = std.num.max(Audio.burst(stream), 1)
+    let buffer = std.num.max(Audio.set_buffer(stream, burst * 2), 0)
+    let numbers = host.at<u32>(sound + SOUND_STREAM)
+    for (i, v) in [(0u64, burst.to_u32()), (1, buffer.to_u32()), (2, 0)] { numbers.write_at(i, v) }
+    host.android_log("sound: opened ${if Audio.sharing(stream) == 0 { "an exclusive" } else { "a shared" }} stream with bursts of $burst frames and a buffer of $buffer")
+    stream
 }

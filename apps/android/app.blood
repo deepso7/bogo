@@ -23,6 +23,9 @@ priv struct App {
     graphics: switch.graphics.System
     /// For programs that bring Vulkan. Only one of the two ever opens the window.
     vulkan: switch.vulkan.System
+    sdk: switch.sdk.System
+    /// Address of the `Motor`.
+    motor: u64
 }
 
 @repr(C) @derive(Copy)
@@ -34,7 +37,8 @@ priv struct Shared {
     running: u32
     /// The activity is finishing: `CLOSED`, or `ENDED` if the program ended first.
     leaving: u32
-    unused: u32
+    /// See `Settings`.
+    nintendo_layout: u32
 }
 
 shareable extern service Android {
@@ -60,12 +64,21 @@ shareable extern service Android {
     fn axis(event: u64, axis: i32, pointer: u64) -> f32 = "AMotionEvent_getAxisValue"
     fn dup2(from: i32, to: i32) -> i32 = "dup2"
     fn strdup(text: u64) -> u64 = "strdup"
+    fn new_configuration() -> u64 = "AConfiguration_new"
+    fn read_configuration(configuration: u64, assets: u64) = "AConfiguration_fromAssetManager"
+    fn language(configuration: u64, @ptr mut text: [u8]) = "AConfiguration_getLanguage"
+    fn country(configuration: u64, @ptr mut text: [u8]) = "AConfiguration_getCountry"
+    fn delete_configuration(configuration: u64) = "AConfiguration_delete"
 }
 
 /// Addresses of this package's functions that Android or the program calls.
 shareable extern service Callbacks {
     @c_symbol("bogo_app_thread") fn run() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_sound_thread") fn sound() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_motor_thread") fn motor() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_app_take_sound") fn take_sound() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_app_count_sound") fn count_sound() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_app_vibrate") fn vibrate() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_app_frame") fn frame() -> std.ffi.CFn<fn(i64, u64)>
     @c_symbol("bogo_app_input") fn input() -> std.ffi.CFn<fn(i32, i32, u64) -> i32>
     @c_symbol("bogo_app_start") fn start() -> std.ffi.CFn<fn(u64)>
@@ -95,6 +108,7 @@ priv const ACTIVITY_ENVIRONMENT: u64 = 16
 priv const ACTIVITY_OBJECT: u64 = 24
 priv const ACTIVITY_EXTERNAL_FILES: u64 = 40
 priv const ACTIVITY_INSTANCE: u64 = 56
+priv const ACTIVITY_ASSETS: u64 = 64
 
 priv const KEEP_SCREEN_ON: u32 = 0x80
 
@@ -125,21 +139,40 @@ priv fn create(activity: u64) needs { host.Native, host.Entry, gfx.C, Android, C
     let cache = if folder == 0 { "" } else { "${host.read_c_text(folder)}/cache" }
     let graphics = switch.graphics.new_graphics(switch.graphics.Options { screen: .Some(screen), cache: cache.clone() })?
     let vulkan = switch.vulkan.new_vulkan(switch.vulkan.Options { cache })?
+    let files = if folder == 0 { "" } else { host.read_c_text(folder) }
+    let sdk = switch.sdk.new_sdk(switch.sdk.Options {
+        rom: if files.is_empty() { "" } else { "$files/rom" }, save: if files.is_empty() { "" } else { "$files/save" }
+        language: switch.sdk.language_for(locale_of(activity)), devices: devices_of(page)
+    })?
+    host.at<u64>(sound + SOUND_BELL).write(switch.sdk.bell(sdk))
+    let motor = new_motor(activity)?
     let a = App {
         activity, clock, folder, life: page + 0x100
-        video: page + 0x140, drawing: locks, shared: page + 0x200, lock: locks + 64, vsync: locks + 128, sound, graphics, vulkan
+        video: page + 0x140, drawing: locks, shared: page + 0x200, lock: locks + 64, vsync: locks + 128, sound, graphics, vulkan, sdk, motor
     }
     host.at<App>(page).write(a)
     host.at<Life>(a.life).write(Life {})
     host.at<Video>(a.video).write(NO_VIDEO)
-    host.at<Shared>(a.shared).write(Shared { input: NO_INPUT, vsyncs: 0, asked: 0, running: 0, leaving: 0, unused: 0 })
+    host.at<Shared>(a.shared).write(Shared { input: NO_INPUT, vsyncs: 0, asked: 0, running: 0, leaving: 0, nintendo_layout: 0 })
     host.at<u64>(activity + ACTIVITY_INSTANCE).write(page)
     Android.set_window_flags(activity, KEEP_SCREEN_ON, 0)
     set_callbacks(host.at<u64>(activity + ACTIVITY_CALLBACKS).read())
     let id: u64 = 0
-    if host.C.pthread_create(mut id, 0, Callbacks.sound(), sound) != 0 || host.C.pthread_create(mut id, 0, Callbacks.run(), page) != 0 {
+    if host.C.pthread_create(mut id, 0, Callbacks.sound(), sound) != 0 || host.C.pthread_create(mut id, 0, Callbacks.motor(), motor) != 0 || host.C.pthread_create(mut id, 0, Callbacks.run(), page) != 0 {
         fail host.Error { problem: "can't create a thread" }
     }
+}
+
+/// The device's language and country, such as `de-AT`.
+priv fn locale_of(activity: u64) -> str needs { Android, std.Unsafe } {
+    let c = Android.new_configuration()
+    Android.read_configuration(c, host.at<u64>(activity + ACTIVITY_ASSETS).read())
+    let (language, country) = ([0u8, 0], [0u8, 0])
+    Android.language(c, mut language)
+    Android.country(c, mut country)
+    Android.delete_configuration(c)
+    let name = std.text.from_utf8_lossy(language)
+    if country[0] == 0 { name } else { "$name-${std.text.from_utf8_lossy(country)}" }
 }
 
 priv fn image_page() -> u64 { 0x4000 }
@@ -164,7 +197,7 @@ priv fn happened(a: App, e: Event) needs { host.Native, Android, Callbacks } {
     host.at<Life>(a.life).write(after)
     if after.has_focus != before.has_focus || !can_run(after) {
         // Whatever is held down may be let go while we aren't told.
-        change(a, { s => Shared { input: Input { fresh: s.input.fresh, ..NO_INPUT }, ..s } })
+        change_input(a, { i => Input { fresh: i.fresh, ..NO_INPUT } })
     }
     if can_run(after) == can_run(before) { return }
     if can_run(after) {
@@ -174,7 +207,9 @@ priv fn happened(a: App, e: Event) needs { host.Native, Android, Callbacks } {
     } else {
         host.pause(a.clock)
         change(a, { s => Shared { running: 0, ..s } })
+        ask_to_shake(a.motor, 0)
     }
+    switch.sdk.focus_changed(a.sdk, can_run(after))
     set_active(a.sound, can_run(after))
 }
 
@@ -182,6 +217,17 @@ priv fn change(a: App, f: Shared -> Shared) needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(a.lock)
     host.at<Shared>(a.shared).write(f(host.at<Shared>(a.shared).read()))
     let _ = host.C.mutex_unlock(a.lock)
+}
+
+/// Changes what is held down, for all who ask.
+priv fn change_input(a: App, f: Input -> Input) needs { host.C, std.Unsafe } {
+    let pad = switch.sdk.NO_PAD
+    change(a, { s =>
+        let input = f(s.input)
+        pad = pad_of(input, s.nintendo_layout != 0)
+        Shared { input, ..s }
+    })
+    switch.sdk.pad_changed(a.sdk, pad)
 }
 
 priv fn shared_of(a: App) -> Shared needs { host.C, std.Unsafe } {
@@ -390,10 +436,10 @@ priv fn handle_key(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gfx.C
     let button = button_of(key)
     if button == 0 { return false }
     if action <= 1 {
-        change(a, { s =>
-            let input = s.input
-            hold_button(mut input, button, action == 0)
-            Shared { input, ..s }
+        change_input(a, { before =>
+            let i = before
+            hold_button(mut i, button, action == 0)
+            i
         })
     }
     true
@@ -406,10 +452,10 @@ priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gf
     let source = Android.event_source(event)
     if source & FROM_JOYSTICK == FROM_JOYSTICK {
         let p = read_axes(event)
-        change(a, { s =>
-            let input = s.input
-            move_axes(mut input, p)
-            Shared { input, ..s }
+        change_input(a, { before =>
+            let i = before
+            move_axes(mut i, p)
+            i
         })
         return true
     }
@@ -468,7 +514,7 @@ priv fn read_axes(event: u64) -> PadAxes needs { Android } {
 
 @c_fn("bogo_app_thread")
 priv fn run_thread(page: u64) -> u64 {
-    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.vulkan.Entry, std.Unsafe, Android, Callbacks, gfx.C, Properties } { provide { host.Call, vk.Calls } {
+    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.vulkan.Entry, switch.sdk.Entry, std.Unsafe, Android, Callbacks, gfx.C, Properties } { provide { host.Call, vk.Calls } {
         host.name_thread("bogo start")
         let a = host.at<App>(page).read()
         provide { std.sys.Host } { run_folder(a, if a.folder == 0 { "" } else { host.read_c_text(a.folder) }, page) }
@@ -478,7 +524,7 @@ priv fn run_thread(page: u64) -> u64 {
 }
 
 /// `folder` holds `pack`, and maybe `rom`, `save` and a file called `argument`.
-priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.vulkan.Entry, Android, Callbacks, gfx.Native, Properties, std.sys.Fs } {
+priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.vulkan.Entry, switch.sdk.Entry, Android, Callbacks, gfx.Native, Properties, std.sys.Fs } {
     keep_errors("$folder/errors.txt")
     if !(std.sys.Fs.exists("$folder/cache") ?? false) { let _ = try std.sys.Fs.create_dir("$folder/cache") }
     log_device()
@@ -490,11 +536,14 @@ priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Ent
     let functions = app_functions(page)
     for f in switch.graphics.functions(a.graphics) { functions.push(f.clone()) }
     for f in switch.vulkan.functions(a.vulkan) { functions.push(f.clone()) }
+    for f in switch.sdk.functions(a.sdk) { functions.push(f.clone()) }
+    let settings = read_settings(folder)
+    change(a, { s => Shared { nintendo_layout: if settings.nintendo_layout { 1 } else { 0 }, ..s } })
     let options = host.Options {
         functions, android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock
     }
     options.argument = std.num.parse_u64(argument) ?? 0
-    let line = try { "result: returned ${run_pack("$folder/pack", options)?}" } catch { host.Error { problem } => "bogo: $problem" }
+    let line = try { "result: returned ${run_pack("$folder/pack", a.sdk, options)?}" } catch { host.Error { problem } => "bogo: $problem" }
     host.android_log(line)
 }
 

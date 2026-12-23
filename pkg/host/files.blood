@@ -9,9 +9,8 @@ priv const MAX_PATH: u64 = 1024
 @repr(C) @derive(Copy)
 priv struct OpenFile { descriptor: i32, writable: u32, generation: u32 }
 
-/// Folder descriptors are -1 when there is no such folder.
 @repr(C) @derive(Copy)
-priv struct Files { rom: i32, save: i32, arm: u32, open: [OpenFile; 64] }
+priv struct Files { rom: Root, save: Root, open: [OpenFile; 64] }
 
 @derive(Copy, Eq, Show)
 pub enum Folder { Rom, Save }
@@ -35,52 +34,10 @@ pub fn parse_name(name: [u8]) -> Option<FileName> {
     .Some(FileName { folder, parts })
 }
 
-priv const O_WRONLY_CREATE: i32 = 0x241
-priv const O_CLOEXEC: i32 = 0x8_0000
-priv const AT_CWD: i32 = -100
-
-/// Flags that differ between machines: (only a folder, not through a link).
-priv fn path_flags(arm: bool) -> (i32, i32) { if arm { (0x4000, 0x8000) } else { (0x1_0000, 0x2_0000) } }
-
-priv fn open_folder(path: str, arm: bool) -> i32 needs { C } fails { Error } {
-    if path.is_empty() { return -1 }
-    let fd = open_at(AT_CWD, path, path_flags(arm).0)
-    if fd < 0 { fail bad("can't open the folder $path") }
-    fd
-}
-
-priv fn open_at(dir: i32, name: str, flags: i32) -> i32 needs { C } {
-    provide { std.mem.Arena } {
-        let path = std.ffi.CStr.from_str(name) ?? return -1
-        C.openat(dir, path, flags | O_CLOEXEC, 0x180)
-    }
-}
-
-/// Opens one part at a time and never follows a link, so a link in a folder can't lead out of it.
-priv fn open_below(root: i32, parts: [str], flags: i32, arm: bool) -> i32 needs { C } {
-    let (only_folder, no_link) = path_flags(arm)
-    let dir = root
-    for i in 0..parts.len() {
-        let last = i + 1 == parts.len()
-        let next = open_at(dir, parts[i], no_link | if last { flags } else { only_folder })
-        if dir != root { let _ = C.close(dir) }
-        if next < 0 { return -1 }
-        dir = next
-    }
-    dir
-}
-
 /// A descriptor for reading, or for writing a file made empty, or -1.
 priv fn open_named(f: Files, name: FileName, writable: bool) -> i32 needs { C } {
-    let root = if name.folder == .Rom { f.rom } else { f.save }
-    if root < 0 || writable && name.folder == .Rom { return -1 }
-    let fd = open_below(root, name.parts, if writable { O_WRONLY_CREATE } else { 0 }, f.arm != 0)
-    // Reading a folder fails even for no bytes.
-    if fd >= 0 && !writable && C.pread(fd, 0, 0, 0) < 0 {
-        let _ = C.close(fd)
-        return -1
-    }
-    fd
+    if writable && name.folder == .Rom { return -1 }
+    (if name.folder == .Rom { f.rom } else { f.save }).open(name.parts, if writable { .Replace } else { .Read })
 }
 
 /// What the guest gets when a file operation fails.

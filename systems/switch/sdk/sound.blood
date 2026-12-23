@@ -1,0 +1,308 @@
+/// Sound: `nn::audio`'s outputs. A program fills a few buffers, hands them over one after the other,
+/// and fills each again once it was played. The samples are copied when a buffer is handed over, and
+/// the buffer counts as played when the machine has taken its last frame.
+namespace switch.sdk
+
+priv const MAX_OUTPUTS: u64 = 4
+priv const MAX_BUFFERS: u64 = 32
+priv const RATE: u64 = 48_000
+priv const FRAME_BYTES: u64 = 4
+/// Frames mixed at a time, in the memory after the `Sound`.
+priv const MIX_FRAMES: u64 = 1024
+const SOUND_BYTES: u64 = std.mem.size_of<Sound>() + MIX_FRAMES * FRAME_BYTES
+
+/// One output. `object` is the program's own record of it, or 0 when the place is free.
+@repr(C) @derive(Copy)
+priv struct Output {
+    object: u64
+    /// The handle that signals that a buffer was played, or 0.
+    event: u32
+    channels: u32
+    started: u32
+    volume: f32
+    /// How many buffers were ever handed over, played, and given back. Each goes to its number modulo
+    /// `MAX_BUFFERS`.
+    appended: u64
+    played: u64
+    returned: u64
+    /// The program's buffers, and how many frames there were in all up to the end of each.
+    buffers: [u64; 32]
+    ends: [u64; 32]
+}
+
+@repr(C) @derive(Copy)
+struct Sound {
+    /// Frames ever handed to the machine, by any output.
+    frames: u64
+    /// Without a machine that plays: when the last of them would have been played.
+    silent_until: u64
+    outputs: [Output; 4]
+}
+
+/// The start of `nn::audio::AudioOut` as far as this package uses it.
+@repr(C) @derive(Copy)
+priv struct OutputRecord { rate: u32, channels: u32, format: u32, state: u32 }
+
+/// The start of `nn::audio::AudioOutBuffer`: where the samples are, room for them, and how many bytes
+/// there are.
+@repr(C) @derive(Copy)
+priv struct BufferRecord { samples: u64, room: u64, size: u64 }
+
+/// `nn::audio::SampleFormat_PcmInt16`
+priv const FORMAT: u32 = 2
+priv const STARTED: u32 = 0
+priv const STOPPED: u32 = 1
+
+@derive(Copy)
+enum SoundCall { DefaultParameter, Open, OpenSilently, OpenNamed, Start, Stop, Close, State, Append, Released, CountBuffers, Contains, SetBuffer, BufferSamples, BufferSize, Rate, Channels, Format, SetVolume, List }
+
+const SOUND_CALLS: [(str, SoundCall); 20] = [
+    ("_ZN2nn5audio27InitializeAudioOutParameterEPNS0_17AudioOutParameterE", .DefaultParameter)
+    ("_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventERKNS0_17AudioOutParameterE", .Open)
+    ("_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE", .OpenSilently)
+    ("_ZN2nn5audio12OpenAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventEPKcRKNS0_17AudioOutParameterE", .OpenNamed)
+    ("_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE", .Start), ("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", .Stop)
+    ("_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE", .Close), ("_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE", .State)
+    ("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", .Append)
+    ("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", .Released)
+    ("_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", .CountBuffers)
+    ("_ZN2nn5audio22ContainsAudioOutBufferEPKNS0_8AudioOutEPKNS0_14AudioOutBufferE", .Contains)
+    ("_ZN2nn5audio21SetAudioOutBufferInfoEPNS0_14AudioOutBufferEPvmm", .SetBuffer)
+    ("_ZN2nn5audio28GetAudioOutBufferDataPointerEPKNS0_14AudioOutBufferE", .BufferSamples)
+    ("_ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE", .BufferSize)
+    ("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", .Rate), ("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", .Channels)
+    ("_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE", .Format), ("_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf", .SetVolume)
+    ("_ZN2nn5audio13ListAudioOutsEPNS0_12AudioOutInfoEi", .List)
+]
+
+fn Call.sound(c: Call, what: SoundCall) -> u64 needs { host.Native } {
+    match what {
+        // Zeroes mean the machine's own rate and channels.
+        .DefaultParameter => c.give(0, [0u32, 0])
+        .Open => c.open_output(c.arg(1), c.arg(2))
+        .OpenSilently => c.open_output(0, c.arg(1))
+        .OpenNamed => c.open_output(c.arg(1), c.arg(3))
+        .Start => c.set_running(STARTED)
+        .Stop => c.set_running(STOPPED)
+        .Close => {
+            c.with_output(0) { _, o => Output { object: 0, ..o } }
+            SUCCESS
+        }
+        .State => c.output_number({ o => (if o.started != 0 { STARTED } else { STOPPED }).to_u64() })
+        .Append => flag(c.append())
+        .Released => c.take_played()
+        .CountBuffers => c.output_number({ o => o.appended - o.returned })
+        .Contains => {
+            let buffer = c.arg(1)
+            c.output_number({ o => flag(holds(o, buffer)) })
+        }
+        .SetBuffer => c.give(0, BufferRecord { samples: c.arg(1), room: c.arg(2), size: c.arg(3) })
+        .BufferSamples => if c.get<BufferRecord>(c.arg(0)) is .Some(b) { b.samples } else { 0 }
+        .BufferSize => if c.get<BufferRecord>(c.arg(0)) is .Some(b) { b.size } else { 0 }
+        .Rate => RATE
+        .Channels => c.output_number({ o => o.channels.to_u64() })
+        .Format => FORMAT.to_u64()
+        .SetVolume => {
+            let volume = host.at<f32>(c.x + image.CTX_Q.to_u64()).read()
+            c.with_output(0) { _, o => Output { volume: if volume >= 0.0 && volume <= 128.0 { volume } else { 1.0 }, ..o } }
+            SUCCESS
+        }
+        .List => 0
+    }
+}
+
+priv fn holds(o: Output, buffer: u64) -> bool {
+    for n in o.returned..o.appended { if o.buffers[n % MAX_BUFFERS] == buffer { return true } }
+    false
+}
+
+priv fn Call.locked_sound<T>(c: Call, f: |mut Sound| -> T) -> T needs { host.C, std.Unsafe } { with_sound(c.s, f) }
+
+priv fn with_sound<T>(s: Fixed, f: |mut Sound| -> T) -> T needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(s.sound_lock)
+    let r = host.at<Sound>(s.sound).read()
+    let out = f(mut r)
+    host.at<Sound>(s.sound).write(r)
+    let _ = host.C.mutex_unlock(s.sound_lock)
+    out
+}
+
+/// The place of the output whose record register `n` points to.
+priv fn find_output(r: Sound, object: u64) -> Option<u64> {
+    for i in 0..MAX_OUTPUTS { if object != 0 && r.outputs[i].object == object { return .Some(i) } }
+    .None
+}
+
+/// Changes the output whose record register `n` points to, if it is open.
+priv fn Call.with_output(c: Call, n: u64, f: |Sound, Output| -> Output) needs { host.Native } {
+    let object = c.arg(n)
+    c.locked_sound { r => if find_output(r, object) is .Some(i) { r.outputs[i] = f(r, r.outputs[i]) } }
+}
+
+priv fn Call.output_number(c: Call, f: Output -> u64) -> u64 needs { host.Native } {
+    let object = c.arg(0)
+    c.locked_sound { r => if find_output(r, object) is .Some(i) { f(r.outputs[i]) } else { 0 } }
+}
+
+/// `nn::audio::AudioOutParameter`: 32 bits for the rate and 16 for the channels.
+priv fn Call.open_output(c: Call, event: u64, parameter: u64) -> u64 needs { host.Native } {
+    let .Some(wanted) = c.get<[u32; 2]>(parameter) else { return c.bad_pointer() }
+    let channels = if wanted[1] & 0xFFFF == 0 { 2u32 } else { wanted[1] & 0xFFFF }
+    if wanted[0] != 0 && wanted[0].to_u64() != RATE { return BAD_RATE }
+    if channels != 1 && channels != 2 && channels != 6 { return BAD_CHANNELS }
+    let object = c.arg(0)
+    if !c.put(object, OutputRecord { rate: RATE.to_u32(), channels, format: FORMAT, state: STOPPED }) { return c.bad_pointer() }
+    let handle = if event == 0 { 0u32 } else { c.make_event(event, true) }
+    let opened = c.locked_sound { r =>
+        for i in 0..MAX_OUTPUTS {
+            if r.outputs[i].object != 0 && r.outputs[i].object != object { continue }
+            r.outputs[i] = Output { object, event: handle, channels, started: 0, volume: 1.0, appended: 0, played: 0, returned: 0, buffers: [0; 32], ends: [0; 32] }
+            return true
+        }
+        false
+    }
+    c.log("the program plays $channels channels${if c.s.devices.play == 0 { ", which nobody hears" } else { "" }}")
+    if opened { SUCCESS } else { NO_SUCH_DEVICE }
+}
+
+priv fn Call.set_running(c: Call, state: u32) -> u64 needs { host.Native } {
+    let object = c.arg(0)
+    let known = c.locked_sound { r =>
+        let i = find_output(r, object) ?? return false
+        r.outputs[i].started = if state == STARTED { 1 } else { 0 }
+        true
+    }
+    if !known { return NO_SUCH_DEVICE }
+    if !c.put(object + 12, state) { return c.bad_pointer() }
+    SUCCESS
+}
+
+/// Hands a buffer over. False if there are too many, or the machine has no room for it.
+priv fn Call.append(c: Call) -> bool needs { host.Native } {
+    let (object, at) = (c.arg(0), c.arg(1))
+    let .Some(b) = c.get<BufferRecord>(at) else {
+        let _ = c.bad_pointer()
+        return false
+    }
+    if b.size > MAX_BYTES || !host.can_read(c.guest, b.samples, b.size) {
+        let _ = c.bad_pointer()
+        return false
+    }
+    let appended = c.locked_sound { r =>
+        let i = find_output(r, object) ?? return false
+        let o = r.outputs[i]
+        if o.appended - o.returned == MAX_BUFFERS { return false }
+        let count = b.size / (o.channels.to_u64() * 2)
+        if !play(c.s, c.host.clock, mut r, o, b.samples, count) { return false }
+        o.buffers[o.appended % MAX_BUFFERS] = at
+        o.ends[o.appended % MAX_BUFFERS] = r.frames
+        o.appended += 1
+        r.outputs[i] = o
+        true
+    }
+    // Without a machine that plays, nobody else would tell the thread that there is something to wait for.
+    if appended && c.s.devices.play == 0 { let _ = host.C.sem_post(c.s.bell) }
+    if !appended { c.once("a buffer was refused: too much sound is waiting already") }
+    appended
+}
+
+/// More than a second of sound in one buffer.
+priv const MAX_BYTES: u64 = 0x10_0000
+/// The most frames that may wait. Less than what the app has room for.
+const MOST_WAITING: u64 = 24_000
+
+/// Hands `count` frames of an output to the machine, all or none.
+priv fn play(s: Fixed, clock: u64, mut r: Sound, o: Output, samples: u64, count: u64) -> bool needs { host.Native } {
+    let waiting = frames_waiting(s, clock, r)
+    if waiting + count > MOST_WAITING { return false }
+    r.frames += count
+    if s.devices.play == 0 {
+        r.silent_until = std.num.max(r.silent_until, host.clock_time(clock)) + count * 1_000_000_000 / RATE
+        return true
+    }
+    if o.channels == 2 && o.volume == 1.0 {
+        let _ = host.Call.call(s.devices.play, s.devices.data, samples, count)
+        return true
+    }
+    let mixed = s.sound + std.mem.size_of<Sound>()
+    let done: u64 = 0
+    while done < count {
+        let n = std.num.min(count - done, MIX_FRAMES)
+        mix(o.channels, o.volume, samples + done * o.channels.to_u64() * 2, n, mixed)
+        let _ = host.Call.call(s.devices.play, s.devices.data, mixed, n)
+        done += n
+    }
+    true
+}
+
+/// Writes two channels to `to` from one, two or six: front left and right, centre, bass, back left and
+/// right.
+fn mix(channels: u32, volume: f32, from: u64, count: u64, to: u64) needs { std.Unsafe } {
+    let (p, out) = (host.at<i16>(from), host.at<i16>(to))
+    for k in 0..count {
+        let at = k * channels.to_u64()
+        let left = p.read_at(at).to_f32()
+        let right = if channels == 1 { left } else { p.read_at(at + 1).to_f32() }
+        if channels == 6 {
+            // The usual share of the centre and the back, half the power of the front.
+            let middle = p.read_at(at + 2).to_f32() * SHARE
+            left += middle + p.read_at(at + 4).to_f32() * SHARE
+            right += middle + p.read_at(at + 5).to_f32() * SHARE
+        }
+        out.write_at(k * 2, to_sample(left * volume))
+        out.write_at(k * 2 + 1, to_sample(right * volume))
+    }
+}
+
+priv const SHARE: f32 = 0.7071
+
+fn to_sample(v: f32) -> i16 { std.num.max(std.num.min(v, 32767.0), -32768.0).to_i32().to_i16() }
+
+/// Frames that were handed over and not played yet.
+priv fn frames_waiting(s: Fixed, clock: u64, r: Sound) -> u64 needs { host.Native } {
+    if s.devices.play != 0 { return host.Call.call(s.devices.queued, s.devices.data, 0, 0) }
+    let now = host.clock_time(clock)
+    if r.silent_until <= now { 0 } else { (r.silent_until - now) * RATE / 1_000_000_000 }
+}
+
+/// Counts what was played, and answers the events of outputs that have more to fill again.
+priv fn count_played(s: Fixed, clock: u64, mut r: Sound) -> Vec<u32> needs { host.Native } {
+    let done = std.u64.saturating_sub(r.frames, frames_waiting(s, clock, r))
+    let news: Vec<u32> = []
+    for i in 0..MAX_OUTPUTS {
+        let o = r.outputs[i]
+        if o.object == 0 { continue }
+        let before = o.played
+        while o.played < o.appended && o.ends[o.played % MAX_BUFFERS] <= done { o.played += 1 }
+        if o.played != before {
+            news.push(o.event)
+            r.outputs[i] = o
+        }
+    }
+    news
+}
+
+/// The next buffer that was played, or 0.
+priv fn Call.take_played(c: Call) -> u64 needs { host.Native } {
+    let object = c.arg(0)
+    c.locked_sound { r =>
+        let _ = count_played(c.s, c.host.clock, mut r)
+        let i = find_output(r, object) ?? return 0
+        let o = r.outputs[i]
+        if o.returned == o.played { return 0 }
+        r.outputs[i].returned = o.returned + 1
+        o.buffers[o.returned % MAX_BUFFERS]
+    }
+}
+
+/// Whether a buffer will be over without anyone saying so.
+fn waits_silently(s: Fixed) -> bool needs { host.C, std.Unsafe } {
+    s.devices.play == 0 && with_sound(s, { r => r.outputs.any { o => o.object != 0 && o.played < o.appended } })
+}
+
+/// Signals the events of outputs that have buffers to fill again.
+fn tell_played(s: Fixed, clock: u64) needs { host.Native } {
+    // Signalling takes the kernel's lock, so it comes after.
+    let news = with_sound(s) { r => count_played(s, clock, mut r) }
+    for handle in news { signal(s, handle) }
+}

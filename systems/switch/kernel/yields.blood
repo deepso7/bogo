@@ -1,0 +1,42 @@
+/// Yields without a core to give up. On a Switch a thread that has to wait may ask again and again and
+/// yield in between, because the threads it waits for need its core. Here they have cores of their own,
+/// and such a loop only makes the phone hot. So a yield becomes a short sleep once a thread has done
+/// nothing else for a while.
+///
+/// The idea, the times and how to recognise such a loop are from nxnative (`thr_yield` and
+/// `yield_backoff_ns` in dm/host/hle_thread.c), see NOTICE.
+namespace switch.kernel
+
+/// A thread's last yields.
+@repr(C) @derive(Copy, Eq, Show)
+struct Yields {
+    /// When the loop began, or 0 if the thread has made another system call since its last yield.
+    since: u64
+    /// What the registers x19 to x28 held at the last yield, and at the one before. A loop that gets
+    /// something done changes them.
+    last: u64
+    before: u64
+}
+
+const NO_YIELDS: Yields = Yields { since: 0, last: 0, before: 0 }
+
+/// Up to here the thread may be waiting for one that is about to finish.
+priv const PLAIN_NS: u64 = 2_000_000
+priv const SHORTEST_NS: u64 = 10_000
+priv const LONGEST_NS: u64 = 250_000
+
+/// What `y` is after a yield at `now`, and how long to sleep; 0 for a plain yield. `mark` stands for
+/// the registers.
+fn after_yield(y: Yields, mark: u64, now: u64) -> (Yields, u64) {
+    let goes_on = y.since != 0 && (mark == y.last || mark == y.before)
+    let after = Yields { since: if goes_on { y.since } else { std.num.max(now, 1) }, last: mark, before: y.last }
+    let waited = std.u64.saturating_sub(now, after.since)
+    (after, if waited < PLAIN_NS { 0 } else { std.num.max(std.num.min(waited / 8, LONGEST_NS), SHORTEST_NS) })
+}
+
+/// One number for the registers x19 to x28.
+fn mark_of(x: std.ffi.MutPtr<u64>) -> u64 needs { std.Unsafe } {
+    let mark: u64 = 0xCBF2_9CE4_8422_2325
+    for i in 19..29u64 { mark = std.u64.wrapping_mul(mark ^ x.read_at(i), 0x100_0000_01B3) }
+    mark
+}

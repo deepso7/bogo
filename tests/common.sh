@@ -126,18 +126,25 @@ build_android() {
     pack android
 }
 
-# Running. Each `start_*`, some of which run.sh has, runs fixture $1 with number $2 and leaves its output in $output and its
-# exit status in $status.
+# Running. Each `start_*`, some of which run.sh has, runs fixture $1 with number $2 and leaves its output
+# in $output and its exit status in $status. It starts with an empty save, unless keep_save is set. The
+# others in `save*` are those that `switch.sdk` keeps beside it.
+keep_save=
+empty_save='rm -rf save save.* && mkdir save'
 
 start_shell() {
     status=0
-    output=$("$ADB" shell "cd $device && rm -rf save && mkdir save && timeout 120 ./runner packs/$1 rom save $2 cache 2>&1") || status=$?
+    output=$("$ADB" shell "cd $device && ${keep_save:-$empty_save} && timeout 120 ./runner packs/$1 rom save $2 cache 2>&1") || status=$?
+}
+
+open_app() {
+    "$ADB" shell "am force-stop $app; cd $app_files; ${keep_save:-$empty_save}; rm -rf pack; cp -r packs/$1 pack; touch pack/from-tests; echo $2 >argument" </dev/null
+    since=$("$ADB" shell "date +'%m-%d %H:%M:%S.%3N'" </dev/null)
+    "$ADB" shell am start -n "$app/android.app.NativeActivity" >/dev/null </dev/null
 }
 
 start_app() {
-    "$ADB" shell "am force-stop $app; rm -rf $app_files/pack $app_files/save; mkdir $app_files/save; cp -r $app_files/packs/$1 $app_files/pack; touch $app_files/pack/from-tests; echo $2 >$app_files/argument"
-    since=$("$ADB" shell "date +'%m-%d %H:%M:%S.%3N'")
-    "$ADB" shell am start -n "$app/android.app.NativeActivity" >/dev/null
+    open_app "$1" "$2"
     status= output=
     for _ in $(seq 240); do
         sleep 0.5
@@ -260,6 +267,57 @@ test_pictures() {
     matched=$(echo "$output" | python3 "$root/tests/pictures.py") || { fail "$1 scene3d" "$matched"; return 1; }
     echo "$1: $matched"
     echo "$output" | sed -n "s/^scene: microseconds for \(.*\) \([0-9]*\) 0$/$1: \2 us for \1/p; s/^graphics: \(.* programs ready\)/$1: \1/p"
+}
+
+# kill_PLACE SECONDS: kills the program while it saves again and again, and leaves its output in $output.
+kill_qemu() {
+    limit="-s KILL $1"
+    start_qemu start 1
+    limit=600
+}
+
+kill_app() {
+    open_app start 1
+    # Android needs a moment to start an app at all.
+    sleep "$1" && sleep 1
+    "$ADB" shell am force-stop "$app"
+    output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V)
+}
+
+# Whenever the program is killed, its save must be whole and hold at least what it was told is stored.
+test_killed_save() {
+    checked=0 bad=0
+    for seconds in 1.1 1.23 1.37 1.42 1.58 1.61 1.75 1.89 1.94 2.07; do
+        keep_save=
+        "kill_$1" "$seconds"
+        stored=$(echo "$output" | sed -n 's/^stored 0*\([0-9]\)/\1/p' | tail -n 1)
+        [ -n "$stored" ] || continue
+        checked=$((checked + 1)) keep_save=true
+        expect "$1" start 2 0 '*found *result: returned 0' || { bad=$((bad + 1)); continue; }
+        found=$(echo "$output" | sed -n 's/^found 0*\([0-9]\)/\1/p')
+        [ "$found" -ge "$stored" ] || { bad=$((bad + 1)); fail "$1: a killed program's save" "number $stored was stored, and $found was found"; }
+    done
+    keep_save=
+    [ "$checked" -ge 5 ] || fail "$1: a killed program's save" "only $checked programs had saved anything before they were killed"
+    echo "$1: $bad of $checked saves were wrong after the program was killed"
+}
+
+# The app's controller and its way to the background and back, as the program hears of them.
+test_controller() {
+    open_app start 3
+    for _ in $(seq 40); do
+        sleep 0.5
+        case $("$ADB" logcat -d -v raw -T "$since" -s bogo:V) in *watching*) break ;; esac
+    done
+    for key in BUTTON_A BUTTON_X DPAD_UP BUTTON_R2; do "$ADB" shell input keyevent "KEYCODE_$key" </dev/null && sleep 0.3; done
+    "$ADB" shell input keyevent KEYCODE_HOME </dev/null && sleep 2
+    "$ADB" shell am start -n "$app/android.app.NativeActivity" </dev/null >/dev/null 2>&1 && sleep 2
+    "$ADB" shell input keyevent KEYCODE_BUTTON_SELECT </dev/null && sleep 1
+    output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V)
+    heard=$(echo "$output" | sed -n 's/^\(pressed\|message\) 0*/\1 /p' | tr '\n' ' ')
+    expected="pressed 1 pressed 4 pressed 8192 pressed 512 message 15 message 16 pressed 2048 "
+    [ "$heard" = "$expected" ] && echo "app: the controller's buttons and the way back arrived" || fail "app: controller" "expected $expected
+heard    $heard"
 }
 
 # For the benchmark, whose numbers mean little when the code is translated.

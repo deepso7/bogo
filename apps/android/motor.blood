@@ -1,0 +1,91 @@
+/// Vibration, for which Android has only a Java class. Asking it takes a millisecond or so, so a thread
+/// of our own does that, and a program that changes its mind meanwhile only gets the last of its wishes.
+namespace android
+
+@repr(C) @derive(Copy)
+priv struct Motor {
+    activity: u64
+    lock: u64
+    condition: u64
+    /// From 0 to 1000.
+    wanted: u64
+}
+
+priv fn new_motor(activity: u64) -> u64 needs { host.C, std.Unsafe } fails { host.Error } {
+    let motor = host.allocate(0x1000)?
+    let _ = host.C.mutex_init(motor + 0x100, 0)
+    let _ = host.C.cond_init(motor + 0x140, 0)
+    host.at<Motor>(motor).write(Motor { activity, lock: motor + 0x100, condition: motor + 0x140, wanted: 0 })
+    motor
+}
+
+/// Shakes at `strength`, from 0 to 1000, until the next call. Doesn't wait.
+priv fn ask_to_shake(motor: u64, strength: u64) needs { host.C, std.Unsafe } {
+    let m = host.at<Motor>(motor).read()
+    let _ = host.C.mutex_lock(m.lock)
+    host.at<Motor>(motor).write(Motor { wanted: std.num.min(strength, 1000), ..m })
+    let _ = host.C.cond_signal(m.condition)
+    let _ = host.C.mutex_unlock(m.lock)
+}
+
+@c_fn("bogo_motor_thread")
+priv fn motor_thread(motor: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call, Java } {
+        host.name_thread("bogo motor")
+        let m = host.at<Motor>(motor).read()
+        let environment = attach(host.at<u64>(m.activity + ACTIVITY_MACHINE).read())
+        let vibrator = if environment == 0 { 0 } else { find_vibrator(environment, host.at<u64>(m.activity + ACTIVITY_OBJECT).read()) }
+        if vibrator == 0 { host.android_log("vibration: this device has none") }
+        let now: u64 = 0
+        while vibrator != 0 {
+            let _ = host.C.mutex_lock(m.lock)
+            while host.at<Motor>(motor).read().wanted == now { let _ = host.C.cond_wait(m.condition, m.lock) }
+            now = host.at<Motor>(motor).read().wanted
+            let _ = host.C.mutex_unlock(m.lock)
+            shake(environment, vibrator, now)
+        }
+    } }
+    0
+}
+
+/// `ANativeActivity.vm`
+priv const ACTIVITY_MACHINE: u64 = 8
+/// `AttachCurrentThread` in the table that a `JavaVM` starts with.
+priv const ATTACH: u64 = 4
+
+/// This thread's `JNIEnv`, or 0.
+priv fn attach(machine: u64) -> u64 needs { host.Native, Java } {
+    let environment: [u64; 1] = [0]
+    let f = host.at<u64>(host.at<u64>(machine).read()).read_at(ATTACH)
+    if Java.attach(f, machine, mut environment, 0) != 0 { 0 } else { environment[0] }
+}
+
+/// The thread never returns to Java, so the few objects it makes once stay.
+priv fn find_vibrator(environment: u64, activity: u64) -> u64 needs { Java, std.Unsafe } {
+    let table = host.at<u64>(host.at<u64>(environment).read())
+    let name = Java.text(table.read_at(NEW_TEXT), environment, c"vibrator")
+    let vibrator = call_method(environment, activity, c"getSystemService", c"(Ljava/lang/String;)Ljava/lang/Object;", CALL_OBJECT, [name])
+    if call_method(environment, vibrator, c"hasVibrator", c"()Z", CALL_BOOLEAN, []) & 0xFF == 0 { 0 } else { vibrator }
+}
+
+/// A program that hangs doesn't shake for ever.
+priv const LONGEST_MS: u64 = 10_000
+
+priv fn shake(environment: u64, vibrator: u64, strength: u64) needs { Java, std.Unsafe } {
+    if strength == 0 {
+        let _ = call_method(environment, vibrator, c"cancel", c"()V", CALL_VOID, [])
+        return
+    }
+    let table = host.at<u64>(host.at<u64>(environment).read())
+    let class = Java.text(table.read_at(FIND_CLASS), environment, c"android/os/VibrationEffect")
+    if class != 0 {
+        let make = Java.method(table.read_at(GET_STATIC_METHOD), environment, class, c"createOneShot", c"(JI)Landroid/os/VibrationEffect;")
+        let effect = Java.invoke(table.read_at(CALL_STATIC_OBJECT), environment, class, make, [LONGEST_MS, amplitude_of(strength)])
+        let _ = call_method(environment, vibrator, c"vibrate", c"(Landroid/os/VibrationEffect;)V", CALL_VOID, [effect])
+        for object in [effect, class] { let _ = Java.on_object(table.read_at(DELETE_LOCAL), environment, object) }
+    }
+    let _ = Java.on_object(table.read_at(CLEAR_EXCEPTION), environment, 0)
+}
+
+/// Android's go from 1 to 255.
+priv fn amplitude_of(strength: u64) -> u64 { std.num.max(strength * 255 / 1000, 1) }

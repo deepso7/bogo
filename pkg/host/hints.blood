@@ -1,0 +1,107 @@
+/// Tells Android how long the program works on a picture, so that it can raise the processor's speed
+/// in time and lower it when there is no need. Android has this from version 13 on, and not on every
+/// device. See developer.android.com/games/optimize/adpf/performance-hint-api.
+///
+/// The work of a picture is what the busiest thread of the program did for it. Waiting doesn't count,
+/// so a game that waits for the next picture isn't mistaken for one that is late.
+namespace host
+
+/// The start of the memory at `Host.hints`, which is 0 without Android's functions.
+@repr(C) @derive(Copy)
+priv struct Hints {
+    manager: u64
+    /// Android's functions. `change` came a version later and may be 0.
+    create: u64
+    change: u64
+    close: u64
+    report: u64
+    session: u64
+    pictures: u64
+    /// Threads in the session.
+    count: u64
+    refused: u64
+}
+
+/// After the `Hints`: each thread's number in Linux or 0, the processor time it had used at the last
+/// report, and room for a list.
+priv const HINT_IDS: u64 = 0x100
+priv const HINT_TIMES: u64 = HINT_IDS + 256 * 4
+priv const HINT_LIST: u64 = HINT_TIMES + 256 * 8
+priv const HINT_BYTES: u64 = HINT_LIST + 256 * 4
+
+/// Asking for the time of every thread takes some microseconds, so it is done once for so many
+/// pictures.
+priv const PICTURES: u64 = 4
+/// Sixty pictures a second.
+priv const TARGET_NS: i64 = 16_666_667
+
+priv fn new_hints() -> u64 needs { Native } fails { Error } {
+    let library = C.dlopen(c"libandroid.so", 2)
+    let find = C.dlsym(library, c"APerformanceHint_getManager")
+    if find == 0 { return 0 }
+    let manager = Call.call(find, 0, 0, 0)
+    if manager == 0 { return 0 }
+    let hints = allocate(HINT_BYTES)?
+    at<Hints>(hints).write(Hints {
+        manager, create: C.dlsym(library, c"APerformanceHint_createSession"), change: C.dlsym(library, c"APerformanceHint_setThreads")
+        close: C.dlsym(library, c"APerformanceHint_closeSession"), report: C.dlsym(library, c"APerformanceHint_reportActualWorkDuration")
+        session: 0, pictures: 0, count: 0, refused: 0
+    })
+    hints
+}
+
+/// Thread `i` of the program runs as thread `id` of Linux's, or ended if that is 0.
+priv fn note_thread(h: Host, i: u64, id: i32) needs { std.Unsafe } { if h.hints != 0 { at<i32>(h.hints + HINT_IDS).write_at(i, id) } }
+
+/// Call this whenever the program has shown a picture, from one thread at a time.
+pub fn picture_done(h: Host) needs { Native } {
+    if h.hints == 0 { return }
+    let r = at<Hints>(h.hints).read()
+    r.pictures += 1
+    if r.pictures % PICTURES == 0 && r.manager != 0 { report_work(h, mut r) }
+    at<Hints>(h.hints).write(r)
+}
+
+priv fn report_work(h: Host, mut r: Hints) needs { Native } {
+    let (ids, times, list) = (at<i32>(h.hints + HINT_IDS), at<u64>(h.hints + HINT_TIMES), at<i32>(h.hints + HINT_LIST))
+    let (most, count, changed) = (0u64, 0u64, false)
+    for i in 0..MAX_THREADS {
+        let id = ids.read_at(i)
+        if id == 0 { continue }
+        let time = now(clock_of_thread(id))
+        most = std.num.max(most, std.u64.saturating_sub(time, times.read_at(i)))
+        times.write_at(i, time)
+        changed = changed || list.read_at(count) != id
+        list.write_at(count, id)
+        count += 1
+    }
+    if changed || count != r.count {
+        r.count = count
+        follow_threads(h, mut r)
+        // Threads that are new bring all their time with them.
+        return
+    }
+    if r.session != 0 && most > 0 { let _ = Call.call(r.report, r.session, most / PICTURES, 0) }
+}
+
+/// Makes the session one of the threads in the list.
+priv fn follow_threads(h: Host, mut r: Hints) needs { Native } {
+    let list = h.hints + HINT_LIST
+    let first = r.session == 0
+    if r.session != 0 && r.change != 0 && Call.call(r.change, r.session, list, r.count) & 0xFFFF_FFFF == 0 { return }
+    if r.session != 0 { let _ = Call.call(r.close, r.session, 0, 0) }
+    r.session = Call.call4(r.create, r.manager, list, r.count, TARGET_NS.to_u64())
+    if r.session != 0 {
+        if first { say(h, "speed: Android gets hints about ${r.count} threads") }
+        return
+    }
+    // Once may be because a thread has just ended.
+    r.refused += 1
+    r.count = 0
+    if r.refused < 5 { return }
+    say(h, "speed: Android takes no hints on this device")
+    r.manager = 0
+}
+
+/// Linux's clock for the processor time of one thread.
+priv fn clock_of_thread(id: i32) -> i32 { ~id << 3 | 6 }

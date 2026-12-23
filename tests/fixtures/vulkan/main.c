@@ -108,42 +108,77 @@ static int check_images(void) {
 
 // Copies of a few pixels out of and into buffers with very long rows, which some drivers get wrong.
 // Prints what went wrong for each length; only tests/run.sh knows whether that matters here.
+#define LONGEST_ROW 262144u
+
+struct wide_test {
+    struct image image;
+    struct buffer wide, narrow;
+    u32 pixel;
+};
+
+// How many bytes are wrong after copies with rows of `row` pixels, into the image and out of it.
+// -1 if the device is lost.
+static int copy_rows(struct wide_test *t, u64 row, u32 *wrong_in, u32 *wrong_out) {
+    u32 size = SIDE * t->pixel;
+    u8 *wide = t->wide.bytes, *narrow = t->narrow.bytes;
+    VkImage image = t->image.image;
+    VkBufferImageCopy long_rows = {0, (u32)row, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {SIDE, 4, 1}}, short_rows = long_rows;
+    short_rows.bufferRowLength = 0;
+    *wrong_in = *wrong_out = 0;
+
+    for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) wide[y * row * t->pixel + i] = (u8)(7 + y * 61 + i * 3);
+    VkCommandBuffer commands = begin_once();
+    change_layout(commands, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyBufferToImage(commands, t->wide.buffer, image, VK_IMAGE_LAYOUT_GENERAL, 1, &long_rows);
+    change_layout(commands, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_GENERAL, t->narrow.buffer, 1, &short_rows);
+    if (!end_once()) return -1;
+    for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) *wrong_in += narrow[y * size + i] != (u8)(7 + y * 61 + i * 3);
+
+    // Back again, from an image that is surely right.
+    for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) narrow[y * size + i] = (u8)(99 + y * 61 + i * 3), wide[y * row * t->pixel + i] = 0;
+    commands = begin_once();
+    change_layout(commands, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyBufferToImage(commands, t->narrow.buffer, image, VK_IMAGE_LAYOUT_GENERAL, 1, &short_rows);
+    change_layout(commands, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_GENERAL, t->wide.buffer, 1, &long_rows);
+    if (!end_once()) return -1;
+    for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) *wrong_out += wide[y * row * t->pixel + i] != (u8)(99 + y * 61 + i * 3);
+    return 0;
+}
+
+// The shortest row that goes wrong, if `good` pixels go well and `bad` don't.
+static int find_shortest(struct wide_test *t, u64 good, u64 bad) {
+    while (bad - good > 1) {
+        u64 middle = (good + bad) / 2;
+        u32 in, out;
+        if (copy_rows(t, middle, &in, &out)) return 0;
+        if (in || out) bad = middle; else good = middle;
+    }
+    say("the shortest row that goes wrong, in pixels and bytes", (s64)bad, (s64)(bad * t->pixel));
+    return 1;
+}
+
 static int check_rows(void) {
     static const struct { VkFormat format; u32 bytes; } kinds[3] = {{VK_FORMAT_R8_UNORM, 1}, {VK_FORMAT_R8G8B8A8_UNORM, 4}, {VK_FORMAT_R32G32B32A32_UINT, 16}};
-    struct buffer wide, narrow;
-    if (!make_buffer(&wide, 262144ul * 16 * 4) || !make_buffer(&narrow, SIDE * 4 * 16)) return 0;
+    struct wide_test t;
+    if (!make_buffer(&t.wide, (u64)LONGEST_ROW * 16 * 4) || !make_buffer(&t.narrow, SIDE * 4 * 16)) return 0;
     u32 all_wrong = 0;
     for (u32 k = 0; k < 3; k++) {
-        struct image image;
-        u32 bytes = kinds[k].bytes, size = SIDE * bytes;
-        if (!make_image(&image, kinds[k].format, SIDE, 4, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return 0;
-        for (u64 row = 1024; row <= 262144; row *= 2) {
-            u32 wrong_in = 0, wrong_out = 0;
-            for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) wide.bytes[y * row * bytes + i] = (u8)(7 + y * 61 + i * 3);
-            VkBufferImageCopy long_rows = {0, (u32)row, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {SIDE, 4, 1}}, short_rows = long_rows;
-            short_rows.bufferRowLength = 0;
-            VkCommandBuffer commands = begin_once();
-            change_layout(commands, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            vkCmdCopyBufferToImage(commands, wide.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &long_rows);
-            change_layout(commands, image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-            vkCmdCopyImageToBuffer(commands, image.image, VK_IMAGE_LAYOUT_GENERAL, narrow.buffer, 1, &short_rows);
-            if (!end_once()) return 0;
-            for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) wrong_in += narrow.bytes[y * size + i] != (u8)(7 + y * 61 + i * 3);
-            // Back again, from an image that is surely right.
-            for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) narrow.bytes[y * size + i] = (u8)(99 + y * 61 + i * 3), wide.bytes[y * row * bytes + i] = 0;
-            commands = begin_once();
-            change_layout(commands, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            vkCmdCopyBufferToImage(commands, narrow.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &short_rows);
-            change_layout(commands, image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-            vkCmdCopyImageToBuffer(commands, image.image, VK_IMAGE_LAYOUT_GENERAL, wide.buffer, 1, &long_rows);
-            if (!end_once()) return 0;
-            for (u32 y = 0; y < 4; y++) for (u32 i = 0; i < size; i++) wrong_out += wide.bytes[y * row * bytes + i] != (u8)(99 + y * 61 + i * 3);
-            if (wrong_in || wrong_out) say("wrong bytes for rows of this many pixels, and bytes in a pixel", (s64)row, bytes), say("into the image, and out of it", wrong_in, wrong_out);
-            all_wrong += wrong_in + wrong_out;
+        u32 found = 0;
+        t.pixel = kinds[k].bytes;
+        if (!make_image(&t.image, kinds[k].format, SIDE, 4, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return 0;
+        for (u64 row = 1024; row <= LONGEST_ROW; row *= 2) {
+            u32 in, out;
+            if (copy_rows(&t, row, &in, &out)) return 0;
+            if (!in && !out) continue;
+            say("wrong bytes for rows of this many pixels, and bytes in a pixel", (s64)row, t.pixel), say("into the image, and out of it", in, out);
+            if (!found && !find_shortest(&t, row / 2, row)) return 0;
+            found = 1, all_wrong += in + out;
         }
-        free_image(&image);
+        free_image(&t.image);
     }
-    free_buffer(&wide), free_buffer(&narrow);
+    free_buffer(&t.wide), free_buffer(&t.narrow);
     say("bytes that long rows got wrong", all_wrong, 0);
     return 1;
 }

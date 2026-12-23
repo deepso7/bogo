@@ -44,7 +44,7 @@ The host must provide:
 | `threads` | Locks and condition variables under contention, wake order, timeouts, events, cancelling, address waits, host calls and callbacks on 4 KB stacks, ending a thread inside a callback |
 | `memory` | The heap, permissions, attributes, mappings, queries, GetInfo and bad pointers |
 | `functions` | Host functions called from both modules, callbacks between them, and files. Needs `rom` as `rom:/` and an empty `save:/` |
-| `start` | Starting a program made with the SDK, at `nnMain`, and a host function in place of one of the program's own |
+| `start` | Starting a program made with the SDK, at `nnMain`, a host function in place of one of the program's own, and every function of `switch.sdk` that Hades is known to call, with wrong use too. With 1 it saves until something kills it, with 2 it checks that save, and with 3 it says what the controller does |
 | `endings` | Every way to end other than returning. The host's argument picks one |
 | `missing` | An import nobody provides, and an unknown system call |
 | `bench` | The cost of one system call and one import call |

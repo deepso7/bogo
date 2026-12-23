@@ -13,8 +13,9 @@ set -eu
 . "$(dirname "$0")/common.sh"
 
 places=${*:-qemu shell app}
+limit=600
 start_qemu() {
-    rm -rf "$WORK/files/save" && mkdir -p "$WORK/files/save"
+    (cd "$WORK/files" && eval "${keep_save:-$empty_save}")
     status=0
     # Only the app has pictures, input and sound, which scene3d doesn't use while it checks itself.
     lenient=
@@ -24,7 +25,7 @@ start_qemu() {
             export QEMU_SET_ENV="LD_LIBRARY_PATH=$VULKAN/usr/lib/aarch64-linux-gnu" VK_LOADER_LAYERS_DISABLE="~implicit~"
             export VK_DRIVER_FILES="$VULKAN/usr/share/vulkan/icd.d/lvp_icd.json" VK_LAYER_PATH="$VULKAN/usr/share/vulkan/explicit_layer.d" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
         fi
-        timeout 600 "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
+        timeout $limit "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
             --rom "$WORK/files/rom" --save "$WORK/files/save" --cache "$WORK/files/cache" --argument "$2" $lenient 2>&1
     ) || status=$?
 }
@@ -45,6 +46,7 @@ test_place() {
     "prepare_$place"
     expect "$place" program 0 0 '*result: returned 0' || true
     expect "$place" start 0 0 '*started well*result: returned 0' || true
+    [ "$place" = shell ] || test_killed_save "$place"
     expect "$place" memory 0 0 'result: returned 0' || true
     test_endings "$place"
     expect "$place" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
@@ -54,6 +56,7 @@ test_place() {
     if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' || true; else test_graphics "$place" && test_vulkan "$place"; fi
     expect "$place" bench 0 0 '*result: returned 0' && echo "$output" | grep ' ns' | sed "s/^/$place ($(processor "$place")): /"
     if [ "$place" = app ]; then
+        test_controller
         ADB=$ADB python3 "$root/tests/scene.py" scene "$APP_TIMES" </dev/null || fail "app scene" "see above"
         ADB=$ADB python3 "$root/tests/scene.py" vulkan "$APP_TIMES" </dev/null || fail "app vulkan" "see above"
         ADB=$ADB python3 "$root/tests/scene.py" scene3d "$APP_TIMES" ${SCREENSHOT:+"$SCREENSHOT"} </dev/null || fail "app scene3d" "see above"

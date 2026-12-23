@@ -1,0 +1,331 @@
+/// SSE and SSE2. Scalar results keep the rest of the register, as on x86, so most take two instructions.
+namespace x86
+
+priv const FADD: u32 = 0x4E20_D400
+priv const FSUB: u32 = 0x4EA0_D400
+priv const FMUL: u32 = 0x6E20_DC00
+priv const FDIV: u32 = 0x6E20_FC00
+priv const FCMEQ: u32 = 0x4E20_E400
+priv const FCMGE: u32 = 0x6E20_E400
+priv const FCMGT: u32 = 0x6EA0_E400
+priv const VAND: u32 = 0x4E20_1C00
+priv const VORR: u32 = 0x4EA0_1C00
+priv const VEOR: u32 = 0x6E20_1C00
+priv const VBIC: u32 = 0x4E60_1C00
+priv const VBSL: u32 = 0x6E60_1C00
+priv const VNOT: u32 = 0x6E20_5800
+
+/// The whole-register instruction on integer lanes for `op`, if there is just one.
+priv fn lane_word(op: Op) -> Option<u32> {
+    .Some(match op {
+        .VAdd => 0x4E20_8400
+        .VSub => 0x6E20_8400
+        .VMulLow => 0x4E20_9C00
+        .VEq => 0x6E20_8C00
+        .VGt => 0x4E20_3400
+        .VMinU => 0x6E20_6C00
+        .VMaxU => 0x6E20_6400
+        .VMinS => 0x4E20_6C00
+        .VMaxS => 0x4E20_6400
+        .VAvg => 0x6E20_1400
+        .VAddSatS => 0x4E20_0C00
+        .VAddSatU => 0x6E20_0C00
+        .VSubSatS => 0x4E20_2C00
+        .VSubSatU => 0x6E20_2C00
+        .VZipLow => 0x4E00_3800
+        .VZipHigh => 0x4E00_7800
+        _ => return .None
+    })
+}
+
+/// The vector register holding an operand, loaded into `spare` if it is in memory.
+pub fn T.vector_value(mut t: T, x: Insn, a: Arg, spare: u32) -> u32 fails { Refused } {
+    if a is .Vec(n) { return n }
+    if !(a is .Mem) { fail t.refuse(x, "an operand has the wrong kind") }
+    let p = t.place(x, x.from)?
+    t.move_at(p, x.from, true, if x.from == 16 { 3 } else { 1 }, spare)
+    spare
+}
+
+/// Puts lane 0 of `r` in lane 0 of `d`.
+pub fn T.low(mut t: T, size: u32, d: u32, r: u32) { t.out(x86.arm.ins(size, d, 0, r, 0)) }
+
+pub fn T.vector(mut t: T, x: Insn, live: u32) fails { Refused } {
+    let lane = x.size
+    // Stores and moves to general registers come first: their first operand isn't a vector.
+    match x.op {
+        .VMov | .VMovLow | .VStoreLow | .VStoreHigh if x.a is .Mem => {
+            let .Vec(s) = x.b else { fail t.refuse(x, "an operand has the wrong kind") }
+            if x.op is .VStoreHigh {
+                t.out(x86.arm.dup(8, 16, s, 1))
+                s = 16
+            }
+            let p = t.place(x, x.from)?
+            return t.move_at(p, x.from, true, if x.from == 16 { 2 } else { 0 }, s)
+        }
+        .VToG => {
+            let .Vec(s) = x.b else { fail t.refuse(x, "an operand has the wrong kind") }
+            if x.a is .Mem {
+                let p = t.place(x, lane)?
+                return t.move_at(p, lane, true, 0, s)
+            }
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            return t.out((if lane == 8 { 0x9E66_0000 } else { 0x1E26_0000 }) | (s << 5) | d)
+        }
+        .VExtractWord | .VMaskBytes | .VMaskFloats | .VFToG => {
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            let s = t.vector_value(x, x.b, 16)?
+            return match x.op {
+                .VExtractWord => t.out(0x0E00_3C00 | (((x.imm.to_u32() & 7) << 2 | 2) << 16) | (s << 5) | d)
+                .VMaskBytes => {
+                    // Gathers the top bits by adding each lane, shifted, to its neighbour.
+                    t.out(x86.arm.shift_right(x86.arm.USHR, 1, 17, s, 7))
+                    t.out(x86.arm.shift_right(x86.arm.USRA, 2, 17, 17, 7))
+                    t.out(x86.arm.shift_right(x86.arm.USRA, 4, 17, 17, 14))
+                    t.out(x86.arm.shift_right(x86.arm.USRA, 8, 17, 17, 28))
+                    t.gather(d, 8)
+                }
+                .VMaskFloats => {
+                    t.out(x86.arm.shift_right(x86.arm.USHR, lane, 17, s, lane * 8 - 1))
+                    if lane == 4 { t.out(x86.arm.shift_right(x86.arm.USRA, 8, 17, 17, 31)) }
+                    t.gather(d, 8 / lane)
+                }
+                _ => t.float_to_general(x, d, s, live)
+            }
+        }
+        _ => {}
+    }
+    let .Vec(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+    if x.op is .VFromG | .VFFromG | .VInsertWord {
+        let r = t.value(x, x.b, x.from, .None, 17)?
+        return match x.op {
+            .VFromG => t.out((if lane == 8 { 0x9E67_0000 } else { 0x1E27_0000 }) | (r << 5) | d)
+            .VInsertWord => t.out(0x4E00_1C00 | (((x.imm.to_u32() & 7) << 2 | 2) << 16) | (r << 5) | d)
+            _ => {
+                t.out(0x1E22_0000 | (if x.from == 8 { 0x8000_0000 } else { 0 }) | (if lane == 8 { 0x40_0000 } else { 0 }) | (r << 5) | 17)
+                t.low(lane, d, 17)
+            }
+        }
+    }
+    if x.b is .Imm { return t.shift_lanes(x, d) }
+    // Loads straight into the register.
+    if x.b is .Mem && x.op is .VMov | .VLoadLow | .VMovLow {
+        let p = t.place(x, x.from)?
+        return t.move_at(p, x.from, true, if x.from == 16 { 3 } else { 1 }, d)
+    }
+    if (x.op is .VXor | .VSub) && x.a == x.b { return t.out(x86.arm.VZERO | d) }
+    let s = t.vector_value(x, x.b, 16)?
+    if lane_word(x.op) is .Some(w) { return t.out(x86.arm.lanes(w, lane, d, d, s)) }
+    let sort: u32 = if lane == 8 { 0x40_0000 } else { 0 }
+    match x.op {
+        .VMov => if s != d { t.out(x86.arm.vmov(d, s)) }
+        .VMovLow => if x.scalar { t.low(lane, d, s) } else { t.out(0x1E60_4000 | (s << 5) | d) }
+        .VLoadHigh | .VLowToHigh => t.out(x86.arm.ins(8, d, 1, s, 0))
+        .VLoadLowKeep => t.low(8, d, s)
+        .VHighToLow => t.out(x86.arm.ins(8, d, 0, s, 1))
+        .VAnd => t.out(x86.arm.dnm(VAND, d, d, s))
+        .VAndNot => t.out(x86.arm.dnm(VBIC, d, s, d))
+        .VOr => t.out(x86.arm.dnm(VORR, d, d, s))
+        .VXor => t.out(x86.arm.dnm(VEOR, d, d, s))
+        .VMulHighS | .VMulHighU => {
+            let u: u32 = if x.op is .VMulHighU { 0x2000_0000 } else { 0 }
+            t.out(x86.arm.dnm(0x0E60_C000 | u, 17, d, s))
+            t.out(x86.arm.dnm(0x4E60_C000 | u, 18, d, s))
+            t.out(x86.arm.dnm(0x4E40_5800, d, 17, 18))
+        }
+        .VMulWide => {
+            t.out(x86.arm.dnm(0x0EA1_2800, 17, d, 0))
+            t.out(x86.arm.dnm(0x0EA1_2800, 18, s, 0))
+            t.out(x86.arm.dnm(0x2EA0_C000, d, 17, 18))
+        }
+        .VMulAdd => {
+            t.out(x86.arm.dnm(0x0E60_C000, 17, d, s))
+            t.out(x86.arm.dnm(0x4E60_C000, 18, d, s))
+            t.out(x86.arm.dnm(0x4EA0_BC00, d, 17, 18))
+        }
+        .VSumAbs => {
+            t.out(x86.arm.dnm(0x6E20_7400, d, d, s))
+            t.out(x86.arm.dnm(0x6E20_2800, d, d, 0))
+            t.out(x86.arm.dnm(0x6E60_2800, d, d, 0))
+            t.out(x86.arm.dnm(0x6EA0_2800, d, d, 0))
+        }
+        .VPackS | .VPackU => {
+            let w: u32 = if x.op is .VPackU { 0x2E21_2800 } else if lane == 4 { 0x0E61_4800 } else { 0x0E21_4800 }
+            t.out(x86.arm.dnm(w, 17, d, 0))
+            t.out(x86.arm.dnm(w | 0x4000_0000, 17, s, 0))
+            t.out(x86.arm.vmov(d, 17))
+        }
+        .VShuffle => {
+            let i = x.imm.to_u32() & 0xFF
+            if i == 0xEE || i == 0x44 { return t.out(x86.arm.dup(8, d, s, i & 1 ^ (i >> 1 & 1))) }
+            if i == 0x4E { return t.out(x86.arm.dnm(0x6E00_4000, d, s, s)) }
+            let first = i & 3
+            let same = i == first * 0x55
+            let to: u32 = if same { d } else { 17 }
+            t.out(x86.arm.dup(4, to, s, first))
+            if same { return }
+            for k in 1u32..4 { if (i >> (k * 2)) & 3 != first { t.out(x86.arm.ins(4, 17, k, s, (i >> (k * 2)) & 3)) } }
+            t.out(x86.arm.vmov(d, 17))
+        }
+        .VShuffleLow | .VShuffleHigh => {
+            let up: u32 = if x.op is .VShuffleHigh { 4 } else { 0 }
+            t.out(x86.arm.vmov(17, s))
+            for k in 0u32..4 {
+                let from = (x.imm.to_u32() >> (k * 2)) & 3
+                if from != k { t.out(x86.arm.ins(2, 17, k + up, s, from + up)) }
+            }
+            t.out(x86.arm.vmov(d, 17))
+        }
+        .VShuffleTwo => {
+            let i = x.imm.to_u32()
+            if lane == 8 {
+                t.out(x86.arm.dup(8, 17, d, i & 1))
+                t.out(x86.arm.ins(8, 17, 1, s, (i >> 1) & 1))
+            } else {
+                t.out(x86.arm.dup(4, 17, d, i & 3))
+                t.out(x86.arm.ins(4, 17, 1, d, (i >> 2) & 3))
+                t.out(x86.arm.ins(4, 17, 2, s, (i >> 4) & 3))
+                t.out(x86.arm.ins(4, 17, 3, s, (i >> 6) & 3))
+            }
+            t.out(x86.arm.vmov(d, 17))
+        }
+        .VShl | .VShr | .VSar => t.shift_by_register(x, d, s, live)
+        .VFAdd | .VFSub | .VFMul | .VFDiv => {
+            if x.scalar {
+                let w: u32 = if x.op is .VFAdd { 0x1E20_2800 } else if x.op is .VFSub { 0x1E20_3800 } else if x.op is .VFMul { 0x1E20_0800 } else { 0x1E20_1800 }
+                t.out(x86.arm.dnm(w | sort, 17, d, s))
+                return t.low(lane, d, 17)
+            }
+            let w = if x.op is .VFAdd { FADD } else if x.op is .VFSub { FSUB } else if x.op is .VFMul { FMUL } else { FDIV }
+            t.out(x86.arm.floats(w, lane, d, d, s))
+        }
+        .VFSqrt => {
+            if x.scalar {
+                t.out(x86.arm.dnm(0x1E21_C000 | sort, 17, s, 0))
+                return t.low(lane, d, 17)
+            }
+            t.out(x86.arm.dnm(0x6EA1_F800 | sort, d, s, 0))
+        }
+        .VFMin | .VFMax => {
+            // x86 answers the second operand for equal zeros and for anything unordered.
+            t.out(if x.op is .VFMin { x86.arm.floats(FCMGT, lane, 17, s, d) } else { x86.arm.floats(FCMGT, lane, 17, d, s) })
+            t.out(x86.arm.dnm(VBSL, 17, d, s))
+            if x.scalar { t.low(lane, d, 17) } else { t.out(x86.arm.vmov(d, 17)) }
+        }
+        .VFCmp => {
+            let k = x.imm.to_u32() & 0xFF
+            if k > 7 { fail t.refuse(x, "an unknown comparison") }
+            match k & 3 {
+                0 => t.out(x86.arm.floats(FCMEQ, lane, 17, d, s))
+                1 => t.out(x86.arm.floats(FCMGT, lane, 17, s, d))
+                2 => t.out(x86.arm.floats(FCMGE, lane, 17, s, d))
+                _ => {
+                    t.out(x86.arm.floats(FCMEQ, lane, 17, d, d))
+                    t.out(x86.arm.floats(FCMEQ, lane, 18, s, s))
+                    t.out(x86.arm.dnm(VAND, 17, 17, 18))
+                }
+            }
+            if (k >= 4) != (k & 3 == 3) { t.out(x86.arm.dnm(VNOT, 17, 17, 0)) }
+            if x.scalar { t.low(lane, d, 17) } else { t.out(x86.arm.vmov(d, 17)) }
+        }
+        .VFTest => {
+            t.out(0x1E20_2000 | sort | (s << 16) | (d << 5))
+            t.form = .Float
+            if live != 0 { t.makers += 1 }
+        }
+        .VFToF => {
+            if x.scalar {
+                t.out(x86.arm.dnm(if lane == 4 { 0x1E22_C000 } else { 0x1E62_4000 }, 17, s, 0))
+                return t.low(if lane == 4 { 8 } else { 4 }, d, 17)
+            }
+            t.out(x86.arm.dnm(if lane == 4 { 0x0E61_7800 } else { 0x0E61_6800 }, d, s, 0))
+        }
+        .VIToF => {
+            if lane == 4 { return t.out(x86.arm.dnm(0x4E21_D800, d, s, 0)) }
+            t.out(x86.arm.dnm(0x0F20_A400, 17, s, 0))
+            t.out(x86.arm.dnm(0x4E61_D800, d, 17, 0))
+        }
+        .VFToI => t.floats_to_ints(x, d, s)
+        _ => fail t.refuse(x, "it isn't translated")
+    }
+}
+
+/// `d` = byte 0 of `v17`, with byte 8 put `up` bits higher.
+pub fn T.gather(mut t: T, d: u32, up: u32) {
+    t.out(0x0E01_3C00 | (17 << 5) | 20)
+    t.out(0x0E11_3C00 | (17 << 5) | 21)
+    t.out(x86.arm.reg(x86.arm.ORR, false, d, 20, 21, up))
+}
+
+pub fn T.shift_lanes(mut t: T, x: Insn, d: u32) {
+    let bits = x.size * 8
+    let n = x.imm.to_u32() & 0xFF
+    match x.op {
+        .VShlBytes | .VShrBytes => {
+            if n == 0 { return }
+            if n > 15 { return t.out(x86.arm.VZERO | d) }
+            t.out(x86.arm.VZERO | 17)
+            t.out(if x.op is .VShrBytes { x86.arm.dnm(0x6E00_0000, d, d, 17) | (n << 11) } else { x86.arm.dnm(0x6E00_0000, d, 17, d) | ((16 - n) << 11) })
+        }
+        .VSar => if n != 0 { t.out(x86.arm.shift_right(x86.arm.SSHR, x.size, d, d, std.num.min(n, bits))) }
+        _ => {
+            if n == 0 { return }
+            if n >= bits { return t.out(x86.arm.VZERO | d) }
+            t.out(if x.op is .VShl { x86.arm.shift_left(x.size, d, d, n) } else { x86.arm.shift_right(x86.arm.USHR, x.size, d, d, n) })
+        }
+    }
+}
+
+/// The count is the low 64 bits of `s`, and large counts are not reduced.
+pub fn T.shift_by_register(mut t: T, x: Insn, d: u32, s: u32, live: u32) {
+    let bits = x.size * 8
+    let most = if x.op is .VSar { bits - 1 } else { bits }
+    t.save_flags(live)
+    t.out(0x9E66_0000 | (s << 5) | 20)
+    t.out(a64.movz_w(21, most))
+    t.out(x86.arm.reg(x86.arm.SUBS, true, 31, 20, 21, 0))
+    t.out(x86.arm.csel(true, 20, 20, 21, x86.arm.CC))
+    if !(x.op is .VShl) { t.out(x86.arm.reg(x86.arm.SUB, false, 20, 31, 20, 0)) }
+    t.load_flags(live)
+    t.out(x86.arm.dup_general(x.size, 17, 20))
+    t.out(x86.arm.lanes(if x.op is .VSar { 0x4E20_4400 } else { 0x6E20_4400 }, x.size, d, d, 17))
+}
+
+/// Out of range and NaN give the lowest integer, where ARM64 saturates and gives 0.
+pub fn T.float_to_general(mut t: T, x: Insn, d: u32, s: u32, live: u32) {
+    let double: u32 = if x.from == 8 { 0x40_0000 } else { 0 }
+    let wide = x.size == 8
+    // The first value that is too large. Rounding makes that a half less for 32 bits from a double.
+    let limit: u64 = if double == 0 { if wide { 0x5F00_0000 } else { 0x4F00_0000 } } else if wide { 0x43E0_0000_0000_0000 } else if x.nearest { 0x41DF_FFFF_FFE0_0000 } else { 0x41E0_0000_0000_0000 }
+    t.save_flags(live)
+    t.constant(20, limit)
+    t.out((if double == 0 { 0x1E27_0000 } else { 0x9E67_0000 }) | (20 << 5) | 17)
+    t.out(0x1E20_2000 | double | (17 << 16) | (s << 5))
+    t.out(x86.arm.sf(if x.nearest { 0x1E20_0000 } else { 0x1E38_0000 }, wide) | double | (s << 5) | 17)
+    t.constant(20, if wide { 0x8000_0000_0000_0000 } else { 0x8000_0000 })
+    t.out(x86.arm.csel(wide, d, 17, 20, x86.arm.MI))
+    t.load_flags(live)
+}
+
+pub fn T.floats_to_ints(mut t: T, x: Insn, d: u32, s: u32) {
+    let round: u32 = if x.nearest { 0x4E21_A800 } else { 0x4EA1_B800 }
+    t.out(0x4F04_6400 | 20)
+    if x.size == 4 {
+        t.out(x86.arm.dnm(round, 17, s, 0))
+        // 2^31 as a float.
+        t.out(0x4F02_65E0 | 19)
+        t.out(x86.arm.floats(FCMGT, 4, 18, 19, s))
+        t.out(x86.arm.dnm(VBSL, 18, 17, 20))
+        return t.out(x86.arm.vmov(d, 18))
+    }
+    t.out(x86.arm.dnm(round | 0x40_0000, 17, s, 0))
+    t.out(x86.arm.floats(FCMEQ, 8, 18, s, s))
+    // Narrowed and widened again, only values that fit are unchanged.
+    t.out(x86.arm.dnm(0x0EA1_4800, 19, 17, 0))
+    t.out(x86.arm.dnm(0x0F20_A400, 21, 19, 0))
+    t.out(x86.arm.lanes(0x6E20_8C00, 8, 21, 21, 17))
+    t.out(x86.arm.dnm(VAND, 18, 18, 21))
+    t.out(x86.arm.dnm(0x0EA1_2800, 18, 18, 0))
+    t.out(x86.arm.dnm(0x2E60_1C00, 18, 19, 20))
+    t.out(x86.arm.dnm(0x0EA0_1C00, d, 18, 18))
+}

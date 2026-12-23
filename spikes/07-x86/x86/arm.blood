@@ -1,0 +1,159 @@
+/// The ARM64 instructions the translator emits beyond those in `pkg/a64`. `wide` means 64 bits.
+/// Lanes are named by their size in bytes.
+namespace x86.arm
+
+pub const ZR: u32 = 31
+pub const EQ: u32 = 0
+pub const NE: u32 = 1
+pub const CS: u32 = 2
+pub const CC: u32 = 3
+pub const MI: u32 = 4
+pub const PL: u32 = 5
+pub const VS: u32 = 6
+pub const VC: u32 = 7
+pub const HI: u32 = 8
+pub const LS: u32 = 9
+pub const GE: u32 = 10
+pub const LT: u32 = 11
+pub const GT: u32 = 12
+pub const LE: u32 = 13
+
+pub const DMB: u32 = 0xD503_3BBF
+pub const DMB_LOAD: u32 = 0xD503_39BF
+
+@inline pub fn dnm(w: u32, d: u32, n: u32, m: u32) -> u32 { w | (m << 16) | (n << 5) | d }
+@inline pub fn sf(w: u32, wide: bool) -> u32 { if wide { w | 0x8000_0000 } else { w } }
+pub fn log2(n: u32) -> u32 { if n >= 16 { 4 } else if n >= 8 { 3 } else if n >= 4 { 2 } else if n >= 2 { 1 } else { 0 } }
+
+pub const ADD: u32 = 0x0B00_0000
+pub const ADDS: u32 = 0x2B00_0000
+pub const SUB: u32 = 0x4B00_0000
+pub const SUBS: u32 = 0x6B00_0000
+pub const ADC: u32 = 0x1A00_0000
+pub const ADCS: u32 = 0x3A00_0000
+pub const SBC: u32 = 0x5A00_0000
+pub const SBCS: u32 = 0x7A00_0000
+pub const AND: u32 = 0x0A00_0000
+pub const ANDS: u32 = 0x6A00_0000
+pub const ORR: u32 = 0x2A00_0000
+pub const EOR: u32 = 0x4A00_0000
+pub const BIC: u32 = 0x0A20_0000
+pub const ORN: u32 = 0x2A20_0000
+pub const LSLV: u32 = 0x1AC0_2000
+pub const LSRV: u32 = 0x1AC0_2400
+pub const ASRV: u32 = 0x1AC0_2800
+pub const RORV: u32 = 0x1AC0_2C00
+pub const UDIV: u32 = 0x1AC0_0800
+pub const SDIV: u32 = 0x1AC0_0C00
+pub const MUL: u32 = 0x1B00_7C00
+
+/// `rd = rn op (rm << shift)`
+pub fn reg(op: u32, wide: bool, d: u32, n: u32, m: u32, shift: u32) -> u32 { dnm(sf(op, wide), d, n, m) | (shift << 10) }
+
+/// `add`, `adds`, `sub` or `subs` with an unsigned 12-bit value, which may be shifted by 12.
+pub fn small(op: u32, wide: bool, d: u32, n: u32, v: u64) -> Option<u32> {
+    let w = sf(op ^ 0x1A00_0000, wide) | (n << 5) | d
+    if v < 4096 { return .Some(w | (v.to_u32() << 10)) }
+    if v & 0xFFF == 0 && v < 0x100_0000 { return .Some(w | 0x40_0000 | ((v >> 12).to_u32() << 10)) }
+    .None
+}
+
+/// `and`, `ands`, `orr` or `eor` with an immediate, if the value is a repeated, rotated run of ones.
+pub fn logical(op: u32, wide: bool, d: u32, n: u32, value: u64) -> Option<u32> {
+    let v = if wide { value } else { (value & 0xFFFF_FFFF) | (value << 32) }
+    if v == 0 || v == std.u64.MAX { return .None }
+    let size: u32 = 64
+    while size > 2 {
+        let half = size / 2
+        let mask = (1u64 << half) - 1
+        if v & mask != (v >> half) & mask { break }
+        size = half
+    }
+    let mask: u64 = if size == 64 { std.u64.MAX } else { (1u64 << size) - 1 }
+    let e = v & mask
+    for r in 0u32..size {
+        // Rotating right by `r` made `e`, so rotating left by `r` finds the run.
+        let back = if r == 0 { e } else { ((e << r) | (e >> (size - r))) & mask }
+        if back & (back + 1) == 0 {
+            let ones: u32 = 0
+            while back >> ones != 0 { ones += 1 }
+            let imms = ((0x7Eu32 ^ (2 * size - 1)) & 0x3F & ~(size - 1)) | (ones - 1)
+            if size == 64 { imms = ones - 1 }
+            let big: u32 = if size == 64 { 0x40_0000 } else { 0 }
+            return .Some(sf(op ^ 0x1800_0000, wide) | big | (r << 16) | (imms << 10) | (n << 5) | d)
+        }
+    }
+    .None
+}
+
+/// Bits `[at, at + n)` of `s`, zero- or sign-extended.
+pub fn ubfx(wide: bool, d: u32, s: u32, at: u32, n: u32) -> u32 { sf(if wide { 0x5340_0000 } else { 0x5300_0000 }, wide) | (at << 16) | ((at + n - 1) << 10) | (s << 5) | d }
+pub fn sbfx(wide: bool, d: u32, s: u32, at: u32, n: u32) -> u32 { ubfx(wide, d, s, at, n) ^ 0x4000_0000 }
+/// Puts the low `n` bits of `s` at bit `at` of `d` and keeps the rest.
+pub fn bfi(wide: bool, d: u32, s: u32, at: u32, n: u32) -> u32 {
+    let bits: u32 = if wide { 64 } else { 32 }
+    sf(if wide { 0x3340_0000 } else { 0x3300_0000 }, wide) | (((bits - at) % bits) << 16) | ((n - 1) << 10) | (s << 5) | d
+}
+pub fn lsl(wide: bool, d: u32, s: u32, by: u32) -> u32 {
+    let bits: u32 = if wide { 64 } else { 32 }
+    if by == 0 { return ubfx(wide, d, s, 0, bits) }
+    sf(if wide { 0x5340_0000 } else { 0x5300_0000 }, wide) | ((bits - by) << 16) | ((bits - 1 - by) << 10) | (s << 5) | d
+}
+pub fn lsr(wide: bool, d: u32, s: u32, by: u32) -> u32 { ubfx(wide, d, s, by, (if wide { 64 } else { 32 }) - by) }
+pub fn asr(wide: bool, d: u32, s: u32, by: u32) -> u32 { lsr(wide, d, s, by) ^ 0x4000_0000 }
+/// The low half from `m`, the high half from `n`, shifted right.
+pub fn extr(wide: bool, d: u32, n: u32, m: u32, by: u32) -> u32 { dnm(if wide { 0x93C0_0000 } else { 0x1380_0000 }, d, n, m) | (by << 10) }
+
+/// `rd = if cond { rn } else { rm }`
+pub fn csel(wide: bool, d: u32, n: u32, m: u32, cond: u32) -> u32 { dnm(sf(0x1A80_0000, wide), d, n, m) | (cond << 12) }
+pub fn cset(d: u32, cond: u32) -> u32 { 0x1A9F_07E0 | ((cond ^ 1) << 12) | d }
+/// A conditional branch, to be given its target.
+pub fn b_cond(cond: u32) -> u32 { 0x5400_0000 | cond }
+
+/// One part of a load or store: the size, whether a vector register, and the direction.
+/// `kind` is 0 to store, 1 to load, 2 to load sign-extended to 64 bits.
+pub fn access(size: u32, vec: bool, kind: u32) -> u32 {
+    if size == 16 { return 0x3C80_0000 | (kind << 22) }
+    (log2(size) << 30) | 0x3800_0000 | (if vec { 0x0400_0000 } else { 0 }) | (kind << 22)
+}
+
+/// Integer lanes of `size` bytes, all 16 bytes.
+pub fn lanes(op: u32, size: u32, d: u32, n: u32, m: u32) -> u32 { dnm(op | (log2(size) << 22), d, n, m) }
+/// Float lanes of 4 or 8 bytes.
+pub fn floats(op: u32, size: u32, d: u32, n: u32, m: u32) -> u32 { dnm(if size == 8 { op | 0x40_0000 } else { op }, d, n, m) }
+
+/// Copies lane `j` of `n` to lane `i` of `d`.
+pub fn ins(size: u32, d: u32, i: u32, n: u32, j: u32) -> u32 { 0x6E00_0400 | (((i * 2 + 1) * size) << 16) | ((j * size) << 11) | (n << 5) | d }
+/// Lane `j` of `n` to every lane.
+pub fn dup(size: u32, d: u32, n: u32, j: u32) -> u32 { 0x4E00_0400 | (((j * 2 + 1) * size) << 16) | (n << 5) | d }
+pub fn dup_general(size: u32, d: u32, n: u32) -> u32 { 0x4E00_0C00 | (size << 16) | (n << 5) | d }
+pub fn vmov(d: u32, n: u32) -> u32 { dnm(0x4EA0_1C00, d, n, n) }
+pub const VZERO: u32 = 0x4F00_E400
+
+/// Shifts by a constant: `op` is `shl`, `ushr`, `sshr` or `usra` without the amount.
+pub fn shift_left(size: u32, d: u32, n: u32, by: u32) -> u32 { 0x4F00_5400 | ((size * 8 + by) << 16) | (n << 5) | d }
+pub fn shift_right(op: u32, size: u32, d: u32, n: u32, by: u32) -> u32 { op | ((size * 16 - by) << 16) | (n << 5) | d }
+pub const USHR: u32 = 0x6F00_0400
+pub const SSHR: u32 = 0x4F00_0400
+pub const USRA: u32 = 0x6F00_1400
+
+test "logical immediates decode to what was asked for" {
+    for wide in [true, false] {
+        for size in [2u32, 4, 8, 16, 32, 64] {
+            if size == 64 && !wide { continue }
+            for ones in 1u32..size {
+                for r in 0u32..size {
+                    let mask: u64 = if size == 64 { std.u64.MAX } else { (1u64 << size) - 1 }
+                    let e = (1u64 << ones) - 1
+                    if r > 0 { e = ((e >> r) | (e << (size - r))) & mask }
+                    let v = e
+                    for s in [2u32, 4, 8, 16, 32] { if s >= size { v |= v << s } }
+                    if !wide { v &= 0xFFFF_FFFF }
+                    let w = logical(AND, wide, 0, 0, v) ?? 0
+                    assert w != 0 && a64.logical_mask(w) == v
+                }
+            }
+        }
+    }
+    assert logical(AND, true, 0, 0, 5) is .None
+}

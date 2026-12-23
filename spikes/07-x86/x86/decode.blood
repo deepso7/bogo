@@ -1,0 +1,759 @@
+/// Decodes the x86-64 instructions the translator knows: most of what compilers emit for the
+/// baseline processor, which has SSE2. Anything else is refused.
+namespace x86
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Mov, Movzx, Movsx, Lea, Xchg, Push, Pop, Leave, Bswap, Nop
+    Add, Or, Adc, Sbb, And, Sub, Xor, Cmp, Test, Inc, Dec, Not, Neg
+    /// One operand, into `rdx:rax`.
+    Mul, Imul, Div, Idiv
+    /// `a = b * imm`, or `a = a * b` without an immediate.
+    Imul2, Imul3
+    Rol, Ror, Shl, Shr, Sar, Shld, Shrd
+    Bt, Bts, Btr, Btc, Bsf, Bsr, Tzcnt, Popcnt
+    /// Sign extension of `rax` within itself, and into `rdx`.
+    ExtendA, ExtendD
+    Setcc, Cmovcc, Jcc, Jmp, Call, JmpTo, CallTo, Ret
+    Xadd, Cmpxchg, RepMovs, RepStos
+    /// Never continues.
+    Trap
+    /// Moves of whole registers and of their halves.
+    VMov, VLoadLow, VStoreLow, VMovLow, VLoadHigh, VStoreHigh, VHighToLow, VLowToHigh, VLoadLowKeep
+    /// Between general and vector registers.
+    VFromG, VToG, VInsertWord, VExtractWord, VMaskBytes, VMaskFloats
+    VAnd, VAndNot, VOr, VXor
+    /// Lane-wise on integers; `lane` is the lane size.
+    VAdd, VSub, VMulLow, VMulHighS, VMulHighU, VMulWide, VMulAdd, VEq, VGt, VMinU, VMaxU, VMinS, VMaxS, VAvg
+    VAddSatS, VAddSatU, VSubSatS, VSubSatU, VSumAbs
+    VZipLow, VZipHigh, VPackS, VPackU, VShuffle, VShuffleLow, VShuffleHigh, VShuffleTwo
+    VShl, VShr, VSar, VShlBytes, VShrBytes
+    /// On floats; `lane` is 4 or 8, and `scalar` says whether only the lowest lane changes.
+    VFAdd, VFSub, VFMul, VFDiv, VFMin, VFMax, VFSqrt, VFCmp, VFTest
+    /// `lane` is the source's.
+    VFToF, VIToF, VFToI, VFFromG, VFToG
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arg {
+    None
+    Reg(u32)
+    /// `ah`, `ch`, `dh` or `bh`, as 0 to 3.
+    High(u32)
+    Vec(u32)
+    Mem
+    Imm
+}
+
+pub const NONE: u32 = 16
+/// As `Insn.base`: `disp` is then an offset from the image base.
+pub const RIP: u32 = 17
+
+@derive(Copy, Eq, Show)
+pub struct Insn {
+    pub at: u64
+    pub len: u64
+    pub op: Op
+    /// Operand size in bytes.
+    pub size: u32
+    /// The size of `b`, or of whatever memory a vector instruction reads or writes.
+    pub from: u32
+    pub a: Arg
+    pub b: Arg
+    pub cc: u32
+    pub locked: bool
+    pub scalar: bool
+    /// Rounds to nearest rather than towards zero.
+    pub nearest: bool
+    pub has_imm: bool
+    pub base: u32
+    pub index: u32
+    pub scale: u32
+    pub disp: i64
+    pub imm: i64
+    /// For direct branches, an offset from the image base.
+    pub target: u64
+}
+
+pub fn Insn.end(x: Insn) -> u64 { x.at + x.len }
+
+/// The lane size of a vector instruction is its operand size.
+pub fn Insn.lane(x: Insn) -> u32 { x.size }
+
+pub struct Unknown { pub at: u64 }
+
+priv struct Reader { bytes: [u8], pos: u64, start: u64, rex: u32, opsize: bool, rep: u32 }
+
+priv fn Reader.next(mut r: Reader) -> u32 fails { Unknown } {
+    if r.pos >= r.bytes.len() || r.pos - r.start >= 15 { fail Unknown { at: r.start } }
+    r.pos += 1
+    r.bytes[r.pos - 1].to_u32()
+}
+
+priv fn Reader.signed(mut r: Reader, n: u32) -> i64 fails { Unknown } {
+    let v: u64 = 0
+    for i in 0..n { v |= r.next()?.to_u64() << (i * 8) }
+    let up: i64 = 64 - n.to_i64() * 8
+    (v << up.to_u64()).to_i64() >> up
+}
+
+priv fn Reader.wide(r: Reader) -> u32 { if r.rex & 8 != 0 { 8 } else if r.opsize { 2 } else { 4 } }
+
+/// What `measure` puts in the place of an unknown instruction.
+pub fn stop_at(at: u64) -> Insn {
+    let x = blank(at)
+    x.op = .Trap
+    x.len = 1
+    x
+}
+
+priv fn blank(at: u64) -> Insn {
+    Insn {
+        at, len: 0, op: .Nop, size: 4, from: 4, a: .None, b: .None, cc: 0, locked: false, scalar: false, nearest: false, has_imm: false,
+        base: NONE, index: NONE, scale: 0, disp: 0, imm: 0, target: 0,
+    }
+}
+
+pub fn decode(bytes: [u8], at: u64) -> Insn fails { Unknown } {
+    let r = Reader { bytes, pos: at, start: at, rex: 0, opsize: false, rep: 0 }
+    let x = blank(at)
+    let c: u32 = 0
+    let cs: bool = false
+    while true {
+        c = r.next()?
+        match c {
+            0x66 => r.opsize = true
+            0xF2 => r.rep = 2
+            0xF3 => r.rep = 3
+            0xF0 => x.locked = true
+            // Only means anything before a multi-byte `nop`.
+            0x2E => cs = true
+            _ => break
+        }
+    }
+    if c >= 0x40 && c <= 0x4F {
+        r.rex = c
+        c = r.next()?
+    }
+    if c == 0x0F { two_byte(mut r, mut x, r.next()?)? } else { one_byte(mut r, mut x, c)? }
+    if cs && !(x.op is .Nop) { fail Unknown { at } }
+    if x.locked && !lockable(x) { fail Unknown { at } }
+    x.len = r.pos - at
+    if x.base == RIP { x.disp += r.pos.to_i64() }
+    if x.op is .Jcc | .Jmp | .Call {
+        let to = r.pos.to_i64() + x.imm
+        if to < 0 || to >= bytes.len().to_i64() { fail Unknown { at } }
+        x.target = to.to_u64()
+    }
+    x
+}
+
+priv fn lockable(x: Insn) -> bool {
+    x.a is .Mem && (x.op is .Add | .Or | .And | .Sub | .Xor | .Inc | .Dec | .Xadd | .Cmpxchg | .Xchg)
+}
+
+priv fn general(r: Reader, n: u32, size: u32) -> Arg { if size == 1 && r.rex == 0 && n >= 4 && n < 8 { .High(n - 4) } else { .Reg(n) } }
+
+/// Reads the operand byte and what follows. Answers the register field and the other operand,
+/// whose register form is general or, with `vec`, a vector.
+priv fn Reader.modrm(mut r: Reader, mut x: Insn, size: u32, vec: bool) -> (u32, Arg) fails { Unknown } {
+    let m = r.next()?
+    let reg = ((m >> 3) & 7) | ((r.rex & 4) << 1)
+    let low = m & 7
+    let mode = m >> 6
+    if mode == 3 {
+        let n = low | ((r.rex & 1) << 3)
+        return (reg, if vec { .Vec(n) } else { general(r, n, size) })
+    }
+    if low == 4 {
+        let s = r.next()?
+        let index = ((s >> 3) & 7) | ((r.rex & 2) << 2)
+        if index != 4 {
+            x.index = index
+            x.scale = s >> 6
+        }
+        if s & 7 == 5 && mode == 0 {
+            x.disp = r.signed(4)?
+            return (reg, .Mem)
+        }
+        x.base = (s & 7) | ((r.rex & 1) << 3)
+    } else if low == 5 && mode == 0 {
+        x.base = RIP
+        x.disp = r.signed(4)?
+        return (reg, .Mem)
+    } else { x.base = low | ((r.rex & 1) << 3) }
+    if mode == 1 { x.disp = r.signed(1)? }
+    if mode == 2 { x.disp = r.signed(4)? }
+    (reg, .Mem)
+}
+
+priv fn Insn.with_imm(mut x: Insn, mut r: Reader, n: u32) fails { Unknown } {
+    x.imm = r.signed(n)?
+    x.has_imm = true
+}
+
+/// The eight operations that share an encoding, by number.
+priv fn arithmetic(n: u32) -> Op {
+    match n {
+        0 => .Add
+        1 => .Or
+        2 => .Adc
+        3 => .Sbb
+        4 => .And
+        5 => .Sub
+        6 => .Xor
+        _ => .Cmp
+    }
+}
+
+priv fn one_byte(mut r: Reader, mut x: Insn, c: u32) fails { Unknown } {
+    let start = r.start
+    let size = if c & 1 == 0 { 1 } else { r.wide() }
+    x.size = size
+    x.from = size
+    if c < 0x40 {
+        if c & 7 > 5 { fail Unknown { at: start } }
+        x.op = arithmetic(c >> 3)
+        if c & 7 >= 4 {
+            x.a = .Reg(0)
+            x.b = .Imm
+            return x.with_imm(mut r, std.num.min(size, 4))?
+        }
+        let (reg, other) = r.modrm(mut x, size, false)?
+        if c & 2 == 0 {
+            x.a = other
+            x.b = general(r, reg, size)
+        } else {
+            x.a = general(r, reg, size)
+            x.b = other
+        }
+        return
+    }
+    let low = (c & 7) | ((r.rex & 1) << 3)
+    match c {
+        _ if c >= 0x50 && c <= 0x5F => {
+            if r.opsize { fail Unknown { at: start } }
+            x.op = if c < 0x58 { Op.Push } else { Op.Pop }
+            x.size = 8
+            x.a = .Reg(low)
+        }
+        0x63 => {
+            x.op = .Movsx
+            x.size = r.wide()
+            x.from = 4
+            let (reg, other) = r.modrm(mut x, 4, false)?
+            x.a = .Reg(reg)
+            x.b = other
+        }
+        0x68 | 0x6A => {
+            if r.opsize { fail Unknown { at: start } }
+            x.op = .Push
+            x.size = 8
+            x.a = .Imm
+            x.with_imm(mut r, if c == 0x68 { 4 } else { 1 })?
+        }
+        0x69 | 0x6B => {
+            x.op = .Imul3
+            x.size = r.wide()
+            let (reg, other) = r.modrm(mut x, x.size, false)?
+            x.a = .Reg(reg)
+            x.b = other
+            x.with_imm(mut r, if c == 0x6B { 1 } else { std.num.min(x.size, 4) })?
+        }
+        _ if c >= 0x70 && c <= 0x7F => {
+            x.op = .Jcc
+            x.cc = c & 15
+            x.imm = r.signed(1)?
+        }
+        0x80 | 0x81 | 0x83 => {
+            let (n, other) = r.modrm(mut x, size, false)?
+            x.op = arithmetic(n & 7)
+            x.a = other
+            x.b = .Imm
+            x.with_imm(mut r, if c == 0x81 { std.num.min(size, 4) } else { 1 })?
+        }
+        0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 => {
+            x.op = if c < 0x86 { Op.Test } else if c < 0x88 { Op.Xchg } else { Op.Mov }
+            let (reg, other) = r.modrm(mut x, size, false)?
+            x.a = other
+            x.b = general(r, reg, size)
+        }
+        0x8A | 0x8B => {
+            x.op = .Mov
+            let (reg, other) = r.modrm(mut x, size, false)?
+            x.a = general(r, reg, size)
+            x.b = other
+        }
+        0x8D => {
+            x.op = .Lea
+            let (reg, other) = r.modrm(mut x, size, false)?
+            if !(other is .Mem) || size == 2 { fail Unknown { at: start } }
+            x.a = .Reg(reg)
+            x.b = other
+        }
+        0x90 if r.rex & 1 == 0 => {}
+        _ if c >= 0x90 && c <= 0x97 => {
+            x.op = .Xchg
+            x.size = r.wide()
+            x.a = .Reg(0)
+            x.b = .Reg(low)
+        }
+        0x98 | 0x99 => {
+            x.op = if c == 0x98 { Op.ExtendA } else { Op.ExtendD }
+            x.size = r.wide()
+        }
+        0xA8 | 0xA9 => {
+            x.op = .Test
+            x.a = .Reg(0)
+            x.b = .Imm
+            x.with_imm(mut r, std.num.min(size, 4))?
+        }
+        0xA4 | 0xA5 | 0xAA | 0xAB if r.rep == 3 => x.op = if c < 0xA8 { Op.RepMovs } else { Op.RepStos }
+        _ if c >= 0xB0 && c <= 0xBF => {
+            x.op = .Mov
+            x.size = if c < 0xB8 { 1 } else { r.wide() }
+            x.a = general(r, low, x.size)
+            x.b = .Imm
+            x.with_imm(mut r, x.size)?
+        }
+        0xC0 | 0xC1 | 0xD0 | 0xD1 | 0xD2 | 0xD3 => {
+            let (n, other) = r.modrm(mut x, size, false)?
+            x.op = match n & 7 {
+                0 => .Rol
+                1 => .Ror
+                4 => .Shl
+                5 => .Shr
+                7 => .Sar
+                _ => fail Unknown { at: start }
+            }
+            x.a = other
+            // Without an immediate the count is in `cl`.
+            x.b = if c >= 0xD2 { Arg.Reg(1) } else { Arg.Imm }
+            if c < 0xD0 { x.with_imm(mut r, 1)? }
+            if c == 0xD0 || c == 0xD1 {
+                x.imm = 1
+                x.has_imm = true
+            }
+        }
+        0xC3 => x.op = .Ret
+        0xC6 | 0xC7 => {
+            let (n, other) = r.modrm(mut x, size, false)?
+            if n & 7 != 0 { fail Unknown { at: start } }
+            x.op = .Mov
+            x.a = other
+            x.b = .Imm
+            x.with_imm(mut r, std.num.min(size, 4))?
+        }
+        0xC9 => x.op = .Leave
+        0xCC => x.op = .Trap
+        0xE8 | 0xE9 | 0xEB => {
+            if r.opsize { fail Unknown { at: start } }
+            x.op = if c == 0xE8 { Op.Call } else { Op.Jmp }
+            x.imm = r.signed(if c == 0xEB { 1 } else { 4 })?
+        }
+        0xF6 | 0xF7 => {
+            let (n, other) = r.modrm(mut x, size, false)?
+            x.a = other
+            x.op = match n & 7 {
+                2 => .Not
+                3 => .Neg
+                4 => .Mul
+                5 => .Imul
+                6 => .Div
+                7 => .Idiv
+                _ => .Test
+            }
+            if n & 7 < 2 {
+                x.b = .Imm
+                x.with_imm(mut r, std.num.min(size, 4))?
+            }
+        }
+        0xFE | 0xFF => {
+            let (n, other) = r.modrm(mut x, size, false)?
+            x.a = other
+            match n & 7 {
+                0 => x.op = .Inc
+                1 => x.op = .Dec
+                2 | 4 | 6 if c == 0xFF && !r.opsize => {
+                    x.op = if n & 7 == 2 { Op.CallTo } else if n & 7 == 4 { Op.JmpTo } else { Op.Push }
+                    x.size = 8
+                }
+                _ => fail Unknown { at: start }
+            }
+        }
+        _ => fail Unknown { at: start }
+    }
+}
+
+priv fn two_byte(mut r: Reader, mut x: Insn, c: u32) fails { Unknown } {
+    let start = r.start
+    let size = r.wide()
+    x.size = size
+    x.from = size
+    match c {
+        0x0B => x.op = .Trap
+        0x0D | 0x18 | 0x1F => {
+            // Prefetches and long `nop`s.
+            let _ = r.modrm(mut x, size, false)?
+            x.base = NONE
+            x.index = NONE
+        }
+        0x1E if r.rep == 3 => {
+            // `endbr64`.
+            if r.next()? != 0xFA { fail Unknown { at: start } }
+        }
+        _ if c >= 0x40 && c <= 0x4F => {
+            x.op = .Cmovcc
+            x.cc = c & 15
+            let (reg, other) = r.modrm(mut x, size, false)?
+            x.a = .Reg(reg)
+            x.b = other
+        }
+        _ if c >= 0x80 && c <= 0x8F => {
+            x.op = .Jcc
+            x.cc = c & 15
+            x.imm = r.signed(4)?
+        }
+        _ if c >= 0x90 && c <= 0x9F => {
+            x.op = .Setcc
+            x.cc = c & 15
+            x.size = 1
+            let (_, other) = r.modrm(mut x, 1, false)?
+            x.a = other
+        }
+        0xA3 | 0xAB | 0xB3 | 0xBB => {
+            x.op = match c {
+                0xA3 => .Bt
+                0xAB => .Bts
+                0xB3 => .Btr
+                _ => .Btc
+            }
+            let (reg, other) = r.modrm(mut x, size, false)?
+            // With memory, the bit number can reach outside the operand.
+            if other is .Mem { fail Unknown { at: start } }
+            x.a = other
+            x.b = .Reg(reg)
+        }
+        0xBA => {
+            let (n, other) = r.modrm(mut x, size, false)?
+            x.op = match n & 7 {
+                4 => .Bt
+                5 => .Bts
+                6 => .Btr
+                7 => .Btc
+                _ => fail Unknown { at: start }
+            }
+            x.a = other
+            x.b = .Imm
+            x.with_imm(mut r, 1)?
+        }
+        0xA4 | 0xAC => {
+            x.op = if c == 0xA4 { Op.Shld } else { Op.Shrd }
+            let (reg, other) = r.modrm(mut x, size, false)?
+            if size == 2 { fail Unknown { at: start } }
+            x.a = other
+            x.b = .Reg(reg)
+            x.with_imm(mut r, 1)?
+        }
+        0xAF => {
+            x.op = .Imul2
+            let (reg, other) = r.modrm(mut x, size, false)?
+            x.a = .Reg(reg)
+            x.b = other
+        }
+        0xB0 | 0xB1 | 0xC0 | 0xC1 => {
+            x.op = if c < 0xC0 { Op.Cmpxchg } else { Op.Xadd }
+            x.size = if c & 1 == 0 { 1 } else { size }
+            let (reg, other) = r.modrm(mut x, x.size, false)?
+            if !(other is .Mem) { fail Unknown { at: start } }
+            x.a = other
+            x.b = general(r, reg, x.size)
+        }
+        0xB6 | 0xB7 | 0xBE | 0xBF => {
+            x.op = if c < 0xB8 { Op.Movzx } else { Op.Movsx }
+            x.from = if c & 1 == 0 { 1 } else { 2 }
+            let (reg, other) = r.modrm(mut x, x.from, false)?
+            x.a = .Reg(reg)
+            x.b = other
+        }
+        0xB8 | 0xBC | 0xBD => {
+            // On processors without it, `tzcnt` runs as `bsf`; they agree unless the source is 0.
+            if c == 0xB8 && r.rep != 3 || c == 0xBD && r.rep == 3 || size == 2 { fail Unknown { at: start } }
+            x.op = if c == 0xB8 { Op.Popcnt } else if c == 0xBD { Op.Bsr } else if r.rep == 3 { Op.Tzcnt } else { Op.Bsf }
+            let (reg, other) = r.modrm(mut x, size, false)?
+            x.a = .Reg(reg)
+            x.b = other
+        }
+        _ if c >= 0xC8 && c <= 0xCF => {
+            if size == 2 { fail Unknown { at: start } }
+            x.op = .Bswap
+            x.a = .Reg((c & 7) | ((r.rex & 1) << 3))
+        }
+        _ => vector(mut r, mut x, c)?
+    }
+}
+
+priv fn Insn.set(mut x: Insn, op: Op, lane: u32, from: u32) {
+    x.op = op
+    x.size = lane
+    x.from = from
+}
+
+/// The prefix chooses among up to four instructions: none, 66, F3 or F2.
+priv fn vector(mut r: Reader, mut x: Insn, c: u32) fails { Unknown } {
+    let start = r.start
+    let p: u32 = if r.rep == 3 { 2 } else if r.rep == 2 { 3 } else if r.opsize { 1 } else { 0 }
+    let wide = r.rex & 8 != 0
+    let general_size: u32 = if wide { 8 } else { 4 }
+    let float: u32 = if p == 0 || p == 2 { 4 } else { 8 }
+    let scalar = p >= 2
+    let whole = if scalar { float } else { 16u32 }
+    // Whether the operand that can be memory is written, and whether it or `reg` is general.
+    let store: bool = false
+    let general_other: bool = false
+    let general_reg: bool = false
+    let imm: bool = false
+    match c {
+        0x10 | 0x11 => {
+            x.set(if scalar { Op.VLoadLow } else { Op.VMov }, float, whole)
+            store = c == 0x11
+        }
+        0x12 | 0x13 | 0x16 | 0x17 if p < 2 => {
+            store = c & 1 == 1
+            let high = c >= 0x16
+            x.set(if store { if high { Op.VStoreHigh } else { Op.VStoreLow } } else { if high { Op.VLoadHigh } else { Op.VLoadLowKeep } }, 8, 8)
+        }
+        0x14 | 0x15 if p < 2 => x.set(if c == 0x14 { Op.VZipLow } else { Op.VZipHigh }, float, 16)
+        0x28 | 0x29 if p < 2 => {
+            x.set(.VMov, float, 16)
+            store = c == 0x29
+        }
+        0x2B if p < 2 => {
+            x.set(.VMov, float, 16)
+            store = true
+        }
+        0x2A if scalar => {
+            x.set(.VFFromG, float, general_size)
+            general_other = true
+        }
+        0x2C | 0x2D if scalar => {
+            // `size` is the general register's here.
+            x.set(.VFToG, general_size, float)
+            x.nearest = c == 0x2D
+            general_reg = true
+        }
+        0x2E | 0x2F if p < 2 => x.set(.VFTest, float, float)
+        0x50 if p < 2 => {
+            x.set(.VMaskFloats, float, 16)
+            general_reg = true
+        }
+        0x51 => x.set(.VFSqrt, float, whole)
+        0x54 | 0x55 | 0x56 | 0x57 if p < 2 => x.set(if c == 0x54 { Op.VAnd } else if c == 0x55 { Op.VAndNot } else if c == 0x56 { Op.VOr } else { Op.VXor }, float, 16)
+        0x58 => x.set(.VFAdd, float, whole)
+        0x59 => x.set(.VFMul, float, whole)
+        0x5C => x.set(.VFSub, float, whole)
+        0x5D => x.set(.VFMin, float, whole)
+        0x5E => x.set(.VFDiv, float, whole)
+        0x5F => x.set(.VFMax, float, whole)
+        0x5A => x.set(.VFToF, float, if p == 0 { 8 } else { whole })
+        0x5B if p == 0 => x.set(.VIToF, 4, 16)
+        0x5B if p == 1 || p == 2 => {
+            x.set(.VFToI, 4, 16)
+            x.nearest = p == 1
+        }
+        // Between doubles and 32-bit integers: `size` is the float's.
+        0xE6 if p == 2 => x.set(.VIToF, 8, 8)
+        0xE6 if p == 1 || p == 3 => {
+            x.set(.VFToI, 8, 16)
+            x.nearest = p == 3
+        }
+        0x6E if p == 1 => {
+            x.set(.VFromG, general_size, general_size)
+            general_other = true
+        }
+        0x7E if p == 1 => {
+            x.set(.VToG, general_size, general_size)
+            store = true
+            general_other = true
+        }
+        0x7E if p == 2 => x.set(.VMovLow, 8, 8)
+        0xD6 if p == 1 => {
+            x.set(.VMovLow, 8, 8)
+            store = true
+        }
+        0x6F | 0x7F if p == 1 || p == 2 => {
+            x.set(.VMov, 4, 16)
+            store = c == 0x7F
+        }
+        0xE7 if p == 1 => {
+            x.set(.VMov, 4, 16)
+            store = true
+        }
+        0x70 if p >= 1 => {
+            x.set(if p == 1 { Op.VShuffle } else if p == 2 { Op.VShuffleHigh } else { Op.VShuffleLow }, if p == 1 { 4 } else { 2 }, 16)
+            imm = true
+        }
+        0xC2 => {
+            x.set(.VFCmp, float, whole)
+            imm = true
+        }
+        0xC6 if p < 2 => {
+            x.set(.VShuffleTwo, float, 16)
+            imm = true
+        }
+        0xC4 if p == 1 => {
+            x.set(.VInsertWord, 2, 2)
+            general_other = true
+            imm = true
+        }
+        0xC5 if p == 1 => {
+            x.set(.VExtractWord, 4, 16)
+            general_reg = true
+            imm = true
+        }
+        0xD7 if p == 1 => {
+            x.set(.VMaskBytes, 4, 16)
+            general_reg = true
+        }
+        0x71 | 0x72 | 0x73 if p == 1 => {
+            let (n, other) = r.modrm(mut x, 16, true)?
+            let k = n & 7
+            let op: Op = match k {
+                2 => .VShr
+                4 if c < 0x73 => .VSar
+                6 => .VShl
+                3 if c == 0x73 => .VShrBytes
+                7 if c == 0x73 => .VShlBytes
+                _ => fail Unknown { at: start }
+            }
+            if other is .Mem { fail Unknown { at: start } }
+            x.set(op, 2u32 << (c - 0x71), 16)
+            x.a = other
+            x.b = .Imm
+            return x.with_imm(mut r, 1)?
+        }
+        _ if p == 1 => {
+            let (op, lane): (Op, u32) = match c {
+                0x60 | 0x61 | 0x62 => (.VZipLow, 1u32 << (c - 0x60))
+                0x6C => (.VZipLow, 8)
+                0x68 | 0x69 | 0x6A => (.VZipHigh, 1u32 << (c - 0x68))
+                0x6D => (.VZipHigh, 8)
+                0x63 | 0x6B => (.VPackS, if c == 0x63 { 2 } else { 4 })
+                0x67 => (.VPackU, 2)
+                0x64 | 0x65 | 0x66 => (.VGt, 1u32 << (c - 0x64))
+                0x74 | 0x75 | 0x76 => (.VEq, 1u32 << (c - 0x74))
+                0xD4 => (.VAdd, 8)
+                0xFC | 0xFD | 0xFE => (.VAdd, 1u32 << (c - 0xFC))
+                0xF8 | 0xF9 | 0xFA | 0xFB => (.VSub, 1u32 << (c - 0xF8))
+                0xD5 => (.VMulLow, 2)
+                0xE5 => (.VMulHighS, 2)
+                0xE4 => (.VMulHighU, 2)
+                0xF4 => (.VMulWide, 4)
+                0xF5 => (.VMulAdd, 2)
+                0xF6 => (.VSumAbs, 1)
+                0xDA => (.VMinU, 1)
+                0xDE => (.VMaxU, 1)
+                0xEA => (.VMinS, 2)
+                0xEE => (.VMaxS, 2)
+                0xE0 | 0xE3 => (.VAvg, if c == 0xE0 { 1 } else { 2 })
+                0xEC | 0xED => (.VAddSatS, 1u32 << (c - 0xEC))
+                0xDC | 0xDD => (.VAddSatU, 1u32 << (c - 0xDC))
+                0xE8 | 0xE9 => (.VSubSatS, 1u32 << (c - 0xE8))
+                0xD8 | 0xD9 => (.VSubSatU, 1u32 << (c - 0xD8))
+                0xDB => (.VAnd, 4)
+                0xDF => (.VAndNot, 4)
+                0xEB => (.VOr, 4)
+                0xEF => (.VXor, 4)
+                0xD1 | 0xD2 | 0xD3 => (.VShr, 2u32 << (c - 0xD1))
+                0xE1 | 0xE2 => (.VSar, 2u32 << (c - 0xE1))
+                0xF1 | 0xF2 | 0xF3 => (.VShl, 2u32 << (c - 0xF1))
+                _ => fail Unknown { at: start }
+            }
+            x.set(op, lane, 16)
+        }
+        _ => fail Unknown { at: start }
+    }
+    let (reg, other) = r.modrm(mut x, 4, !general_other)?
+    let own: Arg = if general_reg { .Reg(reg) } else { .Vec(reg) }
+    x.scalar = scalar
+    x.a = if store { other } else { own }
+    x.b = if store { own } else { other }
+    if imm { x.with_imm(mut r, 1)? }
+    // The register forms of these differ from the memory forms.
+    if x.b is .Vec(_) && x.a is .Vec(_) {
+        match x.op {
+            .VLoadLow => x.op = .VMovLow
+            .VLoadHigh if p == 0 => x.op = .VLowToHigh
+            .VLoadLowKeep if p == 0 => x.op = .VHighToLow
+            .VLoadHigh | .VLoadLowKeep | .VStoreHigh | .VStoreLow => fail Unknown { at: start }
+            _ => {}
+        }
+        // `movss` and `movsd` between registers keep the rest; `movq` clears it.
+        if x.op is .VMovLow { x.scalar = c == 0x10 || c == 0x11 }
+    } else if x.op is .VLoadLow && store { x.op = .VStoreLow }
+    if (c == 0x2B || c == 0xE7 || c == 0xD7 || c == 0x50 || c == 0xC5) && (x.op is .VMov) != (other is .Mem) { fail Unknown { at: start } }
+}
+
+pub const CF: u32 = 1
+pub const PF: u32 = 2
+pub const ZF: u32 = 4
+pub const SF: u32 = 8
+pub const OF: u32 = 16
+pub const ALL: u32 = 31
+
+/// The flags a condition reads.
+pub fn condition_flags(cc: u32) -> u32 {
+    match cc >> 1 {
+        0 => OF
+        1 => CF
+        2 => ZF
+        3 => CF | ZF
+        4 => SF
+        5 => PF
+        6 => SF | OF
+        _ => SF | OF | ZF
+    }
+}
+
+pub fn Insn.flags_read(x: Insn) -> u32 {
+    match x.op {
+        .Jcc | .Setcc | .Cmovcc => condition_flags(x.cc)
+        .Adc | .Sbb => CF
+        _ => 0
+    }
+}
+
+/// A shift count that is known, after the processor's own masking.
+pub fn Insn.count(x: Insn) -> u32 { x.imm.to_u32() & (if x.size == 8 { 63 } else { 31 }) }
+
+/// The flags that never keep their old value. The processor leaves some of them undefined.
+pub fn Insn.flags_written(x: Insn) -> u32 {
+    match x.op {
+        .Add | .Or | .Adc | .Sbb | .And | .Sub | .Xor | .Cmp | .Test | .Neg | .Mul | .Imul | .Div | .Idiv | .Imul2 | .Imul3 | .Xadd | .Cmpxchg | .Popcnt | .Tzcnt | .Bsf | .Bsr | .VFTest => ALL
+        .Inc | .Dec => ALL & ~CF
+        .Bt | .Bts | .Btr | .Btc => CF
+        .Shl | .Shr | .Sar | .Shld | .Shrd => if x.has_imm && x.count() != 0 { ALL } else { 0 }
+        .Rol | .Ror => if x.has_imm && x.count() != 0 { CF | OF } else { 0 }
+        // The Windows calling convention doesn't keep flags across calls.
+        .Call | .CallTo | .Ret | .JmpTo | .Trap => ALL
+        _ => 0
+    }
+}
+
+/// The flags that have a defined value afterwards, whether or not they changed.
+pub fn Insn.flags_defined(x: Insn) -> u32 {
+    match x.op {
+        .Mul | .Imul | .Imul2 | .Imul3 => CF | OF
+        .Div | .Idiv => 0
+        .Bsf | .Bsr => ZF
+        .Tzcnt => ZF | CF
+        .Bt | .Bts | .Btr | .Btc => CF | ZF
+        .Shl | .Shr | .Sar | .Shld | .Shrd => {
+            if x.count() == 0 { return ALL }
+            let carry = if x.count() > x.size * 8 || (x.count() == x.size * 8 && x.op is .Sar) { 0 } else { CF }
+            if x.count() == 1 { ALL } else { carry | PF | ZF | SF }
+        }
+        .Rol | .Ror => if x.count() <= 1 { ALL } else { ALL & ~OF }
+        _ => ALL
+    }
+}

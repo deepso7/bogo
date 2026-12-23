@@ -1,0 +1,70 @@
+/// What can be checked without running translated code. `run.sh` does the rest.
+namespace x86
+
+/// One function that is `code`.
+fn program(code: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(code)
+    write_exe(b, [Span { from: 0x1000, to: 0x1000 + code.len() }])
+}
+
+fn image(file: [u8]) -> Vec<u8> fails { Refused } {
+    let e = read_exe(file)?
+    let p = find_code(e, false)?
+    write_image(e, translate(e, p, Options { ordered: false, counting: false })?)
+}
+
+fn refusal(file: [u8]) -> str {
+    try {
+        let _ = image(file)?
+        "nothing"
+    } catch { Refused { why, at } => "$why at ${at}" }
+}
+
+test "an unknown instruction is refused with its offset" {
+    // nop; cpuid; ret
+    let why = refusal(program(b"\x90\x0F\xA2\xC3"))
+    assert why.starts_with("unknown instruction 0f a2 c3")
+    assert why.ends_with(" at 4097")
+    // An AVX move, and x87's `fld1`.
+    assert refusal(program(b"\xC5\xF8\x28\xC1\xC3")).ends_with(" at 4096")
+    assert refusal(program(b"\x90\x90\xD9\xE8\xC3")).ends_with(" at 4098")
+}
+
+test "code that runs off its section is refused" {
+    assert refusal(program(b"\x90\x90")) != "nothing"
+    // A jump far outside.
+    assert refusal(program(b"\xE9\x00\x00\x00\x40")) != "nothing"
+}
+
+test "the same program gives the same bytes" {
+    let file = make_cases(200, 9)
+    let same = try {
+        let first = image(file)?
+        first == image(file)?
+    } catch { Refused { .. } => false }
+    assert same
+}
+
+test "a cut or damaged program is an error, never a crash" {
+    let file = make_cases(3, 4)
+    for n in 0..std.num.min(file.len(), 0x600) { assert refusal(file[0..n]) != "nothing" }
+    let r = Rng { s: 5 }
+    for _ in 0..400 {
+        let bad = file.clone()
+        for _ in 0..4 { bad[r.below(0x600)] = r.next().to_u8() }
+        let _ = refusal(bad)
+    }
+}
+
+test "the decoder never reads past the end or traps" {
+    let r = Rng { s: 6 }
+    let b = Vec.zeroed_u8(16)
+    for _ in 0..200_000 {
+        for i in 0..16 { b[i] = r.next().to_u8() }
+        if r.below(2) == 0 { b[0] = 0x0F }
+        let n = r.below(17)
+        let len = decode(b[0..n], 0) catch { Unknown { .. } => continue }
+        assert len.len > 0 && len.end() <= n
+    }
+}

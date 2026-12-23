@@ -1,0 +1,232 @@
+/// Lays out the translated program: the routines every program shares, then its blocks in order.
+namespace x86
+
+pub fn translate(e: Exe, p: Program, o: Options) -> Output fails { Refused } {
+    if e.has_tls_callbacks && !o.counting { fail Refused { why: "it has thread-local callbacks", at: 0 } }
+    let t = T {
+        exe: e.clone(), code_off: code_offset(e), ordered: o.ordered, words: [], fixes: [], form: .Sub,
+        call_at: 0, jump_at: 0, bad_return_at: 0, slots: Map.new(), import_at: [], makers: 0,
+    }
+    // Conditional branches reach 1 MB. Past a size where that might not do, they jump over a longer one.
+    let far = p.insns.len() * 40 > 0x10_0000
+    write_gate(mut t)?
+    write_dispatch(mut t)?
+    let entries: Vec<(u64, u64)> = []
+    for i in 0..e.imports.len() {
+        t.slots.insert(e.imports[i].slot, i)
+        t.out(shadow_push())
+        t.import_at.push(t.here())
+        entries.push((imports_offset(e) + i * 16, t.here()))
+        t.out(a64.movz_w(17, i.to_u32() & 0xFFFF))
+        t.back_to(0x1400_0000, 0)?
+    }
+    let block_word = Vec.with_capacity<u64>(p.blocks.len())
+    let insns: u64 = 0
+    let guest_bytes: u64 = 0
+    let writers: u64 = 0
+    let refused: Vec<u64> = []
+    for i in 0..p.blocks.len() {
+        let (called, next, live_out) = (p.blocks[i].called, p.blocks[i].next, p.blocks[i].live_out)
+        if called { t.out(shadow_push()) }
+        block_word.push(t.here())
+        t.form = .Sub
+        let n = p.blocks[i].insns.len()
+        let live: Vec<u32> = []
+        let l = live_out
+        for k in 0..n {
+            live.push(l)
+            let x = p.insns[p.blocks[i].insns[n - 1 - k]]
+            l = (l & ~x.flags_written()) | x.flags_read()
+        }
+        for k in 0..n {
+            let x = p.insns[p.blocks[i].insns[k]]
+            insns += 1
+            guest_bytes += x.len
+            if x.flags_written() != 0 && !(x.op is .Call | .CallTo | .Ret | .JmpTo | .Trap) { writers += 1 }
+            if x.op is .Jcc | .Jmp | .Call | .JmpTo | .CallTo | .Ret { branch(mut t, x, live[n - 1 - k], far)? } else {
+                t.step(x, live[n - 1 - k]) catch { Refused { why, at } => {
+                    if !o.counting { fail Refused { why, at } }
+                    refused.push(at)
+                } }
+            }
+        }
+        if next is .Some(at) {
+            t.settle(live_out)
+            let after = p.block_at[at].to_u64() - 1
+            if after != i + 1 || p.blocks[after].called { t.jump(0x1400_0000, at, false) }
+        }
+    }
+    for f in t.fixes {
+        let to = block_word[p.block_at[f.to] - 1] - if f.called { 1 } else { 0 }
+        let w = a64.retarget(t.words[f.word], (to.to_i64() - f.word.to_i64()) * 4) catch { a64.OutOfRange { .. } => fail Refused { why: "a branch is too long", at: f.to } }
+        t.words[f.word] = w
+    }
+    for at in p.entries { entries.push((at, block_word[p.block_at[at] - 1])) }
+    Output { words: std.mem.take(mut t.words), entries, enter: 0, dispatch_tail: t.jump_at, insns, guest_bytes, flag_writers: writers, flag_makers: t.makers, refused }
+}
+
+/// What a called block starts with: the program's return address from `x16`, and the real one.
+priv fn shadow_push() -> u32 { a64.stp(16, 30, 31, -16) | 0x0080_0000 }
+
+pub fn T.jump(mut t: T, w: u32, to: u64, called: bool) {
+    t.fixes.push(Fix { word: t.here(), to, called })
+    t.out(w)
+}
+
+pub fn T.push_return(mut t: T, x: Insn) fails { Refused } {
+    t.address(16, x.end())?
+    t.out(0xF81F_8C80 | 16)
+}
+
+priv fn import_of(t: T, x: Insn) -> Option<u64> {
+    if x.a is .Mem && x.base == RIP && x.disp >= 0 { t.slots.lookup(x.disp.to_u64()) } else { .None }
+}
+
+priv fn branch(mut t: T, x: Insn, live: u32, far: bool) fails { Refused } {
+    match x.op {
+        .Jmp => {
+            t.settle(live)
+            t.jump(0x1400_0000, x.target, false)
+        }
+        .Jcc => conditional(mut t, x, live, far)?
+        .Call => {
+            t.push_return(x)?
+            t.jump(0x9400_0000, x.target, true)
+        }
+        .CallTo | .JmpTo => {
+            let call = x.op is .CallTo
+            if import_of(t, x) is .Some(i) {
+                if call { t.push_return(x)? }
+                return t.back_to(if call { 0x9400_0000 } else { 0x1400_0000 }, t.import_at[i] - if call { 1 } else { 0 })?
+            }
+            let r = t.value(x, x.a, 8, .None, 17)?
+            if r != 17 { t.out(a64.mov(17, r)) }
+            if call { t.push_return(x)? }
+            t.back_to(if call { 0x9400_0000 } else { 0x1400_0000 }, if call { t.call_at } else { t.jump_at })?
+        }
+        _ => write_return(mut t, far)?
+    }
+}
+
+/// `ret`: the program's return address must be the one its call left.
+priv fn write_return(mut t: T, far: bool) fails { Refused } {
+    t.out(0xF840_8480 | 16)
+    // ldp x17, x30, [sp], #16
+    t.out(0xA8C1_7BF1)
+    t.out(x86.arm.reg(x86.arm.EOR, true, 17, 17, 16, 0))
+    if far {
+        t.out(a64.retarget(a64.cbz_x(17), 8) ?? 0)
+        t.back_to(0x1400_0000, t.bad_return_at)?
+    } else { t.back_to(0xB500_0000 | 17, t.bad_return_at)? }
+    t.out(a64.RET)
+}
+
+priv fn conditional(mut t: T, x: Insn, live: u32, far: bool) fails { Refused } {
+    let parity = x.cc >> 1 == 5
+    let w: u32 = 0
+    if parity && t.form is .Float && live == 0 { w = x86.arm.b_cond(x86.arm.VS ^ (x.cc & 1)) } else if parity {
+        t.settle(live | PF)
+        t.parity()
+        // `tbnz` or `tbz` on bit 0.
+        w = if x.cc & 1 == 0 { 0x3700_0000 | 20 } else { 0x3600_0000 | 20 }
+    } else if x.cc >> 1 == 2 && t.form is .Float && live == 0 {
+        // Unordered counts as equal.
+        if x.cc & 1 == 0 {
+            t.conditional_jump(x86.arm.b_cond(x86.arm.VS), x.target, far)
+            w = x86.arm.b_cond(x86.arm.EQ)
+        } else {
+            let skip = t.here()
+            t.out(x86.arm.b_cond(x86.arm.VS))
+            t.conditional_jump(x86.arm.b_cond(x86.arm.NE), x.target, far)
+            t.land(skip)?
+            return
+        }
+    } else {
+        if live != 0 { t.settle(live | condition_flags(x.cc)) }
+        w = x86.arm.b_cond(t.condition(x.cc, live))
+    }
+    t.conditional_jump(w, x.target, far)
+}
+
+pub fn T.conditional_jump(mut t: T, w: u32, to: u64, far: bool) {
+    if !far && w >> 24 == 0x54 { return t.jump(w, to, false) }
+    // The opposite condition jumps over an ordinary branch.
+    let other = if w >> 24 == 0x54 { w ^ 1 } else { w ^ 0x0100_0000 }
+    t.out(a64.retarget(other, 8) ?? 0)
+    t.jump(0x1400_0000, to, false)
+}
+
+const GATE_FRAME: u32 = 384
+
+/// Word 0. Saves the program's registers as a `Context`, calls the host with the code in `w17`, and
+/// returns to the program.
+priv fn write_gate(mut t: T) fails { Refused } {
+    t.out(a64.sub_i(31, 31, GATE_FRAME))
+    for i in 0u32..8 { t.out(a64.stp(i * 2, i * 2 + 1, 31, i.to_i32() * 16)) }
+    for i in 0u32..8 { t.out(a64.stp_q(i * 2, i * 2 + 1, 31, 128 + i.to_i32() * 32)) }
+    t.out(a64.mov_sp(0, 31))
+    t.out(a64.mov_w(1, 17))
+    t.out(a64.ldr_x(2, 28, BLOCK_USER))
+    t.out(a64.ldr_x(16, 28, BLOCK_DISPATCH))
+    t.out(a64.blr(16))
+    for i in 0u32..8 { t.out(a64.ldp(i * 2, i * 2 + 1, 31, i.to_i32() * 16)) }
+    for i in 0u32..8 { t.out(a64.ldp_q(i * 2, i * 2 + 1, 31, 128 + i.to_i32() * 32)) }
+    t.out(a64.add_i(31, 31, GATE_FRAME))
+    t.bad_return_at = t.here() + 6
+    write_return(mut t, false)?
+    if t.here() != t.bad_return_at { t.out(a64.NOP) }
+    // `x16` is where it wanted to return.
+    t.out(a64.ldr_x(20, 28, BLOCK_BASE))
+    t.out(a64.sub(0, 16, 20))
+    t.stop(CODE_BAD_RETURN)?
+}
+
+/// Computed calls and jumps, to the program address in `x17`.
+priv fn write_dispatch(mut t: T) fails { Refused } {
+    t.call_at = t.here()
+    t.out(shadow_push())
+    t.jump_at = t.here()
+    t.out(a64.ldr_x(20, 28, BLOCK_BASE))
+    t.out(a64.sub(20, 17, 20))
+    t.out(a64.ldr_x(21, 28, BLOCK_SIZE))
+    t.out(x86.arm.reg(x86.arm.SUBS, true, 31, 20, 21, 0))
+    let outside = t.here()
+    t.out(x86.arm.b_cond(x86.arm.CS))
+    t.out(a64.ldr_x(21, 28, BLOCK_TABLE))
+    // ldr w21, [x21, x20, lsl #2]
+    t.out(0xB860_7800 | (20 << 16) | (21 << 5) | 21)
+    let unknown = t.here()
+    t.out(0x3400_0000 | 21)
+    t.out(a64.ldr_x(20, 28, BLOCK_CODE))
+    t.out(x86.arm.reg(x86.arm.ADD, true, 20, 20, 21, 2))
+    t.out(a64.br(20))
+    t.land(outside)?
+    t.land(unknown)?
+    t.out(a64.mov(0, 20))
+    t.stop(CODE_BAD_TARGET)?
+}
+
+/// `(code, stack, argument, block)`: runs the program's code at `code` until it returns, on the
+/// program's stack, and answers its `rax`.
+pub fn enter_code() -> Vec<u32> {
+    let w: Vec<u32> = []
+    w.push(a64.sub_i(31, 31, 160))
+    for i in 0u32..6 { w.push(a64.stp(19 + i * 2, 20 + i * 2, 31, i.to_i32() * 16)) }
+    for i in 0u32..4 { w.push(a64.stp_d(8 + i * 2, 9 + i * 2, 31, 96 + i.to_i32() * 16)) }
+    w.push(a64.mov(28, 3))
+    w.push(a64.mov(17, 0))
+    w.push(a64.mov(4, 1))
+    w.push(a64.mov(1, 2))
+    w.push(a64.movz_w(16, 0))
+    // Return address 0 on the program's stack.
+    w.push(0xF81F_8C80 | 16)
+    // adr x30, 12 bytes on; then what a called block does; then go.
+    w.push(0x1000_0000 | (3 << 5) | 30)
+    w.push(shadow_push())
+    w.push(a64.br(17))
+    for i in 0u32..6 { w.push(a64.ldp(19 + i * 2, 20 + i * 2, 31, i.to_i32() * 16)) }
+    for i in 0u32..4 { w.push(a64.ldp_d(8 + i * 2, 9 + i * 2, 31, 96 + i.to_i32() * 16)) }
+    w.push(a64.add_i(31, 31, 160))
+    w.push(a64.RET)
+    w
+}

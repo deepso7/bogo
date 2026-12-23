@@ -1,0 +1,108 @@
+/// The command line:
+///
+///     x86 translate IN.exe OUT.img [ordered]     to ARM64
+///     x86 run FILE                               an .exe on x86-64, an .img on ARM64
+///     x86 gen OUT.exe COUNT SEED                 random single instructions
+///     x86 cases FILE OUT STATES SEED             run them, and store what they leave
+///     x86 compare IN.exe A B STATES              the two results
+///     x86 measure IN.exe                         the size of a larger program's translation
+///     x86 survey IN.exe < DISASSEMBLY            what share of a larger program is known
+namespace x86
+
+struct Usage {}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = std.os.args()
+        if a.len() == 0 { fail Usage {} }
+        match a[0] {
+            "translate" if a.len() >= 3 => translate_file(a[1], a[2], a.len() > 3)?
+            "run" if a.len() == 2 => {
+                let file = std.sys.Fs.read(a[1])?
+                provide { C, Entry, std.Unsafe } { provide { Call } {
+                    let l = load(file)?
+                    let _ = l.run(l.entry, 0)
+                } }
+            }
+            "gen" if a.len() == 4 => std.sys.Fs.write(a[1], make_cases(number(a[2])?, number(a[3])?))?
+            "cases" if a.len() == 5 => {
+                let file = std.sys.Fs.read(a[1])?
+                let (states, seed) = (number(a[3])?, number(a[4])?)
+                let left = provide { C, Entry, std.Unsafe } { provide { Call } { run_cases(file, states, seed)? } }
+                std.sys.Fs.write(a[2], left)?
+            }
+            "compare" if a.len() == 5 => std.sys.Stdio.write_out(compare(read_exe(std.sys.Fs.read(a[1])?)?, std.sys.Fs.read(a[2])?, std.sys.Fs.read(a[3])?, number(a[4])?)?)?
+            "measure" if a.len() == 2 => measure(read_exe(std.sys.Fs.read(a[1])?)?)?
+            "survey" if a.len() == 2 => survey(a[1])?
+            _ => fail Usage {}
+        }
+        0
+    } catch {
+        Usage {} => complain_and_fail("see main.blood for how to use this")
+        Refused { why, at } => complain_and_fail("refused: $why at 0x${hex(at)}")
+        std.sys.IoError { path, kind } => complain_and_fail("$path: $kind")
+    }
+}
+
+fn complain_and_fail(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("x86: $text")
+    1
+}
+
+fn number(s: str) -> u64 fails { Usage } { std.num.parse_u64(s) catch { _ => fail Usage {} } }
+
+fn translate_file(from: str, to: str, ordered: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let e = read_exe(std.sys.Fs.read(from)?)?
+    let p = find_code(e, false)?
+    let o = translate(e, p, Options { ordered, counting: false })?
+    let words = o.words.len()
+    std.sys.Stdio.write_out("${o.insns} x86 instructions in ${o.guest_bytes} bytes -> $words ARM64 in ${words * 4} bytes; ${p.blocks.len()} blocks, ${p.entries.len()} entries, ${p.tables} jump tables, ${p.open_jumps.len()} without one; flags: ${o.flag_writers} writers, ${o.flag_makers} needed\n")?
+    std.sys.Fs.write(to, write_image(e, o))?
+}
+
+fn run_cases(file: [u8], states: u64, seed: u64) -> Vec<u8> needs { Native } fails { Refused } {
+    let out = std.bytes.Bytes.new()
+    let l = load(file)?
+    let at = C.mmap(RECORD, 0x1_0000, 3, 0x10_0022, -1, 0)
+    if at != RECORD { fail Refused { why: "the record's address is taken", at: RECORD } }
+    let r = Rng { s: seed }
+    let b = Vec.zeroed_u8(REC_SIZE)
+    for f in l.functions {
+        for _ in 0..states {
+            fill_record(mut r, mut b)
+            let _ = C.copy_in(at, b, REC_SIZE)
+            let _ = l.run(f, at)
+            let _ = C.copy_out(mut b, at, REC_SIZE)
+            out.push_bytes(b)
+        }
+    }
+    out.into_vec()
+}
+
+/// Translates all that can be found of a program that may use instructions nobody taught this, and
+/// throws the result away.
+fn measure(e: Exe) needs { std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let p = find_code(e, true)?
+    let covered: u64 = 0
+    let all: u64 = 0
+    for f in e.functions {
+        all += f.to - f.from
+        let at = f.from
+        while at < f.to {
+            let i = p.at[at]
+            if i == 0 { at += 1 } else {
+                covered += p.insns[i - 1].len
+                at = p.insns[i - 1].end()
+            }
+        }
+    }
+    let sizes: Vec<u64> = []
+    let refused: u64 = 0
+    for ordered in [false, true] {
+        let o = translate(e, p, Options { ordered, counting: true })?
+        sizes.push(o.words.len() * 4)
+        refused = o.refused.len()
+        if !ordered { std.sys.Stdio.write_out("${o.insns} instructions in ${o.guest_bytes} bytes; ${p.unknown.len()} unknown and $refused not translated; ${o.flag_writers} write flags, ${o.flag_makers} times needed\n")? }
+    }
+    std.sys.Stdio.write_out("${e.functions.len()} functions with unwind data: $covered of $all bytes reached; ${p.entries.len()} entries, ${p.tables} jump tables, ${p.open_jumps.len()} computed jumps without one\nARM64: ${sizes[0]} bytes, ordered ${sizes[1]}\n")?
+}

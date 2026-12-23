@@ -1,0 +1,294 @@
+/// Finds the code in a program by following it from its known starts, and works out which flags are
+/// needed where.
+namespace x86
+
+pub struct Block {
+    pub from: u64
+    /// Indices into `Program.insns`.
+    pub insns: Vec<u32>
+    /// Where control goes next without a jump, if it does.
+    pub next: Option<u64>
+    pub live_in: u32
+    pub live_out: u32
+    /// Something calls it directly.
+    pub called: bool
+}
+
+pub struct Program {
+    pub insns: Vec<Insn>
+    /// For each byte of the image, one more than the index of the instruction there.
+    pub at: Vec<u32>
+    pub blocks: Vec<Block>
+    /// For each byte of the image, one more than the index of the block that starts there.
+    pub block_at: Vec<u32>
+    /// What may be reached through a computed address.
+    pub entries: Vec<u64>
+    pub tables: u64
+    /// Computed jumps for which no table was found. They work if the target is known otherwise.
+    pub open_jumps: Vec<u64>
+    /// Unknown instructions, which only `measure` puts up with.
+    pub unknown: Vec<u64>
+}
+
+priv struct Search {
+    insns: Vec<Insn>
+    at: Vec<u32>
+    /// 1: a block starts here. 2: it is called. 4: it may be reached through a computed address.
+    marks: Vec<u8>
+    todo: Vec<u64>
+    tables: u64
+    open_jumps: Vec<u64>
+    unknown: Vec<u64>
+    counting: bool
+}
+
+const STARTS: u8 = 1
+const CALLED: u8 = 2
+const ENTRY: u8 = 4
+
+/// With `counting`, an unknown instruction in what is surely code is noted and taken for a stop.
+pub fn find_code(e: Exe, counting: bool) -> Program fails { Refused } {
+    let n = e.bytes.len()
+    let s = Search { insns: [], at: zeros(n), marks: Vec.zeroed_u8(n), todo: [], tables: 0, open_jumps: [], unknown: [], counting }
+    let entries: Vec<u64> = []
+    for f in e.functions { entries.push(f.from) }
+    for at in e.exports { entries.push(at) }
+    if e.entry != 0 && !entries.contains(e.entry) { entries.push(e.entry) }
+    for at in entries {
+        s.marks[at] |= ENTRY | STARTS
+        s.todo.push(at)
+        follow(mut s, e)?
+    }
+    s.counting = false
+    // Then what only looks like the address of code. It could be data, so what can't be decoded is
+    // dropped; reaching it anyway stops the program when it runs.
+    for at in e.relocs {
+        let v = le(e.bytes, at, 8)?
+        if v >= e.base { maybe(mut s, e, v - e.base) }
+    }
+    let seen: u64 = 0
+    let jumps: u64 = 0
+    while seen < s.insns.len() || jumps < s.insns.len() {
+        while seen < s.insns.len() {
+            let x = s.insns[seen]
+            seen += 1
+            if x.op is .Lea && x.base == RIP && x.disp >= 0 { maybe(mut s, e, x.disp.to_u64()) }
+        }
+        while jumps < s.insns.len() {
+            let x = s.insns[jumps]
+            jumps += 1
+            if x.op is .JmpTo && x.a is .Reg(r) {
+                let found = table_targets(s, e, x, r)
+                if found.len() == 0 { s.open_jumps.push(x.at) } else { s.tables += 1 }
+                for t in found { maybe(mut s, e, t) }
+            }
+        }
+    }
+    finish(move s)
+}
+
+/// Follows code from everything in `todo`.
+priv fn follow(mut s: Search, e: Exe) fails { Refused } {
+    while (try s.todo.pop()).ok() is .Some(start) {
+        let at = start
+        while s.at[at] == 0 {
+            if !e.is_code(at) { fail Refused { why: "code runs outside the code sections", at } }
+            let x = decode(e.bytes, at) catch { Unknown { at: bad } => {
+                if !s.counting { fail Refused { why: "unknown instruction ${bytes_at(e.bytes, bad)}", at: bad } }
+                s.unknown.push(bad)
+                stop_at(at)
+            } }
+            s.insns.push(x)
+            s.at[at] = s.insns.len().to_u32()
+            if x.op is .Jcc | .Jmp | .Call {
+                if !e.is_code(x.target) { fail Refused { why: "a branch leaves the code sections", at } }
+                s.marks[x.target] |= if x.op is .Call { STARTS | CALLED } else { STARTS }
+                s.todo.push(x.target)
+            }
+            if ends(x) { break }
+            at = x.end()
+            if at >= s.at.len() { fail Refused { why: "code runs outside the image", at } }
+            if x.op is .Jcc { s.marks[at] |= STARTS }
+        }
+        // Joining known code in the middle of a block is fine: the block is found from its start.
+    }
+}
+
+pub fn bytes_at(b: [u8], at: u64) -> str {
+    let out = ""
+    for i in at..std.num.min(at + 12, b.len()) { out.push("${hex(b[i].to_u64() + 0x100)[1..]} ") }
+    out
+}
+
+pub fn ends(x: Insn) -> bool { x.op is .Jmp | .JmpTo | .Ret | .Trap }
+
+/// Adds an entry unless following it meets something that isn't code.
+priv fn maybe(mut s: Search, e: Exe, at: u64) {
+    if !e.is_code(at) || s.marks[at] & ENTRY != 0 { return }
+    let count = s.insns.len()
+    s.todo.push(at)
+    let ok = try {
+        follow(mut s, e)?
+        true
+    } catch { Refused { .. } => false }
+    if ok {
+        s.marks[at] |= ENTRY | STARTS
+        return
+    }
+    s.todo.clear()
+    while s.insns.len() > count {
+        s.at[s.insns[s.insns.len() - 1].at] = 0
+        s.insns.truncate(s.insns.len() - 1)
+    }
+    // Marks left behind on code that is no longer known do nothing; on known code they only split
+    // blocks.
+}
+
+/// The instruction that ends where `x` starts, if exactly one known one does.
+priv fn before(s: Search, x: Insn) -> Option<Insn> {
+    for k in 1u64..16 {
+        if x.at < k { break }
+        let i = s.at[x.at - k]
+        if i != 0 && s.insns[i - 1].len == k { return .Some(s.insns[i - 1]) }
+    }
+    .None
+}
+
+/// Where `jmp r` can go, when it follows the usual pattern: compare an index with a limit, load a
+/// 32-bit offset from a table, add the table's base.
+priv fn table_targets(s: Search, e: Exe, jump: Insn, r: u32) -> Vec<u64> {
+    let sum: [u32; 2] = [r, NONE]
+    let index: u32 = NONE
+    let base: u32 = NONE
+    let offset: i64 = 0
+    let lea: Option<i64> = .None
+    let limit: u64 = 0
+    let above: bool = false
+    // Where the index was loaded from, when the comparison is with memory.
+    let loaded: Option<(u32, i64)> = .None
+    let x = jump
+    for _ in 0..60 {
+        let .Some(p) = before(s, x) else { break }
+        x = p
+        if x.op is .Jcc && (x.cc == 7 || x.cc == 3) { above = x.cc == 7 }
+        if index == NONE {
+            if x.op is .Add && x.size == 8 && x.a is .Reg(d) && x.b is .Reg(b) && d == r && sum[1] == NONE { sum[1] = b }
+            let loads = (x.op is .Movsx && x.from == 4) || (x.op is .Mov && x.size == 4)
+            if loads && x.b is .Mem && x.a is .Reg(d) && (d == sum[0] || d == sum[1]) && x.scale == 2 && x.index != NONE && x.base < 16 {
+                index = x.index
+                base = x.base
+                offset = x.disp
+            }
+            // The base register may be loaded first or last.
+            if x.op is .Lea && x.base == RIP && x.a is .Reg(d) && (d == sum[0] || d == sum[1]) && !(lea is .Some(_)) {
+                lea = .Some(x.disp)
+            }
+            continue
+        }
+        if !(lea is .Some(_)) && x.op is .Lea && x.base == RIP && x.a is .Reg(d) && d == base {
+            lea = .Some(x.disp)
+            continue
+        }
+        if limit == 0 {
+            if x.op is .Mov && x.a is .Reg(d) && d == index && x.b is .Reg(b) { index = b }
+            if x.op is .Movzx && x.a is .Reg(d) && d == index && x.b is .Reg(b) { index = b }
+            if x.op is .Movzx && x.a is .Reg(d) && d == index && x.b is .Mem { loaded = .Some((x.base, x.disp)) }
+            if x.op is .Cmp && x.a is .Mem && x.has_imm && x.imm >= 0 && loaded is .Some(l) && l.0 == x.base && l.1 == x.disp { limit = x.imm.to_u64() + if above { 1 } else { 0 } }
+            if x.op is .Cmp && x.a is .Reg(d) && d == index && x.has_imm && x.imm >= 0 { limit = x.imm.to_u64() + if above { 1 } else { 0 } }
+            if x.op is .And && x.a is .Reg(d) && d == index && x.has_imm && x.imm >= 0 { limit = x.imm.to_u64() + 1 }
+        }
+        if limit != 0 && lea is .Some(_) { break }
+    }
+    let found: Vec<u64> = []
+    if index == NONE { return found }
+    let from = if lea is .Some(v) { v } else { only_address(s, e, jump.at, base) ?? { return found } }
+    if limit == 0 || limit > 4096 { return found }
+    for i in 0..limit {
+        let at = from + offset + i.to_i64() * 4
+        if at < 0 { return [] }
+        let v = le(e.bytes, at.to_u64(), 4) catch { Refused { .. } => return [] }
+        let to = from + v.to_i32().to_i64()
+        if to < 0 || !e.is_code(to.to_u64()) { return [] }
+        found.push(to.to_u64())
+    }
+    found
+}
+
+/// The one address the function around `at` ever loads into `r`: compilers move it out of loops.
+priv fn only_address(s: Search, e: Exe, at: u64, r: u32) -> Option<i64> {
+    let (from, to) = around(s, e, at)
+    let found: Option<i64> = .None
+    for x in s.insns {
+        if x.op is .Lea && x.base == RIP && x.a is .Reg(d) && d == r && x.at >= from && x.at < to {
+            if found is .Some(v) { if v != x.disp { return .None } }
+            found = .Some(x.disp)
+        }
+    }
+    found
+}
+
+/// The function around `at`; without unwind data, from the last known entry before it.
+priv fn around(s: Search, e: Exe, at: u64) -> (u64, u64) {
+    for f in e.functions { if f.has(at) { return (f.from, f.to) } }
+    let from = at
+    while from > 0 && s.marks[from] & (CALLED | ENTRY) == 0 { from -= 1 }
+    (from, at)
+}
+
+priv fn finish(move s: Search) -> Program {
+    let blocks: Vec<Block> = []
+    let block_at = zeros(s.at.len())
+    let entries: Vec<u64> = []
+    for from in 0..s.at.len() {
+        if s.marks[from] & STARTS == 0 || s.at[from] == 0 { continue }
+        let list: Vec<u32> = []
+        let at = from
+        let next: Option<u64> = .None
+        while true {
+            let i = s.at[at] - 1
+            list.push(i)
+            let x = s.insns[i]
+            if ends(x) { break }
+            at = x.end()
+            if s.marks[at] & STARTS != 0 {
+                next = .Some(at)
+                break
+            }
+        }
+        blocks.push(Block { from, insns: list, next, live_in: 0, live_out: 0, called: s.marks[from] & CALLED != 0 })
+        block_at[from] = blocks.len().to_u32()
+        if s.marks[from] & ENTRY != 0 { entries.push(from) }
+    }
+    let p = Program { insns: std.mem.take(mut s.insns), at: std.mem.take(mut s.at), blocks, block_at, entries, tables: s.tables, open_jumps: std.mem.take(mut s.open_jumps), unknown: std.mem.take(mut s.unknown) }
+    find_live_flags(mut p)
+    p
+}
+
+priv fn find_live_flags(mut p: Program) {
+    let changed: bool = true
+    while changed {
+        changed = false
+        for k in 0..p.blocks.len() {
+            let i = p.blocks.len() - 1 - k
+            let live: u32 = 0
+            if p.blocks[i].next is .Some(at) { live |= p.blocks[p.block_at[at] - 1].live_in }
+            let last = p.insns[p.blocks[i].insns[p.blocks[i].insns.len() - 1]]
+            if last.op is .Jcc | .Jmp { live |= p.blocks[p.block_at[last.target] - 1].live_in }
+            p.blocks[i].live_out = live
+            for j in 0..p.blocks[i].insns.len() {
+                let x = p.insns[p.blocks[i].insns[p.blocks[i].insns.len() - 1 - j]]
+                live = (live & ~x.flags_written()) | x.flags_read()
+            }
+            if live != p.blocks[i].live_in {
+                p.blocks[i].live_in = live
+                changed = true
+            }
+        }
+    }
+}
+
+priv fn zeros(n: u64) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(n)
+    for _ in 0..n { v.push(0) }
+    v
+}

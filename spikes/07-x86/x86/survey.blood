@@ -1,0 +1,88 @@
+/// Compares the decoder with a disassembler's view of a large program.
+namespace x86
+
+/// Reads lines of `address mnemonic` in order, with the image base in the address.
+fn survey(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let e = read_exe(std.sys.Fs.read(path)?)?
+    let known: Map<str, u64> = Map.new()
+    let unknown: Map<str, u64> = Map.new()
+    let total: u64 = 0
+    let missed: u64 = 0
+    let lengths_differ: u64 = 0
+    let differ = ""
+    let examples: Map<str, u64> = Map.new()
+    let functions = e.functions
+    let f: u64 = 0
+    let bad_functions: u64 = 0
+    let f_bad: bool = false
+    let f_seen: bool = false
+    let seen_functions: u64 = 0
+    let last: Option<(u64, u64)> = .None
+    let b = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let more: bool = true
+    while more {
+        more = std.sys.Stdio.read_in(mut b)? > 0
+        let i = done
+        while i < b.len() {
+            let end = i
+            while end < b.len() && b.view_of()[end] != '\n' { end += 1 }
+            if end == b.len() && more { break }
+            let line = b.view_of()[i..end]
+            i = end + 1
+            let at: u64 = 0
+            let k: u64 = 0
+            while k < line.len() && line[k] != ' ' {
+                let c = line[k]
+                at = at * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+                k += 1
+            }
+            if k + 1 >= line.len() || at < e.base { continue }
+            at -= e.base
+            // Only inside functions with unwind data: elsewhere it may be data.
+            while f < functions.len() && at >= functions[f].to {
+                if f_seen { seen_functions += 1 }
+                if f_bad { bad_functions += 1 }
+                f_bad = false
+                f_seen = false
+                f += 1
+            }
+            if f >= functions.len() || at < functions[f].from {
+                last = .None
+                continue
+            }
+            f_seen = true
+            let name = std.text.from_utf8_slice(line[k + 1..]) catch { _ => continue }
+            if last is .Some(l) { if at != l.0 && at > l.1 {
+                lengths_differ += 1
+                if lengths_differ <= 8 { differ.push(" ${hex(l.1)}") }
+            } }
+            last = .None
+            total += 1
+            let len = (try decode(e.bytes, at)).ok()
+            if len is .Some(x) {
+                last = .Some((x.end(), at))
+                count_in(mut known, name)
+            } else {
+                missed += 1
+                f_bad = true
+                count_in(mut unknown, name)
+                if !examples.contains(name) { examples.insert(name.clone(), at) }
+            }
+        }
+        done = 0
+        let rest = std.bytes.Bytes.new()
+        if i < b.len() { rest.push_bytes(b.view_of()[i..]) }
+        b = rest
+    }
+    let kinds: Map<str, bool> = Map.new()
+    for k in known.keys_view() { kinds.insert(k.clone(), true) }
+    for k in unknown.keys_view() { kinds.insert(k.clone(), true) }
+    std.sys.Stdio.write_out("$total instructions, ${kinds.len()} different; $missed not known, of ${unknown.len()} kinds; $lengths_differ lengths differ; $bad_functions of $seen_functions functions use an unknown one\n")?
+    let list = unknown.entries()
+    list.sort_by { x, y => y.1.cmp(x.1) }
+    let line = "not known:"
+    for i in 0..std.num.min(list.len(), 24) { line.push(" ${list[i].0} ${list[i].1} (first at ${hex(examples.get(list[i].0) ?? 0)}),") }
+    line.push("\nlengths differ first at:$differ\n")
+    std.sys.Stdio.write_out(line)?
+}

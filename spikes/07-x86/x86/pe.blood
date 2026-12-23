@@ -1,0 +1,226 @@
+/// Reads and writes 64-bit PE files. Everything is addressed from the image base, as in memory.
+namespace x86
+
+/// A problem with an input, and where in the image it is.
+@derive(Eq)
+pub struct Refused { pub why: str, pub at: u64 }
+
+impl std.Show for Refused {
+    fn show(e: Self, mut s: str) {
+        s.push(e.why)
+        s.push(" at 0x")
+        s.push(hex(e.at))
+    }
+}
+
+pub fn hex(v: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let width: u64 = 1
+    while width < 16 && v >> (width * 4) != 0 { width += 1 }
+    out.push_hex(v, width, .Lower)
+    out.to_str() ?? ""
+}
+
+/// Bytes `[from, to)` from the image base.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+pub fn Span.has(s: Span, at: u64) -> bool { at >= s.from && at < s.to }
+
+pub struct Import { pub dll: str, pub name: str, pub slot: u64 }
+
+pub struct Exe {
+    /// The image as it looks in memory, before relocation and imports.
+    pub bytes: Vec<u8>
+    pub base: u64
+    pub entry: u64
+    /// Executable sections.
+    pub code: Vec<Span>
+    /// Function ranges from `.pdata`.
+    pub functions: Vec<Span>
+    pub exports: Vec<u64>
+    pub imports: Vec<Import>
+    /// Places that hold an absolute address.
+    pub relocs: Vec<u64>
+    pub has_tls_callbacks: bool
+}
+
+pub fn Exe.is_code(e: Exe, at: u64) -> bool {
+    for s in e.code { if s.has(at) { return true } }
+    false
+}
+
+const MAX_IMAGE: u64 = 0x4000_0000
+
+pub fn le(b: [u8], at: u64, n: u64) -> u64 fails { Refused } {
+    if at > b.len() || b.len() - at < n { fail Refused { why: "a field is outside the file", at } }
+    let v: u64 = 0
+    for i in 0..n { v |= b[at + i].to_u64() << (i * 8) }
+    v
+}
+
+priv fn text_at(b: [u8], at: u64) -> str fails { Refused } {
+    let end = at
+    while le(b, end, 1)? != 0 { end += 1 }
+    std.text.from_utf8_slice(b[at..end]) catch { _ => fail Refused { why: "a name isn't text", at } }
+}
+
+pub fn read_exe(file: [u8]) -> Exe fails { Refused } {
+    if le(file, 0, 2)? != 0x5A4D { fail Refused { why: "not an MZ file", at: 0 } }
+    let pe = le(file, 0x3C, 4)?
+    if le(file, pe, 4)? != 0x4550 { fail Refused { why: "not a PE file", at: pe } }
+    if le(file, pe + 4, 2)? != 0x8664 { fail Refused { why: "not an x86-64 program", at: pe + 4 } }
+    let count = le(file, pe + 6, 2)?
+    let opt = pe + 24
+    let table = opt + le(file, pe + 20, 2)?
+    if le(file, opt, 2)? != 0x20B { fail Refused { why: "not a PE32+ header", at: opt } }
+    let size = le(file, opt + 56, 4)?
+    if size > MAX_IMAGE { fail Refused { why: "the image is too large", at: opt + 56 } }
+    let headers = std.num.min(le(file, opt + 60, 4)?, std.num.min(size, file.len()))
+    let bytes = Vec.zeroed_u8(size)
+    for i in 0..headers { bytes[i] = file[i] }
+    let code: Vec<Span> = []
+    for i in 0..count {
+        let s = table + i * 40
+        let (vsize, va, rsize, raw) = (le(file, s + 8, 4)?, le(file, s + 12, 4)?, le(file, s + 16, 4)?, le(file, s + 20, 4)?)
+        let n = if vsize == 0 { rsize } else { std.num.min(vsize, rsize) }
+        if va + n > size || raw + n > file.len() || va + vsize > size { fail Refused { why: "a section is outside the image", at: s } }
+        for k in 0..n { bytes[va + k] = file[raw + k] }
+        if le(file, s + 36, 4)? & 0x2000_0000 != 0 { code.push(Span { from: va, to: va + std.num.max(vsize, n) }) }
+    }
+    let dirs = le(file, opt + 108, 4)?
+    let e = Exe { bytes, base: le(file, opt + 24, 8)?, entry: le(file, opt + 16, 4)?, code, functions: [], exports: [], imports: [], relocs: [], has_tls_callbacks: false }
+    if e.entry != 0 && !e.is_code(e.entry) { fail Refused { why: "it starts outside its code", at: opt + 16 } }
+    let dir: [u64; 32] = [0; 32]
+    for i in 0..std.num.min(dirs, 16) {
+        dir[i * 2] = le(file, opt + 112 + i * 8, 4)?
+        dir[i * 2 + 1] = le(file, opt + 116 + i * 8, 4)?
+    }
+    if dir[0] != 0 { read_exports(mut e, dir[0])? }
+    if dir[2] != 0 { read_imports(mut e, dir[2])? }
+    if dir[6] != 0 { read_functions(mut e, dir[6], dir[7])? }
+    if dir[10] != 0 { read_relocs(mut e, dir[10], dir[11])? }
+    if dir[18] != 0 {
+        let callbacks = le(e.bytes, dir[18] + 24, 8)?
+        if callbacks >= e.base { e.has_tls_callbacks = le(e.bytes, callbacks - e.base, 8)? != 0 }
+    }
+    e
+}
+
+priv fn read_exports(mut e: Exe, d: u64) fails { Refused } {
+    let n = le(e.bytes, d + 20, 4)?
+    let t = le(e.bytes, d + 28, 4)?
+    for i in 0..n {
+        let at = le(e.bytes, t + i * 4, 4)?
+        if at != 0 && e.is_code(at) { e.exports.push(at) }
+    }
+}
+
+priv fn read_imports(mut e: Exe, d: u64) fails { Refused } {
+    let at = d
+    while le(e.bytes, at + 12, 4)? != 0 {
+        let dll = text_at(e.bytes, le(e.bytes, at + 12, 4)?)?
+        let slots = le(e.bytes, at + 16, 4)?
+        let names = le(e.bytes, at, 4)?
+        if names == 0 { names = slots }
+        let i: u64 = 0
+        while le(e.bytes, names + i * 8, 8)? != 0 {
+            let v = le(e.bytes, names + i * 8, 8)?
+            let name = if v >> 63 == 1 { "#${v & 0xFFFF}" } else { text_at(e.bytes, v + 2)? }
+            e.imports.push(Import { dll: dll.clone(), name, slot: slots + i * 8 })
+            i += 1
+        }
+        at += 20
+    }
+}
+
+priv fn read_functions(mut e: Exe, d: u64, size: u64) fails { Refused } {
+    for i in 0..size / 12 {
+        let (from, to) = (le(e.bytes, d + i * 12, 4)?, le(e.bytes, d + i * 12 + 4, 4)?)
+        if from == 0 && to == 0 { continue }
+        if from >= to || !e.is_code(from) || to > e.bytes.len() { fail Refused { why: "an unwind entry isn't code", at: d + i * 12 } }
+        e.functions.push(Span { from, to })
+    }
+}
+
+priv fn read_relocs(mut e: Exe, d: u64, size: u64) fails { Refused } {
+    let at = d
+    while at < d + size {
+        let page = le(e.bytes, at, 4)?
+        let n = le(e.bytes, at + 4, 4)?
+        if n < 8 { fail Refused { why: "a relocation block is too short", at } }
+        for i in 0..(n - 8) / 2 {
+            let v = le(e.bytes, at + 8 + i * 2, 2)?
+            match v >> 12 {
+                0 => {}
+                10 => {
+                    let place = page + (v & 0xFFF)
+                    let _ = le(e.bytes, place, 8)?
+                    e.relocs.push(place)
+                }
+                _ => fail Refused { why: "an unknown kind of relocation", at: at + 8 + i * 2 }
+            }
+        }
+        at += n
+    }
+}
+
+/// A small PE file with only code and function ranges: the random tests.
+pub fn write_exe(code: [u8], functions: Vec<Span>) -> Vec<u8> {
+    let text_size = (code.len() + 0xFFF) / 0x1000 * 0x1000
+    let pdata = 0x1000 + text_size
+    let table = std.bytes.Bytes.new()
+    for f in functions {
+        table.push_u32_le(f.from.to_u32())
+        table.push_u32_le(f.to.to_u32())
+        table.push_u32_le(0)
+    }
+    let pdata_size = (table.len() + 0xFFF) / 0x1000 * 0x1000
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"MZ")
+    while b.len() < 0x3C { b.push_byte(0) }
+    b.push_u32_le(0x40)
+    b.push_u32_le(0x4550)
+    b.push_u16_le(0x8664)
+    b.push_u16_le(2)
+    b.push_u64_le(0)
+    b.push_u32_le(0)
+    b.push_u16_le(240)
+    b.push_u16_le(0x22)
+    let opt = b.len()
+    b.push_u16_le(0x20B)
+    while b.len() < opt + 16 { b.push_byte(0) }
+    b.push_u32_le(0x1000)
+    b.push_u32_le(0x1000)
+    b.push_u64_le(0x1_4000_0000)
+    b.push_u32_le(0x1000)
+    b.push_u32_le(0x1000)
+    while b.len() < opt + 56 { b.push_byte(0) }
+    b.push_u32_le((pdata + pdata_size).to_u32())
+    b.push_u32_le(0x1000)
+    while b.len() < opt + 108 { b.push_byte(0) }
+    b.push_u32_le(16)
+    while b.len() < opt + 136 { b.push_byte(0) }
+    b.push_u32_le(pdata.to_u32())
+    b.push_u32_le(table.len().to_u32())
+    while b.len() < opt + 240 { b.push_byte(0) }
+    write_section(mut b, b".text\0\0\0", code.len(), 0x1000, text_size, 0x6000_0020)
+    write_section(mut b, b".pdata\0\0", table.len(), pdata, pdata_size, 0x4000_0040)
+    while b.len() < 0x1000 { b.push_byte(0) }
+    b.push_bytes(code)
+    while b.len() < pdata { b.push_byte(0) }
+    b.push_bytes(table)
+    while b.len() < pdata + pdata_size { b.push_byte(0) }
+    b.into_vec()
+}
+
+priv fn write_section(mut b: std.bytes.Bytes, name: [u8], size: u64, at: u64, raw: u64, flags: u32) {
+    b.push_bytes(name)
+    b.push_u32_le(size.to_u32())
+    b.push_u32_le(at.to_u32())
+    b.push_u32_le(raw.to_u32())
+    b.push_u32_le(at.to_u32())
+    b.push_u64_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(flags)
+}

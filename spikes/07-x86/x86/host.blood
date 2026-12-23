@@ -1,0 +1,205 @@
+/// Loads and runs a program: the original on x86-64, or its translation on ARM64. The imported
+/// functions are the same Blood code for both.
+namespace x86
+
+pub shareable extern service C {
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn mprotect(at: u64, len: u64, prot: i32) -> i32 = "mprotect"
+    fn copy_in(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    fn clear_cache(from: u64, to: u64) = "__clear_cache"
+    fn write(fd: i32, at: u64, len: u64) -> i64 = "write"
+    fn exit_now(code: i32) = "_exit"
+    fn dladdr(at: u64, @ptr mut info: [u64]) -> i32 = "dladdr"
+    fn clock_gettime(clock: i32, @ptr mut time: [i64]) -> i32 = "clock_gettime"
+}
+
+pub shareable extern service Call { @indirect fn enter(f: u64, code: u64, stack: u64, argument: u64, record: u64) -> u64 }
+
+pub shareable extern service Entry { @c_symbol("x86_dispatch") fn dispatch() -> std.ffi.CFn<fn(u64, u32, u64)> }
+
+pub bundle Native = { C, Call, Entry, std.Unsafe }
+
+/// What both gates save: registers by their x86 number, and the vector registers.
+@repr(C) @derive(Copy)
+pub struct Context { r: [u64; 16], v: [u64; 32] }
+
+const KNOWN: [str; 5] = ["GetStdHandle", "WriteFile", "ExitProcess", "QueryPerformanceCounter", "QueryPerformanceFrequency"]
+
+/// `user` is a list of indices into `KNOWN`, plus one, by import; 0 is a function nobody provides.
+@c_fn("x86_dispatch")
+fn dispatch(mut ctx: Context, code: u32, user: u64) {
+    provide { C, std.Unsafe } {
+        if code >= CODE_BAD_TARGET {
+            let what = match code {
+                CODE_BAD_TARGET => "a computed jump goes to untranslated code, at"
+                CODE_BAD_RETURN => "a return doesn't match its call, to"
+                CODE_BAD_DIVISION => "a division error"
+                _ => "the program stopped itself"
+            }
+            complain("$what 0x${hex(ctx.r[0])}")
+            C.exit_now(70)
+        }
+        let known = std.ffi.Ptr.from_raw<u32>(user).read_at(code.to_u64())
+        match known {
+            1 => ctx.r[0] = ctx.r[1].wrapping_add(100) & 0xFF
+            2 => {
+                let n = C.write(1, ctx.r[2], ctx.r[8] & 0xFFFF_FFFF)
+                if ctx.r[9] != 0 { std.ffi.MutPtr.from_raw<u32>(ctx.r[9]).write(n.to_u32()) }
+                ctx.r[0] = if n >= 0 { 1 } else { 0 }
+            }
+            3 => C.exit_now(ctx.r[1].to_i32())
+            4 => {
+                std.ffi.MutPtr.from_raw<u64>(ctx.r[1]).write(now())
+                ctx.r[0] = 1
+            }
+            5 => {
+                std.ffi.MutPtr.from_raw<u64>(ctx.r[1]).write(1_000_000_000)
+                ctx.r[0] = 1
+            }
+            _ => {
+                complain("import $code isn't provided")
+                C.exit_now(70)
+            }
+        }
+    }
+}
+
+fn now() -> u64 needs { C } {
+    let t: [i64; 2] = [0, 0]
+    let _ = C.clock_gettime(1, mut t)
+    t[0].to_u64() * 1_000_000_000 + t[1].to_u64()
+}
+
+fn complain(text: str) needs { C, std.Unsafe } {
+    let line = std.bytes.Bytes.new()
+    line.push_str("x86: ")
+    line.push_str(text)
+    line.push_str("\n")
+    let at = allocate(line.len()) catch { Refused { .. } => return }
+    let _ = C.copy_in(at, line, line.len())
+    let _ = C.write(2, at, line.len())
+}
+
+fn allocate(len: u64) -> u64 needs { C } fails { Refused } {
+    let at = C.mmap(0, len, 3, 0x4022, -1, 0)
+    if at == std.u64.MAX { fail Refused { why: "no memory", at: len } }
+    at
+}
+
+/// Whether this program is ARM64, from its own ELF header.
+pub fn is_arm() -> bool needs { C, Entry, std.Unsafe } {
+    let info: [u64; 4] = [0; 4]
+    let _ = C.dladdr(Entry.dispatch().raw(), mut info)
+    std.ffi.Ptr.from_raw<u16>(info[1] + 18).read() == 183
+}
+
+const ENTER_X64: [u8; 39] = b"\x55\x53\x41\x54\x41\x55\x41\x56\x41\x57\x48\x89\xE5\x48\x89\xF4\x48\x89\xD1\x48\x83\xEC\x20\xFF\xD7\x48\x89\xEC\x41\x5F\x41\x5E\x41\x5D\x41\x5C\x5B\x5D\xC3"
+/// From the Windows calling convention to the System V one, keeping what only the first keeps.
+/// Entered with the import's number in `eax`. Ends where the record's address goes.
+const GATE_X64: [u8; 165] = b"\x55\x48\x89\xE5\x48\x81\xEC\x80\x01\x00\x00\x48\x83\xE4\xF0\x48\x89\x4C\x24\x08\x48\x89\x54\x24\x10\x4C\x8D\x5D\x08\x4C\x89\x5C\x24\x20\x48\x89\x74\x24\x30\x48\x89\x7C\x24\x38\x4C\x89\x44\x24\x40\x4C\x89\x4C\x24\x48\x0F\x11\x84\x24\x80\x00\x00\x00\x0F\x11\x8C\x24\x90\x00\x00\x00\x0F\x11\x94\x24\xA0\x00\x00\x00\x0F\x11\x9C\x24\xB0\x00\x00\x00\x0F\x11\xB4\x24\xE0\x00\x00\x00\x0F\x11\xBC\x24\xF0\x00\x00\x00\x44\x0F\x11\x84\x24\x00\x01\x00\x00\x44\x0F\x11\x8C\x24\x10\x01\x00\x00\x44\x0F\x11\x94\x24\x20\x01\x00\x00\x44\x0F\x11\x9C\x24\x30\x01\x00\x00\x44\x0F\x11\xA4\x24\x40\x01\x00\x00\x44\x0F\x11\xAC\x24\x50\x01\x00\x00\x44\x0F\x11\xB4\x24\x60\x01\x00\x00"
+const GATE_X64_CALL: [u8; 16] = b"\x44\x0F\x11\xBC\x24\x70\x01\x00\x00\x48\x89\xE7\x89\xC6\x48\xBA"
+const GATE_X64_END: [u8; 104] = b"\x41\xFF\xD2\x48\x8B\x04\x24\x48\x8B\x74\x24\x30\x48\x8B\x7C\x24\x38\x0F\x10\x84\x24\x80\x00\x00\x00\x0F\x10\xB4\x24\xE0\x00\x00\x00\x0F\x10\xBC\x24\xF0\x00\x00\x00\x44\x0F\x10\x84\x24\x00\x01\x00\x00\x44\x0F\x10\x8C\x24\x10\x01\x00\x00\x44\x0F\x10\x94\x24\x20\x01\x00\x00\x44\x0F\x10\x9C\x24\x30\x01\x00\x00\x44\x0F\x10\xA4\x24\x40\x01\x00\x00\x44\x0F\x10\xAC\x24\x50\x01\x00\x00\x44\x0F\x10\xB4\x24\x60\x01\x00\x00"
+const GATE_X64_LAST: [u8; 11] = b"\x44\x0F\x10\xBC\x24\x70\x01\x00\x00\xC9\xC3"
+
+pub struct Loaded {
+    base: u64
+    arm: bool
+    enter: u64
+    record: u64
+    stack: u64
+    /// The code for each function range, in order.
+    pub functions: Vec<u64>
+    entry: u64
+}
+
+fn install(code: [u8]) -> u64 needs { C } fails { Refused } {
+    let at = allocate(code.len())?
+    let _ = C.copy_in(at, code, code.len())
+    if C.mprotect(at, code.len(), 5) != 0 { fail Refused { why: "code isn't allowed here", at: 0 } }
+    C.clear_cache(at, at + code.len())
+    at
+}
+
+const STACK: u64 = 0x80_0000
+
+pub fn load(file: [u8]) -> Loaded needs { C, Entry, std.Unsafe } fails { Refused } {
+    let translated = le(file, 0, 2)? != 0x5A4D
+    if translated != is_arm() { fail Refused { why: "this program is for the other processor", at: 0 } }
+    if translated { load_image(read_image(file)?)? } else { load_exe(read_exe(file)?)? }
+}
+
+/// Copies the image, moves it to where it is, and answers the list of import numbers.
+fn place_image(base: u64, bytes: [u8], relocs: Vec<u64>, preferred: u64, names: Vec<str>) -> u64 needs { C, std.Unsafe } fails { Refused } {
+    let _ = C.copy_in(base, bytes, bytes.len())
+    for r in relocs {
+        let p = std.ffi.MutPtr.from_raw<u64>(base + r)
+        p.write(p.read().wrapping_sub(preferred).wrapping_add(base))
+    }
+    let list = std.ffi.MutPtr.from_raw<u32>(allocate(names.len() * 4 + 4)?)
+    for i in 0..names.len() { for k in 0..5 { if names[i] == KNOWN[k] { list.write_at(i, k.to_u32() + 1) } } }
+    list.raw()
+}
+
+fn load_exe(e: Exe) -> Loaded needs { C, Entry, std.Unsafe } fails { Refused } {
+    let base = allocate(e.bytes.len())?
+    let names: Vec<str> = []
+    for i in e.imports { names.push(i.name.clone()) }
+    let list = place_image(base, e.bytes, e.relocs, e.base, names)?
+    let gate = std.bytes.Bytes.new()
+    gate.push_bytes(GATE_X64)
+    gate.push_bytes(GATE_X64_CALL)
+    gate.push_u64_le(list)
+    gate.push_bytes(b"\x49\xBA")
+    gate.push_u64_le(Entry.dispatch().raw())
+    gate.push_bytes(GATE_X64_END)
+    gate.push_bytes(GATE_X64_LAST)
+    let gate_at = install(gate)?
+    let thunks = std.bytes.Bytes.new()
+    for i in 0..e.imports.len() {
+        thunks.push_bytes(b"\xB8")
+        thunks.push_u32_le(i.to_u32())
+        thunks.push_bytes(b"\x49\xBA")
+        thunks.push_u64_le(gate_at)
+        thunks.push_bytes(b"\x41\xFF\xE2")
+    }
+    let thunks_at = if thunks.len() > 0 { install(thunks)? } else { 0 }
+    for i in 0..e.imports.len() { std.ffi.MutPtr.from_raw<u64>(base + e.imports[i].slot).write(thunks_at + i * 18) }
+    if C.mprotect(base, e.bytes.len(), 7) != 0 { fail Refused { why: "code isn't allowed here", at: 0 } }
+    let functions: Vec<u64> = []
+    for f in e.functions { functions.push(base + f.from) }
+    Loaded { base, arm: false, enter: install(ENTER_X64)?, record: 0, stack: allocate(STACK)?, functions, entry: base + e.entry }
+}
+
+fn load_image(m: Image) -> Loaded needs { C, Entry, std.Unsafe } fails { Refused } {
+    let code_size = m.words.len() * 4
+    let base = allocate(m.code_off + code_size)?
+    let list = place_image(base, m.bytes, m.relocs, m.base, m.names)?
+    for i in 0..m.slots.len() { std.ffi.MutPtr.from_raw<u64>(base + m.slots[i]).write(base + m.imports_off + i * 16) }
+    let code = base + m.code_off
+    let words = std.ffi.MutPtr.from_raw<u32>(code)
+    for i in 0..m.words.len() { words.write_at(i, m.words[i]) }
+    if C.mprotect(code, code_size, 5) != 0 { fail Refused { why: "code isn't allowed here", at: 0 } }
+    C.clear_cache(code, code + code_size)
+    // One word for every byte a computed jump could name. Untouched pages cost nothing.
+    let size = m.imports_off + m.slots.len() * 16
+    let table = std.ffi.MutPtr.from_raw<u32>(allocate(size * 4)?)
+    for e in m.entries { table.write_at(e.0, e.1.to_u32()) }
+    let record = std.ffi.MutPtr.from_raw<u64>(allocate(64)?)
+    record.write_at(0, Entry.dispatch().raw())
+    record.write_at(1, list)
+    record.write_at(2, base)
+    record.write_at(3, size)
+    record.write_at(4, table.raw())
+    record.write_at(5, code)
+    let functions: Vec<u64> = []
+    for f in m.functions { functions.push(code + table.read_at(f).to_u64() * 4) }
+    let enter = std.bytes.Bytes.new()
+    for w in enter_code() { enter.push_u32_le(w) }
+    Loaded { base, arm: true, enter: install(enter)?, record: record.raw(), stack: allocate(STACK)?, functions, entry: code + table.read_at(m.entry).to_u64() * 4 }
+}
+
+pub fn Loaded.run(l: Loaded, code: u64, argument: u64) -> u64 needs { Call } {
+    // Room for the caller's 32 bytes, and the alignment a call would leave.
+    Call.enter(l.enter, code, l.stack + STACK - 256, argument, l.record)
+}

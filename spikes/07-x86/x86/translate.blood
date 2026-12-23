@@ -1,0 +1,1088 @@
+/// Turns decoded x86-64 into ARM64.
+///
+/// Register `n` of the program is `x<n>`, so `rsp` is `x4`, and `xmm<n>` is `v<n>`. The machine's own
+/// `sp` stays on the host's stack, where each call also leaves its return addresses. `x26` holds a byte
+/// with the parity the parity flag describes, `x28` the runtime's block. `x16` to `x24` and `v16` to `v21` are free.
+namespace x86
+
+/// How the machine's flags hold the program's carry.
+@derive(Copy, Eq)
+pub enum Form {
+    /// Inverted, as a subtraction leaves it. Every block starts and ends like this.
+    Sub
+    /// As it is, after an addition.
+    Add
+    /// After a float comparison, whose flags differ for unordered operands.
+    Float
+}
+
+@derive(Copy)
+pub enum Place {
+    At { reg: u32, off: i64 }
+    Indexed { reg: u32, index: u32, scaled: bool }
+}
+
+pub struct Fix { word: u64, to: u64, called: bool }
+
+pub struct Options {
+    /// Give loads and stores the ordering x86 promises, except those based on `rsp`.
+    pub ordered: bool
+    /// Leave out what can't be translated and count it, for statistics only.
+    pub counting: bool
+}
+
+pub struct Output {
+    pub words: Vec<u32>
+    /// Pairs of an image offset and the word its code starts at.
+    pub entries: Vec<(u64, u64)>
+    /// Where `gate` is entered with a code in `w17`.
+    pub enter: u64
+    pub dispatch_tail: u64
+    pub insns: u64
+    pub guest_bytes: u64
+    pub flag_writers: u64
+    pub flag_makers: u64
+    pub refused: Vec<u64>
+}
+
+pub struct T {
+    exe: Exe
+    code_off: u64
+    ordered: bool
+    words: Vec<u32>
+    fixes: Vec<Fix>
+    form: Form
+    call_at: u64
+    jump_at: u64
+    bad_return_at: u64
+    /// Slot to import index.
+    slots: Map<u64, u64>
+    import_at: Vec<u64>
+    /// Set by code that writes the machine's flags for the program's sake.
+    makers: u64
+}
+
+pub const BLOCK_DISPATCH: u32 = 0
+pub const BLOCK_USER: u32 = 8
+pub const BLOCK_BASE: u32 = 16
+pub const BLOCK_SIZE: u32 = 24
+pub const BLOCK_TABLE: u32 = 32
+pub const BLOCK_CODE: u32 = 40
+
+pub const CODE_BAD_TARGET: u32 = 0x1_0000
+pub const CODE_BAD_RETURN: u32 = 0x1_0001
+pub const CODE_BAD_DIVISION: u32 = 0x1_0002
+pub const CODE_TRAP: u32 = 0x1_0003
+
+/// Addresses given to imported functions start here, 16 bytes apart.
+pub fn imports_offset(e: Exe) -> u64 { (e.bytes.len() + 0xFFFF) / 0x1_0000 * 0x1_0000 }
+pub fn code_offset(e: Exe) -> u64 { imports_offset(e) + (e.imports.len() * 16 + 0xFFFF) / 0x1_0000 * 0x1_0000 }
+
+pub fn T.out(mut t: T, w: u32) { t.words.push(w) }
+pub fn T.here(t: T) -> u64 { t.words.len() }
+pub fn T.refuse(t: T, x: Insn, why: str) -> Refused { Refused { why: "${why} (${x.op})", at: x.at } }
+
+/// Points the branch in `word` here.
+pub fn T.land(mut t: T, word: u64) fails { Refused } {
+    let w = a64.retarget(t.words[word], (t.words.len() - word).to_i64() * 4) catch { a64.OutOfRange { .. } => fail Refused { why: "a branch is too long", at: word } }
+    t.words[word] = w
+}
+
+pub fn T.back_to(mut t: T, w: u32, word: u64) fails { Refused } {
+    let at = t.words.len()
+    let r = a64.retarget(w, (word.to_i64() - at.to_i64()) * 4) catch { a64.OutOfRange { .. } => fail Refused { why: "a branch is too long", at: word } }
+    t.out(r)
+}
+
+pub fn T.constant(mut t: T, d: u32, v: u64) {
+    let zeros: u32 = 0
+    let ones: u32 = 0
+    for i in 0u32..4 {
+        let h = (v >> (i * 16)) & 0xFFFF
+        if h == 0 { zeros += 1 }
+        if h == 0xFFFF { ones += 1 }
+    }
+    if zeros < 3 && ones < 3 && x86.arm.logical(x86.arm.ORR, true, d, 31, v) is .Some(w) { return t.out(w) }
+    if v >> 32 == 0 && ((v & 0xFFFF) == 0xFFFF || v >> 16 == 0xFFFF) && zeros < 3 {
+        // `movn` on 32 bits.
+        let n = ~v & 0xFFFF_FFFF
+        return if n >> 16 == 0 { t.out(0x1280_0000 | (n.to_u32() << 5) | d) } else { t.out(0x12A0_0000 | ((n >> 16).to_u32() << 5) | d) }
+    }
+    let invert = ones > zeros
+    let skip: u64 = if invert { 0xFFFF } else { 0 }
+    let first: bool = true
+    for i in 0u32..4 {
+        let h = (v >> (i * 16)) & 0xFFFF
+        if h == skip { continue }
+        let op: u32 = if !first { 0xF280_0000 } else if invert { 0x9280_0000 } else { 0xD280_0000 }
+        let bits = if first && invert { h ^ 0xFFFF } else { h }
+        t.out(op | (i << 21) | (bits.to_u32() << 5) | d)
+        first = false
+    }
+    if first { t.out((if invert { 0x9280_0000 } else { 0xD280_0000 }) | d) }
+}
+
+pub fn T.address(mut t: T, d: u32, target: u64) fails { Refused } {
+    let at = t.code_off + t.words.len() * 4
+    let w = a64.adrp(d, at, target) catch { a64.OutOfRange { .. } => fail Refused { why: "an address is out of reach", at: target } }
+    t.out(w)
+    if target & 0xFFF != 0 { t.out(a64.add_i(d, d, (target & 0xFFF).to_u32())) }
+}
+
+/// `d = n + v`
+pub fn T.add_constant(mut t: T, d: u32, n: u32, v: i64) {
+    let size = if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+    let op = if v < 0 { x86.arm.SUB } else { x86.arm.ADD }
+    if size >> 24 == 0 {
+        let (low, high) = (size & 0xFFF, size & 0xFF_F000)
+        let from = n
+        if high != 0 {
+            t.out(x86.arm.small(op, true, d, n, high) ?? 0)
+            from = d
+        }
+        if low != 0 || (high == 0 && d != n) { t.out(x86.arm.small(op, true, d, from, low) ?? 0) }
+        return
+    }
+    t.constant(17, v.to_u64())
+    t.out(x86.arm.reg(x86.arm.ADD, true, d, n, 17, 0))
+}
+
+/// Where the memory operand is, for one or more accesses of `size` bytes. Uses `x16`, and `x17` for
+/// large offsets.
+pub fn T.place(mut t: T, x: Insn, size: u32) -> Place fails { Refused } {
+    if x.base == RIP {
+        if x.disp < 0 || x.disp.to_u64() >= t.exe.bytes.len() { fail t.refuse(x, "it uses memory outside the image") }
+        let target = x.disp.to_u64()
+        if target % size.to_u64() == 0 && !t.ordered {
+            let at = t.code_off + t.words.len() * 4
+            let w = a64.adrp(16, at, target) catch { a64.OutOfRange { .. } => fail t.refuse(x, "its memory is out of reach") }
+            t.out(w)
+            return .At { reg: 16, off: (target & 0xFFF).to_i64() }
+        }
+        t.address(16, target)?
+        return .At { reg: 16, off: 0 }
+    }
+    if x.base == NONE && x.index == NONE { fail t.refuse(x, "it uses a fixed address") }
+    let fits = (x.disp >= -256 && x.disp < 256) || (x.disp >= 0 && x.disp % size.to_i64() == 0 && x.disp / size.to_i64() < 4096)
+    if x.index == NONE {
+        if fits { return .At { reg: x.base, off: x.disp } }
+        t.add_constant(16, x.base, x.disp)
+        return .At { reg: 16, off: 0 }
+    }
+    if x.base == NONE { t.out(x86.arm.lsl(true, 16, x.index, x.scale)) } else {
+        if x.disp == 0 && (x.scale == 0 || 1u32 << x.scale == size) { return .Indexed { reg: x.base, index: x.index, scaled: x.scale != 0 } }
+        t.out(x86.arm.reg(x86.arm.ADD, true, 16, x.base, x.index, x.scale))
+    }
+    if fits { return .At { reg: 16, off: x.disp } }
+    t.add_constant(16, 16, x.disp)
+    .At { reg: 16, off: 0 }
+}
+
+/// The address itself in a register.
+pub fn T.pointer(mut t: T, p: Place) -> u32 {
+    match p {
+        .At { reg, off } => {
+            if off == 0 { return reg }
+            // Not `x16`: the place may be used again.
+            t.add_constant(24, reg, off)
+            return 24
+        }
+        .Indexed { reg, index, scaled } => t.out(x86.arm.reg(x86.arm.ADD, true, 24, reg, index, if scaled { 3 } else { 0 }))
+    }
+    24
+}
+
+/// One load or store. See `arm.access` for `kind`.
+pub fn T.move_at(mut t: T, p: Place, size: u32, vec: bool, kind: u32, r: u32) {
+    let w = x86.arm.access(size, vec, kind) | r
+    if t.ordered && !(p is .At { reg: 4, .. }) {
+        if vec {
+            if kind == 0 { t.out(x86.arm.DMB) }
+            t.plain_at(p, size, w)
+            if kind != 0 { t.out(x86.arm.DMB_LOAD) }
+            return
+        }
+        let reg = t.ordered_pointer(p, size)
+        let s = x86.arm.log2(size) << 30
+        if kind == 0 { return t.out(0x089F_FC00 | s | (reg << 5) | r) }
+        t.out(0x38BF_C000 | s | (reg << 5) | r)
+        if kind == 2 { t.out(x86.arm.sbfx(true, r, r, 0, size * 8)) }
+        return
+    }
+    t.plain_at(p, size, w)
+}
+
+pub fn T.ordered_pointer(mut t: T, p: Place, size: u32) -> u32 {
+    if p is .Indexed { reg, index, scaled } {
+        t.out(x86.arm.reg(x86.arm.ADD, true, 16, reg, index, if scaled { x86.arm.log2(size) } else { 0 }))
+        return 16
+    }
+    t.pointer(p)
+}
+
+pub fn T.plain_at(mut t: T, p: Place, size: u32, w: u32) {
+    match p {
+        .At { reg, off } => {
+            if off >= 0 && off % size.to_i64() == 0 && off / size.to_i64() < 4096 { t.out(w | 0x0100_0000 | ((off / size.to_i64()).to_u32() << 10) | (reg << 5)) } else { t.out(w | ((off.to_u32() & 0x1FF) << 12) | (reg << 5)) }
+        }
+        .Indexed { reg, index, scaled } => t.out(w | 0x0020_6800 | (if scaled { 0x1000 } else { 0 }) | (index << 16) | (reg << 5))
+    }
+}
+
+/// A register whose low `size` bytes are the operand. The rest is only clean for memory and constants.
+pub fn T.value(mut t: T, x: Insn, a: Arg, size: u32, p: Option<Place>, spare: u32) -> u32 fails { Refused } {
+    match a {
+        .Reg(r) => r
+        .High(r) => {
+            t.out(x86.arm.ubfx(false, spare, r, 8, 8))
+            spare
+        }
+        .Imm => {
+            let v = x.imm.to_u64()
+            if size < 8 { v &= (1u64 << (size * 8)) - 1 }
+            if v == 0 { return 31 }
+            t.constant(spare, v)
+            spare
+        }
+        .Mem => {
+            let at = if p is .Some(q) { q } else { t.place(x, size)? }
+            t.move_at(at, size, false, 1, spare)
+            spare
+        }
+        _ => fail t.refuse(x, "an operand has the wrong kind")
+    }
+}
+
+pub fn T.clean(mut t: T, a: Arg, r: u32, size: u32, spare: u32) -> u32 {
+    if size >= 4 || !(a is .Reg(_)) { return r }
+    t.out(x86.arm.ubfx(false, spare, r, 0, size * 8))
+    spare
+}
+
+/// Stores `r` in the operand.
+pub fn T.set(mut t: T, x: Insn, a: Arg, size: u32, p: Option<Place>, r: u32) fails { Refused } {
+    match a {
+        .Reg(d) => {
+            if size < 4 { return t.out(x86.arm.bfi(true, d, r, 0, size * 8)) }
+            // A 32-bit write clears the upper half, even from the register itself.
+            if d != r || size == 4 { t.out(x86.arm.reg(x86.arm.ORR, size == 8, d, 31, r, 0)) }
+        }
+        .High(d) => t.out(x86.arm.bfi(true, d, r, 8, 8))
+        .Mem => {
+            let at = if p is .Some(q) { q } else { t.place(x, size)? }
+            t.move_at(at, size, false, 0, r)
+        }
+        _ => fail t.refuse(x, "its result has nowhere to go")
+    }
+}
+
+/// Where a result can be made directly, or a spare register.
+priv fn direct(a: Arg, size: u32, spare: u32) -> u32 { if a is .Reg(r) && size >= 4 { r } else { spare } }
+
+/// Puts the flags in the form every block expects, for those in `live`.
+pub fn T.settle(mut t: T, live: u32) {
+    if t.form is .Add && live & CF != 0 {
+        t.out(a64.mrs(20, a64.NZCV))
+        t.out(x86.arm.logical(x86.arm.EOR, false, 20, 20, 0x2000_0000) ?? 0)
+        t.out(a64.msr(a64.NZCV, 20))
+    }
+    if t.form is .Float {
+        if live & PF != 0 { t.out(x86.arm.cset(26, x86.arm.VC)) }
+        if live & ~PF != 0 {
+            t.out(a64.mrs(20, a64.NZCV))
+            t.constant(21, 0x4000_0000)
+            t.out(x86.arm.csel(false, 20, 21, 20, x86.arm.VS))
+            if live & (SF | OF) != 0 { t.out(x86.arm.logical(x86.arm.AND, false, 20, 20, 0x6000_0000) ?? 0) }
+            t.out(a64.msr(a64.NZCV, 20))
+        }
+    }
+    t.form = .Sub
+}
+
+/// The machine's condition for `cc`, which isn't about parity.
+pub fn T.condition(mut t: T, cc: u32, live: u32) -> u32 {
+    let need = condition_flags(cc)
+    let invert = cc & 1
+    if t.form is .Float {
+        let c = match cc >> 1 {
+            1 => x86.arm.LT
+            3 => x86.arm.LE
+            _ => 99
+        }
+        if c != 99 { return c ^ invert }
+    }
+    if t.form is .Add && cc >> 1 == 1 { return x86.arm.CS ^ invert }
+    if t.form is .Float || (t.form is .Add && need & CF != 0) { t.settle(live | need) }
+    let c = match cc >> 1 {
+        0 => x86.arm.VS
+        1 => x86.arm.CC
+        2 => x86.arm.EQ
+        3 => x86.arm.LS
+        4 => x86.arm.MI
+        6 => x86.arm.LT
+        _ => x86.arm.LE
+    }
+    c ^ invert
+}
+
+/// Bit 0 of `x20` is the parity flag.
+pub fn T.parity(mut t: T) {
+    t.out(x86.arm.reg(x86.arm.EOR, false, 20, 26, 26, 0) | (1 << 22) | (4 << 10))
+    t.out(x86.arm.ubfx(false, 20, 20, 0, 4))
+    t.constant(21, 0x9669)
+    t.out(x86.arm.dnm(x86.arm.LSRV, 20, 21, 20))
+}
+
+/// Sets carry from bit 0 of `x20` and, if `of`, overflow from bit 0 of `x21`; keeps the others.
+pub fn T.splice(mut t: T, of: bool) {
+    t.out(a64.mrs(22, a64.NZCV))
+    t.out(x86.arm.logical(x86.arm.EOR, false, 20, 20, 1) ?? 0)
+    t.out(x86.arm.bfi(true, 22, 20, 29, 1))
+    if of { t.out(x86.arm.bfi(true, 22, 21, 28, 1)) }
+    t.out(a64.msr(a64.NZCV, 22))
+    t.makers += 1
+}
+
+/// Compares the low `size` bytes of `r` with zero: right for zero and sign, no carry, no overflow.
+pub fn T.test_zero(mut t: T, r: u32, size: u32) {
+    let from = r
+    if size < 4 {
+        t.out(x86.arm.lsl(false, 20, r, 32 - size * 8))
+        from = 20
+    }
+    t.out(x86.arm.small(x86.arm.SUBS, size == 8, 31, from, 0) ?? 0)
+    t.form = .Sub
+    t.makers += 1
+}
+
+pub fn T.keep_parity(mut t: T, r: u32, live: u32) { if live & PF != 0 { t.out(a64.mov_w(26, r)) } }
+
+/// `d = a op b` with the flags in `live`. `b` is a register, or a constant if `imm` has one. With
+/// `d` 31 there is no result. Registers may hold anything above `size`.
+pub fn T.arith(mut t: T, x: Insn, op: Op, size: u32, d: u32, a: u32, b: u32, imm: Option<u64>, live: u32) fails { Refused } {
+    let wide = size == 8
+    let flags = live & ~PF
+    let logic = op is .And | .Or | .Xor | .Test
+    let subtract = op is .Sub | .Cmp | .Sbb
+    if d == 31 && live == 0 { return }
+    if flags != 0 { t.makers += 1 }
+    if op is .Adc | .Sbb {
+        if size < 4 && flags != 0 { fail t.refuse(x, "narrow with carry and flags") }
+        // Both want the carry in their own form.
+        if t.form is .Float { t.settle(live | CF) }
+        if op is .Adc && !(t.form is .Add) || op is .Sbb && t.form is .Add {
+            t.out(a64.mrs(20, a64.NZCV))
+            t.out(x86.arm.logical(x86.arm.EOR, false, 20, 20, 0x2000_0000) ?? 0)
+            t.out(a64.msr(a64.NZCV, 20))
+        }
+        let r = t.operand(b, imm)
+        let w = if op is .Adc { if flags != 0 { x86.arm.ADCS } else { x86.arm.ADC } } else { if flags != 0 { x86.arm.SBCS } else { x86.arm.SBC } }
+        t.out(x86.arm.reg(w, wide, d, a, r, 0))
+        t.form = if op is .Adc { Form.Add } else { Form.Sub }
+        return t.keep_parity(d, live)
+    }
+    if logic {
+        let w = if op is .Or { x86.arm.ORR } else if op is .Xor { x86.arm.EOR } else { x86.arm.AND }
+        // `ands` leaves carry clear, which is right as it is. Only a later `ja` needs it inverted.
+        let set = w == x86.arm.AND && flags != 0 && size >= 4 && flags & CF == 0
+        // Zero is right for narrow values too if the constant ends the operand.
+        let narrow_zero = w == x86.arm.AND && size < 4 && flags == ZF && imm is .Some(_)
+        if set || narrow_zero { w = x86.arm.ANDS }
+        let to = if d == 31 && (flags != 0 && !set && !narrow_zero || live & PF != 0) { 23 } else { d }
+        if op is .Xor && a == b && !(imm is .Some(_)) { t.out(a64.movz_w(to, 0)) } else {
+            let short: Option<u32> = if imm is .Some(v) { x86.arm.logical(w, wide, to, a, v) } else { .None }
+            if short is .Some(s) { t.out(s) } else {
+                let r = t.operand(b, imm)
+                t.out(x86.arm.reg(w, wide, to, a, r, 0))
+            }
+        }
+        if set || narrow_zero { t.form = .Add } else if flags != 0 { t.test_zero(to, size) }
+        return t.keep_parity(to, live)
+    }
+    if size < 4 && flags != 0 {
+        // Moved to the top of a register, a narrow operation sets the machine's flags correctly.
+        let up = 32 - size * 8
+        t.out(x86.arm.lsl(false, 20, a, up))
+        let r: u32 = 21
+        if imm is .Some(v) { if v == 0 { r = 31 } else { t.constant(21, (v << up) & 0xFFFF_FFFF) } } else { t.out(x86.arm.lsl(false, 21, b, up)) }
+        let to: u32 = if d == 31 && live & PF == 0 { 31 } else { 20 }
+        t.out(x86.arm.reg(if subtract { x86.arm.SUBS } else { x86.arm.ADDS }, false, to, 20, r, 0))
+        if to != 31 {
+            let e = if d == 31 { 23 } else { d }
+            t.out(x86.arm.lsr(false, e, 20, up))
+            t.keep_parity(e, live)
+        }
+        t.form = if subtract { Form.Sub } else { Form.Add }
+        return
+    }
+    let to = if d == 31 && live & PF != 0 { 23 } else { d }
+    let op_up = if flags != 0 { x86.arm.ADDS } else { x86.arm.ADD }
+    let op_down = if flags != 0 { x86.arm.SUBS } else { x86.arm.SUB }
+    let w = if subtract { op_down } else { op_up }
+    let done: bool = false
+    if imm is .Some(v) {
+        let minus = if wide { (~v).wrapping_add(1) } else { (~v).wrapping_add(1) & 0xFFFF_FFFF }
+        if x86.arm.small(w, wide, to, a, v) is .Some(s) {
+            t.out(s)
+            done = true
+        } else if x86.arm.small(if subtract { op_up } else { op_down }, wide, to, a, minus) is .Some(s) {
+            t.out(s)
+            done = true
+        }
+    }
+    if !done {
+        let r = t.operand(b, imm)
+        t.out(x86.arm.reg(w, wide, to, a, r, 0))
+    }
+    if flags != 0 { t.form = if subtract { Form.Sub } else { Form.Add } }
+    t.keep_parity(to, live)
+}
+
+pub fn T.operand(mut t: T, b: u32, imm: Option<u64>) -> u32 {
+    if imm is .Some(v) {
+        if v == 0 { return 31 }
+        t.constant(19, v)
+        return 19
+    }
+    b
+}
+
+priv fn constant_of(x: Insn, size: u32) -> Option<u64> {
+    if !x.has_imm { return .None }
+    let v = x.imm.to_u64()
+    .Some(if size == 8 { v } else { v & ((1u64 << (size * 8)) - 1) })
+}
+
+/// Saves the flags around code that needs the machine's own.
+pub fn T.save_flags(mut t: T, live: u32) { if live & ~PF != 0 || (t.form is .Float && live != 0) { t.out(a64.mrs(24, a64.NZCV)) } }
+pub fn T.load_flags(mut t: T, live: u32) { if live & ~PF != 0 || (t.form is .Float && live != 0) { t.out(a64.msr(a64.NZCV, 24)) } }
+
+/// Leaves for the host with `code`, never to return.
+pub fn T.stop(mut t: T, code: u32) fails { Refused } {
+    t.out(a64.movz_w(17, code & 0xFFFF))
+    t.out(a64.movk_w16(17, code >> 16))
+    t.back_to(0x1400_0000, t.gate_at())?
+}
+pub fn T.gate_at(t: T) -> u64 { 0 }
+
+/// Translates one instruction. `live` are the flags needed after it.
+pub fn T.step(mut t: T, x: Insn, live: u32) fails { Refused } {
+    let size = x.size
+    let wide = size == 8
+    match x.op {
+        .Nop => {}
+        .Mov => {
+            if x.a is .Reg(d) && size >= 4 {
+                match x.b {
+                    .Mem => {
+                        let p = t.place(x, size)?
+                        return t.move_at(p, size, false, 1, d)
+                    }
+                    .Imm => return t.constant(d, constant_of(x, size) ?? 0)
+                    _ => {}
+                }
+            }
+            if x.a is .Mem {
+                let r = t.value(x, x.b, size, .None, 19)?
+                let p = t.place(x, size)?
+                return t.move_at(p, size, false, 0, r)
+            }
+            let r = t.value(x, x.b, size, .None, 17)?
+            t.set(x, x.a, size, .None, r)?
+        }
+        .Movzx | .Movsx => {
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            let signed = x.op is .Movsx
+            let to = if size < 4 { 17 } else { d }
+            if x.b is .Mem {
+                let p = t.place(x, x.from)?
+                t.move_at(p, x.from, false, if signed { 2 } else { 1 }, to)
+                // Loaded to 64 bits, of which a 32-bit result keeps half.
+                if signed && size == 4 { t.out(a64.mov_w(to, to)) }
+            } else {
+                let r = t.value(x, x.b, x.from, .None, 17)?
+                t.out(if signed { x86.arm.sbfx(wide, to, r, 0, x.from * 8) } else { x86.arm.ubfx(false, to, r, 0, x.from * 8) })
+            }
+            if size < 4 { t.set(x, x.a, size, .None, 17)? }
+        }
+        .Lea => {
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            if x.base == RIP {
+                if x.disp < 0 || x.disp.to_u64() > t.exe.bytes.len() { fail t.refuse(x, "its address is outside the image") }
+                t.address(d, x.disp.to_u64())?
+                if size == 4 { t.out(a64.mov_w(d, d)) }
+                return
+            }
+            let from: u32 = 31
+            if x.index != NONE {
+                let to = if x.disp == 0 { d } else { 16 }
+                if x.base == NONE { t.out(x86.arm.lsl(wide, to, x.index, x.scale)) } else { t.out(x86.arm.reg(x86.arm.ADD, wide, to, x.base, x.index, x.scale)) }
+                if x.disp == 0 { return }
+                from = 16
+            } else if x.base != NONE { from = x.base } else { return t.constant(d, if wide { x.disp.to_u64() } else { x.disp.to_u64() & 0xFFFF_FFFF }) }
+            let op = if x.disp < 0 { x86.arm.SUB } else { x86.arm.ADD }
+            let v = if x.disp < 0 { (0 - x.disp).to_u64() } else { x.disp.to_u64() }
+            if x86.arm.small(op, wide, d, from, v) is .Some(w) { return t.out(w) }
+            t.constant(17, x.disp.to_u64())
+            t.out(x86.arm.reg(x86.arm.ADD, wide, d, from, 17, 0))
+        }
+        .Xchg => {
+            if x.a is .Mem {
+                let p = t.place(x, size)?
+                let at = t.ordered_pointer(p, size)
+                let b = t.value(x, x.b, size, .None, 19)?
+                let top = t.here()
+                t.out(exclusive_load(size, 17, at))
+                t.out(exclusive_store(size, 22, b, at))
+                t.back_to(0x3500_0000 | 22, top)?
+                t.out(x86.arm.DMB)
+                return t.set(x, x.b, size, .None, 17)?
+            }
+            let a = t.value(x, x.a, size, .None, 17)?
+            let b = t.value(x, x.b, size, .None, 19)?
+            t.out(a64.mov(20, a))
+            t.set(x, x.a, size, .None, b)?
+            t.set(x, x.b, size, .None, 20)?
+        }
+        .Push => {
+            let r = if x.a is .Mem | .Imm { t.value(x, x.a, 8, .None, 19)? } else if x.a is .Reg(n) { n } else { 31 }
+            // Storing the base while changing it isn't allowed.
+            if r == 4 {
+                t.out(a64.mov(19, 4))
+                r = 19
+            }
+            t.out(0xF81F_8C80 | r)
+        }
+        .Pop => {
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            t.out(0xF840_8480 | if d == 4 { 16 } else { d })
+            if d == 4 { t.out(a64.mov(4, 16)) }
+        }
+        .Leave => {
+            t.out(a64.mov(4, 5))
+            t.out(0xF840_8480 | 5)
+        }
+        .Bswap => {
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            t.out(x86.arm.dnm(if wide { 0xDAC0_0C00 } else { 0x5AC0_0800 }, d, d, 0))
+        }
+        .Add | .Or | .Adc | .Sbb | .And | .Sub | .Xor | .Cmp | .Test => {
+            if x.locked { return t.locked(x, live)? }
+            let p: Option<Place> = if x.a is .Mem { .Some(t.place(x, size)?) } else { .None }
+            let same = x.op is .Xor && x.a == x.b
+            let a = if same { 31 } else { t.value(x, x.a, size, p, 17)? }
+            let b = if x.has_imm { 31 } else if same { a } else { t.value(x, x.b, size, .None, 19)? }
+            let keeps = x.op is .Cmp | .Test
+            let d = if keeps { 31 } else { direct(x.a, size, 17) }
+            t.arith(x, x.op, size, d, a, b, constant_of(x, size), live)?
+            if !keeps && d == 17 { t.set(x, x.a, size, p, 17)? }
+        }
+        .Inc | .Dec => {
+            if x.locked { return t.locked(x, live)? }
+            let p: Option<Place> = if x.a is .Mem { .Some(t.place(x, size)?) } else { .None }
+            let a = t.value(x, x.a, size, p, 17)?
+            let d = direct(x.a, size, 17)
+            t.step_by_one(x, d, a, live)?
+            if d == 17 { t.set(x, x.a, size, p, 17)? }
+        }
+        .Not => {
+            let p: Option<Place> = if x.a is .Mem { .Some(t.place(x, size)?) } else { .None }
+            let a = t.value(x, x.a, size, p, 17)?
+            let d = direct(x.a, size, 17)
+            t.out(x86.arm.reg(x86.arm.ORN, wide, d, 31, a, 0))
+            if d == 17 { t.set(x, x.a, size, p, 17)? }
+        }
+        .Neg => {
+            let p: Option<Place> = if x.a is .Mem { .Some(t.place(x, size)?) } else { .None }
+            let a = t.value(x, x.a, size, p, 17)?
+            let d = direct(x.a, size, 17)
+            t.arith(x, .Sub, size, d, 31, a, .None, live)?
+            if d == 17 { t.set(x, x.a, size, p, 17)? }
+        }
+        .Mul | .Imul => t.multiply_wide(x, live)?
+        .Div | .Idiv => t.divide(x)?
+        .Imul2 | .Imul3 => {
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            let b = t.value(x, x.b, size, .None, 17)?
+            let c = d
+            if x.op is .Imul3 {
+                c = 19
+                t.constant(19, constant_of(x, size) ?? 0)
+            }
+            if live & (CF | OF) == 0 {
+                let to = if size < 4 { 17 } else { d }
+                t.out(x86.arm.dnm(x86.arm.sf(x86.arm.MUL, wide), to, b, c))
+                if size < 4 { t.set(x, x.a, size, .None, 17)? }
+                return
+            }
+            if size < 4 {
+                t.out(x86.arm.sbfx(false, 20, b, 0, 16))
+                t.out(x86.arm.sbfx(false, 21, c, 0, 16))
+                t.out(x86.arm.dnm(x86.arm.MUL, 20, 20, 21))
+                t.set(x, x.a, size, .None, 20)?
+                t.out(0x6B20_A01F | (20 << 16) | (20 << 5))
+            } else if size == 4 {
+                t.out(x86.arm.dnm(0x9B20_7C00, 20, b, c))
+                t.out(a64.mov_w(d, 20))
+                t.out(0xEB20_C01F | (20 << 16) | (20 << 5))
+            } else {
+                t.out(x86.arm.dnm(0x9B40_7C00, 20, b, c))
+                t.out(x86.arm.dnm(x86.arm.sf(x86.arm.MUL, true), d, b, c))
+                t.out(x86.arm.reg(x86.arm.SUBS, true, 31, 20, d, 63) | (2 << 22))
+            }
+            t.overflow_from_ne()
+        }
+        .Rol | .Ror | .Shl | .Shr | .Sar => t.shift(x, live)?
+        .Shld | .Shrd => {
+            if live & (CF | OF) != 0 { fail t.refuse(x, "its carry is needed") }
+            let bits = size * 8
+            let p: Option<Place> = if x.a is .Mem { .Some(t.place(x, size)?) } else { .None }
+            let a = t.value(x, x.a, size, p, 17)?
+            let b = t.value(x, x.b, size, .None, 19)?
+            let n = x.count()
+            if n == 0 { return t.set(x, x.a, size, p, a)? }
+            let d = direct(x.a, size, 17)
+            t.out(if x.op is .Shld { x86.arm.extr(wide, d, a, b, bits - n) } else { x86.arm.extr(wide, d, b, a, n) })
+            if live & ~PF != 0 { t.test_zero(d, size) }
+            t.keep_parity(d, live)
+            if d == 17 { t.set(x, x.a, size, p, 17)? }
+        }
+        .Bt | .Bts | .Btr | .Btc => t.bit(x, live)?
+        .Bsf | .Bsr | .Tzcnt | .Popcnt => t.count_bits(x, live)?
+        .ExtendA => t.out(match size {
+            8 => x86.arm.sbfx(true, 0, 0, 0, 32)
+            4 => x86.arm.sbfx(false, 0, 0, 0, 16)
+            _ => {
+                t.out(x86.arm.sbfx(false, 17, 0, 0, 8))
+                x86.arm.bfi(true, 0, 17, 0, 16)
+            }
+        })
+        .ExtendD => {
+            if size == 2 {
+                t.out(x86.arm.sbfx(false, 17, 0, 15, 1))
+                return t.out(x86.arm.bfi(true, 2, 17, 0, 16))
+            }
+            t.out(x86.arm.asr(wide, 2, 0, size * 8 - 1))
+        }
+        .Setcc => {
+            if x.cc >> 1 == 5 {
+                if t.form is .Float { t.out(x86.arm.cset(17, x86.arm.VS ^ (x.cc & 1))) } else {
+                    t.parity()
+                    t.out(x86.arm.logical(x86.arm.AND, false, 17, 20, 1) ?? 0)
+                    if x.cc & 1 == 1 { t.out(x86.arm.logical(x86.arm.EOR, false, 17, 17, 1) ?? 0) }
+                }
+            } else {
+                let c = t.condition(x.cc, live)
+                t.out(x86.arm.cset(17, c))
+            }
+            t.set_kept(x, 17)?
+        }
+        .Cmovcc => {
+            let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+            let b = t.value(x, x.b, size, .None, 19)?
+            let c: u32 = 0
+            let saved: bool = false
+            if x.cc >> 1 == 5 {
+                if t.form is .Float { c = x86.arm.VS ^ (x.cc & 1) } else {
+                    t.save_flags(live)
+                    saved = true
+                    t.parity()
+                    t.out(x86.arm.logical(x86.arm.ANDS, false, 31, 20, 1) ?? 0)
+                    c = x86.arm.NE ^ (x.cc & 1)
+                }
+            } else { c = t.condition(x.cc, live) }
+            if size < 4 {
+                t.out(x86.arm.csel(false, 17, b, d, c))
+                t.set(x, x.a, size, .None, 17)?
+            } else { t.out(x86.arm.csel(wide, d, b, d, c)) }
+            if saved { t.load_flags(live) }
+        }
+        .Xadd | .Cmpxchg => t.locked(x, live)?
+        .RepMovs | .RepStos => {
+            // The direction flag is always clear: instructions that set it are refused.
+            let skip = t.here()
+            t.out(0xB400_0001)
+            let top = t.here()
+            let s = x86.arm.log2(size) << 30
+            let step = size << 12
+            if x.op is .RepMovs { t.out(0x3840_0400 | s | step | (6 << 5) | 17) }
+            t.out(0x3800_0400 | s | step | (7 << 5) | if x.op is .RepMovs { 17 } else { 0 })
+            t.out(a64.sub_i(1, 1, 1))
+            t.back_to(0xB500_0001, top)?
+            t.land(skip)?
+        }
+        .Trap => t.stop(CODE_TRAP)?
+        .Jcc | .Jmp | .Call | .JmpTo | .CallTo | .Ret => fail t.refuse(x, "a branch in the wrong place")
+        _ => t.vector(x, live)?
+    }
+}
+
+/// `setcc` may write to memory, whose address must not disturb what `r` holds.
+pub fn T.set_kept(mut t: T, x: Insn, r: u32) fails { Refused } {
+    if x.a is .Mem {
+        t.out(a64.mov_w(23, r))
+        let p = t.place(x, 1)?
+        return t.move_at(p, 1, false, 0, 23)
+    }
+    t.set(x, x.a, 1, .None, r)?
+}
+
+/// After a comparison that is unequal if a product didn't fit.
+pub fn T.overflow_from_ne(mut t: T) {
+    t.out(a64.movz_w(20, 0) | 0x0020_0000 | (0x1000 << 5))
+    t.out(a64.movz_w(21, 0) | 0x0020_0000 | (0x2000 << 5))
+    t.out(x86.arm.csel(false, 20, 20, 21, x86.arm.NE))
+    t.out(a64.msr(a64.NZCV, 20))
+    t.form = .Sub
+    t.makers += 1
+}
+
+pub fn T.step_by_one(mut t: T, x: Insn, d: u32, a: u32, live: u32) fails { Refused } {
+    let op: Op = if x.op is .Inc { .Add } else { .Sub }
+    let keep = live & CF != 0 && live & (ZF | SF | OF) != 0
+    if live & (ZF | SF | OF) == 0 {
+        // Nothing here touches the machine's flags.
+        return t.arith(x, op, x.size, d, a, 31, .Some(1), live & PF)?
+    }
+    if keep {
+        t.settle(live)
+        t.out(a64.mrs(22, a64.NZCV))
+    }
+    t.arith(x, op, x.size, d, a, 31, .Some(1), live & ~CF)?
+    if keep {
+        t.out(a64.mrs(20, a64.NZCV))
+        t.out(x86.arm.lsr(false, 22, 22, 29))
+        t.out(x86.arm.bfi(true, 20, 22, 29, 1))
+        t.out(a64.msr(a64.NZCV, 20))
+        t.form = .Sub
+    }
+}
+
+pub fn T.multiply_wide(mut t: T, x: Insn, live: u32) fails { Refused } {
+    let size = x.size
+    let signed = x.op is .Imul
+    let b = t.value(x, x.a, size, .None, 17)?
+    let need = live & (CF | OF) != 0
+    if size < 4 {
+        let bits = size * 8
+        t.out(if signed { x86.arm.sbfx(false, 20, b, 0, bits) } else { x86.arm.ubfx(false, 20, b, 0, bits) })
+        t.out(if signed { x86.arm.sbfx(false, 21, 0, 0, bits) } else { x86.arm.ubfx(false, 21, 0, 0, bits) })
+        t.out(x86.arm.dnm(x86.arm.MUL, 20, 20, 21))
+        t.out(x86.arm.bfi(true, 0, 20, 0, 16))
+        if size == 2 {
+            t.out(x86.arm.lsr(false, 21, 20, 16))
+            t.out(x86.arm.bfi(true, 2, 21, 0, 16))
+        }
+        if need {
+            t.out(if signed { x86.arm.sbfx(false, 21, 20, 0, bits) } else { x86.arm.ubfx(false, 21, 20, 0, bits) })
+            t.out(x86.arm.reg(x86.arm.SUBS, false, 31, 20, 21, 0))
+        }
+    } else if size == 4 {
+        t.out(x86.arm.dnm(if signed { 0x9B20_7C00 } else { 0x9BA0_7C00 }, 20, 0, b))
+        t.out(a64.mov_w(0, 20))
+        t.out(x86.arm.lsr(true, 2, 20, 32))
+        if need { t.out(if signed { 0xEB20_C01F | (20 << 16) | (20 << 5) } else { x86.arm.small(x86.arm.SUBS, true, 31, 2, 0) ?? 0 }) }
+    } else {
+        t.out(x86.arm.dnm(if signed { 0x9B40_7C00 } else { 0x9BC0_7C00 }, 20, 0, b))
+        t.out(x86.arm.dnm(x86.arm.sf(x86.arm.MUL, true), 0, 0, b))
+        t.out(a64.mov(2, 20))
+        if need { t.out(if signed { x86.arm.reg(x86.arm.SUBS, true, 31, 2, 0, 63) | (2 << 22) } else { x86.arm.small(x86.arm.SUBS, true, 31, 2, 0) ?? 0 }) }
+    }
+    if need { t.overflow_from_ne() }
+}
+
+/// Stops the program where the processor would raise a divide error, and for 128-bit dividends
+/// that don't fit in 64 bits, which compilers don't produce.
+pub fn T.divide(mut t: T, x: Insn) fails { Refused } {
+    let size = x.size
+    let signed = x.op is .Idiv
+    let bits = size * 8
+    let b = t.value(x, x.a, size, .None, 17)?
+    let divide = x86.arm.sf(if signed { x86.arm.SDIV } else { x86.arm.UDIV }, true)
+    let bad: Vec<u64> = []
+    if size == 8 {
+        bad.push(t.here())
+        t.out(a64.cbz_x(b))
+        // The upper half must only repeat the sign.
+        t.out(if signed { x86.arm.reg(x86.arm.EOR, true, 20, 2, 0, 63) | (2 << 22) } else { a64.mov(20, 2) })
+        bad.push(t.here())
+        t.out(0xB500_0000 | 20)
+        if signed {
+            // The one quotient that doesn't fit.
+            t.out(x86.arm.reg(x86.arm.ORN, true, 20, 31, b, 0))
+            t.out(x86.arm.logical(x86.arm.EOR, true, 21, 0, 0x8000_0000_0000_0000) ?? 0)
+            t.out(x86.arm.reg(x86.arm.ORR, true, 20, 20, 21, 0))
+            bad.push(t.here())
+            t.out(a64.cbz_x(20))
+        }
+        t.out(x86.arm.dnm(divide, 20, 0, b))
+        t.out(x86.arm.dnm(0x9B00_8000, 2, 20, b))
+        t.out(a64.mov(0, 20))
+    } else {
+        // Everything fits in 64 bits.
+        t.out(if signed { x86.arm.sbfx(true, 19, b, 0, bits) } else { x86.arm.ubfx(true, 19, b, 0, bits) })
+        bad.push(t.here())
+        t.out(a64.cbz_x(19))
+        if size == 1 { t.out(x86.arm.ubfx(true, 20, 0, 0, 16)) } else {
+            t.out(x86.arm.ubfx(true, 20, 0, 0, bits))
+            t.out(x86.arm.bfi(true, 20, 2, bits, bits))
+        }
+        if signed && size < 4 { t.out(x86.arm.sbfx(true, 20, 20, 0, bits * 2)) }
+        t.out(x86.arm.dnm(divide, 21, 20, 19))
+        t.out(x86.arm.dnm(0x9B00_8000, 22, 21, 19) | (20 << 10))
+        t.out(if signed { x86.arm.sbfx(true, 23, 21, 0, bits) } else { x86.arm.ubfx(true, 23, 21, 0, bits) })
+        t.out(x86.arm.reg(x86.arm.EOR, true, 23, 23, 21, 0))
+        bad.push(t.here())
+        t.out(0xB500_0000 | 23)
+        t.set(x, .Reg(0), size, .None, 21)?
+        if size == 1 { t.out(x86.arm.bfi(true, 0, 22, 8, 8)) } else { t.set(x, .Reg(2), size, .None, 22)? }
+    }
+    let over = t.here()
+    t.out(0x1400_0000)
+    for w in bad { t.land(w)? }
+    t.stop(CODE_BAD_DIVISION)?
+    t.land(over)?
+}
+
+pub fn T.shift(mut t: T, x: Insn, live: u32) fails { Refused } {
+    let size = x.size
+    let bits = size * 8
+    let wide = size == 8
+    let width: u32 = if wide { 64 } else { 32 }
+    let turn = x.op is .Rol | .Ror
+    let p: Option<Place> = if x.a is .Mem { .Some(t.place(x, size)?) } else { .None }
+    let a = t.value(x, x.a, size, p, 17)?
+    let n = x.count()
+    if x.has_imm && n == 0 {
+        if size == 4 && x.a is .Reg(d) { t.out(a64.mov_w(d, d)) }
+        return
+    }
+    let wanted = if turn { live & (CF | OF) } else { live }
+    let carry = wanted & CF != 0
+    let over = wanted & OF != 0 && (!x.has_imm || n == 1)
+    // Whatever the count, the source with nothing above it that would shift in.
+    let from = a
+    if size < 4 {
+        if turn {
+            t.out(x86.arm.ubfx(false, 19, a, 0, bits))
+            t.out(x86.arm.reg(x86.arm.ORR, false, 19, 19, 19, bits))
+            if size == 1 { t.out(x86.arm.reg(x86.arm.ORR, false, 19, 19, 19, 16)) }
+            from = 19
+        } else if !(x.op is .Shl) {
+            t.out(if x.op is .Sar { x86.arm.sbfx(false, 19, a, 0, bits) } else { x86.arm.ubfx(false, 19, a, 0, bits) })
+            from = 19
+        }
+    }
+    let to: u32 = 23
+    let quick = wanted == 0 && x.a is .Reg(_) && size >= 4
+    if quick { to = direct(x.a, size, 23) }
+    if x.has_imm {
+        t.out(match x.op {
+            .Shl => x86.arm.lsl(wide, to, from, n)
+            .Shr => x86.arm.lsr(wide, to, from, n)
+            .Sar => x86.arm.asr(wide, to, from, n)
+            .Rol => x86.arm.extr(wide, to, from, from, (width - n) % width)
+            _ => x86.arm.extr(wide, to, from, from, n)
+        })
+    } else {
+        let by: u32 = 1
+        if x.op is .Rol {
+            t.out(x86.arm.reg(x86.arm.SUB, false, 22, 31, 1, 0))
+            by = 22
+        }
+        let op = match x.op {
+            .Shl => x86.arm.LSLV
+            .Shr => x86.arm.LSRV
+            .Sar => x86.arm.ASRV
+            _ => x86.arm.RORV
+        }
+        t.out(x86.arm.dnm(x86.arm.sf(op, wide), to, from, by))
+    }
+    if quick { return }
+    if wanted == 0 { return t.set(x, x.a, size, p, to)? }
+    let skip: u64 = 0
+    if !x.has_imm {
+        // A count of 0 leaves the flags alone.
+        t.settle(live)
+        t.out(x86.arm.ubfx(false, 24, 1, 0, if wide { 6 } else { 5 }))
+        skip = t.here()
+        t.out(0x3400_0000 | 24)
+    } else if turn { t.settle(live) }
+    // Bit 0 of `x20` becomes the last bit shifted out, bit 0 of `x21` the overflow.
+    if turn {
+        if carry || over { t.out(if x.op is .Rol { x86.arm.ubfx(wide, 20, to, 0, 1) } else { x86.arm.ubfx(wide, 20, to, bits - 1, 1) }) }
+        if over {
+            t.out(x86.arm.ubfx(wide, 21, to, if x.op is .Rol { bits - 1 } else { bits - 2 }, 1))
+            t.out(x86.arm.reg(x86.arm.EOR, false, 21, 21, 20, 0))
+        }
+        if !carry { t.keep_carry() }
+        t.splice(over)
+    } else {
+        if carry || over {
+            if x.has_imm {
+                if x.op is .Shl { if n > bits { t.out(a64.movz_w(20, 0)) } else { t.out(x86.arm.ubfx(wide, 20, from, bits - n, 1)) } } else { t.out(x86.arm.ubfx(wide, 20, from, n - 1, 1)) }
+            } else {
+                t.out(x86.arm.small(x86.arm.SUB, false, 22, 24, 1) ?? 0)
+                let op = if x.op is .Shl { x86.arm.LSLV } else if x.op is .Shr { x86.arm.LSRV } else { x86.arm.ASRV }
+                t.out(x86.arm.dnm(x86.arm.sf(op, wide), 20, from, 22))
+                t.out(x86.arm.ubfx(wide, 20, 20, if x.op is .Shl { bits - 1 } else { 0 }, 1))
+            }
+        }
+        if over {
+            match x.op {
+                .Shl => {
+                    t.out(x86.arm.ubfx(wide, 21, to, bits - 1, 1))
+                    t.out(x86.arm.reg(x86.arm.EOR, false, 21, 21, 20, 0))
+                }
+                .Shr => t.out(x86.arm.ubfx(wide, 21, from, bits - 1, 1))
+                _ => t.out(a64.movz_w(21, 0))
+            }
+        }
+        if wanted & ~PF != 0 {
+            let first = from
+            if size < 4 {
+                // `test_zero` uses `x20`.
+                t.out(x86.arm.lsl(false, 22, to, 32 - bits))
+                first = 22
+            } else { first = to }
+            t.out(x86.arm.small(x86.arm.SUBS, wide, 31, first, 0) ?? 0)
+            t.form = .Sub
+            if carry || over { t.splice(over) } else { t.makers += 1 }
+        }
+        t.keep_parity(to, live)
+    }
+    if !x.has_imm { t.land(skip)? }
+    t.set(x, x.a, size, p, to)?
+}
+
+/// Only overflow is wanted, so the carry that `splice` writes must be the one there is.
+pub fn T.keep_carry(mut t: T) { t.out(x86.arm.cset(20, x86.arm.CC)) }
+
+pub fn T.bit(mut t: T, x: Insn, live: u32) fails { Refused } {
+    let size = x.size
+    if size == 2 { fail t.refuse(x, "narrow") }
+    let wide = size == 8
+    let p: Option<Place> = if x.a is .Mem { .Some(t.place(x, size)?) } else { .None }
+    let a = t.value(x, x.a, size, p, 17)?
+    let n = x.count()
+    if live & CF != 0 {
+        // Reading comes first, as the result may replace either operand. The carry waits in `x23`.
+        if x.has_imm { t.out(x86.arm.ubfx(wide, 23, a, n, 1)) } else {
+            let .Reg(b) = x.b else { fail t.refuse(x, "an operand has the wrong kind") }
+            t.out(x86.arm.dnm(x86.arm.sf(x86.arm.LSRV, wide), 23, a, b))
+            t.out(x86.arm.ubfx(false, 23, 23, 0, 1))
+        }
+    }
+    if !(x.op is .Bt) {
+        t.out(a64.movz_w(20, 1))
+        if x.has_imm { t.out(x86.arm.lsl(wide, 20, 20, n)) } else if x.b is .Reg(b) { t.out(x86.arm.dnm(x86.arm.sf(x86.arm.LSLV, wide), 20, 20, b)) }
+        let d = direct(x.a, size, 17)
+        let op = if x.op is .Bts { x86.arm.ORR } else if x.op is .Btr { x86.arm.BIC } else { x86.arm.EOR }
+        t.out(x86.arm.reg(op, wide, d, a, 20, 0))
+        if d == 17 { t.set(x, x.a, size, p, 17)? }
+    }
+    if live & CF == 0 { return }
+    if live == CF {
+        // 0 - bit borrows exactly when the bit is set.
+        t.out(x86.arm.reg(x86.arm.SUBS, false, 31, 31, 23, 0))
+        t.form = .Sub
+        t.makers += 1
+        return
+    }
+    t.settle(live)
+    t.out(a64.mov_w(20, 23))
+    t.splice(false)
+}
+
+pub fn T.count_bits(mut t: T, x: Insn, live: u32) fails { Refused } {
+    let .Reg(d) = x.a else { fail t.refuse(x, "an operand has the wrong kind") }
+    let wide = x.size == 8
+    let b = t.value(x, x.b, x.size, .None, 17)?
+    if x.op is .Popcnt {
+        t.out(if wide { 0x9E67_0000 | (b << 5) | 16 } else { 0x1E27_0000 | (b << 5) | 16 })
+        t.out(0x0E20_5800 | (16 << 5) | 16)
+        t.out(0x0E31_B800 | (16 << 5) | 16)
+        t.out(0x1E26_0000 | (16 << 5) | d)
+        if live & ~PF != 0 { t.test_zero(d, 4) }
+        // The parity flag is clear here, so the kept byte must have odd parity.
+        if live & PF != 0 { t.out(a64.movz_w(26, 1)) }
+        return
+    }
+    let bits = x.size * 8
+    let source = b
+    if live & ~PF != 0 && x.op is .Tzcnt {
+        t.out(x86.arm.reg(x86.arm.ORR, wide, 19, 31, b, 0))
+        source = 19
+    }
+    if !(x.op is .Tzcnt) { t.out(x86.arm.small(x86.arm.SUBS, wide, 31, b, 0) ?? 0) }
+    if !(x.op is .Bsr) { t.out(x86.arm.dnm(x86.arm.sf(0x5AC0_0000, wide), 20, source, 0)) }
+    t.out(x86.arm.dnm(x86.arm.sf(0x5AC0_1000, wide), 20, if x.op is .Bsr { b } else { 20 }, 0))
+    if x.op is .Bsr { t.out(x86.arm.logical(x86.arm.EOR, false, 20, 20, (bits - 1).to_u64()) ?? 0) }
+    if x.op is .Tzcnt {
+        t.out(a64.mov(d, 20))
+        if live & ~PF != 0 {
+            // Carry is a source of zero, zero a result of zero.
+            t.out(x86.arm.small(x86.arm.SUBS, wide, 31, source, 0) ?? 0)
+            t.out(x86.arm.cset(20, x86.arm.EQ))
+            t.out(x86.arm.small(x86.arm.SUBS, false, 31, d, 0) ?? 0)
+            t.form = .Sub
+            t.splice(false)
+        }
+        return
+    }
+    // With a source of zero the register keeps its value.
+    t.out(x86.arm.csel(true, d, 20, d, x86.arm.NE))
+    t.form = .Sub
+}
+
+priv fn exclusive_load(size: u32, r: u32, at: u32) -> u32 { 0x085F_FC00 | (x86.arm.log2(size) << 30) | (at << 5) | r }
+priv fn exclusive_store(size: u32, status: u32, r: u32, at: u32) -> u32 { 0x0800_FC00 | (x86.arm.log2(size) << 30) | (status << 16) | (at << 5) | r }
+
+/// Read, change and write as one step. The flags are worked out afterwards from the old value.
+pub fn T.locked(mut t: T, x: Insn, live: u32) fails { Refused } {
+    if !(x.a is .Mem) { fail t.refuse(x, "without memory") }
+    let size = x.size
+    let wide = size == 8
+    if x.op is .Adc | .Sbb { fail t.refuse(x, "locked with carry") }
+    let p = t.place(x, size)?
+    let at = t.ordered_pointer(p, size)
+    let one = x.op is .Inc | .Dec
+    let b = if one { 19 } else { t.value(x, x.b, size, .None, 19)? }
+    if one { t.out(a64.movz_w(19, 1)) }
+    if x.op is .Cmpxchg {
+        let old: u32 = 0
+        if size < 4 {
+            t.out(x86.arm.ubfx(false, 20, 0, 0, size * 8))
+            old = 20
+        }
+        let top = t.here()
+        t.out(exclusive_load(size, 17, at))
+        t.out(x86.arm.reg(x86.arm.EOR, wide, 21, 17, old, 0))
+        let out = t.here()
+        t.out((if wide { 0xB500_0000 } else { 0x3500_0000 }) | 21)
+        t.out(exclusive_store(size, 22, b, at))
+        t.back_to(0x3500_0000 | 22, top)?
+        t.land(out)?
+        t.out(x86.arm.DMB)
+        if size >= 4 {
+            t.arith(x, .Cmp, size, 31, 0, 17, .None, live | ZF)?
+            t.out(x86.arm.csel(true, 0, 0, 17, x86.arm.EQ))
+            return
+        }
+        t.out(a64.mov(19, 17))
+        t.arith(x, .Cmp, size, 31, 0, 17, .None, live)?
+        t.out(x86.arm.bfi(true, 0, 19, 0, size * 8))
+        return
+    }
+    let op = if x.op is .Inc | .Add | .Xadd { x86.arm.ADD } else if x.op is .Dec | .Sub { x86.arm.SUB } else if x.op is .And { x86.arm.AND } else if x.op is .Or { x86.arm.ORR } else { x86.arm.EOR }
+    let top = t.here()
+    t.out(exclusive_load(size, 17, at))
+    t.out(x86.arm.reg(op, wide, 20, 17, if b == 31 { 31 } else { b }, 0))
+    t.out(exclusive_store(size, 22, 20, at))
+    t.back_to(0x3500_0000 | 22, top)?
+    t.out(x86.arm.DMB)
+    if live != 0 {
+        if one { t.step_by_one(x, 23, 17, live)? } else { t.arith(x, if x.op is .Xadd { .Add } else { x.op }, size, 23, 17, b, .None, live)? }
+    }
+    if x.op is .Xadd { t.set(x, x.b, size, .None, 17)? }
+}

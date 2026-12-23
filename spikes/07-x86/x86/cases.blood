@@ -1,0 +1,311 @@
+/// Random single instructions, each in a function that loads every register from a record, runs the
+/// instruction after one that sets flags, and stores the registers and each defined flag.
+namespace x86
+
+/// Where things are in the record, whose address is the same in every run.
+pub const RECORD: u64 = 0x10_0000_0000
+const REC_VEC: u64 = 128
+const REC_FLAGS: u64 = 384
+const REC_MEM: u64 = 512
+const REC_MIDDLE: u64 = 768
+pub const REC_SIZE: u64 = 1024
+
+pub struct Rng { pub s: u64 }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s += 0x9E37_79B9_7F4A_7C15
+    let z = r.s
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+/// A register the tested code may use: not `rsp`, and not `r15`, which holds the record.
+fn some_register(mut r: Rng) -> u32 {
+    let n = r.below(14).to_u32()
+    if n >= 4 { n + 1 } else { n }
+}
+
+fn modrm(mode: u32, reg: u32, low: u32) -> u8 { ((mode << 6) | ((reg & 7) << 3) | (low & 7)).to_u8() }
+
+/// Moves between a register and the record at `r15`.
+fn record_move(mut b: std.bytes.Bytes, op: u8, reg: u32, at: u64) {
+    b.push_byte((0x49 | ((reg >> 3) << 2)).to_u8())
+    b.push_byte(op)
+    b.push_byte(modrm(2, reg, 7))
+    b.push_u32_le(at.to_u32())
+}
+
+fn vector_move(mut b: std.bytes.Bytes, op: u8, reg: u32) {
+    b.push_byte((0x41 | ((reg >> 3) << 2)).to_u8())
+    b.push_byte(0x0F)
+    b.push_byte(op)
+    b.push_byte(modrm(2, reg, 7))
+    b.push_u32_le((REC_VEC + reg.to_u64() * 16).to_u32())
+}
+
+/// One tested instruction, or a short sequence for division, with the flags it defines.
+fn candidate(mut r: Rng) -> Option<(Vec<u8>, u32)> {
+    let b = std.bytes.Bytes.new()
+    if r.below(40) == 0 { return .Some(division(mut r)) }
+    let two = r.below(3) != 0
+    let memory = r.below(100) < 40
+    let c = r.below(256).to_u32()
+    // `mov cl, n`, so that a shift's count, and so its defined flags, are known.
+    let count: Option<u32> = if !two && (c == 0xD2 || c == 0xD3) { .Some(r.below(if r.below(2) == 0 { 4 } else { 80 }).to_u32()) } else { .None }
+    if count is .Some(n) {
+        b.push_byte(0xB1)
+        b.push_byte(n.to_u8())
+    }
+    let start = b.len()
+    if memory && r.below(8) == 0 { b.push_byte(0xF0) }
+    if r.below(4) == 0 || (two && r.below(3) == 0) { b.push_byte(0x66) }
+    if two && r.below(3) == 0 { b.push_byte(if r.below(2) == 0 { 0xF2 } else { 0xF3 }) }
+    if r.below(2) == 0 {
+        // Memory is always based on `rdi`, with `rsi` as the index.
+        b.push_byte((0x40 | r.below(16).to_u32() & (if memory { 0xC } else { 0xF })).to_u8())
+    }
+    if two { b.push_byte(0x0F) }
+    b.push_byte(c.to_u8())
+    let reg = r.below(8).to_u32()
+    let aligned = r.below(2) == 0
+    let near = if aligned { r.below(8).to_i64() * 16 - 64 } else { r.below(120).to_i64() - 64 }
+    if !memory { b.push_byte(modrm(3, reg, r.below(8).to_u32())) } else if r.below(3) == 0 {
+        b.push_byte(modrm(1, reg, 4))
+        b.push_byte((r.below(4).to_u32() << 6 | 6 << 3 | 7).to_u8())
+        b.push_byte(near.to_u8())
+    } else if r.below(4) == 0 { b.push_byte(modrm(0, reg, 7)) } else {
+        let far = r.below(4) == 0
+        b.push_byte(modrm(if far { 2 } else { 1 }, reg, 7))
+        if far { b.push_u32_le(near.to_u32()) } else { b.push_byte(near.to_u8()) }
+    }
+    for _ in 0..8 { b.push_byte(r.next().to_u8()) }
+    let x = decode(b, start) catch { Unknown { .. } => return .None }
+    if !testable(x) { return .None }
+    // Without a known count, neither are the flags it defines.
+    if x.op is .Shl | .Shr | .Sar | .Rol | .Ror && !x.has_imm && !(count is .Some(_)) { return .None }
+    if count is .Some(n) {
+        x.imm = n.to_i64()
+        x.has_imm = true
+    }
+    b.truncate(x.end())
+    // The translator refuses `shld` and `shrd` when their flags are wanted.
+    .Some((b.into_vec(), if x.op is .Shld | .Shrd { 0 } else { x.flags_defined() }))
+}
+
+fn allowed(a: Arg) -> bool {
+    match a {
+        .Reg(n) => n != 4 && n != 15
+        _ => true
+    }
+}
+
+fn testable(x: Insn) -> bool {
+    match x.op {
+        .Nop | .Push | .Pop | .Leave | .Jcc | .Jmp | .Call | .JmpTo | .CallTo | .Ret | .Trap | .RepMovs | .RepStos | .Div | .Idiv => return false
+        // The comparison number of `cmpps` has only 3 bits without AVX.
+        .VFCmp if x.imm < 0 || x.imm > 7 => return false
+        .Adc | .Sbb if x.size < 4 => return false
+        .Shld | .Shrd if !x.has_imm || x.size < 4 => return false
+        .Bt | .Bts | .Btr | .Btc if x.size < 4 => return false
+        _ => {}
+    }
+    if !allowed(x.a) || !allowed(x.b) { return false }
+    let memory = x.a is .Mem || x.b is .Mem
+    if memory && (x.base != 7 || x.disp < -64 || x.disp > 64) { return false }
+    if memory && (x.index != NONE && x.index != 6) { return false }
+    // Whole vectors must be aligned, except for moves; and locked operations here never cross a boundary.
+    if memory && (x.from == 16 || x.locked || x.op is .Xchg | .Xadd | .Cmpxchg) && (x.disp % 16 != 0 || x.index != NONE) { return false }
+    true
+}
+
+/// A division that can't fail: a zero or sign-extended upper half, a divisor that isn't 0.
+fn division(mut r: Rng) -> (Vec<u8>, u32) {
+    let b = std.bytes.Bytes.new()
+    let signed = r.below(2) == 0
+    let wide = r.below(2) == 0
+    let by = [1u32, 3, 6, 7, 8, 9, 10, 14][r.below(8)]
+    // shr rax, 1; then cqo, cdq or xor edx, edx; or by, 1; div or idiv by.
+    b.push_bytes(if wide { b"\x48\xD1\xE8" } else { b"\x90\xD1\xE8" })
+    if signed {
+        if wide { b.push_byte(0x48) }
+        b.push_byte(0x99)
+    } else { b.push_bytes(b"\x31\xD2") }
+    let rex = (if wide { 0x48u32 } else { 0x40 }) | (by >> 3)
+    b.push_byte(rex.to_u8())
+    b.push_byte(0x83)
+    b.push_byte(modrm(3, 1, by))
+    b.push_byte(1)
+    b.push_byte(rex.to_u8())
+    b.push_byte(0xF7)
+    b.push_byte(modrm(3, if signed { 7 } else { 6 }, by))
+    (b.into_vec(), 0)
+}
+
+const MARK: [u8; 3] = b"\x0F\x1F\xC0"
+
+fn write_case(mut b: std.bytes.Bytes, mut r: Rng, tested: [u8], defined: u32) {
+    b.push_bytes(b"\x53\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x49\x89\xCF")
+    for i in 0u32..16 { vector_move(mut b, 0x10, i) }
+    for i in 0u32..15 { if i != 4 { record_move(mut b, 0x8B, i, i.to_u64() * 8) } }
+    let (x, y) = (some_register(mut r), some_register(mut r))
+    if r.below(6) == 0 { b.push_bytes(b"\x66\x0F\x2E\xCA") } else {
+        // The destination must not be the base or the index.
+        if x == 6 || x == 7 { x = 9 }
+        b.push_byte(((if r.below(2) == 0 { 0x48u32 } else { 0x40 }) | (y >> 3) << 2 | x >> 3).to_u8())
+        b.push_byte([0x01u8, 0x29, 0x39, 0x85, 0x21, 0x31][r.below(6)])
+        b.push_byte(modrm(3, y, x))
+    }
+    b.push_bytes(MARK)
+    b.push_bytes(tested)
+    b.push_bytes(MARK)
+    // Ending a block here makes the flags pass through their common form.
+    if r.below(3) == 0 && defined != 0 {
+        b.push_byte(0x70 + r.below(16).to_u8())
+        b.push_byte(0)
+    }
+    for k in 0u32..5 {
+        if (defined >> k) & 1 == 0 { continue }
+        let cc = [2u32, 10, 4, 8, 0][k] + r.below(2).to_u32()
+        b.push_bytes(b"\x41\x0F")
+        b.push_byte((0x90 + cc).to_u8())
+        b.push_byte(modrm(2, 0, 7))
+        b.push_u32_le((REC_FLAGS + k.to_u64()).to_u32())
+    }
+    for i in 0u32..15 { if i != 4 { record_move(mut b, 0x89, i, i.to_u64() * 8) } }
+    for i in 0u32..16 { vector_move(mut b, 0x11, i) }
+    b.push_bytes(b"\x41\x5F\x41\x5E\x41\x5D\x41\x5C\x5F\x5E\x5D\x5B\xC3")
+}
+
+/// A program of `count` cases.
+pub fn make_cases(count: u64, seed: u64) -> Vec<u8> {
+    let r = Rng { s: seed }
+    let b = std.bytes.Bytes.new()
+    let spans: Vec<Span> = []
+    while spans.len() < count {
+        let from = b.len()
+        if candidate(mut r) is .Some(c) {
+            write_case(mut b, mut r, c.0, c.1)
+            spans.push(Span { from: 0x1000 + from, to: 0x1000 + b.len() })
+        }
+    }
+    write_exe(b, spans)
+}
+
+const FLOATS: [u64; 16] = [
+    0, 0x8000_0000_0000_0000, 0x3FF0_0000_0000_0000, 0xBFF8_0000_0000_0000, 0x4005_BF0A_8B14_5769, 0x41DF_FFFF_FFC0_0000, 0x41E0_0000_0000_0000, 0xC1E0_0000_0000_0000,
+    0x43E0_0000_0000_0000, 0xC3E0_0000_0000_0000, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0000, 0x0000_0000_0000_0001, 0x7FEF_FFFF_FFFF_FFFF, 0x4059_0CCC_CCCC_CCCD,
+]
+const SMALL_FLOATS: [u64; 12] = [0, 0x8000_0000, 0x3F80_0000, 0xBFC0_0000, 0x402D_F854, 0x4F00_0000, 0xCF00_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 1, 0x42C8_6666]
+
+fn some_value(mut r: Rng) -> u64 {
+    match r.below(8) {
+        0 => r.below(10)
+        1 => 0u64.wrapping_sub(r.below(10))
+        2 => 1u64 << r.below(64)
+        3 => (1u64 << r.below(64)).wrapping_sub(1)
+        4 => r.next() & 0xFFFF_FFFF
+        _ => r.next()
+    }
+}
+
+/// Fills a record with values that reach edge cases often. Registers 6 and 7 are an index and an address.
+pub fn fill_record(mut r: Rng, mut b: Vec<u8>) {
+    for i in 0..REC_SIZE / 8 {
+        let v = some_value(mut r)
+        if i == 6 { v = r.below(4) }
+        if i == 7 { v = RECORD + REC_MIDDLE }
+        if (i >= 16 && i < 48) || i >= 64 {
+            v = match r.below(6) {
+                0 | 1 => FLOATS[r.below(16)]
+                2 | 3 => SMALL_FLOATS[r.below(12)] | (SMALL_FLOATS[r.below(12)] << 32)
+                4 => (r.below(2000).to_i64() - 1000).to_f64().to_bits()
+                _ => v
+            }
+        }
+        if i >= 48 && i < 64 { v = 0xEEEE_EEEE_EEEE_EEEE }
+        for k in 0..8 { b[i * 8 + k] = (v >> (k * 8)).to_u8() }
+    }
+}
+
+/// How a difference in one 8-byte part of a record looks: 0 none, 1 only the sign of a NaN, or which
+/// of two NaNs, 2 a real one.
+fn difference(a: [u8], b: [u8], at: u64, double: bool) -> u64 {
+    let (x, y): (u64, u64) = (0, 0)
+    for k in 0..8 {
+        x |= a[at + k].to_u64() << (k * 8)
+        y |= b[at + k].to_u64() << (k * 8)
+    }
+    if x == y { return 0 }
+    if double { return if x << 1 > 0xFFE0_0000_0000_0000 && y << 1 > 0xFFE0_0000_0000_0000 { 1 } else { 2 } }
+    for half in [0u64, 32] {
+        let (p, q) = ((x >> half) & 0xFFFF_FFFF, (y >> half) & 0xFFFF_FFFF)
+        if p != q && !(p & 0x7FFF_FFFF > 0x7F80_0000 && q & 0x7FFF_FFFF > 0x7F80_0000) { return 2 }
+    }
+    1
+}
+
+fn marked(b: [u8], at: u64) -> bool { b[at] == MARK[0] && b[at + 1] == MARK[1] && b[at + 2] == MARK[2] }
+
+fn read_case(b: [u8], at: u64) -> Insn fails { Refused } { decode(b, at) catch { Unknown { .. } => fail Refused { why: "a case can't be read", at } } }
+
+/// Compares the records two runs left, and describes what differs.
+pub fn compare(exe: Exe, a: [u8], b: [u8], states: u64) -> str fails { Refused } {
+    let size = REC_SIZE * states
+    if a.len() != b.len() || a.len() != exe.functions.len() * size { fail Refused { why: "the results have different sizes", at: a.len() } }
+    let seen: Map<str, u64> = Map.new()
+    let shown: Map<str, u64> = Map.new()
+    let bad: Map<str, u64> = Map.new()
+    let nans: Map<str, u64> = Map.new()
+    let out = ""
+    let wrong: u64 = 0
+    let nan_only: u64 = 0
+    for i in 0..exe.functions.len() {
+        let at = exe.functions[i].from
+        while !marked(exe.bytes, at) { at = read_case(exe.bytes, at)?.end() }
+        at += 3
+        let x = read_case(exe.bytes, at)?
+        while !marked(exe.bytes, x.end()) { x = read_case(exe.bytes, x.end())? }
+        let name = "${x.op}"
+        count_in(mut seen, name)
+        let double = x.lane() == 8 || (x.op is .VFToF && x.lane() == 4)
+        for s in 0..states {
+            let from = i * size + s * REC_SIZE
+            let worst: u64 = 0
+            let where: u64 = 0
+            for k in 0..REC_SIZE / 8 {
+                let d = difference(a, b, from + k * 8, double)
+                if d == 1 && !(k >= 16 && k < 48) { d = 2 }
+                if d > worst {
+                    worst = d
+                    where = k * 8
+                }
+            }
+            if worst == 1 {
+                nan_only += 1
+                count_in(mut nans, name)
+            }
+            if worst == 2 {
+                wrong += 1
+                count_in(mut bad, name)
+                if (shown.lookup(name) ?? 0) < 2 {
+                    count_in(mut shown, name)
+                    out.push("case $i state $s ${name} ${bytes_at(exe.bytes, at)}differs at $where: ${bytes_at(a, from + where)}and ${bytes_at(b, from + where)}\n")
+                }
+            }
+        }
+    }
+    out.push("${exe.functions.len()} instructions of ${seen.len()} kinds, $states states each: $wrong wrong, $nan_only differ only in which NaN\n")
+    for k in seen.keys_view() {
+        if (bad.lookup(k) ?? 0) + (nans.lookup(k) ?? 0) > 0 { out.push("  $k: ${bad.lookup(k) ?? 0} wrong, ${nans.lookup(k) ?? 0} NaN\n") }
+    }
+    out
+}
+
+fn count_in(mut m: Map<str, u64>, k: str) {
+    let n = m.lookup(k) ?? 0
+    m.insert(k.clone(), n + 1)
+}

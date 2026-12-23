@@ -1,0 +1,507 @@
+/// The real window, and the copies into it. They are made on the program's own device and queue, by
+/// whichever thread presents.
+namespace switch.vulkan
+
+/// How many copies may be on their way. This is what keeps the program from running ahead of the GPU.
+const SLOTS: u64 = 3
+const MAX_SHOWN: u64 = 8
+
+const NO_WINDOW: u32 = 0
+const ANDROID: u32 = 1
+const HEADLESS: u32 = 2
+
+/// Which window there is. The app writes it, under a lock that nobody holds for long.
+@repr(C) @derive(Copy)
+struct Wish {
+    kind: u32
+    /// Counts the changes, because a new window can have an old one's address.
+    changes: u32
+    /// `ANativeWindow`
+    window: u64
+    /// For a headless window, which has no size.
+    width: u32
+    height: u32
+}
+
+const NO_WISH: Wish = Wish { kind: 0, changes: 0, window: 0, width: 0, height: 0 }
+
+@repr(C) @derive(Copy)
+struct Presenter {
+    /// The window that `surface` is for.
+    window: Wish
+    surface: u64
+    chain: u64
+    /// Of the pictures that the chain was made for.
+    format: u32
+    width: u32
+    height: u32
+    count: u32
+    images: [u64; 8]
+    /// Signalled when an image is ready to show; one for each.
+    drawn: [u64; 8]
+    pool: u64
+    commands: [u64; 3]
+    /// Signalled when the slot's copy is done.
+    fences: [u64; 3]
+    /// Whether the fence belongs to a copy.
+    busy: [u32; 3]
+    stale: u32
+    /// Signalled when the window's image can be written to.
+    acquired: [u64; 3]
+    frames: u64
+}
+
+const NO_PRESENTER: Presenter = Presenter {
+    window: NO_WISH, surface: 0, chain: 0, format: 0, width: 0, height: 0, count: 0, images: [0; 8], drawn: [0; 8]
+    pool: 0, commands: [0; 3], fences: [0; 3], busy: [0; 3], stale: 0, acquired: [0; 3], frames: 0
+}
+
+@derive(Copy)
+struct Picture { image: u64, format: u32, width: u32, height: u32 }
+
+const FOREVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// How long the window may take to give us an image.
+priv const ACQUIRE_NS: u64 = 500_000_000
+/// How long the app's main thread may wait for a copy.
+priv const CLOSE_NS: u64 = 1_000_000_000
+
+// For the app.
+
+/// Has pictures shown in `window` from the next one on.
+pub fn open_window(s: System, window: gfx.Surface) needs { host.C, std.Unsafe } { wish(layer_at(s.address), window_wish(.Some(window))) }
+
+/// Returns once nothing uses the window any more. If a copy takes longer than a second it returns
+/// anyway: the driver holds the window until the copy is done, and the program lets go of it then.
+pub fn close_window(s: System) needs { Gpu, Timed } {
+    let l = layer_at(s.address)
+    wish(l, NO_WISH)
+    // This lock goes by the time of day.
+    let now: [i64; 2] = [0, 0]
+    let _ = host.C.clock_gettime(0, mut now)
+    if Timed.lock(l.window_lock, [now[0] + 1, now[1]]) != 0 { return }
+    let _ = follow_window(l, CLOSE_NS)
+    let _ = host.C.mutex_unlock(l.window_lock)
+}
+
+pub shareable extern service Timed {
+    fn lock(mutex: u64, @ptr until: [i64]) -> i32 = "pthread_mutex_timedlock"
+}
+
+fn window_wish(window: Option<gfx.Surface>) -> Wish {
+    match window {
+        .Some(.Android(at)) => Wish { kind: ANDROID, window: at, ..NO_WISH }
+        .Some(.Headless { width, height }) => Wish { kind: HEADLESS, width, height, ..NO_WISH }
+        .None => NO_WISH
+    }
+}
+
+/// The size of the last picture shown and of the window it was in, or zeros.
+pub fn shown_sizes(s: System) -> [u32; 4] needs { host.C, std.Unsafe } {
+    let l = layer_at(s.address)
+    let _ = host.C.mutex_lock(l.wish_lock)
+    let sizes = host.at<[u32; 4]>(l.sizes).read()
+    let _ = host.C.mutex_unlock(l.wish_lock)
+    sizes
+}
+
+priv fn note_sizes(l: Layer, from: Picture, p: Presenter) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(l.wish_lock)
+    host.at<[u32; 4]>(l.sizes).write([from.width, from.height, p.width, p.height])
+    let _ = host.C.mutex_unlock(l.wish_lock)
+}
+
+priv fn wish(l: Layer, new: Wish) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(l.wish_lock)
+    let place = host.at<Wish>(l.wish)
+    place.write(Wish { changes: std.u32.wrapping_add(place.read().changes, 1), ..new })
+    let _ = host.C.mutex_unlock(l.wish_lock)
+}
+
+fn wish_of(l: Layer) -> Wish needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(l.wish_lock)
+    let w = host.at<Wish>(l.wish).read()
+    let _ = host.C.mutex_unlock(l.wish_lock)
+    w
+}
+
+// Below here the caller holds `window_lock`.
+
+/// Lets go of a window that isn't there any more. Answers false if its copies take longer than `limit`.
+priv fn follow_window(l: Layer, limit: u64) -> bool needs { Gpu } {
+    let p = host.at<Presenter>(l.presenter).read()
+    if p.window.changes == wish_of(l).changes { return true }
+    if !wait_for_copies(l, p, limit) { return false }
+    drop_surface(l)
+    true
+}
+
+/// Waits until the GPU doesn't use the program's images or the window's for a copy any more.
+fn wait_for_copies(l: Layer, p: Presenter, limit: u64) -> bool needs { Gpu } {
+    let s = state_of(l)
+    let fences: Vec<u64> = [p.fences[n] for n in 0..SLOTS if p.busy[n] != 0]
+    if fences.is_empty() || s.device == 0 { return true }
+    with_room(0x100) { r => vk.Calls.wait_for_fences(s.found.wait_for_fences, s.device, fences.len().to_u32(), r.list(fences), 1, limit) != vk.TIMEOUT }
+}
+
+/// The copies must be done.
+fn drop_surface(l: Layer) needs { Gpu } {
+    let place = host.at<Presenter>(l.presenter)
+    let p = place.read()
+    let s = state_of(l)
+    drop_chain(s, mut p)
+    if p.surface != 0 { vk.Calls.destroy_surface_khr(s.found.destroy_surface, s.instance, p.surface, 0) }
+    p.surface = 0
+    p.window = NO_WISH
+    place.write(p)
+}
+
+priv fn drop_chain(s: State, mut p: Presenter) needs { Gpu } {
+    for n in 0..p.count.to_u64() { vk.Calls.destroy_semaphore(s.found.destroy_semaphore, s.device, p.drawn[n], 0) }
+    if p.chain != 0 { vk.Calls.destroy_swapchain_khr(s.found.destroy_swapchain, s.device, p.chain, 0) }
+    p.chain = 0
+    p.count = 0
+}
+
+/// Everything that belongs to the device, before that goes away.
+fn drop_presenter(l: Layer) needs { Gpu } {
+    let place = host.at<Presenter>(l.presenter)
+    let _ = wait_for_copies(l, place.read(), FOREVER)
+    drop_surface(l)
+    let p = place.read()
+    let s = state_of(l)
+    if p.pool == 0 { return }
+    for n in 0..SLOTS {
+        vk.Calls.destroy_fence(s.found.destroy_fence, s.device, p.fences[n], 0)
+        vk.Calls.destroy_semaphore(s.found.destroy_semaphore, s.device, p.acquired[n], 0)
+    }
+    vk.Calls.destroy_command_pool(s.found.destroy_command_pool, s.device, p.pool, 0)
+    place.write(NO_PRESENTER)
+}
+
+/// One of the driver's functions that make something from a struct.
+priv fn make(l: Layer, f: |State, u64| -> i32) -> Result<u64, i32> needs { Gpu } {
+    let s = state_of(l)
+    with_room(16) { r =>
+        let out = r.take(8)
+        let result = f(s, out)
+        if result < 0 { Result.Err(result) } else { Result.Ok(host.at<u64>(out).read()) }
+    }
+}
+
+priv fn make_semaphore(l: Layer) -> Result<u64, i32> needs { Gpu } {
+    with_room(64) { r =>
+        let info = r.put(vk.SemaphoreCreateInfo {})
+        make(l) { s, out => vk.Calls.create_semaphore(s.found.create_semaphore, s.device, info, 0, out) }
+    }
+}
+
+priv fn prepare_slots(l: Layer, mut p: Presenter) -> i32 needs { Gpu } {
+    if p.pool != 0 { return 0 }
+    with_room(0x200) { r =>
+        // Buffers are used again one by one.
+        let info = r.put(vk.CommandPoolCreateInfo { flags: vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_index: state_of(l).family })
+        match (make(l) { s, out => vk.Calls.create_command_pool(s.found.create_command_pool, s.device, info, 0, out) }) {
+            .Err(e) => return e
+            .Ok(pool) => p.pool = pool
+        }
+        let fence = r.put(vk.FenceCreateInfo {})
+        for n in 0..SLOTS {
+            let which = r.put(vk.CommandBufferAllocateInfo { command_pool: p.pool, command_buffer_count: 1 })
+            match (make(l) { s, out => vk.Calls.allocate_command_buffers(s.found.allocate_command_buffers, s.device, which, out) }) {
+                .Err(e) => return e
+                .Ok(commands) => p.commands[n] = commands
+            }
+            match (make(l) { s, out => vk.Calls.create_fence(s.found.create_fence, s.device, fence, 0, out) }) {
+                .Err(e) => return e
+                .Ok(made) => p.fences[n] = made
+            }
+            match make_semaphore(l) {
+                .Err(e) => return e
+                .Ok(made) => p.acquired[n] = made
+            }
+        }
+        0
+    }
+}
+
+/// Copies a picture into the window after `waits`. Without a window the semaphores are still used up,
+/// as the program expects. Only fails if the GPU does.
+fn show(c: Call, mut p: Presenter, from: Picture, waits: [u64]) -> i32 needs { Gpu } {
+    let l = c.l
+    let result = prepare_slots(l, mut p)
+    if result != 0 { return result }
+    let s = state_of(l)
+    let slot = p.frames % SLOTS
+    p.frames += 1
+    if p.busy[slot] != 0 {
+        with_room(16) { r =>
+            let fence = r.put(p.fences[slot])
+            let _ = vk.Calls.wait_for_fences(s.found.wait_for_fences, s.device, 1, fence, 1, FOREVER)
+            let _ = vk.Calls.reset_fences(s.found.reset_fences, s.device, 1, fence)
+        }
+        p.busy[slot] = 0
+    }
+    let target = next_image(c, mut p, from.format, slot)
+    with_room(0x1000) { r =>
+        let all: Vec<u64> = [w for w in waits]
+        let info = vk.SubmitInfo {}
+        if target is .Some(n) {
+            record_copy(s, mut r, p, from, slot, n)
+            note_sizes(l, from, p)
+            all.push(p.acquired[slot])
+            info = vk.SubmitInfo { command_buffer_count: 1, p_command_buffers: r.put(p.commands[slot]), signal_semaphore_count: 1, p_signal_semaphores: r.put(p.drawn[n]), ..info }
+        }
+        // The copy is all that waits, so everything else in the queue can start.
+        let stages: Vec<u32> = [vk.PIPELINE_STAGE_TRANSFER_BIT for _ in all]
+        let submit = r.put(vk.SubmitInfo { wait_semaphore_count: all.len().to_u32(), p_wait_semaphores: r.list(all), p_wait_dst_stage_mask: r.list(stages), ..info })
+        let shown: i32 = 0
+        let _ = host.C.mutex_lock(l.queue_lock)
+        let result = vk.Calls.queue_submit(s.found.queue_submit, s.queue, 1, submit, p.fences[slot])
+        if target is .Some(n) && result == 0 {
+            let present = r.put(vk.PresentInfoKHR {
+                wait_semaphore_count: 1, p_wait_semaphores: r.put(p.drawn[n]), swapchain_count: 1, p_swapchains: r.put(p.chain), p_image_indices: r.put(n.to_u32())
+            })
+            shown = vk.Calls.queue_present_khr(s.found.queue_present, s.queue, present)
+        }
+        let _ = host.C.mutex_unlock(l.queue_lock)
+        if result != 0 { return result }
+        p.busy[slot] = 1
+        // "Suboptimal" can also mean that the screen is turned, which a new swapchain wouldn't change.
+        if shown < 0 { p.stale = 1 }
+        if shown == vk.ERROR_DEVICE_LOST { shown } else { 0 }
+    }
+}
+
+/// The number of the window's image to copy to, or none if this picture can't be shown.
+priv fn next_image(c: Call, mut p: Presenter, format: u32, slot: u64) -> Option<u64> needs { Gpu } {
+    let l = c.l
+    let s = state_of(l)
+    let now = wish_of(l)
+    if now.changes != p.window.changes {
+        let _ = wait_for_copies(l, p, FOREVER)
+        host.at<Presenter>(l.presenter).write(p)
+        drop_surface(l)
+        p = host.at<Presenter>(l.presenter).read()
+        p.window = now
+        if now.kind != NO_WINDOW { open_surface(c, mut p) }
+    }
+    if p.surface == 0 { return .None }
+    for _ in 0..2 {
+        if !fits_window(l, mut p, format) {
+            let result = make_chain(c, mut p, format)
+            if result < 0 {
+                if is_first(l, NOTE_WINDOW) { c.log("can't show pictures in the window: error $result") }
+                return .None
+            }
+        }
+        if p.chain == 0 { return .None }
+        let chain = p.chain
+        let (result, n) = with_room(16) { r =>
+            let out = r.take(8)
+            let result = vk.Calls.acquire_next_image_khr(s.found.acquire_next_image, s.device, chain, ACQUIRE_NS, p.acquired[slot], 0, out)
+            (result, host.at<u32>(out).read().to_u64())
+        }
+        if result == 0 || result == vk.SUBOPTIMAL_KHR { return .Some(n) }
+        if result != vk.ERROR_OUT_OF_DATE_KHR { return .None }
+        p.stale = 1
+    }
+    .None
+}
+
+priv fn open_surface(c: Call, mut p: Presenter) needs { Gpu } {
+    let l = c.l
+    let window = p.window
+    let made = with_room(0x100) { r =>
+        make(l) { s, out =>
+            if window.kind == ANDROID {
+                let info = r.put(vk.AndroidSurfaceCreateInfoKHR { window: window.window })
+                if s.found.create_android_surface == 0 { vk.ERROR_EXTENSION_NOT_PRESENT } else { vk.Calls.create_android_surface_khr(s.found.create_android_surface, s.instance, info, 0, out) }
+            } else {
+                let info = r.put(vk.HeadlessSurfaceCreateInfoEXT {})
+                if s.found.create_headless_surface == 0 { vk.ERROR_EXTENSION_NOT_PRESENT } else { vk.Calls.create_headless_surface_ext(s.found.create_headless_surface, s.instance, info, 0, out) }
+            }
+        }
+    }
+    match made {
+        .Err(e) => if is_first(l, NOTE_WINDOW) { c.log("can't open the window: error $e") }
+        .Ok(surface) => {
+            p.surface = surface
+            p.stale = 1
+            let usable = make(l) { s, out => vk.Calls.get_physical_device_surface_support_khr(s.found.surface_support, s.physical, s.family, surface, out) }
+            if usable != Result.Ok(1) {
+                c.log("the GPU can't draw to this window")
+                vk.Calls.destroy_surface_khr(state_of(l).found.destroy_surface, state_of(l).instance, surface, 0)
+                p.surface = 0
+            }
+        }
+    }
+}
+
+priv fn window_facts(l: Layer, p: Presenter) -> vk.SurfaceCapabilitiesKHR needs { Gpu } {
+    let s = state_of(l)
+    let facts = with_room(0x100) { r =>
+        let at = r.put(vk.SurfaceCapabilitiesKHR {})
+        let _ = vk.Calls.get_physical_device_surface_capabilities_khr(s.found.surface_capabilities, s.physical, p.surface, at)
+        host.at<vk.SurfaceCapabilitiesKHR>(at).read()
+    }
+    // Some windows leave their size to us.
+    if facts.current_extent.width == 0xFFFF_FFFF { facts.current_extent = vk.Extent2D { width: p.window.width, height: p.window.height } }
+    facts
+}
+
+/// Android says that a window was resized before its surface has the new size, and never again. So
+/// this looks before every picture.
+priv fn fits_window(l: Layer, mut p: Presenter, format: u32) -> bool needs { Gpu } {
+    if p.stale != 0 || p.chain == 0 || is_srgb(p.format) != is_srgb(format) { return false }
+    let size = window_facts(l, p).current_extent
+    size.width == p.width && size.height == p.height
+}
+
+fn is_srgb(format: u32) -> bool { format == vk.FORMAT_R8G8B8A8_SRGB || format == vk.FORMAT_B8G8R8A8_SRGB }
+
+/// Without a size, as for a window that is hidden, there is none, and that is no error.
+priv fn make_chain(c: Call, mut p: Presenter, format: u32) -> i32 needs { Gpu } {
+    let l = c.l
+    let _ = wait_for_copies(l, p, FOREVER)
+    let s = state_of(l)
+    let facts = window_facts(l, p)
+    let size = facts.current_extent
+    let old = p.chain
+    if size.width == 0 || size.height == 0 {
+        drop_chain(s, mut p)
+        return 0
+    }
+    let .Some(shown_as) = window_format(l, p, is_srgb(format)) else { return vk.ERROR_FORMAT_NOT_SUPPORTED }
+    let most = if facts.max_image_count == 0 { MAX_SHOWN.to_u32() } else { facts.max_image_count }
+    let turned = facts.supported_transforms & vk.SURFACE_TRANSFORM_IDENTITY_BIT_KHR == 0
+    let opaque = facts.supported_composite_alpha & vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR != 0
+    let surface = p.surface
+    let made = with_room(0x100) { r =>
+        let info = r.put(vk.SwapchainCreateInfoKHR {
+            surface, min_image_count: std.num.min(std.num.max(facts.min_image_count + 1, 3), most), image_format: shown_as.format, image_color_space: shown_as.color_space
+            image_extent: size, image_array_layers: 1, image_usage: vk.IMAGE_USAGE_TRANSFER_DST_BIT
+            pre_transform: if turned { facts.current_transform } else { vk.SURFACE_TRANSFORM_IDENTITY_BIT_KHR }
+            composite_alpha: if opaque { vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR } else { vk.COMPOSITE_ALPHA_INHERIT_BIT_KHR }
+            present_mode: vk.PRESENT_MODE_FIFO_KHR, clipped: 1, old_swapchain: old
+        })
+        make(l) { s, out => vk.Calls.create_swapchain_khr(s.found.create_swapchain, s.device, info, 0, out) }
+    }
+    drop_chain(s, mut p)
+    match made {
+        .Err(e) => return e
+        .Ok(chain) => p.chain = chain
+    }
+    p.format = format
+    if is_srgb(shown_as.format) != is_srgb(format) && is_first(l, NOTE_DARK) { c.log("the window has no format like the program's, so its colours will be wrong") }
+    p.width = size.width
+    p.height = size.height
+    p.stale = 0
+    let chain = p.chain
+    let images = with_room(0x100) { r =>
+        let count = r.put(MAX_SHOWN.to_u32())
+        let list = r.take(MAX_SHOWN * 8)
+        // More than fit are left alone, but then their numbers must not come up.
+        if vk.Calls.get_swapchain_images_khr(s.found.get_swapchain_images, s.device, chain, count, list) != 0 { return [] }
+        let all: Vec<u64> = [host.at<u64>(list).read_at(k) for k in 0..host.at<u32>(count).read().to_u64()]
+        all
+    }
+    for n in 0..images.len() {
+        match make_semaphore(l) {
+            .Err(e) => {
+                drop_chain(s, mut p)
+                return e
+            }
+            .Ok(made) => p.drawn[n] = made
+        }
+        p.images[n] = images[n]
+        p.count = n.to_u32() + 1
+    }
+    if images.is_empty() {
+        drop_chain(s, mut p)
+        return vk.ERROR_TOO_MANY_OBJECTS
+    }
+    0
+}
+
+/// A blit converts between plain and sRGB formats, so the window's should be of the picture's kind.
+/// Every Android window has both.
+priv fn window_format(l: Layer, p: Presenter, srgb: bool) -> Option<vk.SurfaceFormatKHR> needs { Gpu } {
+    let s = state_of(l)
+    with_room(0x1000) { r =>
+        let count = r.put(64u32)
+        let list = r.take(64 * std.mem.size_of<vk.SurfaceFormatKHR>())
+        if vk.Calls.get_physical_device_surface_formats_khr(s.found.surface_formats, s.physical, p.surface, count, list) < 0 { return .None }
+        let other: Option<vk.SurfaceFormatKHR> = .None
+        for k in 0..host.at<u32>(count).read().to_u64() {
+            let f = host.at<vk.SurfaceFormatKHR>(list).read_at(k)
+            if !has(SURFACE_FORMATS, f.format) || f.color_space != 0 { continue }
+            if is_srgb(f.format) == srgb { return .Some(f) }
+            if other is .None { other = .Some(f) }
+        }
+        other
+    }
+}
+
+// The copy
+
+@derive(Copy)
+struct Fit { x: i32, y: i32, right: i32, bottom: i32 }
+
+/// As large as fits without changing the shape.
+fn fit(width: u32, height: u32, into_width: u32, into_height: u32) -> Fit {
+    let (w, h): (u64, u64) = (width.to_u64(), height.to_u64())
+    let (tw, th): (u64, u64) = (into_width.to_u64(), into_height.to_u64())
+    let (fw, fh) = (std.num.max(std.num.min(tw, w * th / h), 1), std.num.max(std.num.min(th, h * tw / w), 1))
+    let (x, y) = ((tw - fw) / 2, (th - fh) / 2)
+    Fit { x: x.to_i32(), y: y.to_i32(), right: (x + fw).to_i32(), bottom: (y + fh).to_i32() }
+}
+
+priv fn record_copy(s: State, mut r: Room, p: Presenter, from: Picture, slot: u64, n: u64) needs { Gpu } {
+    let (f, commands, to) = (s.found, p.commands[slot], p.images[n])
+    let _ = vk.Calls.begin_command_buffer(f.begin_command_buffer, commands, r.put(vk.CommandBufferBeginInfo { flags: 1 }))
+    // The program leaves the image ready to present, and may expect to find it so again.
+    change_layouts(f, mut r, commands, [
+        layout_change(from.image, vk.IMAGE_LAYOUT_PRESENT_SRC_KHR, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        layout_change(to, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+    ])
+    let area = fit(from.width, from.height, p.width, p.height)
+    let whole = area.x == 0 && area.y == 0 && area.right == p.width.to_i32() && area.bottom == p.height.to_i32()
+    if !whole {
+        let black = r.put([0u32, 0, 0, 0x3F80_0000])
+        vk.Calls.cmd_clear_color_image(f.cmd_clear_color_image, commands, to, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, black, 1, r.put(WHOLE))
+        let barrier = r.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT })
+        vk.Calls.cmd_pipeline_barrier(f.cmd_pipeline_barrier, commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1, barrier, 0, 0, 0, 0)
+    }
+    let layer = vk.ImageSubresourceLayers { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, layer_count: 1 }
+    let part = r.put(vk.ImageBlit {
+        src_subresource: layer, src_offsets: [vk.Offset3D {}, vk.Offset3D { x: from.width.to_i32(), y: from.height.to_i32(), z: 1 }]
+        dst_subresource: layer, dst_offsets: [vk.Offset3D { x: area.x, y: area.y, z: 0 }, vk.Offset3D { x: area.right, y: area.bottom, z: 1 }]
+    })
+    let same = area.right - area.x == from.width.to_i32() && area.bottom - area.y == from.height.to_i32()
+    // 0 is the nearest pixel, 1 a mix of the four around.
+    vk.Calls.cmd_blit_image(f.cmd_blit_image, commands, from.image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, part, if same { 0 } else { 1 })
+    change_layouts(f, mut r, commands, [
+        layout_change(from.image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.IMAGE_LAYOUT_PRESENT_SRC_KHR)
+        layout_change(to, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_PRESENT_SRC_KHR)
+    ])
+    let _ = vk.Calls.end_command_buffer(f.end_command_buffer, commands)
+}
+
+priv const WHOLE: vk.ImageSubresourceRange = vk.ImageSubresourceRange { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, level_count: 1, layer_count: 1 }
+
+priv fn layout_change(image: u64, old: u32, new: u32) -> vk.ImageMemoryBarrier {
+    vk.ImageMemoryBarrier {
+        src_access_mask: accesses(old), dst_access_mask: accesses(new), old_layout: old, new_layout: new
+        src_queue_family_index: 0xFFFF_FFFF, dst_queue_family_index: 0xFFFF_FFFF, image, subresource_range: WHOLE
+    }
+}
+
+priv fn accesses(layout: u32) -> u32 {
+    if layout == vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL { vk.ACCESS_TRANSFER_READ_BIT } else if layout == vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL { vk.ACCESS_TRANSFER_WRITE_BIT } else { 0 }
+}
+
+/// The semaphores before and after a copy do the rest of the waiting.
+priv fn change_layouts(f: Found, mut r: Room, commands: u64, changes: [vk.ImageMemoryBarrier]) needs { Gpu } {
+    let list = r.list(changes)
+    vk.Calls.cmd_pipeline_barrier(f.cmd_pipeline_barrier, commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, changes.len().to_u32(), list)
+}

@@ -18,7 +18,7 @@ Strict mode is the default. A symbol nobody provides then stops the pack from lo
 
 ## Threads
 
-Every guest thread, the first included, is a host thread. Guest code runs on the guest's stack; everything else runs on the host thread's own 512 KB. Signals have a third stack.
+Every guest thread, the first included, is a host thread. Guest code runs on the guest's stack; everything else runs on the host thread's own 1 MB, because graphics drivers compile shaders there. Signals have a third stack.
 
 ## Systems
 
@@ -29,7 +29,7 @@ let p = host.load(dir, options)?
 let returned = host.run(p, the_system.start(p)?)?
 ```
 
-`host.System` is everything the host asks of a system: four C functions, the address of its records, and what an unknown call returns. `enter` is what the gate calls; it hands everything to `host.dispatch`, along with what to do for a system call and what the counter shows. `allows` says whether the program may use some memory, and `lend` keeps some in place for good. `ended` notes that a thread has ended.
+`host.System` is everything the host asks of a system: four C functions, the address of its records, and what an unknown call returns. `enter` is what the gate calls; it hands everything to `host.dispatch`, along with what to do for a system call and what the counter shows. `allows` says whether the program may use some memory, `lend` keeps some in place for good, and `share` lets the program use memory of the host's, such as what a driver mapped. `ended` notes that a thread has ended.
 
 In return, `start` gives each part of the modules its permission, and calls `prepare_thread` for thread 0. For later threads the system also calls `launch`. One lock, `Host.lock`, guards the system's records and the host's.
 
@@ -40,7 +40,8 @@ A host function is a `@c_fn` that takes the guest's registers, the address of it
 - Check every pointer with `can_read` or `can_write`, and use wrapping arithmetic: a Blood trap ends the process without a report.
 - A pointer checked once may be unmapped later. Copy what it points to at once, or `lend` the memory.
 - A callback may end the thread, and then `call_guest` doesn't return. Hold nothing that needs releasing.
-- `overrides` works only on calls between modules. A call inside one module doesn't pass through an import.
+- `overrides` puts the function in place of a module's own, also for calls inside that module: the loader writes a branch at its first instruction. If the module has another name for the same code that isn't replaced too, only calls between modules change, and a line in the log says so.
+- `by_address` lets the program ask for the function by name. `address_of` answers code it can call.
 
 ## Time and pausing
 

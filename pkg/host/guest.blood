@@ -19,6 +19,9 @@ pub struct Host {
     attributes: u64
     /// Address of the `Ending`.
     ending: u64
+    /// Address of an array of `GuestCall`; see `call_next`.
+    calls: u64
+    call_count: u64
     pub routines: Routines
     thread: u64
     file_step: u64
@@ -48,6 +51,9 @@ pub struct System {
     /// `(data, address, size) -> 0 or 1`: keeps this memory as it is until the end, if the program
     /// may write to it. The caller holds the host's lock.
     pub lend: u64
+    /// `(data, address, size | on << 56) -> 0 or 1`: from now on the program may read and write this
+    /// memory of the host's, or no longer. The caller holds the host's lock.
+    pub share: u64
     /// `(data, thread) -> how many threads still run`: thread `thread` has ended, and its number
     /// can be used again. The caller holds the host's lock.
     pub ended: u64
@@ -55,10 +61,14 @@ pub struct System {
     pub refusal: u64
 }
 
-priv const NO_SYSTEM: System = System { data: 0, enter: 0, allows: 0, lend: 0, ended: 0, refusal: 0 }
+priv const NO_SYSTEM: System = System { data: 0, enter: 0, allows: 0, lend: 0, share: 0, ended: 0, refusal: 0 }
 
 @repr(C) @derive(Copy)
 priv struct Ending { done: u64, result: u64 }
+
+/// A guest function and its x0 and x1.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct GuestCall { pub entry: u64, pub first: u64 = 0, pub second: u64 = 0 }
 
 /// A guest thread, as the host sees it. The thread block passes its address to `dispatch`.
 @repr(C) @derive(Copy)
@@ -72,6 +82,9 @@ priv struct Guest {
     leaving: u64
     /// The registers saved by the last entry to `dispatch`.
     context: u64
+    /// 1 for the program's first thread. Later ones can get its number.
+    is_first: u64
+    stack_top: u64
 }
 
 /// Where fields of `Guest` are. `host` is at 0. Most calls need only these.
@@ -97,7 +110,8 @@ priv const MAX_DEPTH: u64 = 18
 
 /// Room for a signal handler, which must never run on a guest's stack.
 priv const ALTERNATE_STACK: u64 = 0x1_0000
-priv const HOST_STACK: u64 = 0x8_0000
+/// Graphics drivers compile shaders on it.
+priv const HOST_STACK: u64 = 0x10_0000
 
 /// How the process ends when the program doesn't return.
 pub const EXIT_STOPPED: i32 = 70
@@ -111,11 +125,10 @@ pub fn align_down(v: u64, to: u64) -> u64 { v / to * to }
 
 pub fn empty_context() -> image.Context { image.Context { x: [0; 31], sp: 0, pc: 0, nzcv: 0, fpcr: 0, fpsr: 0, q: [0; 64] } }
 
-/// How a new guest thread starts. `arguments` are its x0 and x1.
-pub struct Start { pub entry: u64, pub arguments: (u64, u64), pub stack_top: u64, pub thread_local: u64 }
+/// How a new guest thread starts. The program ends when its first thread returns.
+pub struct Start { pub call: GuestCall, pub stack_top: u64, pub thread_local: u64, pub is_first: bool }
 
-/// Fills in thread `i`'s slot, for `run_guest` to use. `host` is the address of the `Host`. The
-/// program's first thread is number 0.
+/// Fills in thread `i`'s slot, for `run_guest` to use. `host` is the address of the `Host`.
 pub fn prepare_thread(host: u64, i: u64, s: Start) needs { std.Unsafe } {
     let h = at<Host>(host).read()
     let block = h.slots + i * SLOT_SIZE
@@ -125,14 +138,18 @@ pub fn prepare_thread(host: u64, i: u64, s: Start) needs { std.Unsafe } {
         (image.BLOCK_MAGIC, image.MAGIC), (image.BLOCK_TPIDRRO, s.thread_local), (image.BLOCK_TPIDR, 0), (image.BLOCK_X18, 0)
         (image.BLOCK_USER, guest), (image.BLOCK_HOST_SP, 0)
     ] { words.write_at((offset / 8).to_u64(), value) }
-    at<Guest>(guest).write(Guest { host, block, index: i, depth: 0, leaving: 0, context: 0 })
+    at<Guest>(guest).write(Guest { host, block, index: i, depth: 0, leaving: 0, context: 0, is_first: if s.is_first { 1 } else { 0 }, stack_top: s.stack_top })
+    prepare_call(h, block, s.stack_top, s.call)
+}
 
+/// Sets the registers with which the thread that owns `block` next enters the guest.
+priv fn prepare_call(h: Host, block: u64, stack_top: u64, call: GuestCall) needs { std.Unsafe } {
     let c = empty_context()
-    c.x[0] = s.arguments.0
-    c.x[1] = s.arguments.1
+    c.x[0] = call.first
+    c.x[1] = call.second
     c.x[30] = h.routines.enter_return
-    c.sp = align_down(s.stack_top, 16)
-    c.pc = s.entry
+    c.sp = align_down(stack_top, 16)
+    c.pc = call.entry
     at<image.Context>(block + SLOT_CONTEXTS).write(c)
 }
 
@@ -172,6 +189,7 @@ priv fn run_guest(guest: u64) needs { Native } {
     let _ = C.sigaltstack([h.alternate_stacks + g.index * ALTERNATE_STACK, 0, ALTERNATE_STACK], 0)
     slot.write(g.block)
     let result = Call.call(h.routines.enter, g.block, g.block + SLOT_CONTEXTS, 0)
+    if g.is_first != 0 && h.call_count > 0 { result = make_calls(h, guest) }
     slot.write(0)
     let _ = C.sigaltstack([0, 2, 0], 0)
 
@@ -179,13 +197,24 @@ priv fn run_guest(guest: u64) needs { Native } {
     let _ = C.mutex_lock(h.lock)
     // From here another thread may take over this one's slot.
     let running = Call.call(h.system.ended, h.system.data, g.index, 0)
-    let main_returned = g.index == 0 && returned
+    let main_returned = g.is_first != 0 && returned
     let ending = at<Ending>(h.ending)
     if (main_returned || running == 0) && ending.read().done == 0 {
         ending.write(Ending { done: 1, result: if main_returned { result } else { 0 } })
         let _ = C.cond_signal(h.ended)
     }
     let _ = C.mutex_unlock(h.lock)
+}
+
+/// Makes the calls that follow the first thread's entry, until one ends the thread.
+priv fn make_calls(h: Host, guest: u64) -> u64 needs { Native } {
+    let g = at<Guest>(guest).read()
+    for i in 0..h.call_count {
+        if at<Guest>(guest).read().leaving != 0 { break }
+        prepare_call(h, g.block, g.stack_top, at<GuestCall>(h.calls).read_at(i))
+        let _ = Call.call(h.routines.enter, g.block, g.block + SLOT_CONTEXTS, 0)
+    }
+    0
 }
 
 /// Waits until the first thread returns or no thread is left. Answers what the first one returned.
@@ -278,6 +307,18 @@ pub fn lend(guest: u64, address: u64, size: u64) -> bool needs { Native } {
     let lent = Call.call(h.system.lend, h.system.data, address, size)
     let _ = C.mutex_unlock(h.lock)
     lent != 0
+}
+
+/// Lets the program use memory that isn't its own, such as what a driver mapped, or takes it back.
+/// Widened to whole pages.
+pub fn share(h: Host, address: u64, size: u64, on: bool) -> bool needs { Native } {
+    if address >= ADDRESS_END || size >= ADDRESS_END - address { return false }
+    let from = align_down(address, image.GUEST_PAGE)
+    let length = image.align_up(address + size, image.GUEST_PAGE) - from
+    let _ = C.mutex_lock(h.lock)
+    let done = Call.call(h.system.share, h.system.data, from, length | (if on { 1u64 << 56 } else { 0 }))
+    let _ = C.mutex_unlock(h.lock)
+    done != 0
 }
 
 /// Calls a guest function from a host function, on the guest's own stack, and answers its `x0`.

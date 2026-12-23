@@ -7,6 +7,7 @@ pub shareable extern service Entry {
     @c_symbol("bogo_kernel_enter") fn enter() -> std.ffi.CFn<fn(u64, u32, u64)>
     @c_symbol("bogo_kernel_allows") fn allows() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_lend") fn lend() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_kernel_share") fn share() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_finish") fn finish() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_kernel_step") fn step() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
     @c_symbol("bogo_kernel_resume") fn resume() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64) -> u64>
@@ -19,9 +20,9 @@ shareable extern service Records {
 
 // Starting
 
-/// Sizes of the address ranges the program is told about. The alias range is only there to be
-/// asked about.
-priv const ALIAS_SIZE: u64 = 0x4000_0000
+/// Sizes of the address ranges the program is told about. The alias range is as large as on a
+/// Switch: the SDK lays it out by its size, and takes its first gigabyte for itself.
+priv const ALIAS_SIZE: u64 = 0x10_0000_0000
 priv const HEAP_SIZE: u64 = 0x1_0000_0000
 priv const STACK_SIZE: u64 = 0x4000_0000
 priv const THREAD_LOCAL_AREA: u64 = 0x4_0000
@@ -40,7 +41,7 @@ pub fn start(p: host.Program) -> host.System needs { host.Native, Entry } fails 
     let data = host.allocate(std.mem.size_of<Kernel>())?
     host.at<Kernel>(data).write(k)
     host.System {
-        data, enter: Entry.enter().raw(), allows: Entry.allows().raw(), lend: Entry.lend().raw()
+        data, enter: Entry.enter().raw(), allows: Entry.allows().raw(), lend: Entry.lend().raw(), share: Entry.share().raw()
         ended: Entry.finish().raw(), refusal: NOT_HANDLED.to_u64()
     }
 }
@@ -63,6 +64,7 @@ priv fn new_kernel(program: Option<pack.ProgramInfo>, memory_limit: u64, host_at
         k.program_id = std.num.parse_u64_radix(i.title_id, 16) catch { _ => fail host.bad("the title ID '${i.title_id}' isn't a number") }
         if i.main_thread_core.to_i32() >= CORES { fail host.bad("the program starts on core ${i.main_thread_core}, but there are only $CORES") }
         k.default_core = i.main_thread_core.to_i32()
+        k.system_resource = i.system_resource_size.to_u64()
     }
     k
 }
@@ -85,12 +87,16 @@ priv fn start_main(mut k: Kernel, p: host.Program) needs { host.Native } fails {
     let stack = k.regions.stack
     if size == 0 || size > (stack.to - stack.from) / 2 { fail host.bad("the program asks for a stack of $size bytes") }
     if k.map(Block { from: stack.from, to: stack.from + size, state: STATE_STACK, permission: host.READ_WRITE, attribute: 0 }) != SUCCESS { fail host.bad("can't allocate the stack") }
-    match k.create_thread(p.entry, 0, stack.from + size, priority, -2) {
-        .Ok((i, _)) => {
-            let _ = k.start_thread(i)
-        }
+    let list = write_arguments(stack.from + size)
+    let (i, handle) = match k.create_thread(p.entry, 0, list, priority, -2) {
+        .Ok(made) => made
         .Err(e) => fail host.bad("can't create the first thread: ${host.hex(e.to_u64())}")
     }
+    let calls = start_calls(p, handle, list)?
+    k.threads[i].entry = calls[0].entry
+    k.threads[i].argument = calls[0].first
+    let _ = k.start_thread(i)
+    host.call_next(p.host, calls[1..])?
 }
 
 // Calls from the host
@@ -125,6 +131,10 @@ priv fn allows(k: Kernel, at: u64, size: u64) -> u64 {
 
 @c_fn("bogo_kernel_lend")
 priv fn lend(mut k: Kernel, at: u64, size: u64) -> u64 { if k.lend_memory(at, size) == SUCCESS { 1 } else { 0 } }
+
+/// Whether to share or to stop sharing is in the top byte of `size`.
+@c_fn("bogo_kernel_share")
+priv fn share(mut k: Kernel, at: u64, size: u64) -> u64 { if k.share_memory(at, size & 0xFF_FFFF_FFFF_FFFF, size >> 56 != 0) { 1 } else { 0 } }
 
 /// Thread `me` has left the guest. Answers how many are still running.
 @c_fn("bogo_kernel_finish")

@@ -169,6 +169,31 @@ static int heap_in_use(void) {
     return 1;
 }
 
+static int physical(void) {
+    struct memory_info m;
+    u64 alias, size, before, after;
+    CHECK(call_info(&alias, 2, CURRENT_PROCESS, 0) == 0 && call_info(&size, 3, CURRENT_PROCESS, 0) == 0);
+    CHECK(call_info(&before, 16, CURRENT_PROCESS, 0) == 0 && before != 0);
+    CHECK(call_info(&before, 7, CURRENT_PROCESS, 0) == 0);
+    // Past the first gigabyte, and not on a 16 KB boundary.
+    u64 at = alias + 0x60001000;
+    CHECK(call_map_physical(at, 5 * PAGE, 0, 0) == 0);
+    CHECK(call_query(&m, at + PAGE) == 0 && m.address == at && m.size == 5 * PAGE && m.type == NORMAL && m.permission == RW);
+    CHECK(is_zero((u64 *)at, 5 * PAGE));
+    ((volatile u8 *)at)[0] = 1, ((volatile u8 *)at)[4 * PAGE] = 2;
+    CHECK(call_info(&after, 7, CURRENT_PROCESS, 0) == 0 && after == before + 5 * PAGE);
+    // What is there already stays, and counts once.
+    CHECK(call_map_physical(at - PAGE, 8 * PAGE, 0, 0) == 0 && ((volatile u8 *)at)[0] == 1 && ((volatile u8 *)at)[4 * PAGE] == 2);
+    CHECK(call_info(&after, 7, CURRENT_PROCESS, 0) == 0 && after == before + 8 * PAGE);
+    CHECK(call_unmap_physical(at, 2 * PAGE, 0, 0) == 0 && query_is(at, FREE, NONE) && ((volatile u8 *)at)[4 * PAGE] == 2);
+    CHECK(call_unmap_physical(at - PAGE, 8 * PAGE, 0, 0) == 0 && call_info(&after, 7, CURRENT_PROCESS, 0) == 0 && after == before);
+    CHECK(call_map_physical(at + 8, PAGE, 0, 0) == INVALID_ADDRESS && call_map_physical(at, 8, 0, 0) == INVALID_SIZE);
+    CHECK(call_map_physical(at, 0, 0, 0) == INVALID_SIZE && call_map_physical(at, size & -0x100000, 0, 0) == INVALID_MEMORY_REGION);
+    CHECK(call_map_physical((u64)data, PAGE, 0, 0) == INVALID_MEMORY_REGION && call_unmap_physical(alias - PAGE, PAGE, 0, 0) == INVALID_MEMORY_REGION);
+    CHECK(call_map_physical(alias, size, 0, 0) == LIMIT_REACHED && query_is(alias, FREE, NONE));
+    return 1;
+}
+
 static int information(void) {
     u64 value, before, after, at;
     CHECK(call_info(&value, 4, CURRENT_PROCESS, 0) == 0 && call_set_heap(UNIT, &at) == 0 && at == value);
@@ -205,7 +230,7 @@ static int bad_pointers(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    static int (*volatile const tests[])(void) = {heap, queries, permissions, attributes, mappings, heap_in_use, information, bad_pointers};
+    static int (*volatile const tests[])(void) = {heap, queries, permissions, attributes, mappings, heap_in_use, physical, information, bad_pointers};
     for (u32 i = 0; i < sizeof tests / sizeof *tests; i++)
         if (!tests[i]()) return (int)i + 1;
     return 0;

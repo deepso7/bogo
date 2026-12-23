@@ -80,6 +80,8 @@ CALL(call_wait_key, 0x1c)
 CALL(call_signal_key, 0x1d)
 CALL(call_break, 0x26)
 CALL(call_print, 0x27)
+CALL(call_map_physical, 0x2c)
+CALL(call_unmap_physical, 0x2d)
 CALL(call_wait_address, 0x34)
 CALL(call_signal_address, 0x35)
 

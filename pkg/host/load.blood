@@ -18,7 +18,7 @@ priv fn read_pack(dir: str) -> Pack needs { std.sys.Fs } fails { Error } {
         if std.enc.hex_32(std.crypto.sha256(file)) != entry.sha256 { fail bad("$from doesn't match its SHA-256 in ${pack.MANIFEST_NAME}") }
         let module = pack.read(file) catch { e => fail bad("$from: $e") }
         if pack.target_name(module.target) != manifest.target { fail bad("$from was made for ${pack.target_name(module.target)}, not ${manifest.target}") }
-        modules.push(Placed { file, module, base: 0 })
+        modules.push(Placed { file, module, base: 0, replaced: [] })
     }
     Pack { manifest, modules }
 }
@@ -26,13 +26,20 @@ priv fn read_pack(dir: str) -> Pack needs { std.sys.Fs } fails { Error } {
 /// Gives each module its own address range.
 priv fn place_modules(mut modules: Vec<Placed>) needs { C } fails { Error } {
     for m in mut modules {
-        m.base = reserve(m.module.memory_size()) catch { e => fail bad("${m.module.name}: $e") }
+        m.base = reserve(memory_size(m)) catch { e => fail bad("${m.module.name}: $e") }
     }
 }
 
 /// A module in memory, from `from` to `to`. All of it can be written and none of it can run, until
 /// the system gives every part its permission.
-pub struct Loaded { pub name: str, pub from: u64, pub to: u64, pub parts: Vec<Part> }
+pub struct Loaded {
+    pub name: str
+    pub from: u64
+    pub to: u64
+    pub parts: Vec<Part>
+    /// The address of the function that prepares the module, if it has one.
+    pub start: Option<u64>
+}
 
 /// `permission` is made of `READ`, `WRITE` and `EXECUTE`. What is in no part isn't for the program.
 @derive(Copy)
@@ -41,18 +48,36 @@ pub struct Part { pub from: u64, pub to: u64, pub permission: u32 }
 /// Copies a module into memory and relocates it.
 priv fn load_module(m: Placed, values: [u64]) -> Loaded needs { Native } fails { Error } {
     let l = m.module
-    let size = l.memory_size()
+    let size = memory_size(m)
     if C.mprotect(m.base, size, PROT_RW) != 0 { fail bad("${l.name}: can't get $size bytes of memory") }
     let _ = C.copy_in(m.base, m.file[l.image.from..l.image.to])
     let _ = C.copy_in(m.base + l.code_off, m.file[l.code.from..l.code.to])
     for r in l.relocs { put_long(m.base + r.at, relocated(m, values, r)) }
+    write_replaced(m)?
 
     let ends = image.align_up(std.num.max(l.data.to, l.bss.to), image.GUEST_PAGE)
-    let code_ends = image.align_up(l.code_off + (l.code.to - l.code.from), image.GUEST_PAGE)
+    let code_ends = image.align_up(code_end(m), image.GUEST_PAGE)
     let parts: Vec<Part> = [Part { from: m.base + from, to: m.base + to, permission } for (from, to, permission) in [
         (l.text.from, l.ro.from, READ | EXECUTE), (l.ro.from, l.data.from, READ), (l.data.from, ends, READ_WRITE), (l.code_off, code_ends, READ | EXECUTE)
     ]]
-    Loaded { name: l.name.clone(), from: m.base, to: m.base + size, parts }
+    let start: Option<u64> = if find_start(m)? is .Some(at) { .Some(m.base + at) } else { .None }
+    Loaded { name: l.name.clone(), from: m.base, to: m.base + size, parts, start }
+}
+
+/// `DT_INIT` in the module's dynamic section.
+priv const TAG_START: u64 = 12
+
+priv fn find_start(m: Placed) -> Option<u64> fails { Error } {
+    let l = m.module
+    let d = l.dynamic ?? return .None
+    let from = l.image.from + d.from
+    for i in 0..(d.to - d.from) / 16 {
+        if std.bytes.load_u64_le(m.file, from + i * 16) != TAG_START { continue }
+        let at = std.bytes.load_u64_le(m.file, from + i * 16 + 8)
+        if !is_code(l, at) { fail bad("${l.name} starts at ${hex(at)}, which isn't code") }
+        return .Some(at)
+    }
+    .None
 }
 
 /// Writes down what `dispatch` and crash reports need to know about the modules.
@@ -65,18 +90,23 @@ priv fn record_modules(modules: [Placed], functions: Vec<Vec<Bound>>) -> u64 nee
         let places: Vec<SitePlace> = [SitePlace { stub: m.base + s.stub, site: m.base + s.at } for s in l.sites]
         places.sort_by { a, b => a.stub.cmp(b.stub) }
         for n in 0..places.len() { at<SitePlace>(sites).write_at(n, places[n]) }
-        let imports = allocate(l.imports.len() * std.mem.size_of<ImportPlace>() + 1)?
+        let imports = allocate((l.imports.len() + m.replaced.len()) * std.mem.size_of<ImportPlace>() + 1)?
         let names = [l.symbols[i.symbol].name.clone() for i in l.imports]
+        let stubs = [i.stub for i in l.imports]
+        for r in m.replaced {
+            names.push(r.name.clone())
+            stubs.push(r.stub)
+        }
         names.push(l.name.clone())
         let texts = store_texts(names)?
-        for n in 0..l.imports.len() {
+        for n in 0..stubs.len() {
             let name = texts[n]
-            at<ImportPlace>(imports).write_at(n, ImportPlace { stub: m.base + l.imports[n].stub, function: functions[i][n], name })
+            at<ImportPlace>(imports).write_at(n, ImportPlace { stub: m.base + stubs[n], function: functions[i][n], name })
         }
         at<Module>(table).write_at(i, Module {
             base: m.base, text_to: m.base + l.text.to, memory_to: m.base + std.num.max(l.data.to, l.bss.to)
-            code_from: m.base + l.code_off, code_to: m.base + l.code_off + (l.code.to - l.code.from), name: texts[l.imports.len()]
-            sites, site_count: places.len(), imports, import_count: l.imports.len()
+            code_from: m.base + l.code_off, code_to: m.base + code_end(m), name: texts[stubs.len()]
+            sites, site_count: places.len(), imports, import_count: stubs.len()
         })
     }
     table

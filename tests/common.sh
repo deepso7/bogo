@@ -46,7 +46,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="threads memory functions endings missing bench scene graphics scene3d"
+fixtures="start threads memory functions endings missing bench scene graphics scene3d vulkan"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -73,6 +73,8 @@ build_fixture() {
     from=$WORK/source/$1
     rm -rf "$from" && mkdir -p "$from"
     cp -r "$root"/tests/fixtures/*.h "$root/tests/fixtures/start.S" "$root/tests/fixtures/module.ld" "$root/tests/fixtures/$1"/* "$from"
+    # Vulkan's headers, which only that fixture uses.
+    [ "$1" != vulkan ] || { cp -r "$llvm/sysroot/usr/include/vulkan" "$from" && cp -r "$llvm/sysroot/usr/include/vk_video" "$from/vulkan"; }
     "$WORK/bogo" fixture program --source "$from" -o "$WORK/modules/$1" >/dev/null
 }
 
@@ -139,7 +141,7 @@ start_app() {
     status= output=
     for _ in $(seq 240); do
         sleep 0.5
-        output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V | sed '/^--------- beginning of/d; /^device: /d; /^vulkan: /d; /^bc: /d; /^shaders: /d; /^frames: /d')
+        output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V | sed '/^--------- beginning of/d; /^device: /d; /^vulkan: .*, driver version /d; /^vulkan: [0-9]* extensions/d; /^bc: /d; /^shaders: /d; /^frames: /d')
         case $output in *"result: "* | *"bogo: "*) return ;; esac
     done
     output="$output
@@ -237,6 +239,17 @@ test_graphics() {
     case $output in *skipped*) echo "$1: no GPU, so graphics aren't tested"; return ;; esac
     clear_cache "$1"
     test_pictures "$1" "0 of 10" && test_pictures "$1" "10 of 10"
+}
+
+# The second run must find what the driver compiled in the first.
+test_vulkan() {
+    clear_cache "$1"
+    for try in first second; do
+        expect "$1" vulkan 3 0 "*scene: all right 0 0*result: returned 0" || return 0
+        case $output in *"Validation Error"*) fail "$1 vulkan: Vulkan's validation layer" "$output"; return 0 ;; esac
+        case $try$output in second*"of compiled pipelines"*) ;; second*) fail "$1 vulkan: no pipelines were kept" "$output"; return 0 ;; esac
+    done
+    echo "$1: $(echo "$output" | sed -n 's/^scene: \(bytes that long rows got wrong [0-9]*\) 0$/\1/p')"
 }
 
 test_pictures() {

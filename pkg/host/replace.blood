@@ -1,0 +1,107 @@
+/// Stubs made while loading: for host functions in place of functions that a module has itself, and
+/// for host functions whose address the program may ask for.
+///
+/// Calls from other modules go through import stubs, which `bind` points at the host. But a module
+/// calls its own functions directly, so the function's first instruction becomes a jump to a stub
+/// made here, after the module's generated code. The pack doesn't change: which functions the host
+/// replaces is only known when it loads.
+namespace host
+
+/// Offsets are from the module's base. `at` is where the module has the function, if it does.
+priv struct Replaced { at: Option<u64>, stub: u64, name: str, function: Bound }
+
+/// Bytes from one stub to the next; each has 11 instructions.
+priv const STUB_SIZE: u64 = 48
+priv const SP: u32 = 31
+
+/// Finds the functions of `l` that `functions` overrides. Linkers fold equal functions into one, so
+/// one address can have several names. If the host doesn't give all of them the same function, that
+/// address stays as it is, and `notes` says so.
+priv fn find_replaced(l: pack.Loadable, functions: [Function], mut notes: Vec<str>) -> Vec<Replaced> {
+    let wanted: Map<str, Bound> = Map.new()
+    for f in functions { if f.overrides { wanted.insert(f.name.clone(), Bound { address: f.address, data: f.data }) } }
+    let out: Vec<Replaced> = []
+    if wanted.is_empty() { return out }
+    let place_of: Map<u64, u64> = Map.new()
+    let first = image.align_up(l.code_off + (l.code.to - l.code.from), 16)
+    for s in l.symbols {
+        let .Some(function) = wanted.lookup(s.name) else { continue }
+        if !s.defined || !is_code(l, s.value) || place_of.contains(s.value) { continue }
+        place_of.insert(s.value, out.len())
+        out.push(Replaced { at: .Some(s.value), stub: 0, name: s.name.clone(), function })
+    }
+    let shared: Set<u64> = Set.new()
+    for s in l.symbols {
+        let .Some(n) = place_of.lookup(s.value) else { continue }
+        if !s.defined || s.name.is_empty() || wanted.lookup(s.name) == .Some(out[n].function) || !shared.insert(s.value) { continue }
+        notes.push("${l.name} still uses its own ${out[n].name}, which is also ${s.name}")
+    }
+    let kept: Vec<Replaced> = []
+    for r in out { if r.at is .Some(at) && !shared.contains(at) { kept.push(Replaced { stub: first + kept.len() * STUB_SIZE, at: r.at, name: r.name.clone(), function: r.function }) } }
+    kept
+}
+
+/// Adds stubs to `m`, any one of the modules, for the functions the program may ask for.
+priv fn add_by_address(mut m: Placed, functions: [Function]) {
+    let next = image.align_up(code_end(m), 16)
+    for f in functions {
+        if !f.by_address { continue }
+        m.replaced.push(Replaced { at: .None, stub: next, name: f.name.clone(), function: Bound { address: f.address, data: f.data } })
+        next += STUB_SIZE
+    }
+}
+
+/// Where the program can call the host function `name`, or 0 if it isn't one with `by_address`.
+pub fn address_of(h: Host, name: str) -> u64 needs { C, std.Unsafe } {
+    let m = at<Module>(h.modules).read()
+    // They are the last ones.
+    for n in 0..m.import_count {
+        let i = at<ImportPlace>(m.imports).read_at(m.import_count - 1 - n)
+        if i.name.size == name.len() && std.text.from_utf8_lossy(read_bytes(i.name.at, i.name.size)) == name { return i.stub }
+    }
+    0
+}
+
+priv fn is_code(l: pack.Loadable, at: u64) -> bool { at % 4 == 0 && at >= l.text.from && at < l.text.to }
+
+/// Where the module's generated code ends, these stubs included.
+priv fn code_end(m: Placed) -> u64 {
+    let l = m.module
+    if m.replaced.is_empty() { l.code_off + (l.code.to - l.code.from) } else { m.replaced[m.replaced.len() - 1].stub + STUB_SIZE }
+}
+
+/// Address space for the module and everything made for it, in whole 16 KB pages.
+priv fn memory_size(m: Placed) -> u64 { image.align_up(code_end(m), image.HOST_PAGE) }
+
+/// The same instructions as an import stub of the rewriter: they enter the gate, which is the first
+/// thing in a module's generated code. `number` is the import's.
+priv fn stub_words(l: pack.Loadable, stub: u64, number: u32) -> Vec<u32> fails { a64.OutOfRange } {
+    let code = image.code_of(image.CODE_IMPORT, number)
+    let words: Vec<u32> = [
+        a64.stp(16, 17, SP, -16), a64.stur_x(30, SP, -24)
+        a64.movz_w(16, code & 0xFFFF), a64.movk_w16(16, code >> 16)
+        a64.adrp(17, stub + 16, stub)?, a64.add_i(17, 17, (stub % image.GUEST_PAGE).to_u32())
+        a64.bl(l.code_off.to_i64() - (stub + 24).to_i64())?
+        a64.mrs(30, a64.TPIDR_EL0), a64.ldr_x(30, 30, image.block_slot(l.target))
+        a64.ldp(17, 30, 30, image.BLOCK_SCRATCH.to_i32()), a64.RET
+    ]
+    words
+}
+
+/// Writes the stubs and the jumps to them. The module is in memory and can still be written.
+priv fn write_replaced(m: Placed) needs { C } fails { Error } {
+    let l = m.module
+    for n in 0..m.replaced.len() {
+        let r = m.replaced[n]
+        try {
+            put_words(m.base + r.stub, stub_words(l, r.stub, (l.imports.len() + n).to_u32())?)
+            if r.at is .Some(at) { put_words(m.base + at, [a64.b(r.stub.to_i64() - at.to_i64())?]) }
+        } catch { a64.OutOfRange { .. } => fail bad("${l.name} is too large to replace ${r.name}") }
+    }
+}
+
+priv fn put_words(at: u64, words: [u32]) needs { C } {
+    let bytes = std.bytes.Bytes.new()
+    for w in words { bytes.push_u32_le(w) }
+    let _ = C.copy_in(at, bytes)
+}

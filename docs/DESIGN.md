@@ -43,6 +43,7 @@ Shared code may never depend on, name or special-case a system. A system may dep
 | `systems/switch/maxwell` | Shader translator for the Switch's GPU |
 | `systems/switch/textures` | Block-linear layout, as a `Tiling` for `pkg/gfx` |
 | `systems/switch/graphics` | What programs call to draw, run-time shader translation and its cache, fences and frame pacing |
+| `systems/switch/vulkan` | Vulkan for programs that bring the Switch's driver: passed on to the machine's, with a swapchain and pipeline cache of ours |
 | `systems/switch/kernel` | System calls, kernel objects, memory states, waiting rules, result codes, the counter and start-up |
 
 ### What a system provides
@@ -147,6 +148,14 @@ Two limits follow from this:
 ## Imports
 
 Every named undefined symbol gets an import stub in the generated code. The loader binds a symbol in this order: a host override, an export of a loaded module, a host function (through the import stub), zero if the symbol is weak, otherwise an error naming it.
+
+A host override also replaces the function inside the module that exports it. The loader writes a branch at the function's first instruction, to a stub after the module's generated code. Packs don't change for this, so they stay valid when the app is updated. If the same code has other names that aren't replaced by the same function, it stays as it is and the log says so.
+
+A program can ask for some host functions by name, as Vulkan allows. The loader gives those a stub each, and the program gets its address.
+
+## Starting
+
+`rtld` isn't loaded. A program whose modules export `nnMain` is started as the SDK's start-up code would, by a list of calls that the first thread makes one after another. Any other program starts at offset 0 of its first module.
 
 ## Graphics at run time
 

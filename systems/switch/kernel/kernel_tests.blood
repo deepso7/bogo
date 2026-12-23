@@ -252,6 +252,57 @@ test "a mapping moves what is in memory there and back" {
     } }
 }
 
+test "physical memory needs a system resource and stays within the limit" {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
+        let r = rig()?
+        let at = r.k.regions.alias.from
+        assert result_of(mut r, 0, 0x2C, [at, 0x1000]) == INVALID_STATE
+        r.k.system_resource = 0x100_0000
+        r.k.memory_limit = r.k.used_memory() + 0x3000
+        assert result_of(mut r, 0, 0x2C, [at, 0x4000]) == LIMIT_REACHED && r.k.memory.is_free(at, at + 0x4000)
+        assert result_of(mut r, 0, 0x2C, [at + 0x1000, 0x2000]) == SUCCESS
+        // Two of these three pages are there already.
+        assert result_of(mut r, 0, 0x2C, [at, 0x3000]) == SUCCESS && r.k.used_memory() == r.k.memory_limit
+        assert r.k.lend_memory(at + 0x1000, 0x1000) == SUCCESS
+        assert result_of(mut r, 0, 0x2D, [at, 0x3000]) == INVALID_CURRENT_MEMORY
+        assert result_of(mut r, 0, 0x2D, [at + 0x2000, 0x2000]) == SUCCESS && r.k.memory.at(at).to == at + 0x1000
+    } }
+}
+
+test "memory the host shares can be used and nothing else" {
+    provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
+        let r = rig()?
+        let at: u64 = 0x5000_0000
+        let used = r.k.used_memory()
+        assert r.k.share_memory(at, 0x3000, true) && !r.k.share_memory(at + 0x2000, 0x2000, true)
+        assert r.k.memory.allows(at, 0x3000, host.READ_WRITE) && r.k.used_memory() == used
+        assert result_of(mut r, 0, 0x02, [at, 0x1000, 1]) == INVALID_CURRENT_MEMORY && result_of(mut r, 0, 0x03, [at, 0x1000, 8, 8]) == INVALID_CURRENT_MEMORY
+        assert !r.k.share_memory(r.heap, 0x1000, false) && r.k.share_memory(at, 0x3000, false) && r.k.memory.is_free(at, at + 0x3000)
+    } }
+}
+
+priv fn program_with(names: [str]) -> host.Program {
+    let exports: Map<str, u64> = Map.new()
+    for i in 0..names.len() { exports.insert(names[i].clone(), 0x100 + i) }
+    let part = host.Loaded { name: "main", from: 0, to: 0, parts: [], start: .Some(0x900) }
+    let library = host.Loaded { name: "sdk", from: 0, to: 0, parts: [], start: .None }
+    host.Program { host: 0, entry: 0x50, modules: [part, library], exports, info: .None }
+}
+
+test "a program starts at its first instruction, or with the SDK's functions in order" {
+    assert start_calls(program_with(["nninitStartup"]), 7, 8)? == [host.GuestCall { entry: 0x50, second: 7 }]
+    let names = [name.clone() for (name, _) in BEFORE_MODULES]
+    names.push("nnMain")
+    let calls = start_calls(program_with(names), 7, 8)?
+    assert [c.entry for c in calls] == [0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x900, 0x108]
+    assert calls[1].first == 7 && calls[4].first == 1 && calls[5].first == 8 && calls[0].first == 0
+    let problem = try {
+        let _ = start_calls(program_with(["nnMain", "nninitStartup"]), 7, 8)?
+        "none"
+    } catch { host.Error { problem } => problem }
+    assert problem.contains("must run before it: _init_libc0, nnosInitialize") && !problem.contains("nninitStartup")
+}
+
 test "strange arguments get an answer" {
     provide { std.Unsafe, host.C, host.Entry, Entry } { provide { host.Call } {
         let r = rig()?

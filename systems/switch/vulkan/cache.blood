@@ -1,0 +1,134 @@
+/// Keeps what the driver compiled from one run to the next. Hades makes 1,856 pipelines a minute, and
+/// each can cost a frame the first time.
+namespace switch.vulkan
+
+priv const MAGIC: u32 = 0x4350_4F42
+priv const ID_BYTES: u64 = 28
+/// The magic number, which GPU and driver, and a SHA-256 of the rest.
+priv const HEADER_BYTES: u64 = 4 + ID_BYTES + 32
+
+/// A driver can crash on a damaged cache, so it only gets back what it wrote itself.
+fn packed_cache(id: [u8], data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + data.len())
+    out.push_u32_le(MAGIC)
+    out.push_bytes(id)
+    out.push_bytes(std.crypto.sha256(data))
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+/// What the driver wrote, or nothing if this file is from another one or damaged.
+fn unpacked_cache(id: [u8], file: [u8]) -> Vec<u8> {
+    if file.len() < HEADER_BYTES || std.bytes.load_u32_le(file, 0) != MAGIC || file[4..4 + ID_BYTES] != id { return [] }
+    let data = std.slice.to_vec(file[HEADER_BYTES..])
+    if file[4 + ID_BYTES..HEADER_BYTES] != std.crypto.sha256(data) { return [] }
+    data
+}
+
+priv fn driver_id(l: Layer) -> Vec<u8> needs { Driver } {
+    let s = state_of(l)
+    let p = with_room(0x800) { r =>
+        let at = r.put(vk.PhysicalDeviceProperties {})
+        vk.Calls.get_physical_device_properties(s.found.get_properties, s.physical, at)
+        host.at<vk.PhysicalDeviceProperties>(at).read()
+    }
+    let out = std.bytes.Bytes.new()
+    for v in [p.vendor_id, p.device_id, p.driver_version] { out.push_u32_le(v) }
+    out.push_bytes(p.pipeline_cache_uuid)
+    out.into_vec()
+}
+
+priv fn cache_path(l: Layer) -> str needs { std.Unsafe } {
+    let folder = host.read_c_text(l.cache)
+    if folder.is_empty() { "" } else { "$folder/vulkan-pipelines" }
+}
+
+/// Makes the cache from the last run's, and starts the thread that saves it. Without a folder it
+/// still helps within the run.
+fn open_cache(c: Call, address: u64) needs { Driver } {
+    let path = cache_path(c.l)
+    let data: Vec<u8> = if path.is_empty() { [] } else { unpacked_cache(driver_id(c.l), std.sys.Fs.read(path) ?? []) }
+    let s = state_of(c.l)
+    let cache = with_room(data.len() + 0x100) { r =>
+        let from = r.take(data.len() + 1)
+        let _ = host.C.copy_in(from, data)
+        let out = r.take(8)
+        let info = r.put(vk.PipelineCacheCreateInfo { initial_data_size: data.len(), p_initial_data: if data.is_empty() { 0 } else { from } })
+        let result = vk.Calls.create_pipeline_cache(s.found.create_pipeline_cache, s.device, info, 0, out)
+        if result == 0 { host.at<u64>(out).read() } else { 0 }
+    }
+    if !data.is_empty() { c.log("starting with ${data.len() / 1024} KB of compiled pipelines") }
+    change_state(c.l, { s => State { pipeline_cache: cache, ..s } })
+    if s.keeper != 0 || path.is_empty() || cache == 0 { return }
+    let id: u64 = 0
+    if host.C.pthread_create(mut id, 0, Entry.keep(), address) == 0 { change_state(c.l, { s => State { keeper: 1, ..s } }) }
+}
+
+fn count_pipelines(l: Layer, count: u32) needs { host.C, std.Unsafe } {
+    change_state(l, { s => State { pipelines: s.pipelines + count.to_u64(), ..s } })
+    let _ = host.C.cond_signal(l.state_news)
+}
+
+fn close_cache(l: Layer) needs { Driver } {
+    save_cache(l)
+    let _ = host.C.mutex_lock(l.saving_lock)
+    let s = state_of(l)
+    change_state(l, { s => State { pipeline_cache: 0, ..s } })
+    let _ = host.C.mutex_unlock(l.saving_lock)
+    if s.pipeline_cache != 0 { vk.Calls.destroy_pipeline_cache(s.found.destroy_pipeline_cache, s.device, s.pipeline_cache, 0) }
+}
+
+/// Seconds without a new pipeline before the cache is saved, and seconds after which it is anyway.
+priv const QUIET: u64 = 3
+priv const PATIENCE: u64 = 30
+
+@c_fn("bogo_vulkan_keep")
+priv fn keep(address: u64) -> u64 {
+    provide { host.C, std.Unsafe, gfx.C, Entry } { provide { host.Call, vk.Calls, std.sys.Host } {
+        host.name_thread("bogo pipelines")
+        let l = layer_at(address)
+        while true {
+            let _ = host.C.mutex_lock(l.state_lock)
+            while state_of(l).pipelines == state_of(l).saved { let _ = host.C.cond_wait(l.state_news, l.state_lock) }
+            let seen = state_of(l).pipelines
+            let _ = host.C.mutex_unlock(l.state_lock)
+            for _ in 0..PATIENCE / QUIET {
+                let _ = host.C.nanosleep(host.timespec(QUIET * 1_000_000_000), 0)
+                let now = state_of(l).pipelines
+                if now == seen { break }
+                seen = now
+            }
+            save_cache(l)
+        }
+    } }
+    0
+}
+
+/// Holding the lock while the driver writes keeps `close_cache` from destroying the cache.
+priv fn save_cache(l: Layer) needs { Driver } {
+    let _ = host.C.mutex_lock(l.saving_lock)
+    let s = state_of(l)
+    let wanted = s.pipeline_cache != 0 && s.pipelines != s.saved
+    let data: Vec<u8> = if wanted { cache_data(s) } else { [] }
+    change_state(l, { now => State { saved: s.pipelines, ..now } })
+    let path = cache_path(l)
+    if !data.is_empty() && !path.is_empty() {
+        // Without the file the next run only compiles again.
+        let _ = try std.sys.Fs.write_atomic(path, packed_cache(driver_id(l), data))
+    }
+    let _ = host.C.mutex_unlock(l.saving_lock)
+}
+
+priv fn cache_data(s: State) -> Vec<u8> needs { Driver } {
+    let size = with_room(64) { r =>
+        let size = r.take(8)
+        if vk.Calls.get_pipeline_cache_data(s.found.get_pipeline_cache_data, s.device, s.pipeline_cache, size, 0) == 0 { host.at<u64>(size).read() } else { 0 }
+    }
+    if size == 0 { return [] }
+    // Another thread may add to it in between: then the rest is saved the next time.
+    with_room(size + 64) { r =>
+        let used = r.put(size)
+        let to = r.take(size)
+        if vk.Calls.get_pipeline_cache_data(s.found.get_pipeline_cache_data, s.device, s.pipeline_cache, used, to) < 0 { [] } else { host.read_bytes(to, host.at<u64>(used).read()) }
+    }
+}

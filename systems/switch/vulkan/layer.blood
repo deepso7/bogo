@@ -1,0 +1,233 @@
+/// The records of the layer, and the functions a program can call. See README.md.
+namespace switch.vulkan
+
+/// The functions that C code calls.
+pub shareable extern service Entry {
+    @c_symbol("bogo_vulkan_pass") fn pass() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_vulkan_own") fn own() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_vulkan_keep") fn keep() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+pub struct Options {
+    /// A folder for what the driver compiled. Empty for none.
+    pub cache: str = ""
+    /// Where to show pictures from the start. An app has its window later; see `open_window`.
+    pub window: Option<gfx.Surface> = .None
+}
+
+/// The layer of one program, by the address of its records.
+@derive(Copy)
+pub struct System { address: u64 }
+
+pub bundle Gpu = { host.C, host.Call, std.Unsafe, vk.Calls, gfx.C }
+bundle Driver = { Gpu, Entry, std.sys.Fs }
+
+/// Addresses that don't change.
+@repr(C) @derive(Copy)
+struct Layer {
+    /// Guards every queue: Vulkan lets one thread at a time use one, and presenting uses it too.
+    queue_lock: u64
+    /// Guards the `Presenter`, which is where the app's window is.
+    window_lock: u64
+    /// Guards changes to the `State`. Nobody holds it for long. `state_news` says that there was one.
+    state_lock: u64
+    state_news: u64
+    /// Held while the driver writes its pipeline cache, which can take a while. Before `state_lock`.
+    saving_lock: u64
+    /// Guards the `Allocation`s.
+    memory_lock: u64
+    state: u64
+    presenter: u64
+    /// Guards the `Wish` and what the app asks about the last picture. Nobody holds it for long.
+    wish_lock: u64
+    wish: u64
+    sizes: u64
+    swapchains: u64
+    allocations: u64
+    /// An array of `Passed`, in the order of `COMMANDS`.
+    passed: u64
+    /// C text: the folder for the cache, or empty.
+    cache: u64
+}
+
+/// What changes only when the program makes or destroys its instance or device.
+@repr(C) @derive(Copy)
+struct State {
+    found: Found
+    /// The address of the driver's `vkGetInstanceProcAddr`, or 0 before it is loaded.
+    get: u64
+    instance: u64
+    physical: u64
+    device: u64
+    /// The program's first queue, on which pictures are copied to the window.
+    queue: u64
+    family: u32
+    /// One bit for each message that is only logged once.
+    noted: u32
+    pipeline_cache: u64
+    /// How many pipelines the program has made, and how many of them are saved.
+    pipelines: u64
+    saved: u64
+    keeper: u32
+    unused: u32
+}
+
+/// The driver's functions that this package calls itself, in the order of `FOUND`. Those of the
+/// device come after the first `OF_INSTANCE`.
+@repr(C) @derive(Copy)
+struct Found {
+    destroy_instance: u64, get_device_proc_addr: u64, enumerate_device_extensions: u64, get_features: u64, get_properties: u64
+    get_properties2: u64, get_memory_properties: u64, create_device: u64, create_android_surface: u64, create_headless_surface: u64
+    destroy_surface: u64, surface_support: u64, surface_capabilities: u64, surface_formats: u64
+    destroy_device: u64, get_device_queue: u64, queue_submit: u64, queue_wait_idle: u64, device_wait_idle: u64, queue_bind_sparse: u64
+    allocate_memory: u64, free_memory: u64, map_memory: u64, unmap_memory: u64, create_image: u64, destroy_image: u64
+    image_requirements: u64, bind_image_memory: u64, create_graphics_pipelines: u64, create_compute_pipelines: u64
+    create_pipeline_cache: u64, destroy_pipeline_cache: u64, get_pipeline_cache_data: u64
+    create_fence: u64, destroy_fence: u64, wait_for_fences: u64, reset_fences: u64, create_semaphore: u64, destroy_semaphore: u64
+    create_command_pool: u64, destroy_command_pool: u64, allocate_command_buffers: u64, begin_command_buffer: u64, end_command_buffer: u64
+    cmd_pipeline_barrier: u64, cmd_clear_color_image: u64, cmd_blit_image: u64
+    create_swapchain: u64, destroy_swapchain: u64, get_swapchain_images: u64, acquire_next_image: u64, queue_present: u64
+}
+
+priv const OF_INSTANCE: u64 = 14
+priv const FOUND: [str; 52] = [
+    "vkDestroyInstance", "vkGetDeviceProcAddr", "vkEnumerateDeviceExtensionProperties", "vkGetPhysicalDeviceFeatures", "vkGetPhysicalDeviceProperties"
+    "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceMemoryProperties", "vkCreateDevice", "vkCreateAndroidSurfaceKHR", "vkCreateHeadlessSurfaceEXT"
+    "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceFormatsKHR"
+    "vkDestroyDevice", "vkGetDeviceQueue", "vkQueueSubmit", "vkQueueWaitIdle", "vkDeviceWaitIdle", "vkQueueBindSparse"
+    "vkAllocateMemory", "vkFreeMemory", "vkMapMemory", "vkUnmapMemory", "vkCreateImage", "vkDestroyImage"
+    "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateGraphicsPipelines", "vkCreateComputePipelines"
+    "vkCreatePipelineCache", "vkDestroyPipelineCache", "vkGetPipelineCacheData"
+    "vkCreateFence", "vkDestroyFence", "vkWaitForFences", "vkResetFences", "vkCreateSemaphore", "vkDestroySemaphore"
+    "vkCreateCommandPool", "vkDestroyCommandPool", "vkAllocateCommandBuffers", "vkBeginCommandBuffer", "vkEndCommandBuffer"
+    "vkCmdPipelineBarrier", "vkCmdClearColorImage", "vkCmdBlitImage"
+    "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkQueuePresentKHR"
+]
+
+/// The functions this package answers itself, instead of or around the driver's.
+priv const OWN: [str; 38] = [
+    "vkEnumerateInstanceVersion", "vkEnumerateInstanceLayerProperties", "vkEnumerateDeviceLayerProperties"
+    "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties", "vkCreateInstance", "vkDestroyInstance"
+    "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceProperties2"
+    "vkGetPhysicalDeviceProperties2KHR", "vkCreateDevice", "vkDestroyDevice"
+    "vkQueueSubmit", "vkQueueWaitIdle", "vkDeviceWaitIdle", "vkQueueBindSparse"
+    "vkAllocateMemory", "vkFreeMemory", "vkMapMemory", "vkUnmapMemory", "vkCreateGraphicsPipelines", "vkCreateComputePipelines"
+    "vkCreateViSurfaceNN", "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+    "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfacePresentModesKHR"
+    "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkQueuePresentKHR"
+    "vkCreateDebugReportCallbackEXT", "vkDestroyDebugReportCallbackEXT", "vkDebugReportMessageEXT"
+]
+
+/// Prepares the records. Nothing touches Vulkan until the program does.
+pub fn new_vulkan(o: Options) -> System needs { host.C, std.Unsafe } fails { host.Error } {
+    // `functions` needs a multiple of `HOST_PAGE`, and the machine's own pages can be smaller.
+    let page = image.align_up(host.allocate(image.HOST_PAGE * 3)?, image.HOST_PAGE)
+    let folder = std.bytes.of_str(o.cache)
+    if folder.len() >= 0x1000 { fail host.bad("the cache folder's name is too long") }
+    let locks = page + 0x200
+    for n in 0..6u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
+    let l = Layer {
+        queue_lock: locks, window_lock: locks + 64, state_lock: locks + 128, wish_lock: locks + 192, saving_lock: locks + 256, memory_lock: locks + 320
+        wish: page + 0x380, sizes: page + 0x3C0, state_news: host.new_conditions(1)?
+        state: page + 0x400, presenter: page + 0x1000, swapchains: page + 0x2000, cache: page + 0x4000
+        allocations: host.allocate(MAX_ALLOCATIONS * std.mem.size_of<Allocation>())?, passed: host.allocate(COMMANDS.len() * std.mem.size_of<Passed>())?
+    }
+    host.at<Layer>(page).write(l)
+    let _ = host.C.copy_in(l.cache, folder)
+    host.at<Presenter>(l.presenter).write(NO_PRESENTER)
+    // One change ahead of the presenter, which has seen none.
+    host.at<Wish>(l.wish).write(Wish { changes: 1, ..window_wish(o.window) })
+    let names = host.allocate(COMMANDS.len() * NAME_BYTES)?
+    for k in 0..COMMANDS.len() {
+        let (name, count, allocator, _) = COMMANDS[k]
+        let _ = host.C.copy_in(names + k * NAME_BYTES, std.bytes.of_str(name))
+        host.at<Passed>(l.passed).write_at(k, Passed { function: 0, name: names + k * NAME_BYTES, stack: std.u32.saturating_sub(count, 8), allocator })
+    }
+    System { address: page }
+}
+
+/// Longer than any name.
+priv const NAME_BYTES: u64 = 80
+
+/// What the program can call, or ask for by name.
+pub fn functions(s: System) -> Vec<host.Function> needs { Entry, std.Unsafe } {
+    let l = layer_at(s.address)
+    let out: Vec<host.Function> = []
+    for k in 0..COMMANDS.len() {
+        let name = COMMANDS[k].0
+        if has(OWN, name) { continue }
+        out.push(host.Function { name: name.clone(), address: Entry.pass().raw(), data: l.passed + k * std.mem.size_of<Passed>(), overrides: true, by_address: true })
+    }
+    for k in 0..OWN.len() { out.push(host.Function { name: OWN[k].clone(), address: Entry.own().raw(), data: s.address + k, overrides: true, by_address: true }) }
+    out
+}
+
+fn has<T: std.Eq>(list: [T], item: T) -> bool { list.any({ x => x == item }) }
+
+fn layer_at(address: u64) -> Layer needs { std.Unsafe } { host.at<Layer>(address).read() }
+fn state_of(l: Layer) -> State needs { std.Unsafe } { host.at<State>(l.state).read() }
+
+/// More than one thread changes it, so every change goes through here.
+fn change_state(l: Layer, f: State -> State) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(l.state_lock)
+    host.at<State>(l.state).write(f(state_of(l)))
+    let _ = host.C.mutex_unlock(l.state_lock)
+}
+
+/// Answers whether this is the first time for message `n`.
+fn is_first(l: Layer, n: u32) -> bool needs { host.C, std.Unsafe } {
+    let first = false
+    change_state(l, { s =>
+        first = s.noted >> n & 1 == 0
+        State { noted: s.noted | 1u32 << n, ..s }
+    })
+    first
+}
+
+const NOTE_MEMORY: u32 = 0
+const NOTE_LOST: u32 = 1
+const NOTE_WINDOW: u32 = 2
+const NOTE_CALLBACK: u32 = 3
+const NOTE_FEATURES: u32 = 4
+const NOTE_DARK: u32 = 5
+
+// Memory for the structs of one call.
+
+struct Room { at: u64, used: u64, size: u64 }
+
+fn Room.take(mut r: Room, bytes: u64) -> u64 needs { host.C } {
+    let at = r.at + r.used
+    r.used = image.align_up(r.used + bytes, 16)
+    assert r.used <= r.size
+    let _ = host.C.set(at, 0, bytes)
+    at
+}
+
+fn Room.put<T: std.Copy>(mut r: Room, move value: T) -> u64 needs { host.C, std.Unsafe } {
+    let at = r.take(std.mem.size_of<T>())
+    host.at<T>(at).write(move value)
+    at
+}
+
+/// An array. An empty one is still a valid address.
+fn Room.list<T: std.Copy>(mut r: Room, items: [T]) -> u64 needs { host.C, std.Unsafe } {
+    let at = r.take(items.len() * std.mem.size_of<T>() + 8)
+    for k in 0..items.len() { host.at<T>(at).write_at(k, items[k].clone()) }
+    at
+}
+
+fn Room.text(mut r: Room, text: str) -> u64 needs { host.C } {
+    let at = r.take(text.len() + 1)
+    let _ = host.C.copy_in(at, std.bytes.of_str(text))
+    at
+}
+
+/// Gives `f` room for `size` bytes of structs.
+fn with_room<T>(size: u64, f: |mut Room| -> T) -> T needs { gfx.C } {
+    let at = gfx.C.calloc(size, 1)
+    assert at != 0
+    let r = Room { at, used: 0, size }
+    let out = f(mut r)
+    gfx.C.free(at)
+    out
+}

@@ -1,0 +1,250 @@
+/// The program's swapchain. Its images are ordinary ones of ours, so the program can keep drawing to
+/// them while Android takes the window away, turns it or gives it another size. `presenter.blood`
+/// copies them to the real window.
+namespace switch.vulkan
+
+const MAX_SWAPCHAINS: u64 = 8
+const MAX_IMAGES: u64 = 4
+
+@repr(C) @derive(Copy)
+struct Swapchain {
+    /// How many images it has, or 0 if this place is free.
+    count: u32
+    format: u32
+    width: u32
+    height: u32
+    images: [u64; 4]
+    memory: [u64; 4]
+    /// Whether the program has the image, between acquiring and presenting it.
+    held: [u32; 4]
+    /// When it was last presented, so that the oldest is acquired next.
+    shown: [u64; 4]
+}
+
+priv const NO_SWAPCHAIN: Swapchain = Swapchain { count: 0, format: 0, width: 0, height: 0, images: [0; 4], memory: [0; 4], held: [0; 4], shown: [0; 4] }
+
+/// The only surface there is. Its value means nothing, and the driver never sees it.
+const SURFACE: u64 = 0x5355_5246
+/// Added to a swapchain's place to make its handle.
+const SWAPCHAIN_HANDLES: u64 = 0x5357_0000
+
+const SURFACE_FORMATS: [u32; 4] = [vk.FORMAT_B8G8R8A8_UNORM, vk.FORMAT_R8G8B8A8_UNORM, vk.FORMAT_B8G8R8A8_SRGB, vk.FORMAT_R8G8B8A8_SRGB]
+
+/// What the Switch says in its dock.
+fn surface_facts() -> vk.SurfaceCapabilitiesKHR {
+    vk.SurfaceCapabilitiesKHR {
+        min_image_count: 2, max_image_count: MAX_IMAGES.to_u32(), current_extent: vk.Extent2D { width: 1920, height: 1080 }
+        min_image_extent: vk.Extent2D { width: 1, height: 1 }, max_image_extent: vk.Extent2D { width: 1920, height: 1080 }, max_image_array_layers: 1
+        // The second is "inherit".
+        supported_transforms: vk.SURFACE_TRANSFORM_IDENTITY_BIT_KHR | 0x100, current_transform: vk.SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        supported_composite_alpha: vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR, supported_usage_flags: USAGES
+    }
+}
+
+priv const USAGES: u32 = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+
+/// Guarded by `window_lock`, like the presenter.
+fn swapchain_place(l: Layer, n: u64) -> std.ffi.MutPtr<Swapchain> needs { std.Unsafe } { host.at<Swapchain>(l.swapchains + n * std.mem.size_of<Swapchain>()) }
+
+/// The place of a swapchain that the program names, if there is one.
+fn find_swapchain(l: Layer, handle: u64) -> Option<u64> needs { std.Unsafe } {
+    if handle < SWAPCHAIN_HANDLES || handle - SWAPCHAIN_HANDLES >= MAX_SWAPCHAINS { return .None }
+    let n = handle - SWAPCHAIN_HANDLES
+    if swapchain_place(l, n).read().count == 0 { .None } else { .Some(n) }
+}
+
+fn Call.create_swapchain(c: Call) -> i32 needs { Gpu } {
+    let .Some(info) = c.get<vk.SwapchainCreateInfoKHR>(c.arg(1)) else { return c.bad_pointer() }
+    if !host.can_write(c.guest, c.arg(3), 8) { return c.bad_pointer() }
+    let (width, height) = (info.image_extent.width, info.image_extent.height)
+    if !has(SURFACE_FORMATS, info.image_format) || width == 0 || height == 0 || width > 1920 || height > 1080 || info.image_array_layers != 1 || info.image_usage & ~USAGES != 0 {
+        c.log("the program wants a swapchain that the Switch doesn't have: format ${info.image_format}, $width by $height, usage ${info.image_usage}")
+        return vk.ERROR_INITIALIZATION_FAILED
+    }
+    let _ = host.C.mutex_lock(c.l.window_lock)
+    let free: Option<u64> = .None
+    for n in 0..MAX_SWAPCHAINS { if free is .None && swapchain_place(c.l, n).read().count == 0 { free = .Some(n) } }
+    let result = vk.ERROR_OUT_OF_HOST_MEMORY
+    if free is .Some(n) {
+        let s = Swapchain { count: std.num.max(std.num.min(info.min_image_count, MAX_IMAGES.to_u32()), 2), format: info.image_format, width, height, ..NO_SWAPCHAIN }
+        result = make_images(c.l, mut s, info.image_usage)
+        if result == 0 {
+            swapchain_place(c.l, n).write(s)
+            host.at<u64>(c.arg(3)).write(SWAPCHAIN_HANDLES + n)
+        } else { free_images(c.l, s) }
+    }
+    let _ = host.C.mutex_unlock(c.l.window_lock)
+    result
+}
+
+priv fn make_images(l: Layer, mut s: Swapchain, usage: u32) -> i32 needs { Gpu } {
+    let state = state_of(l)
+    for n in 0..s.count.to_u64() {
+        let result = with_room(0x800) { r =>
+            let out = r.take(16)
+            let info = r.put(vk.ImageCreateInfo {
+                image_type: 1, format: s.format, extent: vk.Extent3D { width: s.width, height: s.height, depth: 1 }, mip_levels: 1, array_layers: 1, samples: 1
+                usage: usage | vk.IMAGE_USAGE_TRANSFER_SRC_BIT
+            })
+            let result = vk.Calls.create_image(state.found.create_image, state.device, info, 0, out)
+            if result != 0 { return result }
+            s.images[n] = host.at<u64>(out).read()
+            let needed = r.put(vk.MemoryRequirements {})
+            vk.Calls.get_image_memory_requirements(state.found.image_requirements, state.device, s.images[n], needed)
+            let m = host.at<vk.MemoryRequirements>(needed).read()
+            let types = r.put(vk.PhysicalDeviceMemoryProperties {})
+            vk.Calls.get_physical_device_memory_properties(state.found.get_memory_properties, state.physical, types)
+            let kind = memory_kind(host.at<vk.PhysicalDeviceMemoryProperties>(types).read(), m.memory_type_bits)
+            result = vk.Calls.allocate_memory(state.found.allocate_memory, state.device, r.put(vk.MemoryAllocateInfo { allocation_size: m.size, memory_type_index: kind }), 0, out)
+            if result != 0 { return result }
+            s.memory[n] = host.at<u64>(out).read()
+            vk.Calls.bind_image_memory(state.found.bind_image_memory, state.device, s.images[n], s.memory[n], 0)
+        }
+        if result != 0 { return result }
+    }
+    0
+}
+
+/// The GPU's own memory, and neither protected (0x20) nor only there while it is used (0x10).
+fn memory_kind(have: vk.PhysicalDeviceMemoryProperties, allowed: u32) -> u32 {
+    let first: Option<u32> = .None
+    for n in 0..have.memory_type_count {
+        let flags = have.memory_types[n.to_u64()].property_flags
+        if allowed >> n & 1 == 0 || flags & 0x30 != 0 { continue }
+        if flags & 1 != 0 { return n }
+        if first is .None { first = .Some(n) }
+    }
+    first ?? 0
+}
+
+priv fn free_images(l: Layer, s: Swapchain) needs { Gpu } {
+    let state = state_of(l)
+    for n in 0..MAX_IMAGES {
+        if s.images[n] != 0 { vk.Calls.destroy_image(state.found.destroy_image, state.device, s.images[n], 0) }
+        if s.memory[n] != 0 { vk.Calls.free_memory(state.found.free_memory, state.device, s.memory[n], 0) }
+    }
+}
+
+fn Call.destroy_swapchain(c: Call, handle: u64) -> i32 needs { Gpu } {
+    let _ = host.C.mutex_lock(c.l.window_lock)
+    if find_swapchain(c.l, handle) is .Some(n) { drop_swapchain(c.l, n) }
+    let _ = host.C.mutex_unlock(c.l.window_lock)
+    0
+}
+
+/// The program made sure that its own work is done, but a copy to the window may still run. The
+/// caller holds `window_lock`.
+fn drop_swapchain(l: Layer, n: u64) needs { Gpu } {
+    let s = swapchain_place(l, n).read()
+    if s.count == 0 { return }
+    let _ = wait_for_copies(l, host.at<Presenter>(l.presenter).read(), FOREVER)
+    free_images(l, s)
+    swapchain_place(l, n).write(NO_SWAPCHAIN)
+}
+
+fn Call.swapchain_images(c: Call) -> i32 needs { Gpu } {
+    let _ = host.C.mutex_lock(c.l.window_lock)
+    let images: Option<Vec<u64>> = .None
+    if find_swapchain(c.l, c.arg(1)) is .Some(n) {
+        let s = swapchain_place(c.l, n).read()
+        images = .Some([s.images[k] for k in 0..s.count.to_u64()])
+    }
+    let _ = host.C.mutex_unlock(c.l.window_lock)
+    if images is .Some(list) { c.answer(c.arg(2), c.arg(3), list) } else { c.no_swapchain() }
+}
+
+fn Call.no_swapchain(c: Call) -> i32 needs { host.Native } {
+    c.log("the program names a swapchain that doesn't exist")
+    vk.ERROR_OUT_OF_DATE_KHR
+}
+
+/// Answers with the image that was presented longest ago. A copy may still read it: the program must
+/// wait for the semaphore or the fence before it draws, and those come after the copy in the queue.
+fn Call.acquire(c: Call) -> i32 needs { Gpu } {
+    let (timeout, semaphore, fence, to) = (c.arg(2), c.arg(3), c.arg(4), c.arg(5))
+    if to % 4 != 0 || !host.can_write(c.guest, to, 4) { return c.bad_pointer() }
+    let waited: u64 = 0
+    loop {
+        let _ = host.C.mutex_lock(c.l.window_lock)
+        let found = find_swapchain(c.l, c.arg(1))
+        let image: Option<u32> = .None
+        if found is .Some(n) {
+            let s = swapchain_place(c.l, n).read()
+            image = oldest_free(s)
+            if image is .Some(k) {
+                s.held[k.to_u64()] = 1
+                swapchain_place(c.l, n).write(s)
+            }
+        }
+        let _ = host.C.mutex_unlock(c.l.window_lock)
+        if found is .None { return c.no_swapchain() }
+        if image is .Some(k) {
+            host.at<u32>(to).write(k)
+            return c.signal(semaphore, fence)
+        }
+        // The program has every image. Only a thread of its own can present one.
+        if waited >= timeout { return if timeout == 0 { vk.NOT_READY } else { vk.TIMEOUT } }
+        let _ = host.C.nanosleep(host.timespec(1_000_000), 0)
+        waited += 1_000_000
+    }
+}
+
+fn oldest_free(s: Swapchain) -> Option<u32> {
+    let best: Option<u32> = .None
+    for k in 0..s.count {
+        if s.held[k.to_u64()] != 0 { continue }
+        if best is .Some(b) && s.shown[b.to_u64()] <= s.shown[k.to_u64()] { continue }
+        best = .Some(k)
+    }
+    best
+}
+
+/// Signals them once the queue has done everything before.
+priv fn Call.signal(c: Call, semaphore: u64, fence: u64) -> i32 needs { Gpu } {
+    let s = state_of(c.l)
+    let result = with_room(0x100) { r =>
+        let info = r.put(vk.SubmitInfo { signal_semaphore_count: if semaphore == 0 { 0 } else { 1 }, p_signal_semaphores: r.put(semaphore) })
+        let _ = host.C.mutex_lock(c.l.queue_lock)
+        let result = vk.Calls.queue_submit(s.found.queue_submit, s.queue, 1, info, fence)
+        let _ = host.C.mutex_unlock(c.l.queue_lock)
+        result
+    }
+    c.check_lost(result)
+    result
+}
+
+/// Never answers that the swapchain is out of date: whatever happens to the window is ours to deal with.
+fn Call.present(c: Call) -> i32 needs { Gpu } {
+    let .Some(info) = c.get<vk.PresentInfoKHR>(c.arg(1)) else { return c.bad_pointer() }
+    let .Some(waits) = c.list<u64>(info.p_wait_semaphores, info.wait_semaphore_count, 16) else { return c.bad_pointer() }
+    let .Some(chains) = c.list<u64>(info.p_swapchains, info.swapchain_count, 8) else { return c.bad_pointer() }
+    let .Some(numbers) = c.list<u32>(info.p_image_indices, info.swapchain_count, 8) else { return c.bad_pointer() }
+    let worst: i32 = 0
+    let _ = host.C.mutex_lock(c.l.window_lock)
+    for k in 0..chains.len() {
+        let result = c.present_image(chains[k], numbers[k], waits)
+        // The first copy waits, and the others come after it.
+        waits.clear()
+        if info.p_results != 0 { let _ = c.put(info.p_results + k * 4, result) }
+        if result < 0 { worst = result }
+    }
+    let _ = host.C.mutex_unlock(c.l.window_lock)
+    c.check_lost(worst)
+    worst
+}
+
+priv fn Call.present_image(c: Call, handle: u64, k: u32, waits: [u64]) -> i32 needs { Gpu } {
+    let .Some(n) = find_swapchain(c.l, handle) else { return c.no_swapchain() }
+    let s = swapchain_place(c.l, n).read()
+    if k >= s.count || s.held[k.to_u64()] == 0 {
+        c.log("the program presents an image it doesn't have")
+        return vk.ERROR_OUT_OF_DATE_KHR
+    }
+    let p = host.at<Presenter>(c.l.presenter).read()
+    let result = show(c, mut p, Picture { image: s.images[k.to_u64()], format: s.format, width: s.width, height: s.height }, waits)
+    host.at<Presenter>(c.l.presenter).write(p)
+    s.held[k.to_u64()] = 0
+    s.shown[k.to_u64()] = p.frames
+    swapchain_place(c.l, n).write(s)
+    result
+}

@@ -1,0 +1,51 @@
+/// Which of a program's modules bogo loads. It starts a program itself and brings its own Vulkan,
+/// so the Switch's loader and graphics driver would only be translated for nothing.
+namespace bogo
+
+pub struct Choice {
+    pub program: Program
+    /// Names of the modules that nothing needs.
+    pub left_out: Vec<str>
+}
+
+/// The host can start these programs without `rtld`; see systems/switch/kernel/start.blood.
+priv const OWN_MAIN: str = "nnMain"
+
+/// Keeps `main` and `sdk`, and every other module that a kept one can't do without. `provided` has
+/// the names of our host functions. A program that only `rtld` can start keeps everything.
+pub fn choose_modules(move p: Program, provided: [str]) -> Choice {
+    let all = p.modules.len()
+    let keep = [s.module.name == "main" || s.module.name == "sdk" for s in p.modules]
+    if !p.modules.any({ s => exports(s.module, OWN_MAIN) }) { for i in 0..all { keep[i] = true } }
+    let found: Set<str> = Set.new()
+    for name in provided { let _ = found.insert(name.clone()) }
+    for i in 0..all { if keep[i] { add_exports(mut found, p.modules[i].module) } }
+    while find_needed(p.modules, keep, found) is .Some(i) {
+        keep[i] = true
+        add_exports(mut found, p.modules[i].module)
+    }
+    let out = Choice { program: Program { npdm: p.npdm, modules: [] }, left_out: [] }
+    for i in 0..all { if !keep[i] { out.left_out.push(p.modules[i].module.name.clone()) } }
+    for i in 0..all {
+        let s = p.modules.pop() catch { std.NotFound { .. } => break }
+        if keep[all - 1 - i] { out.program.modules.push(move s) }
+    }
+    out.program.modules.reverse()
+    out
+}
+
+/// The first module left out that has something a kept one needs and nobody else provides.
+priv fn find_needed(modules: [Source], keep: [bool], found: Set<str>) -> Option<u64> {
+    for i in 0..modules.len() {
+        if !keep[i] { continue }
+        for s in modules[i].module.symbols {
+            if s.defined || s.weak || s.name.is_empty() || found.contains(s.name) { continue }
+            for n in 0..modules.len() { if !keep[n] && exports(modules[n].module, s.name) { return .Some(n) } }
+        }
+    }
+    .None
+}
+
+priv fn exports(m: image.Module, name: str) -> bool { m.symbols.any { s => is_export(s) && s.name == name } }
+
+priv fn add_exports(mut to: Set<str>, m: image.Module) { for s in m.symbols { if is_export(s) { let _ = to.insert(s.name.clone()) } } }

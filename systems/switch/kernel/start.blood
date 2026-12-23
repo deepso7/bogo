@@ -1,0 +1,51 @@
+/// Starting a program without the Switch's own loader, `rtld`, which would otherwise make these
+/// calls. The host has already done its other work, binding and relocating.
+///
+/// The order is the one nxnative's dm/host/main.c found (see NOTICE).
+namespace switch.kernel
+
+/// The program's own main function. Without one, a program starts at its first instruction.
+priv const MAIN: str = "nnMain"
+
+@derive(Copy, Eq)
+priv enum Values { Nothing, MainThread, Count, Texts }
+
+/// What the first thread calls before the modules' own start functions.
+priv const BEFORE_MODULES: [(str, Values); 8] = [
+    ("_init_libc0", .Nothing), ("nnosInitialize", .MainThread), ("_init_libc1", .Nothing), ("nninitInitializeSdkModule", .Nothing)
+    ("_ZN2nn2os11SetHostArgcEi", .Count), ("_ZN2nn2os11SetHostArgvEPPc", .Texts), ("nninitStartup", .Nothing), ("_init_libc2", .Nothing)
+]
+
+/// The calls that start `p`, in order. `thread` is the first thread's handle, and `texts` the
+/// address of the program's arguments.
+priv fn start_calls(p: host.Program, thread: u32, texts: u64) -> Vec<host.GuestCall> fails { host.Error } {
+    let .Some(main) = p.exports.lookup(MAIN) else { return [host.GuestCall { entry: p.entry, second: thread.to_u64() }] }
+    let missing: Vec<str> = []
+    let out: Vec<host.GuestCall> = []
+    for (name, values) in BEFORE_MODULES {
+        let .Some(entry) = p.exports.lookup(name) else {
+            missing.push(name.clone())
+            continue
+        }
+        out.push(host.GuestCall { entry, first: match values {
+            .Nothing => 0
+            .MainThread => thread.to_u64()
+            .Count => 1
+            .Texts => texts
+        } })
+    }
+    if missing.len() > 0 { fail host.bad("the program has $MAIN, but no module has what must run before it: ${std.text.join(missing, ", ")}") }
+    for m in p.modules { if m.start is .Some(entry) { out.push(host.GuestCall { entry }) } }
+    out.push(host.GuestCall { entry: main })
+    out
+}
+
+/// Room for the arguments at the top of the first thread's stack.
+priv const ARGUMENTS_SIZE: u64 = 32
+
+/// Writes the arguments, the single text `game`, and answers the address of their list.
+priv fn write_arguments(stack_top: u64) -> u64 needs { std.Unsafe } {
+    let list = stack_top - ARGUMENTS_SIZE
+    for (i, value) in [(0u64, list + 16), (1, 0), (2, 0x656D_6167), (3, 0)] { host.at<u64>(list).write_at(i, value) }
+    list
+}

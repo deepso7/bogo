@@ -1,0 +1,445 @@
+/// The functions this package answers itself: everything that starts Vulkan or says what it can do.
+/// What they read from the program's memory is checked, unlike in calls that are passed on.
+namespace switch.vulkan
+
+/// A call by the program. `x` is the address of its registers.
+@derive(Copy)
+struct Call { l: Layer, guest: u64, host: host.Host, x: u64 }
+
+fn Call.arg(c: Call, n: u64) -> u64 needs { std.Unsafe } { host.at<u64>(c.x).read_at(n) }
+fn Call.log(c: Call, text: str) needs { host.Native } { host.say(c.host, "vulkan: $text") }
+
+/// What is at `at`, if the program itself can read it.
+fn Call.get<T: std.Copy>(c: Call, at: u64) -> Option<T> needs { host.Native } {
+    if at % 8 != 0 || !host.can_read(c.guest, at, std.mem.size_of<T>()) { return .None }
+    .Some(host.at<T>(at).read())
+}
+
+/// Answers whether the program itself could write there.
+fn Call.put<T: std.Copy>(c: Call, at: u64, move value: T) -> bool needs { host.Native } {
+    if at % 4 != 0 || !host.can_write(c.guest, at, std.mem.size_of<T>()) { return false }
+    host.at<T>(at).write(move value)
+    true
+}
+
+/// A list of 32-bit or 64-bit values, or `.None` if it can't be read. `most` keeps it small.
+fn Call.list<T: std.Copy>(c: Call, at: u64, count: u32, most: u32) -> Option<Vec<T>> needs { host.Native } {
+    let out: Vec<T> = []
+    if count == 0 { return .Some(out) }
+    let size = std.mem.size_of<T>()
+    if count > most || at % size != 0 || !host.can_read(c.guest, at, count.to_u64() * size) { return .None }
+    for n in 0..count.to_u64() { out.push(host.at<T>(at).read_at(n)) }
+    .Some(out)
+}
+
+/// A short name in the program's memory.
+fn Call.name(c: Call, at: u64) -> Option<str> needs { host.Native } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 256 {
+        if !host.can_read(c.guest, at + bytes.len(), 1) { return .None }
+        let b = host.at<u8>(at + bytes.len()).read()
+        if b == 0 { return .Some(std.text.from_utf8_lossy(bytes)) }
+        bytes.push_byte(b)
+    }
+    .None
+}
+
+fn Call.names(c: Call, at: u64, count: u32) -> Option<Vec<str>> needs { host.Native } {
+    let out: Vec<str> = []
+    let .Some(places) = c.list<u64>(at, count, 256) else { return .None }
+    for p in places { if c.name(p) is .Some(n) { out.push(n) } else { return .None } }
+    .Some(out)
+}
+
+/// Vulkan's way to answer a list: how many there are, or as many as fit.
+fn Call.answer<T: std.Copy>(c: Call, count_at: u64, to: u64, items: [T]) -> i32 needs { host.Native } {
+    let .Some(room) = c.get_u32(count_at) else { return c.bad_pointer() }
+    let have = items.len().to_u32()
+    let n = if to == 0 { have } else { std.num.min(room, have) }
+    if !c.put(count_at, n) { return c.bad_pointer() }
+    if to == 0 || n == 0 { return if to != 0 && have > 0 { vk.INCOMPLETE } else { 0 } }
+    if to % 4 != 0 || !host.can_write(c.guest, to, n.to_u64() * std.mem.size_of<T>()) { return c.bad_pointer() }
+    for k in 0..n.to_u64() { host.at<T>(to).write_at(k, items[k].clone()) }
+    if n < have { vk.INCOMPLETE } else { 0 }
+}
+
+fn Call.get_u32(c: Call, at: u64) -> Option<u32> needs { host.Native } {
+    if at % 4 != 0 || !host.can_read(c.guest, at, 4) { return .None }
+    .Some(host.at<u32>(at).read())
+}
+
+fn Call.bad_pointer(c: Call) -> i32 needs { host.Native } {
+    // x30 is where the program goes on.
+    let back = image.Context { pc: c.arg(30), ..host.at<image.Context>(c.x).read() }
+    c.log("a pointer the program passed can't be used, at ${host.call_place(c.host, back)}")
+    vk.ERROR_INITIALIZATION_FAILED
+}
+
+/// `data` is the address of the `Layer`, plus the number of a function in `OWN`.
+@c_fn("bogo_vulkan_own")
+priv fn own(ctx: u64, guest: u64, data: u64) {
+    provide { host.C, std.Unsafe, gfx.C, Entry } { provide { host.Call, vk.Calls, std.sys.Host } {
+        let address = host.align_down(data, image.HOST_PAGE)
+        let c = Call { l: layer_at(address), guest, host: host.host_of(guest), x: ctx }
+        let answer = c.run(OWN[data - address], address)
+        host.at<u64>(ctx).write(answer)
+    } }
+}
+
+/// Functions that answer nothing leave a 0 in x0, which nobody reads.
+priv fn Call.run(c: Call, name: str, address: u64) -> u64 needs { Driver } {
+    let result = match name {
+        "vkGetInstanceProcAddr" | "vkGetDeviceProcAddr" => return c.find(c.arg(1))
+        "vkEnumerateInstanceVersion" => if c.put(c.arg(0), VERSION) { 0 } else { c.bad_pointer() }
+        "vkEnumerateInstanceLayerProperties" => if c.put(c.arg(0), 0u32) { 0 } else { c.bad_pointer() }
+        "vkEnumerateDeviceLayerProperties" => if c.put(c.arg(1), 0u32) { 0 } else { c.bad_pointer() }
+        "vkEnumerateInstanceExtensionProperties" => c.list_extensions(c.arg(0), c.arg(1), c.arg(2), INSTANCE_EXTENSIONS)
+        "vkEnumerateDeviceExtensionProperties" => c.list_extensions(c.arg(1), c.arg(2), c.arg(3), c.device_extensions(c.arg(0)))
+        "vkCreateInstance" => c.create_instance()
+        "vkDestroyInstance" => c.destroy_instance()
+        "vkGetPhysicalDeviceProperties" => c.properties(0)
+        "vkGetPhysicalDeviceProperties2" | "vkGetPhysicalDeviceProperties2KHR" => c.properties(16)
+        "vkCreateDevice" => c.create_device(address)
+        "vkDestroyDevice" => c.destroy_device()
+        "vkQueueSubmit" | "vkQueueBindSparse" | "vkQueueWaitIdle" | "vkDeviceWaitIdle" => c.use_queue(name)
+        "vkAllocateMemory" => c.allocate_memory()
+        "vkFreeMemory" => c.free_memory()
+        "vkMapMemory" => c.map_memory()
+        "vkUnmapMemory" => c.unmap_memory()
+        "vkCreateGraphicsPipelines" | "vkCreateComputePipelines" => c.create_pipelines(name)
+        "vkCreateViSurfaceNN" => if c.put(c.arg(3), SURFACE) { 0 } else { c.bad_pointer() }
+        "vkGetPhysicalDeviceSurfaceSupportKHR" => if c.put(c.arg(3), 1u32) { 0 } else { c.bad_pointer() }
+        "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => if c.put(c.arg(2), surface_facts()) { 0 } else { c.bad_pointer() }
+        "vkGetPhysicalDeviceSurfaceFormatsKHR" => c.answer(c.arg(2), c.arg(3), [vk.SurfaceFormatKHR { format, color_space: 0 } for format in SURFACE_FORMATS])
+        "vkGetPhysicalDeviceSurfacePresentModesKHR" => c.answer(c.arg(2), c.arg(3), [vk.PRESENT_MODE_FIFO_KHR])
+        "vkCreateSwapchainKHR" => c.create_swapchain()
+        "vkDestroySwapchainKHR" => c.destroy_swapchain(c.arg(1))
+        "vkGetSwapchainImagesKHR" => c.swapchain_images()
+        "vkAcquireNextImageKHR" => c.acquire()
+        "vkQueuePresentKHR" => c.present()
+        "vkCreateDebugReportCallbackEXT" => {
+            if is_first(c.l, NOTE_CALLBACK) { c.log("the program wants to hear about problems, which never happens") }
+            if c.put(c.arg(3), SURFACE) { 0 } else { c.bad_pointer() }
+        }
+        // The surface, the debug callback and its messages are only names.
+        _ => 0
+    }
+    result.to_u32().to_u64()
+}
+
+/// Vulkan 1.1, the Switch's version, whatever the driver has.
+const VERSION: u32 = 0x40_1000
+
+/// What the Switch has, by nxnative's dm/gfx/vk/hle_vk.m (see NOTICE). Programs were tested with
+/// these, so the driver's others aren't offered.
+priv const INSTANCE_EXTENSIONS: [str; 3] = ["VK_KHR_surface", "VK_NN_vi_surface", "VK_KHR_get_physical_device_properties2"]
+priv const DEVICE_EXTENSIONS: [str; 6] = [
+    "VK_KHR_swapchain", "VK_KHR_descriptor_update_template", "VK_KHR_maintenance1", "VK_KHR_get_memory_requirements2"
+    "VK_KHR_dedicated_allocation", "VK_KHR_bind_memory2"
+]
+
+priv fn Call.find(c: Call, name_at: u64) -> u64 needs { host.Native } {
+    let .Some(name) = c.name(name_at) else {
+        let _ = c.bad_pointer()
+        return 0
+    }
+    let found = host.address_of(c.host, name)
+    if found == 0 { c.log("the program asked for $name, which isn't there") }
+    found
+}
+
+priv fn Call.list_extensions(c: Call, layer: u64, count_at: u64, to: u64, names: [str]) -> i32 needs { Driver } {
+    if layer != 0 { return vk.ERROR_LAYER_NOT_PRESENT }
+    let items: Vec<vk.ExtensionProperties> = []
+    for n in names {
+        let e = vk.ExtensionProperties { spec_version: 1 }
+        for k in 0..n.len() { e.extension_name[k] = n.byte(k) }
+        items.push(e)
+    }
+    c.answer(count_at, to, items)
+}
+
+/// Those of `DEVICE_EXTENSIONS` that the driver has.
+priv fn Call.device_extensions(c: Call, physical: u64) -> Vec<str> needs { Driver } {
+    let f = state_of(c.l).found.enumerate_device_extensions
+    with_room(0x4_0000) { r =>
+        let count = r.put(512u32)
+        let size = std.mem.size_of<vk.ExtensionProperties>()
+        let list = r.take(512 * size)
+        let result = vk.Calls.enumerate_device_extension_properties(f, physical, 0, count, list)
+        let theirs: Vec<str> = if result < 0 { [] } else { [host.read_c_text(list + k * size) for k in 0..host.at<u32>(count).read().to_u64()] }
+        let both: Vec<str> = [e.clone() for e in DEVICE_EXTENSIONS if theirs.contains(e)]
+        both
+    }
+}
+
+priv fn Call.create_instance(c: Call) -> i32 needs { Driver } {
+    let .Some(info) = c.get<vk.InstanceCreateInfo>(c.arg(0)) else { return c.bad_pointer() }
+    let .Some(names) = c.names(info.pp_enabled_extension_names, info.enabled_extension_count) else { return c.bad_pointer() }
+    if info.enabled_layer_count != 0 { return vk.ERROR_LAYER_NOT_PRESENT }
+    for n in names { if !has(INSTANCE_EXTENSIONS, n) && n != "VK_EXT_debug_report" { return c.lacks(n) } }
+    let app = if info.p_application_info == 0 { vk.ApplicationInfo {} } else {
+        c.get<vk.ApplicationInfo>(info.p_application_info) ?? return c.bad_pointer()
+    }
+    let get = open_driver(c.l)
+    if get == 0 {
+        c.log("this device has no Vulkan")
+        return vk.ERROR_INCOMPATIBLE_DRIVER
+    }
+    let shows = ["VK_KHR_surface", if wish_of(c.l).kind == HEADLESS { "VK_EXT_headless_surface" } else { "VK_KHR_android_surface" }]
+    let instance = with_room(0x1000) { r =>
+        let create = r.take(8)
+        let f = vk.Calls.get_device_proc_addr(get, 0, r.text("vkCreateInstance"))
+        let extensions = r.texts(shows)
+        // Without the program's `pNext`: it could only add callbacks into the program.
+        let mine = vk.InstanceCreateInfo {
+            p_application_info: r.put(vk.ApplicationInfo { api_version: std.num.max(app.api_version, VERSION), ..app })
+            enabled_extension_count: 2, pp_enabled_extension_names: extensions
+        }
+        let result = vk.Calls.create_instance(f, r.put(mine), 0, create)
+        // A driver without windows, as in tests. The program can still draw.
+        if result == vk.ERROR_EXTENSION_NOT_PRESENT { result = vk.Calls.create_instance(f, r.put(vk.InstanceCreateInfo { enabled_extension_count: 0, ..mine }), 0, create) }
+        if result == 0 { Result.Ok(host.at<u64>(create).read()) } else { Result.Err(result) }
+    }
+    match instance {
+        .Err(e) => {
+            c.log("the driver doesn't start: error $e")
+            e
+        }
+        .Ok(made) => {
+            change_state(c.l, { s => State { instance: made, ..s } })
+            find_for_instance(c.l, made)
+            if c.put(c.arg(2), made) { 0 } else { c.bad_pointer() }
+        }
+    }
+}
+
+fn Room.texts(mut r: Room, names: [str]) -> u64 needs { host.C, std.Unsafe } {
+    let list = r.take(names.len() * 8 + 8)
+    for k in 0..names.len() {
+        let at = r.text(names[k])
+        host.at<u64>(list).write_at(k, at)
+    }
+    list
+}
+
+priv fn Call.lacks(c: Call, extension: str) -> i32 needs { host.Native } {
+    c.log("the program wants $extension, which isn't there")
+    vk.ERROR_EXTENSION_NOT_PRESENT
+}
+
+priv fn Call.destroy_instance(c: Call) -> i32 needs { Driver } {
+    let s = state_of(c.l)
+    if c.arg(0) == 0 || c.arg(0) != s.instance { return 0 }
+    let _ = host.C.mutex_lock(c.l.window_lock)
+    drop_surface(c.l)
+    let _ = host.C.mutex_unlock(c.l.window_lock)
+    vk.Calls.destroy_instance(s.found.destroy_instance, s.instance, 0)
+    change_state(c.l, { s => State { instance: 0, ..s } })
+    0
+}
+
+/// The driver's own words, except for the version. `skip` is where the plain struct starts.
+priv fn Call.properties(c: Call, skip: u64) -> i32 needs { Driver } {
+    let f = state_of(c.l).found
+    let version = c.arg(1) + skip
+    if !host.can_write(c.guest, c.arg(1), skip + std.mem.size_of<vk.PhysicalDeviceProperties>()) { return c.bad_pointer() }
+    if skip == 0 { vk.Calls.get_physical_device_properties(f.get_properties, c.arg(0), c.arg(1)) } else { vk.Calls.get_physical_device_properties2(f.get_properties2, c.arg(0), c.arg(1)) }
+    let v = host.at<u32>(version)
+    v.write(std.num.min(v.read(), VERSION))
+    0
+}
+
+/// `VkPhysicalDeviceFeatures2`
+priv const FEATURES_2: u32 = 1_000_059_000
+priv const FEATURES: u64 = 55
+
+/// Turns off, in `asked`, what this GPU can't do. A program made for one GPU may never have asked.
+priv fn Call.limit_features(c: Call, physical: u64, asked: u64) needs { Driver } {
+    let f = state_of(c.l).found.get_features
+    let missing: Vec<str> = with_room(0x400) { r =>
+        let have = r.take(FEATURES * 4)
+        // The same shape as the function for properties: a device and where to write.
+        vk.Calls.get_physical_device_properties(f, physical, have)
+        let out: Vec<str> = []
+        for n in 0..FEATURES {
+            if host.at<u32>(asked).read_at(n) == 0 || host.at<u32>(have).read_at(n) != 0 { continue }
+            host.at<u32>(asked).write_at(n, 0)
+            out.push("$n")
+        }
+        out
+    }
+    if missing.len() > 0 && is_first(c.l, NOTE_FEATURES) { c.log("this GPU lacks features the program wants, by their place in VkPhysicalDeviceFeatures: ${std.text.join(missing, ", ")}") }
+}
+
+priv fn Call.create_device(c: Call, address: u64) -> i32 needs { Driver } {
+    let physical = c.arg(0)
+    let .Some(info) = c.get<vk.DeviceCreateInfo>(c.arg(1)) else { return c.bad_pointer() }
+    let .Some(names) = c.names(info.pp_enabled_extension_names, info.enabled_extension_count) else { return c.bad_pointer() }
+    let .Some(queues) = c.get<vk.DeviceQueueCreateInfo>(info.p_queue_create_infos) else { return c.bad_pointer() }
+    if !host.can_write(c.guest, c.arg(3), 8) { return c.bad_pointer() }
+    let have = c.device_extensions(physical)
+    for n in names { if !have.contains(n) { return c.lacks(n) } }
+    if !names.contains("VK_KHR_swapchain") && have.contains("VK_KHR_swapchain") { names.push("VK_KHR_swapchain") }
+    let next = info.p_next
+    for _ in 0..64 {
+        if next == 0 { break }
+        let .Some(head) = c.get<[u64; 2]>(next) else { return c.bad_pointer() }
+        if head[0] & 0xFFFF_FFFF == FEATURES_2.to_u64() {
+            if !host.can_write(c.guest, next, 16 + FEATURES * 4) { return c.bad_pointer() }
+            c.limit_features(physical, next + 16)
+        }
+        next = head[1]
+    }
+    let features: Option<[u32; 55]> = .None
+    if info.p_enabled_features != 0 {
+        let .Some(asked) = c.list<u32>(info.p_enabled_features, FEATURES.to_u32(), 64) else { return c.bad_pointer() }
+        let copy: [u32; 55] = [0; 55]
+        for n in 0..FEATURES { copy[n] = asked[n] }
+        features = .Some(copy)
+    }
+    let s = state_of(c.l)
+    let result = with_room(0x4000) { r =>
+        let enabled: u64 = 0
+        if features is .Some(asked) {
+            enabled = r.put(asked)
+            c.limit_features(physical, enabled)
+        }
+        let mine = vk.DeviceCreateInfo {
+            enabled_layer_count: 0, enabled_extension_count: names.len().to_u32(), pp_enabled_extension_names: r.texts(names), p_enabled_features: enabled, ..info
+        }
+        vk.Calls.create_device(s.found.create_device, physical, r.put(mine), 0, c.arg(3))
+    }
+    if result != 0 {
+        c.log("the driver doesn't open the GPU: error $result")
+        return result
+    }
+    let device = host.at<u64>(c.arg(3)).read()
+    find_for_device(c.l, device)
+    let f = state_of(c.l).found
+    let queue = with_room(64) { r =>
+        let out = r.take(8)
+        vk.Calls.get_device_queue(f.get_device_queue, device, queues.queue_family_index, 0, out)
+        host.at<u64>(out).read()
+    }
+    change_state(c.l, { s => State { physical, device, queue, family: queues.queue_family_index, ..s } })
+    open_cache(c, address)
+    0
+}
+
+priv fn Call.destroy_device(c: Call) -> i32 needs { Driver } {
+    let s = state_of(c.l)
+    if c.arg(0) == 0 || c.arg(0) != s.device { return 0 }
+    let _ = host.C.mutex_lock(c.l.window_lock)
+    drop_presenter(c.l)
+    for n in 0..MAX_SWAPCHAINS { drop_swapchain(c.l, n) }
+    let _ = host.C.mutex_unlock(c.l.window_lock)
+    close_cache(c.l)
+    vk.Calls.destroy_device(s.found.destroy_device, s.device, 0)
+    change_state(c.l, { s => State { device: 0, queue: 0, ..s } })
+    // The device's own functions are gone with it.
+    find_for_instance(c.l, s.instance)
+    0
+}
+
+priv fn Call.use_queue(c: Call, name: str) -> i32 needs { Driver } {
+    let f = state_of(c.l).found
+    let _ = host.C.mutex_lock(c.l.queue_lock)
+    let result = match name {
+        "vkQueueSubmit" => vk.Calls.queue_submit(f.queue_submit, c.arg(0), c.arg(1).to_u32(), c.arg(2), c.arg(3))
+        "vkQueueBindSparse" => vk.Calls.queue_submit(f.queue_bind_sparse, c.arg(0), c.arg(1).to_u32(), c.arg(2), c.arg(3))
+        "vkQueueWaitIdle" => vk.Calls.queue_wait_idle(f.queue_wait_idle, c.arg(0))
+        _ => vk.Calls.device_wait_idle(f.device_wait_idle, c.arg(0))
+    }
+    let _ = host.C.mutex_unlock(c.l.queue_lock)
+    c.check_lost(result)
+    result
+}
+
+fn Call.check_lost(c: Call, result: i32) needs { host.Native } {
+    if result == vk.ERROR_DEVICE_LOST && is_first(c.l, NOTE_LOST) { c.log("the GPU stopped answering (VK_ERROR_DEVICE_LOST)") }
+}
+
+/// Uses our own cache, which outlives the run. Drivers allow several threads to use one at once.
+priv fn Call.create_pipelines(c: Call, name: str) -> i32 needs { Driver } {
+    let s = state_of(c.l)
+    let cache = if s.pipeline_cache != 0 { s.pipeline_cache } else { c.arg(1) }
+    let count = c.arg(2).to_u32()
+    let f = if name == "vkCreateGraphicsPipelines" { s.found.create_graphics_pipelines } else { s.found.create_compute_pipelines }
+    let result = vk.Calls.create_graphics_pipelines(f, c.arg(0), cache, count, c.arg(3), 0, c.arg(5))
+    count_pipelines(c.l, count)
+    result
+}
+
+// Memory. The program writes straight into what the driver mapped, so the kernel must know that it
+// may: system calls and other host functions check the program's pointers.
+
+const MAX_ALLOCATIONS: u64 = 4096
+
+/// `mapped` is what the program was given, and `shared` how much of it the kernel knows about.
+@repr(C) @derive(Copy)
+struct Allocation { memory: u64, size: u64, mapped: u64, shared: u64 }
+
+priv fn Call.change_allocation(c: Call, memory: u64, f: Allocation -> Allocation) -> bool needs { host.C, std.Unsafe } {
+    let list = host.at<Allocation>(c.l.allocations)
+    let _ = host.C.mutex_lock(c.l.memory_lock)
+    let found = for n in 0..MAX_ALLOCATIONS {
+        if list.read_at(n).memory != memory { continue }
+        list.write_at(n, f(list.read_at(n)))
+        break true
+    } else { false }
+    let _ = host.C.mutex_unlock(c.l.memory_lock)
+    found
+}
+
+priv fn Call.allocate_memory(c: Call) -> i32 needs { Driver } {
+    let .Some(info) = c.get<vk.MemoryAllocateInfo>(c.arg(1)) else { return c.bad_pointer() }
+    let result = vk.Calls.allocate_memory(state_of(c.l).found.allocate_memory, c.arg(0), c.arg(1), 0, c.arg(3))
+    if result != 0 { return result }
+    let memory = host.at<u64>(c.arg(3)).read()
+    if !c.change_allocation(0, { _ => Allocation { memory, size: info.allocation_size, mapped: 0, shared: 0 } }) && is_first(c.l, NOTE_MEMORY) {
+        c.log("the program has more than $MAX_ALLOCATIONS pieces of memory; files can't be read straight into the later ones")
+    }
+    0
+}
+
+priv fn Call.stop_sharing(c: Call, memory: u64, keep: bool) needs { host.Native } {
+    let old = Allocation { memory: 0, size: 0, mapped: 0, shared: 0 }
+    let _ = c.change_allocation(memory, { a =>
+        old = a
+        if keep { Allocation { mapped: 0, shared: 0, ..a } } else { Allocation { memory: 0, size: 0, mapped: 0, shared: 0 } }
+    })
+    if old.shared != 0 { let _ = host.share(c.host, old.mapped, old.shared, false) }
+}
+
+priv fn Call.free_memory(c: Call) -> i32 needs { Driver } {
+    let memory = c.arg(1)
+    if memory == 0 { return 0 }
+    c.stop_sharing(memory, false)
+    vk.Calls.free_memory(state_of(c.l).found.free_memory, c.arg(0), memory, 0)
+    0
+}
+
+priv fn Call.map_memory(c: Call) -> i32 needs { Driver } {
+    let (memory, offset, size, to) = (c.arg(1), c.arg(2), c.arg(3), c.arg(5))
+    if to % 8 != 0 || !host.can_write(c.guest, to, 8) { return c.bad_pointer() }
+    let result = vk.Calls.map_memory(state_of(c.l).found.map_memory, c.arg(0), memory, offset, size, c.arg(4).to_u32(), to)
+    if result != 0 { return result }
+    let mapped = host.at<u64>(to).read()
+    let whole: u64 = 0
+    let _ = c.change_allocation(memory, { a =>
+        whole = a.size
+        a
+    })
+    // -1 means all that is left.
+    let used = if size == std.u64.MAX { std.u64.saturating_sub(whole, offset) } else { size }
+    if used != 0 && host.share(c.host, mapped, used, true) { let _ = c.change_allocation(memory, { a => Allocation { mapped, shared: used, ..a } }) }
+    0
+}
+
+priv fn Call.unmap_memory(c: Call) -> i32 needs { Driver } {
+    c.stop_sharing(c.arg(1), true)
+    // The same shape as the function that waits, with one more argument.
+    vk.Calls.destroy_device(state_of(c.l).found.unmap_memory, c.arg(0), c.arg(1))
+    0
+}

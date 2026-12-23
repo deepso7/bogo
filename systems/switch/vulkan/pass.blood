@@ -1,0 +1,80 @@
+/// Calls that go to the driver as they are. The driver reads the program's structs where they are,
+/// because both sides follow the same rules for 64-bit Arm.
+namespace switch.vulkan
+
+/// One of `COMMANDS`.
+@repr(C) @derive(Copy)
+struct Passed {
+    /// The driver's function, or 0.
+    function: u64
+    /// Address of its name, as C text.
+    name: u64
+    /// How many arguments are on the stack.
+    stack: u32
+    /// Which argument is the program's allocator. The driver doesn't get it: it would call the
+    /// program's functions from its own, on a thread and a stack that program code can't run on.
+    allocator: u32
+}
+
+shareable extern service Any {
+    /// Every argument a command can have: whole numbers and addresses in x0 to x7, floats in s0 to s2,
+    /// and the rest on the stack. A function ignores those it doesn't take.
+    @indirect fn call(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64, x: f32, y: f32, z: f32, s: u64, t: u64, u: u64) -> u64
+}
+
+/// `ctx` is the address of the program's registers.
+@c_fn("bogo_vulkan_pass")
+priv fn pass(ctx: u64, guest: u64, record: u64) {
+    provide { std.Unsafe } { provide { Any } {
+        let p = host.at<Passed>(record).read()
+        let x = host.at<u64>(ctx)
+        if p.function == 0 {
+            provide { host.C } { provide { host.Call } { host.refuse(host.host_of(guest), ctx, "${host.read_c_text(p.name)} isn't in this device's Vulkan driver") } }
+            return
+        }
+        if p.allocator < 8 { x.write_at(p.allocator.to_u64(), 0) }
+        let s: [u64; 3] = [0; 3]
+        if p.stack > 0 {
+            let stack = host.at<u64>(host.at<u64>(ctx + image.CTX_SP.to_u64()).read())
+            for n in 0..p.stack.to_u64() { s[n] = stack.read_at(n) }
+        }
+        let q = host.at<f32>(ctx + image.CTX_Q.to_u64())
+        x.write(Any.call(p.function, x.read(), x.read_at(1), x.read_at(2), x.read_at(3), x.read_at(4), x.read_at(5), x.read_at(6), x.read_at(7), q.read(), q.read_at(4), q.read_at(8), s[0], s[1], s[2]))
+    } }
+}
+
+/// Loads the driver the first time, and answers its `vkGetInstanceProcAddr`, or 0.
+fn open_driver(l: Layer) -> u64 needs { host.C, std.Unsafe } {
+    let s = state_of(l)
+    if s.get != 0 { return s.get }
+    let library = host.C.dlopen(c"libvulkan.so", 2)
+    if library == 0 { library = host.C.dlopen(c"libvulkan.so.1", 2) }
+    if library == 0 { return 0 }
+    let get = host.C.dlsym(library, c"vkGetInstanceProcAddr")
+    change_state(l, { s => State { get, ..s } })
+    get
+}
+
+/// Finds every function by name. `get` is the address of `vkGetInstanceProcAddr` or of the one for
+/// devices, which has the same shape, and `owner` an instance or a device, which only has some.
+priv fn find_all(l: Layer, get: u64, owner: u64, is_device: bool) needs { Gpu } {
+    for k in 0..COMMANDS.len() {
+        let p = host.at<Passed>(l.passed).read_at(k)
+        let name = COMMANDS[k].0
+        if is_device && !COMMANDS[k].3 { continue }
+        // The names of 1.1 always work; the old ones only if the extension is on.
+        let known = if name.ends_with("KHR") { find_one(get, owner, name[..name.len() - 3].clone()) } else { vk.Calls.get_device_proc_addr(get, owner, p.name) }
+        if known != 0 { host.at<Passed>(l.passed).write_at(k, Passed { function: known, ..p }) }
+    }
+    for k in (if is_device { OF_INSTANCE } else { 0 })..FOUND.len() {
+        let known = find_one(get, owner, FOUND[k])
+        if known != 0 { host.at<u64>(l.state).write_at(k, known) }
+    }
+}
+
+priv fn find_one(get: u64, owner: u64, name: str) -> u64 needs { Gpu } { with_room(256) { r => vk.Calls.get_device_proc_addr(get, owner, r.text(name)) } }
+
+fn find_for_instance(l: Layer, instance: u64) needs { Gpu } { find_all(l, state_of(l).get, instance, false) }
+
+/// Goes past the loader for what belongs to the device.
+fn find_for_device(l: Layer, device: u64) needs { Gpu } { find_all(l, state_of(l).found.get_device_proc_addr, device, true) }

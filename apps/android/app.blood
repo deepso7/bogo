@@ -21,6 +21,8 @@ priv struct App {
     vsync: u64
     sound: u64
     graphics: switch.graphics.System
+    /// For programs that bring Vulkan. Only one of the two ever opens the window.
+    vulkan: switch.vulkan.System
 }
 
 @repr(C) @derive(Copy)
@@ -120,10 +122,12 @@ priv fn create(activity: u64) needs { host.Native, host.Entry, gfx.C, Android, C
     set_active(sound, false)
     let folder = Android.strdup(host.at<u64>(activity + ACTIVITY_EXTERNAL_FILES).read())
     let screen = gfx.Screen.without_thread() catch { gfx.Error { problem, .. } => fail host.Error { problem } }
-    let graphics = switch.graphics.new_graphics(switch.graphics.Options { screen: .Some(screen), cache: if folder == 0 { "" } else { "${host.read_c_text(folder)}/cache" } })?
+    let cache = if folder == 0 { "" } else { "${host.read_c_text(folder)}/cache" }
+    let graphics = switch.graphics.new_graphics(switch.graphics.Options { screen: .Some(screen), cache: cache.clone() })?
+    let vulkan = switch.vulkan.new_vulkan(switch.vulkan.Options { cache })?
     let a = App {
         activity, clock, folder, life: page + 0x100
-        video: page + 0x140, drawing: locks, shared: page + 0x200, lock: locks + 64, vsync: locks + 128, sound, graphics
+        video: page + 0x140, drawing: locks, shared: page + 0x200, lock: locks + 64, vsync: locks + 128, sound, graphics, vulkan
     }
     host.at<App>(page).write(a)
     host.at<Life>(a.life).write(Life {})
@@ -301,6 +305,7 @@ priv fn on_window_created(activity: u64, window: u64) {
         let a = app_of(activity)
         change_video(a, { v =>
             switch.graphics.open_window(a.graphics, .Android(window))
+            switch.vulkan.open_window(a.vulkan, .Android(window))
             Video { window, ..v }
         })
         happened(a, .WindowCreated)
@@ -317,11 +322,12 @@ priv fn on_window_resized(activity: u64, _window: u64) {
 /// Nobody uses the window once this returns.
 @c_fn("bogo_app_window_destroyed")
 priv fn on_window_destroyed(activity: u64, _window: u64) {
-    provide { host.C, std.Unsafe, Android, Callbacks, gfx.C } { provide { host.Call } {
+    provide { host.C, std.Unsafe, Android, Callbacks, gfx.C, switch.vulkan.Timed } { provide { host.Call, vk.Calls } {
         let a = app_of(activity)
         happened(a, .WindowDestroyed)
         change_video(a, { v =>
             switch.graphics.close_window(a.graphics)
+            switch.vulkan.close_window(a.vulkan)
             Video { window: 0, ..v }
         })
     } }
@@ -434,6 +440,8 @@ priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gf
 
 /// Where the program's picture is in the window, whoever draws it, and the window's size.
 priv fn layout_now(a: App) -> (Layout, u32, u32) needs { host.C, std.Unsafe, gfx.C } {
+    let shown = switch.vulkan.shown_sizes(a.vulkan)
+    if shown[0] != 0 { return (fit(shown[0], shown[1], shown[2], shown[3]), shown[2], shown[3]) }
     let (width, height) = switch.graphics.picture_size(a.graphics)
     if width == 0 {
         change_video(a, { v =>
@@ -460,7 +468,7 @@ priv fn read_axes(event: u64) -> PadAxes needs { Android } {
 
 @c_fn("bogo_app_thread")
 priv fn run_thread(page: u64) -> u64 {
-    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, std.Unsafe, Android, Callbacks, gfx.C, Properties } { provide { host.Call, vk.Calls } {
+    provide { host.C, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.vulkan.Entry, std.Unsafe, Android, Callbacks, gfx.C, Properties } { provide { host.Call, vk.Calls } {
         host.name_thread("bogo start")
         let a = host.at<App>(page).read()
         provide { std.sys.Host } { run_folder(a, if a.folder == 0 { "" } else { host.read_c_text(a.folder) }, page) }
@@ -470,7 +478,7 @@ priv fn run_thread(page: u64) -> u64 {
 }
 
 /// `folder` holds `pack`, and maybe `rom`, `save` and a file called `argument`.
-priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, Android, Callbacks, gfx.Native, Properties, std.sys.Fs } {
+priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Entry, host.Functions, switch.kernel.Entry, switch.graphics.Entry, switch.vulkan.Entry, Android, Callbacks, gfx.Native, Properties, std.sys.Fs } {
     keep_errors("$folder/errors.txt")
     if !(std.sys.Fs.exists("$folder/cache") ?? false) { let _ = try std.sys.Fs.create_dir("$folder/cache") }
     log_device()
@@ -481,6 +489,7 @@ priv fn run_folder(a: App, folder: str, page: u64) needs { host.Native, host.Ent
     }
     let functions = app_functions(page)
     for f in switch.graphics.functions(a.graphics) { functions.push(f.clone()) }
+    for f in switch.vulkan.functions(a.vulkan) { functions.push(f.clone()) }
     let options = host.Options {
         functions, android_log: true, rom: if_present("$folder/rom"), save: if_present("$folder/save"), clock: a.clock
     }

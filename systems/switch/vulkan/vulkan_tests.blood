@@ -1,0 +1,69 @@
+namespace switch.vulkan
+
+test "commands with more than eight arguments are the two that take them from the stack" {
+    let long: Vec<str> = [c.0.clone() for c in COMMANDS if c.1 > 8]
+    assert long == ["vkCmdWaitEvents", "vkCmdPipelineBarrier"]
+    for c in COMMANDS { assert c.1 <= 11 && (c.2 < c.1 || c.2 == 8) }
+}
+
+test "every function has one name and one answer" {
+    provide { std.Unsafe, host.C, Entry } {
+        let s = new_vulkan(Options {})?
+        let seen: Set<str> = Set.new()
+        let own: u64 = 0
+        for f in functions(s) {
+            assert seen.insert(f.name.clone())
+            assert f.overrides && f.by_address
+            if f.address == Entry.own().raw() {
+                own += 1
+                continue
+            }
+            // The record of a passed call says which one it is.
+            assert host.read_c_text(host.at<Passed>(f.data).read().name) == f.name
+        }
+        assert own == OWN.len()
+        for name in ["vkQueueSubmit", "vkCreateDevice", "vkCmdDraw", "vkGetPhysicalDeviceFeatures2KHR", "vkCreateViSurfaceNN"] { assert seen.contains(name) }
+        assert !seen.contains("vkCreateAndroidSurfaceKHR")
+    }
+}
+
+test "a cache from another driver, or a damaged one, isn't used" {
+    let id: Vec<u8> = [n.to_u8() for n in 0..28u64]
+    let data: Vec<u8> = [(n * 7 % 251).to_u8() for n in 0..500u64]
+    let file = packed_cache(id, data)
+    assert unpacked_cache(id, file) == data
+    let other = id.clone()
+    other[9] = 77
+    assert unpacked_cache(other, file).is_empty()
+    for at in [0u64, 40, 300, file.len() - 1] {
+        let bad = file.clone()
+        bad[at] = bad[at] ^ 1
+        assert unpacked_cache(id, bad).is_empty()
+    }
+    for size in [0u64, 3, 63, 64, file.len() - 1] { assert unpacked_cache(id, file[..size]).is_empty() }
+}
+
+test "the image presented longest ago comes next" {
+    let s = Swapchain { count: 3, shown: [7, 5, 6, 0], ..NO_SWAPCHAIN }
+    assert oldest_free(s) == .Some(1)
+    s.held = [0, 1, 0, 0]
+    assert oldest_free(s) == .Some(2)
+    s.held = [1, 1, 1, 0]
+    assert oldest_free(s) == .None
+}
+
+priv fn place(f: Fit) -> (i32, i32, i32, i32) { (f.x, f.y, f.right, f.bottom) }
+
+test "a picture fits into the window without changing its shape" {
+    assert place(fit(1920, 1080, 1920, 1080)) == (0, 0, 1920, 1080)
+    assert place(fit(1920, 1080, 1280, 800)) == (0, 40, 1280, 760)
+    assert place(fit(1280, 720, 1000, 200)) == (322, 0, 677, 200)
+    assert place(fit(1920, 1080, 1, 5000)) == (0, 2499, 1, 2500)
+}
+
+test "images go to the GPU's own memory, but never to protected memory" {
+    let have = vk.PhysicalDeviceMemoryProperties { memory_type_count: 4 }
+    for (n, flags) in [(0u64, 0x21u32), (1, 0x6), (2, 0x11), (3, 0x7)] { have.memory_types[n] = vk.MemoryType { property_flags: flags } }
+    assert memory_kind(have, 0xF) == 3
+    assert memory_kind(have, 0x7) == 1
+}

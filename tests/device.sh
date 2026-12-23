@@ -91,7 +91,7 @@ run_once() {
     expect "$where" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
     expect "$where" threads 0 0 '*result: returned 0' || true
     expect "$where" functions 0 0 '*result: returned 0' || true
-    if [ "$where" = app ]; then test_graphics app; else expect shell graphics 0 0 '*result: returned 0' || true; fi
+    if [ "$where" = app ]; then test_graphics app && test_vulkan app; else expect shell graphics 0 0 '*result: returned 0' || true; fi
     echo "$where: $((failures - before)) failures"
 }
 
@@ -102,6 +102,12 @@ measure_calls() {
         costs=$(on_device "cd $device && taskset $(printf %x $((1 << n))) ./runner packs/bench") || { fail "bench on processor $n" "$costs"; continue; }
         echo "$costs" | grep ' ns' | sed "s/^/processor $n ($(processor shell)): /"
     done | tee "$results/calls.txt"
+}
+
+# What passing Vulkan on costs, and whether the driver copies very long rows correctly.
+measure_vulkan() {
+    expect app vulkan 4 0 '*scene: all right 0 0*' || return 0
+    echo "$output" | sed -n 's/^scene: \(.*\(microseconds\|nanoseconds\|rows\).*\)/vulkan: \1/p; /^scene: into the image/p' | tee "$results/vulkan.txt"
 }
 
 play() {
@@ -156,6 +162,7 @@ prepare_shell
 run_once shell
 run_once app
 measure_calls
+measure_vulkan
 play
 
 finished=yes

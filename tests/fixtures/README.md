@@ -44,13 +44,17 @@ The host must provide:
 | `threads` | Locks and condition variables under contention, wake order, timeouts, events, cancelling, address waits, host calls and callbacks on 4 KB stacks, ending a thread inside a callback |
 | `memory` | The heap, permissions, attributes, mappings, queries, GetInfo and bad pointers |
 | `functions` | Host functions called from both modules, callbacks between them, and files. Needs `rom` as `rom:/` and an empty `save:/` |
+| `start` | Starting a program made with the SDK, at `nnMain`, and a host function in place of one of the program's own |
 | `endings` | Every way to end other than returning. The host's argument picks one |
 | `missing` | An import nobody provides, and an unknown system call |
 | `bench` | The cost of one system call and one import call |
 | `scene` | The Android app: pictures, touch, keys, a gamepad, sound and pausing. A small game by itself; with 1 or 2 as the host's argument it follows the steps in `tests/scene.py`, 2 with a gamepad |
 | `graphics` | The GPU interface: bad arguments, one picture's exact pixels, fences, four threads at once on 4 KB stacks, and a refused shader. With 1 it shows one picture and sleeps, and with 2 it crashes while it draws: an app must give up its window all the same |
 | `scene3d` | A lit island at sunset: shadows, a mirror and bloom drawn to textures, a block-linear texture with levels, blending. 0, 1 and 2 as for `scene`; 3 draws fixed moments for `tests/pictures.py` |
+| `vulkan` | Vulkan as a game made with the SDK uses it: `nnMain`, SPIR-V, a swapchain, files, a save, a controller and sound. 0, 1 and 2 as for `scene`; 3 checks pixels, threads and rows of odd length; 4 measures |
 
 `app.h` declares what the app adds: the picture, input and sound. `gfx.h` declares the GPU interface of `systems/switch/graphics`. `steps.h` and `music.h` are what both scenes share. `calls.h` wraps the system calls, and `sync.h` declares a mutex and condition variable made from them.
 
 The shaders of `scene3d` are our own, in `shaders/`. `build-shaders.sh` says how they became the Maxwell code in `shaders.h`.
+
+The shaders of `vulkan` are our own GLSL, in its `shaders/`, compiled by its `build-shaders.sh`. Vulkan's headers come from the NDK.

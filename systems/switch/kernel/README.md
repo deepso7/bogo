@@ -4,7 +4,8 @@ What the Switch's system calls do, on top of `pkg/host`. `start` prepares a load
 
 | File | Job |
 |---|---|
-| `system.blood` | Starting, and the functions the host calls |
+| `system.blood` | Preparing a program, and the functions the host calls |
+| `start.blood` | What the first thread does: offset 0 of the first module, or the SDK's start-up if a module exports `nnMain` |
 | `calls.blood` | Which number does what, GetInfo, priorities and cores |
 | `kernel.blood` | Threads, events, handles and thread-local regions |
 | `waiting.blood` | Handles, locks, condition variables and address waits |
@@ -15,7 +16,7 @@ System calls hold the host's lock while they use the records, and each blocked t
 
 Numbers, registers and results follow [switchbrew.org/wiki/SVC](https://switchbrew.org/wiki/SVC).
 
-Working: `01`-`12`, `16`-`1E`, `25`-`27`, `29`, `34`, `35`, `45`. All others stop a strict run.
+Working: `01`-`12`, `16`-`1E`, `25`-`27`, `29`, `2C`, `2D`, `34`, `35`, `45`. All others stop a strict run.
 
 These differ from a Switch:
 
@@ -25,6 +26,7 @@ These differ from a Switch:
 - **Guard pages smaller than 16 KB may not guard.** Where the machine's pages are 16 KB, one page gets every permission that any 4 KB block in it has. System calls still check each block.
 - **Memory attributes** are remembered and reported, but change nothing. The one exception is attribute 4, set by `host.lend` for memory the GPU uses: system calls then refuse to unmap, protect or remap it.
 - **GetInfo** types 9, 10, 19 and 24 to 38 stop a strict run. The sizes of the address ranges are this host's own.
+- **MapPhysicalMemory** works as switchbrew describes it. The program's NPDM must reserve memory for it; Hades' doesn't.
 - **Break** ends the run without waiting for a debugger.
 - **SleepThread** treats 0, -1 and -2 alike.
 

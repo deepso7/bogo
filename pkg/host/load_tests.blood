@@ -14,7 +14,7 @@ priv fn module(name: str, base: u64, move symbols: Vec<image.Symbol>) -> Placed 
         text: image.Span { from: 0, to: 0x1000 }, ro: nothing, data: image.Span { from: 0x2000, to: 0x3000 }, bss: image.Span { from: 0x3000, to: 0x3800 }
         dynamic: .None, relocs: [], symbols, imports, sites: []
     }
-    Placed { file: [], module: l, base }
+    Placed { file: [], module: l, base, replaced: [] }
 }
 
 priv fn problem_of(modules: [Placed], functions: [Function]) -> str {
@@ -57,6 +57,20 @@ test "relocations add to the right base and wrap" {
     assert relocated(m, [], image.Reloc { at: 0, kind: .Relative, symbol: 0, addend: 0x20 }) == 0x10_0020
     assert relocated(m, [0x500], image.Reloc { at: 0, kind: .Abs64, symbol: 0, addend: -0x10 }) == 0x4F0
     assert relocated(m, [0], image.Reloc { at: 0, kind: .GlobDat, symbol: 0, addend: -1 }) == std.u64.MAX
+}
+
+test "a host function replaces a module's own, unless its address has other names" {
+    let own = module("sdk", 0x10_0000, [symbol("puts", 0), symbol("a", 0x100), symbol("b", 0x200), symbol("b2", 0x200), symbol("c", 0x300), symbol("c2", 0x300), symbol("table", 0x2000)])
+    let functions = [Function { name: name.clone(), address, overrides: name != "a2" } for (name, address) in [("a", 1u64), ("b", 2), ("c", 3), ("c2", 3), ("table", 4), ("a2", 5)]]
+    let notes: Vec<str> = []
+    own.replaced = find_replaced(own.module, functions, mut notes)
+    assert [(r.at, r.stub) for r in own.replaced] == [(.Some(0x100), 0x5100), (.Some(0x300), 0x5130)]
+    assert notes == ["sdk still uses its own b, which is also b2"]
+    // The gate is at 0x5000. The stub gives its own address, and import 1 of the module.
+    let words = stub_words(own.module, 0x5100, 1)?
+    assert words.len() * 4 <= STUB_SIZE && words[2] == a64.movz_w(16, 1) && words[4] == a64.adrp(17, 0, 0)? && words[5] == a64.add_i(17, 17, 0x100)
+    assert words[6] == a64.bl(-0x118)?
+    assert code_end(own) == 0x5160 && bind([own], functions, false)?.functions[0].len() == 3
 }
 
 test "an address is traced back to the original code" {

@@ -24,6 +24,8 @@ pub struct Program {
     /// Where the first thread starts: the first module's first instruction.
     pub entry: u64
     pub modules: Vec<Loaded>
+    /// Every name a module exports, and where it is.
+    pub exports: Map<str, u64>
     pub info: Option<pack.ProgramInfo>
 }
 
@@ -31,6 +33,9 @@ pub struct Program {
 pub fn load(dir: str, o: Options) -> Program needs { Native, Entry, std.sys.Fs } fails { Error } {
     let p = read_pack(dir)?
     check_machine(p.manifest.target)?
+    let notes: Vec<str> = []
+    for m in mut p.modules { m.replaced = find_replaced(m.module, o.functions, mut notes) }
+    add_by_address(mut p.modules[0], o.functions)
     place_modules(mut p.modules)?
     let bindings = bind(p.modules, o.functions, o.strict)?
     let modules: Vec<Loaded> = []
@@ -40,7 +45,8 @@ pub fn load(dir: str, o: Options) -> Program needs { Native, Entry, std.sys.Fs }
     h.modules = record_modules(p.modules, bindings.functions)?
     h.module_count = p.modules.len()
     at<Host>(host).write(h)
-    Program { host, entry: p.modules[0].base, modules, info: p.manifest.program }
+    for n in notes { say(h, n) }
+    Program { host, entry: p.modules[0].base, modules, exports: bindings.exports, info: p.manifest.program }
 }
 
 /// Runs a loaded program whose thread 0 `s` has prepared. Answers what that thread returned. A
@@ -53,6 +59,15 @@ pub fn run(p: Program, s: System) -> u64 needs { Native, Entry } fails { Error }
     install_crash_handler(p.host, is_bionic())?
     if !launch(h, 0) { fail bad("can't create a thread") }
     wait_for_end(h)
+}
+
+/// What the program's first thread runs after its entry returns, in order. A program started this
+/// way returns 0.
+pub fn call_next(host: u64, calls: [GuestCall]) needs { Native } fails { Error } {
+    let list = allocate(calls.len() * std.mem.size_of<GuestCall>() + 1)?
+    for i in 0..calls.len() { at<GuestCall>(list).write_at(i, calls[i]) }
+    let h = at<Host>(host).read()
+    at<Host>(host).write(Host { calls: list, call_count: calls.len(), ..h })
 }
 
 priv fn check_machine(target: str) needs { C, Entry, std.Unsafe } fails { Error } {
@@ -75,7 +90,7 @@ pub fn new_host(o: Options) -> u64 needs { Native, Entry } fails { Error } {
     at<Files>(files).write(Files { rom: open_folder(o.rom, arm)?, save: open_folder(o.save, arm)?, arm: if arm { 1 } else { 0 }, open: [OpenFile { descriptor: -1, writable: 0, generation: 0 }; 64] })
     let out = allocate(image.HOST_PAGE)?
     at<Host>(out).write(Host {
-        system: NO_SYSTEM, lock, files, files_lock, ended: new_conditions(1)?, attributes, ending: shared + 512
+        system: NO_SYSTEM, lock, files, files_lock, ended: new_conditions(1)?, attributes, ending: shared + 512, calls: 0, call_count: 0
         slots: allocate(MAX_THREADS * SLOT_SIZE)?, alternate_stacks: allocate(MAX_THREADS * ALTERNATE_STACK)?
         routines: routines_of(clock)
         thread: Entry.thread().raw(), file_step: Entry.file_step().raw()

@@ -1,0 +1,142 @@
+/// Textures and storage images.
+namespace spirv
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Shape { Line, Plane, Volume, Cube, Buffer }
+
+pub fn Shape.code(s: Shape) -> u32 {
+    match s {
+        .Line => 0
+        .Plane => 1
+        .Volume => 2
+        .Cube => 3
+        .Buffer => 5
+    }
+}
+
+/// How many coordinates a place in it has, without the array layer.
+pub fn Shape.parts(s: Shape) -> u32 {
+    match s {
+        .Line | .Buffer => 1
+        .Plane => 2
+        .Volume | .Cube => 3
+    }
+}
+
+/// What a texture or storage image looks like to the shader.
+@derive(Copy, Eq, Hash, Show)
+pub struct View {
+    pub shape: Shape
+    /// Whether there are several layers, picked by an index.
+    pub layered: bool = false
+    pub multisampled: bool = false
+}
+
+fn digit(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// How many numbers a coordinate has, with the array layer.
+pub fn View.parts(v: View) -> u32 { v.shape.parts() + digit(v.layered) }
+
+/// How a storage image's texels are stored, where the shader has to know.
+@derive(Copy, Eq, Show)
+pub enum Format { Unknown, Rgba32ui, Rg32ui, R32ui, R32i, R16ui, R8ui }
+
+pub fn Format.code(f: Format) -> u32 {
+    match f {
+        .Unknown => 0
+        .R32i => 24
+        .Rgba32ui => 30
+        .R32ui => 33
+        .Rg32ui => 35
+        .R16ui => 38
+        .R8ui => 39
+    }
+}
+
+pub fn Format.capability(f: Format) -> Option<Capability> {
+    match f {
+        .Rg32ui | .R16ui | .R8ui => .Some(.StorageImageExtendedFormats)
+        _ => .None
+    }
+}
+
+/// An image that's read through a sampler, or fetched from. `part` is the type of a texel's parts.
+pub fn Module.texture_type(mut m: Module, part: Id, v: View, compares: bool) -> Id {
+    match v.shape {
+        .Line => { m.capability(.Sampled1D) }
+        .Buffer => { m.capability(.SampledBuffer) }
+        .Cube => { if v.layered { m.capability(.SampledCubeArray) } }
+        _ => {}
+    }
+    m.intern(.TypeImage, false, [
+        part.n, v.shape.code(), digit(compares), digit(v.layered), digit(v.multisampled), 1, 0
+    ])
+}
+
+/// A texture together with its sampler.
+pub fn Module.sampled_type(mut m: Module, image: Id) -> Id { m.intern(.TypeSampledImage, false, [image.n]) }
+
+pub fn Module.storage_image_type(mut m: Module, part: Id, v: View, format: Format) -> Id {
+    match v.shape {
+        .Line => { m.capability(.Image1D) }
+        .Buffer => { m.capability(.ImageBuffer) }
+        _ => {}
+    }
+    if format.capability() is .Some(c) { m.capability(c) }
+    m.intern(.TypeImage, false, [part.n, v.shape.code(), 0, digit(v.layered), digit(v.multisampled), 2, format.code()])
+}
+
+/// The optional operands of an image instruction.
+@derive(Copy)
+pub struct Extra {
+    pub bias: Option<Id> = .None
+    pub level: Option<Id> = .None
+    pub gradient: Option<(Id, Id)> = .None
+    /// A constant offset in texels.
+    pub offset: Option<Id> = .None
+    /// Four constant offsets, for a gather.
+    pub offsets: Option<Id> = .None
+    pub sample: Option<Id> = .None
+}
+
+/// The operands in the order of their bits in the mask, after the mask.
+priv fn Extra.words(e: Extra) -> Vec<u32> {
+    let mask: u32 = 0
+    let out: Vec<u32> = [0]
+    if e.bias is .Some(v) {
+        mask |= 1
+        out.push(v.n)
+    }
+    if e.level is .Some(v) {
+        mask |= 2
+        out.push(v.n)
+    }
+    if e.gradient is .Some(v) {
+        mask |= 4
+        out.push(v.0.n)
+        out.push(v.1.n)
+    }
+    if e.offset is .Some(v) {
+        mask |= 8
+        out.push(v.n)
+    }
+    if e.offsets is .Some(v) {
+        mask |= 0x20
+        out.push(v.n)
+    }
+    if e.sample is .Some(v) {
+        mask |= 0x40
+        out.push(v.n)
+    }
+    out[0] = mask
+    if mask == 0 { [] } else { out }
+}
+
+/// Adds an image instruction with a result: its ids, then the optional operands.
+pub fn Module.image_op(mut m: Module, code: Op, result: Id, operands: [Id], extra: Extra) -> Id
+    requires m.is_open()
+{
+    let words: Vec<u32> = [o.n for o in operands]
+    words.append_copy(extra.words())
+    m.op_words(code, result, words)
+}

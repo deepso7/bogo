@@ -1,0 +1,215 @@
+/// Follows values from constant buffers through registers.
+///
+/// Machine code reads memory at an address and textures through a handle, and both are numbers the
+/// driver put in a constant buffer. The caller of the translator can only bind the right thing if it
+/// knows which numbers, so we work out where each register's value comes from.
+namespace maxwell
+
+/// A word in a constant buffer.
+@derive(Copy, Eq, Hash, Show)
+pub struct Word { pub bank: u32, pub byte: u32 }
+
+@derive(Eq, Show)
+enum Origin {
+    Constant { value: u32 }
+    /// Exactly this word.
+    Load { from: Word }
+    /// A sum of something unknown and each of these words, if it's the address of something.
+    Sum { of: Vec<Word> }
+}
+
+fn Origin.words(o: Origin) -> Vec<Word> {
+    match o {
+        .Constant(_) => []
+        .Load(w) => [w]
+        .Sum(ws) => ws.clone()
+    }
+}
+
+priv fn sum(words: [Word]) -> Option<Origin> { if words.is_empty() { .None } else { .Some(.Sum(words.to_vec())) } }
+
+/// What we know of the registers at one point. A register that isn't listed can hold anything.
+struct Origins { priv known: Map<u32, Origin> }
+
+fn Origins.new() -> Origins { Origins { known: Map.new() } }
+
+fn Origins.of(o: Origins, r: u32) -> Option<Origin> {
+    if r == RZ { return .Some(.Constant(0)) }
+    match o.known.lookup(r) {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+}
+
+fn Origins.constant(o: Origins, r: u32) -> Option<u32> { if o.of(r) is .Some(.Constant(v)) { .Some(v) } else { .None } }
+
+/// The origin of a source operand.
+priv fn Origins.operand(o: Origins, from: Operand) -> Option<Origin> {
+    match from {
+        .Register(r) => o.of(r)
+        .Constant(v) => .Some(.Constant(v))
+        .Bank { bank, byte } => .Some(.Load(Word { bank, byte }))
+    }
+}
+
+/// What holds for both of two values.
+priv fn both(move a: Option<Origin>, move b: Option<Origin>) -> Option<Origin> {
+    let (.Some(x), .Some(y)) = (a, b) else { return .None }
+    if x == y { return .Some(x) }
+    let other = y.words()
+    let shared = [w for w in x.words() if other.contains(w)]
+    sum(shared)
+}
+
+priv fn Origins.merge(mut o: Origins, with: Origins) {
+    let out: Map<u32, Origin> = Map.new()
+    for r in o.known.keys() {
+        if both(o.of(r), with.of(r)) is .Some(v) { out.insert(r, v) }
+    }
+    o.known = out
+}
+
+/// Follows one instruction.
+fn Origins.step(mut o: Origins, i: Instruction) {
+    let results = o.results(i)
+    let (first, count) = i.writes()
+    for k in 0..count {
+        let r = first + k
+        if r >= RZ { break }
+        o.set(r, if k.to_u64() < results.len() { results[k].clone() } else { .None }, i.guard().always())
+    }
+    if i.high_pair() is .Some(r) {
+        o.set(r, .None, true)
+        if r + 1 < RZ { o.set(r + 1, .None, true) }
+    }
+}
+
+priv fn Origins.set(mut o: Origins, r: u32, v: Option<Origin>, always: bool) {
+    let new = if always { v } else { both(v.clone(), o.of(r)) }
+    match new {
+        .Some(x) => { o.known.insert(r, x) }
+        .None => { let _ = o.known.remove(r) }
+    }
+}
+
+/// The origins of an instruction's results, for those that pass on an address or a handle.
+priv fn Origins.results(o: Origins, i: Instruction) -> Vec<Option<Origin>> {
+    let b = o.operand(i.b())
+    let c = o.operand(i.c())
+    match i.op {
+        .Mov => [b]
+        .Sel => [both(o.of(i.get(.A)), b)]
+        .Ldc => {
+            if i.get(.A) != RZ || i.get(.Size) < 4 { return [] }
+            [.Some(.Load(Word { bank: i.get(.Bank), byte: i.get(.BankByte) + k * 4 })) for k in 0..4u32]
+        }
+        .Iadd => {
+            let terms: Vec<Word> = []
+            if !i.has(.NegA) { add_words(mut terms, o.of(i.get(.A))) }
+            if !i.has(.NegB) { add_words(mut terms, b) }
+            [sum(terms)]
+        }
+        .Iadd3 => {
+            let terms: Vec<Word> = []
+            if !i.has(.NegA) { add_words(mut terms, o.of(i.get(.A))) }
+            if !i.has(.NegB) { add_words(mut terms, b) }
+            if !i.has(.NegC) { add_words(mut terms, c) }
+            [sum(terms)]
+        }
+        .Iscadd if !i.has(.NegB) => [added(b)]
+        .Lea | .LeaHigh => [added(b)]
+        .Imad if !i.has(.NegC) => [added(c)]
+        .Xmad if i.get(.Carry) == 0 && !i.has(.Merge) => [added(c)]
+        _ => []
+    }
+}
+
+priv fn add_words(mut to: Vec<Word>, from: Option<Origin>) {
+    let .Some(o) = from else { return }
+    for w in o.words() { if !to.contains(w) { to.push(w) } }
+}
+
+priv fn added(from: Option<Origin>) -> Option<Origin> {
+    let terms: Vec<Word> = []
+    add_words(mut terms, from)
+    sum(terms)
+}
+
+/// How many words a memory access of this size takes.
+fn size_words(size: u32) -> u32 {
+    match size {
+        5 => 2
+        6 | 7 => 4
+        _ => 1
+    }
+}
+
+priv fn ones(mask: u32) -> u32 {
+    let n: u32 = 0
+    for k in 0..8u32 { n += (mask >> k) & 1 }
+    n
+}
+
+/// The registers an instruction may write: the first, and how many.
+fn Instruction.writes(i: Instruction) -> (u32, u32) {
+    let count: u32 = match i.op {
+        .Ast | .StoreGlobal | .StoreShared | .StoreLocal | .Red | .Sust => 0
+        .Ald => i.get(.Count) + 1
+        .Ldc | .LoadGlobal | .LoadShared | .LoadLocal => size_words(i.get(.Size))
+        .Tex | .Tld | .Tld4 | .Txd | .Txq | .Tmml => ones(i.get(.Mask))
+        .Texs | .Tlds | .Tld4s => 2
+        .Suld => if i.find(.Size) is .Some(size) { size_words(size) } else { ones(i.get(.Mask)) }
+        .Atom | .AtomSwap | .AtomShared | .AtomSharedSwap => 2
+        _ => if i.find(.Dst) is .Some(_) { 1 } else { 0 }
+    }
+    (i.get(.Dst), count)
+}
+
+/// The second pair of registers that a short texture instruction writes.
+fn Instruction.high_pair(i: Instruction) -> Option<u32> {
+    match i.find(.DstHigh) {
+        .Some(r) if r != RZ => .Some(r)
+        _ => .None
+    }
+}
+
+/// Whether anything in the shader needs `trace`.
+fn needs_origins(g: Graph) -> bool {
+    for b in g.blocks {
+        for i in b.code {
+            let handle = i.op is .Tex | .Tld | .Tld4 | .Txd | .Txq | .Tmml | .Suld | .Sust | .Suatom | .SuatomSwap
+            if handle && i.find(.Handle) is .None { return true }
+            if i.has(.Offsets) || i.op is .Txq | .LoadGlobal | .StoreGlobal | .Atom | .AtomSwap | .Red | .Tlds | .Tld4s { return true }
+        }
+    }
+    false
+}
+
+/// What is known at the start of every block, whichever way it's reached.
+fn trace(g: Graph) -> Vec<Origins> {
+    let starts: Vec<Option<Origins>> = [.None for _ in 0..g.blocks.len()]
+    starts[0] = .Some(Origins.new())
+    let todo: Vec<u32> = [0]
+    while (try todo.pop()).ok() is .Some(b) {
+        let .Some(start) = starts[b] else { continue }
+        let now = start.clone()
+        for i in g.blocks[b].code { now.step(i) }
+        for to in successors(g.blocks[b].end) {
+            let changed = match starts[to] {
+                .None => {
+                    starts[to] = .Some(now.clone())
+                    true
+                }
+                .Some(old) => {
+                    let merged = old.clone()
+                    merged.merge(now)
+                    let differs = merged.known != old.known
+                    if differs { starts[to] = .Some(merged) }
+                    differs
+                }
+            }
+            if changed && !todo.contains(to) { todo.push(to) }
+        }
+    }
+    [if s is .Some(o) { o.clone() } else { Origins.new() } for s in starts]
+}

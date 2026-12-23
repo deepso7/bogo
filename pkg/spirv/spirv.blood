@@ -12,7 +12,8 @@ pub struct Module {
     priv next: u32
     priv capabilities: Vec<Capability>
     priv extended: Option<Id>
-    priv modes: Vec<Mode>
+    /// Execution modes, each with its operands.
+    priv modes: Vec<(Mode, Vec<u32>)>
     priv decorations: Vec<u32>
     /// Types, constants and global variables, in the order they were first needed.
     priv declarations: Vec<u32>
@@ -48,9 +49,7 @@ pub fn Module.capability(mut m: Module, c: Capability) {
     if !m.capabilities.contains(c) { m.capabilities.push(c) }
 }
 
-pub fn Module.mode(mut m: Module, mode: Mode) {
-    if !m.modes.contains(mode) { m.modes.push(mode) }
-}
+pub fn Module.mode(mut m: Module, mode: Mode, operands: [u32]) { m.modes.push((mode, operands.to_vec())) }
 
 /// Whether code can be added: false after a branch, return or unreachable merge.
 pub fn Module.is_open(m: Module) -> bool { m.open }
@@ -61,7 +60,7 @@ fn put(mut out: Vec<u32>, code: u32, operands: [u32]) {
 }
 
 /// Writes a declaration unless the same one exists. `typed` puts the first operand before the result.
-priv fn Module.intern(mut m: Module, code: Op, typed: bool, operands: [u32]) -> Id {
+fn Module.intern(mut m: Module, code: Op, typed: bool, operands: [u32]) -> Id {
     let key: Vec<u32> = [code.code()]
     for w in operands { key.push(w) }
     if m.interned.lookup(key) is .Some(id) { return id }
@@ -87,23 +86,35 @@ pub fn Module.pointer_type(mut m: Module, storage: Storage, to: Id) -> Id {
     m.intern(.TypePointer, false, [storage.code(), to.n])
 }
 
-/// A sampled 2D float texture together with its sampler.
-pub fn Module.sampled_2d_type(mut m: Module) -> Id {
-    let f = m.f32_type()
-    let image = m.intern(.TypeImage, false, [f.n, 1, 0, 0, 0, 1, 0])
-    m.intern(.TypeSampledImage, false, [image.n])
+pub fn Module.array_type(mut m: Module, of: Id, count: u32) -> Id {
+    let n = m.u32(count)
+    m.intern(.TypeArray, false, [of.n, n.n])
 }
+
+pub fn Module.pair_type(mut m: Module, part: Id) -> Id { m.intern(.TypeStruct, false, [part.n, part.n]) }
 
 /// A uniform block holding one array of `count` four-word vectors, laid out without gaps.
 pub fn Module.words_block_type(mut m: Module, count: u32) -> Id {
     let u = m.u32_type()
     let row = m.vector_type(u, 4)
-    let n = m.u32(count)
     let known = m.next
-    let array = m.intern(.TypeArray, false, [row.n, n.n])
+    let array = m.array_type(row, count)
+    m.block(array, 16, known)
+}
+
+/// A storage block holding one array of words that is as long as the buffer bound to it.
+pub fn Module.open_block_type(mut m: Module) -> Id {
+    let u = m.u32_type()
+    let known = m.next
+    let array = m.intern(.TypeRuntimeArray, false, [u.n])
+    m.block(array, 4, known)
+}
+
+/// A block with only `array` in it, decorated if it's new. Ids from `known` on are.
+priv fn Module.block(mut m: Module, array: Id, stride: u32, known: u32) -> Id {
     let block = m.intern(.TypeStruct, false, [array.n])
     if block.n >= known {
-        m.decorate(array, .ArrayStride, .Some(16))
+        m.decorate(array, .ArrayStride, .Some(stride))
         m.decorate(block, .Block)
         put(mut m.decorations, Op.MemberDecorate.code(), [block.n, 0, Decoration.Offset.code(), 0])
     }
@@ -128,6 +139,16 @@ pub fn Module.f32(mut m: Module, v: f32) -> Id {
 pub fn Module.bool(mut m: Module, v: bool) -> Id {
     let t = m.bool_type()
     m.intern(if v { .ConstantTrue } else { .ConstantFalse }, true, [t.n])
+}
+
+/// Zero of any type.
+pub fn Module.null(mut m: Module, of: Id) -> Id { m.intern(.ConstantNull, true, [of.n]) }
+
+/// A constant vector or array.
+pub fn Module.composite(mut m: Module, of: Id, parts: [Id]) -> Id {
+    let words: Vec<u32> = [of.n]
+    for p in parts { words.push(p.n) }
+    m.intern(.ConstantComposite, true, words)
 }
 
 /// A global variable, listed in the entry point's interface.
@@ -164,6 +185,17 @@ pub fn Module.op(mut m: Module, code: Op, result: Id, operands: [Id]) -> Id
     id
 }
 
+/// Like `op`, for operands that aren't all ids.
+pub fn Module.op_words(mut m: Module, code: Op, result: Id, operands: [u32]) -> Id
+    requires m.open
+{
+    let id = m.id()
+    let words: Vec<u32> = [result.n, id.n]
+    for w in operands { words.push(w) }
+    put(mut m.body, code.code(), words)
+    id
+}
+
 /// Adds an instruction without a result to the current block.
 pub fn Module.act(mut m: Module, code: Op, operands: [Id])
     requires m.open
@@ -194,29 +226,6 @@ pub fn Module.extract(mut m: Module, result: Id, vector: Id, index: u32) -> Id
     id
 }
 
-/// Samples with a level of detail the driver works out, moved by `bias`. Fragment shaders only.
-pub fn Module.sample(mut m: Module, result: Id, texture: Id, at: Id, bias: Option<Id> = .None) -> Id
-    requires m.open
-{
-    let id = m.id()
-    let words: Vec<u32> = [result.n, id.n, texture.n, at.n]
-    if bias is .Some(b) {
-        words.push(1)
-        words.push(b.n)
-    }
-    put(mut m.body, Op.ImageSampleImplicitLod.code(), words)
-    id
-}
-
-/// Samples at the given level of detail.
-pub fn Module.sample_level(mut m: Module, result: Id, texture: Id, at: Id, level: Id) -> Id
-    requires m.open
-{
-    let id = m.id()
-    put(mut m.body, Op.ImageSampleExplicitLod.code(), [result.n, id.n, texture.n, at.n, 2, level.n])
-    id
-}
-
 /// The finished module, ready for `vkCreateShaderModule`.
 pub fn Module.finish(move m: Module, stage: Stage) -> Vec<u32> {
     m.end_block(.Unreachable, [])
@@ -235,7 +244,11 @@ pub fn Module.finish(move m: Module, stage: Stage) -> Vec<u32> {
     let entry: Vec<u32> = [stage.code(), main.n, MAIN[0], MAIN[1]]
     for id in m.interface { entry.push(id.n) }
     put(mut out, Op.EntryPoint.code(), entry)
-    for mode in m.modes { put(mut out, Op.ExecutionMode.code(), [main.n, mode.code()]) }
+    for mode in m.modes {
+        let words: Vec<u32> = [main.n, mode.0.code()]
+        words.append_copy(mode.1)
+        put(mut out, Op.ExecutionMode.code(), words)
+    }
     out.append_copy(m.decorations)
     out.append_copy(m.declarations)
     put(mut out, Op.Function.code(), [void.n, main.n, 0, signature.n])

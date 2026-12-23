@@ -15,18 +15,26 @@ namespace maxwell
 pub enum Op {
     Mov, Sel
     Fadd, Fmul, Ffma, Fmnmx, Fset, Fsetp, Fcmp, Rro, Mufu
-    Iadd, Iadd3, Imul, Iscadd, Imnmx, Iset, Isetp, Icmp, Xmad, Shl, Shr, Lop, Lop3, Bfe, Bfi, Prmt
+    Iadd, Iadd3, Imul, Imad, Iscadd, Lea, LeaHigh, Imnmx, Iset, Isetp, Icmp, Xmad, Shl, Shr, ShfLeft, ShfRight
+    Lop, Lop3, Bfe, Bfi, Flo, Popc, Prmt
     F2f, F2i, I2f, I2i
     Pset, Psetp
-    Ald, Ast, Ipa, Ldc, Tex, Texs
-    Kil, Exit, Bra, Ssy, Sync, Pbk, Brk, Pcnt, Cont
+    S2r, Pixld, Shfl, Fswzadd, Bar, Membar
+    Ald, Ast, Ipa, Ldc, LoadGlobal, StoreGlobal, LoadShared, StoreShared, LoadLocal, StoreLocal
+    /// Atomic operations. `Red` is one that doesn't return the old value.
+    Atom, AtomSwap, Red, AtomShared, AtomSharedSwap
+    Tex, Texs, Tld, Tlds, Tld4, Tld4s, Txd, Txq, Tmml
+    Suld, Sust, Suatom, SuatomSwap
+    Kil, Exit, Bra, Brx, Ssy, Sync, Pbk, Brk, Pcnt, Cont, Cal, Pret, Ret
     Nop, Depbar
+    /// A word that fits no row. Only used to go on after it and find more problems.
+    Unknown
 }
 
 /// Where the second source comes from. In `BankThird` form the third source is the constant buffer
 /// and the second is the register that is normally third.
 @derive(Copy, Eq, Show)
-pub enum Source { Register, Bank, Float, Int, Word, Half, BankThird }
+pub enum Source { Register, Bank, Float, Int, Word, Half, Small, BankThird }
 
 @derive(Copy, Eq, Show)
 pub enum Field {
@@ -52,9 +60,24 @@ pub enum Field {
     Test
     Table, Shift, Wrap
     HighA, HighB, Merge, Carry
-    Size, Byte
+    /// Add the carry flag, and set it.
+    CarryIn, CarryOut
+    /// Take the high word of a two-word result.
+    HighWord
+    Reverse
+    Size, SizeDst, Byte
     Attribute, Count, Where
+    /// A signed byte offset, or one counted in words.
+    Offset, WordOffset
+    /// Whether the address is two registers.
+    Wide
+    /// Which special register.
+    System
+    /// How `Fswzadd` adds in each lane of a quad: two bits for each.
+    Lanes
     Handle, Mask, Level, Target
+    /// A texture's or image's shape, and what a texture instruction does with it.
+    Shape, Layered, Multisampled, Compares, Offsets, Component
     /// A jump's distance in bytes from the next instruction.
     Jump
     /// Doesn't change the result: scheduling, cache or divergence hints.
@@ -87,6 +110,10 @@ pub fn Row.fixed(r: Row) -> u64 {
 
 const RZ: u32 = 255
 const PT: u32 = 7
+/// A predicate output that must be unused.
+const PT_48: u64 = 7 << 48
+/// A register that must be unused.
+const RZ_8: u64 = 0xFF << 8
 
 const GUARD: [Slot; 2] = [Slot { field: .Guard, at: 16, width: 3 }, Slot { field: .GuardNot, at: 19, width: 1 }]
 priv const PRED_C: [Slot; 2] = [Slot { field: .PredC, at: 39, width: 3 }, Slot { field: .PredCNot, at: 42, width: 1 }]
@@ -104,6 +131,7 @@ priv fn source_slots(source: Source) -> Vec<Slot> {
         .Float | .Int => [bits(.Imm, 20, 19), bit(.ImmSign, 56)]
         .Word => [bits(.Word, 20, 32)]
         .Half => [bits(.Half, 20, 16)]
+        .Small => [bits(.Half, 20, 6)]
     }
 }
 
@@ -193,20 +221,40 @@ fn Table.integers(mut t: Table) {
     let signed = bit(.SignedA, 48)
     let negs = [bit(.NegA, 49), bit(.NegB, 48)]
 
-    t.alu(.Iadd, [0x5C10, 0x4C10, 0x3810], .Int, [dst, a], negs)
-    t.row(.Iadd, .Word, 0x1C00, [g, gn, dst, a, bit(.NegA, 56)])
+    let sets = bit(.CarryOut, 47)
+    t.alu(.Iadd, [0x5C10, 0x4C10, 0x3810], .Int, [dst, a, bit(.CarryIn, 43), sets], negs)
+    t.row(.Iadd, .Word, 0x1C00, [g, gn, dst, a, bit(.CarryOut, 52), bit(.CarryIn, 53), bit(.NegA, 56)])
     t.alu(.Iadd3, [0x5CC0, 0x4CC0, 0x38C0], .Int, [dst, a, c], [bit(.NegA, 51), bit(.NegB, 50), bit(.NegC, 49)])
-    // Signs don't change the low half of a product, which is the half we take.
-    t.alu(.Imul, [0x5C38, 0x4C38, 0x3838], .Int, [dst, a], [bits(.Hint, 40, 2)])
-    t.row(.Imul, .Word, 0x1F00, [g, gn, dst, a, bits(.Hint, 54, 2)])
-    t.alu(.Iscadd, [0x5C18, 0x4C18, 0x3818], .Int, [dst, a, bits(.Shift, 39, 5)], negs)
+    t.alu(.Imul, [0x5C38, 0x4C38, 0x3838], .Int, [dst, a], [bit(.HighWord, 39), bit(.SignedA, 40), bit(.SignedB, 41)])
+    t.row(.Imul, .Word, 0x1F00, [g, gn, dst, a, bit(.HighWord, 53), bit(.SignedA, 54), bit(.SignedB, 55)])
+    let mad = [signed, bit(.NegB, 51), bit(.NegC, 52), bit(.SignedB, 53), bit(.HighWord, 54)]
+    t.alu(.Imad, [0x5A00, 0x4A00, 0x3400], .Int, [dst, a, c], mad)
+    t.row(.Imad, .BankThird, 0x5200, [g, gn, dst, a, c, mad[0], mad[1], mad[2], mad[3], mad[4]])
+    t.alu(.Iscadd, [0x5C18, 0x4C18, 0x3818], .Int, [dst, a, bits(.Shift, 39, 5), sets], negs)
+    t.row(.Iscadd, .Word, 0x1400, [g, gn, dst, a, bit(.CarryOut, 52), bits(.Shift, 53, 5)])
+    t.alu(.Lea, [0x5BD0, 0x4BD0, 0x36D0], .Int, [dst, a, bits(.Shift, 39, 5), sets], [bit(.NegA, 45), bit(.CarryIn, 46)], PT_48)
+    t.row(.LeaHigh, .Register, 0x5BD8, [
+        g, gn, dst, a, c, bits(.Shift, 28, 5), bit(.NegA, 37), bit(.CarryIn, 38), sets
+    ], PT_48)
+    t.row(.LeaHigh, .Bank, 0x1800, [
+        g, gn, dst, a, c, bits(.Shift, 51, 5), bit(.NegA, 56), bit(.CarryIn, 57), sets
+    ], PT_48)
     t.alu(.Imnmx, [0x5C20, 0x4C20, 0x3820], .Int, [dst, a, signed], PRED_C)
     t.alu(.Shl, [0x5C48, 0x4C48, 0x3848], .Int, [dst, a], [bit(.Wrap, 39)])
     t.alu(.Shr, [0x5C28, 0x4C28, 0x3828], .Int, [dst, a], [bit(.Wrap, 39), signed])
-    t.alu(.Bfe, [0x5C00, 0x4C00, 0x3800], .Int, [dst, a], [signed])
+    // The widths a double shift knows; the high word goes in the third source.
+    let double = [dst, a, c, bits(.Size, 37, 2), bit(.HighWord, 48), bit(.Wrap, 50)]
+    for form in [(Source.Register, 0x5BF8u64, 0x5CF8u64), (Source.Small, 0x36F8u64, 0x38F8u64)] {
+        t.row(.ShfLeft, form.0, form.1, [g, gn, double[0], double[1], double[2], double[3], double[4], double[5]])
+        t.row(.ShfRight, form.0, form.2, [g, gn, double[0], double[1], double[2], double[3], double[4], double[5]])
+    }
+    t.alu(.Flo, [0x5C30, 0x4C30, 0x3830], .Int, [dst, bit(.NotB, 40), bit(.Shift, 41)], [signed])
+    t.alu(.Popc, [0x5C08, 0x4C08, 0x3808], .Int, [dst], [bit(.NotB, 40)])
+    t.alu(.Bfe, [0x5C00, 0x4C00, 0x3800], .Int, [dst, a], [signed, bit(.Reverse, 40)])
     t.alu(.Bfi, [0x5BF0, 0x4BF0, 0x36F0], .Int, [dst, a], [c])
     t.row(.Bfi, .BankThird, 0x53F0, [g, gn, dst, a, c])
     t.row(.Prmt, .Register, 0x5BC0, [g, gn, dst, a, c])
+    t.row(.Prmt, .Bank, 0x4BC0, [g, gn, dst, a, c])
     t.row(.Prmt, .Int, 0x36C0, [g, gn, dst, a, c])
 
     let compare = bits(.Compare, 49, 3)
@@ -263,7 +311,7 @@ priv fn Table.products(mut t: Table) {
     t.row(.Xmad, .Bank, 0x4E00, bank)
 }
 
-/// Conversions. Only 32-bit results, and 32-bit floats, are known.
+/// Conversions.
 priv fn Table.conversions(mut t: Table) {
     let dst = bits(.Dst, 0, 8)
     let ftz = bit(.Ftz, 44)
@@ -271,35 +319,16 @@ priv fn Table.conversions(mut t: Table) {
     let to_32: u64 = 2 << 8
     let from_f32: u64 = 2 << 10
     let size = bits(.Size, 10, 2)
+    let size_dst = bits(.SizeDst, 8, 2)
     let byte = bits(.Byte, 41, 2)
-    t.alu(.F2f, [0x5CA8, 0x4CA8, 0x38A8], .Float, [dst, ftz, round, bit(.Whole, 42), bit(.Saturate, 50)], NEG_ABS_B, to_32 | from_f32)
-    t.alu(.F2i, [0x5CB0, 0x4CB0, 0x38B0], .Float, [dst, ftz, round, bit(.SignedDst, 12)], NEG_ABS_B, to_32 | from_f32)
+    t.alu(.F2f, [0x5CA8, 0x4CA8, 0x38A8], .Float, [
+        dst, size_dst, size, ftz, round, bit(.HighB, 41), bit(.Whole, 42), bit(.Saturate, 50)
+    ], NEG_ABS_B)
+    t.alu(.F2i, [0x5CB0, 0x4CB0, 0x38B0], .Float, [dst, size_dst, ftz, round, bit(.SignedDst, 12)], NEG_ABS_B, from_f32)
     t.alu(.I2f, [0x5CB8, 0x4CB8, 0x38B8], .Int, [dst, size, byte, bit(.SignedB, 13)], NEG_ABS_B, to_32)
-    t.alu(.I2i, [0x5CE0, 0x4CE0, 0x38E0], .Int, [dst, size, byte, bit(.SignedDst, 12), bit(.SignedB, 13)], NEG_ABS_B, to_32)
-}
-
-priv fn Table.memory(mut t: Table) {
-    let g = GUARD[0]
-    let gn = GUARD[1]
-    let dst = bits(.Dst, 0, 8)
-    let a = bits(.A, 8, 8)
-    // No indirect address and no other vertex.
-    let direct: u64 = (0xFF << 8) | (0xFF << 39)
-    t.plain(.Ald, 0xEFD8, [g, gn, dst, bits(.Attribute, 20, 10), bits(.Count, 47, 2)], direct)
-    t.plain(.Ast, 0xEFF0, [g, gn, dst, bits(.Attribute, 20, 10), bits(.Count, 47, 2), bit(.Hint, 32)], direct)
-    t.plain(.Ipa, 0xE000, [
-        g, gn, dst, bits(.B, 20, 8), bits(.Attribute, 28, 10), bit(.Saturate, 51), bits(.Where, 52, 2), bits(.Kind, 54, 2)
-    ], direct | (7 << 47))
-    t.plain(.Ldc, 0xEF90, [g, gn, dst, a, bits(.BankByte, 20, 16), bits(.Bank, 36, 5), bits(.Size, 48, 3)])
-
-    let handle = bits(.Handle, 36, 13)
-    // Only two-dimensional textures without array layer, offset or depth comparison.
-    t.plain(.Tex, 0xC038, [
-        g, gn, dst, a, bits(.B, 20, 8), bits(.Mask, 31, 4), bit(.Hint, 35), handle, bit(.Hint, 49), bits(.Level, 55, 2)
-    ], 1 << 29)
-    t.plain(.Texs, 0xD800, [
-        g, gn, dst, a, bits(.B, 20, 8), bits(.DstHigh, 28, 8), handle, bit(.Hint, 49), bits(.Mask, 50, 3), bits(.Target, 53, 4)
-    ])
+    t.alu(.I2i, [0x5CE0, 0x4CE0, 0x38E0], .Int, [
+        dst, size_dst, size, byte, bit(.SignedDst, 12), bit(.SignedB, 13), bit(.Saturate, 50)
+    ], NEG_ABS_B)
 }
 
 fn Table.jumps(mut t: Table) {
@@ -319,6 +348,10 @@ fn Table.jumps(mut t: Table) {
     t.plain(.Ssy, 0xE290, unused)
     t.plain(.Pbk, 0xE2A0, unused)
     t.plain(.Pcnt, 0xE2B0, unused)
+    t.plain(.Cal, 0xE260, [jump, bits(.Hint, 0, 5), bit(.Hint, 6), bits(.Hint, 16, 4)])
+    t.plain(.Pret, 0xE270, [jump, bits(.Hint, 0, 5), bit(.Hint, 6), bits(.Hint, 16, 4)])
+    t.plain(.Ret, 0xE320, [g, gn], always)
+    t.plain(.Brx, 0xE250, [g, gn, jump, bits(.A, 8, 8)], always)
     t.plain(.Nop, 0x50B0, [g, gn, bits(.Hint, 8, 5)])
     t.plain(.Depbar, 0xF0F0, [g, gn, bits(.Hint, 0, 6), bits(.Hint, 20, 6), bits(.Hint, 26, 3), bit(.Hint, 29)])
 }
@@ -332,7 +365,11 @@ pub fn table() -> Vec<Row> {
     t.logic()
     t.products()
     t.conversions()
-    t.memory()
+    t.attributes()
+    t.buffers()
+    t.textures()
+    t.images()
+    t.system()
     t.jumps()
     t.rows
 }

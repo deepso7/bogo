@@ -1,7 +1,7 @@
-/// Attributes, constant buffers, textures and shader outputs.
+/// Attributes, constant buffers and shader outputs.
 namespace maxwell
 
-priv fn Emitter.number_type(mut e: Emitter, n: Number) -> spirv.Id {
+fn Emitter.number_type(mut e: Emitter, n: Number) -> spirv.Id {
     match n {
         .Float => e.m.f32_type()
         .Int => e.m.i32_type()
@@ -30,17 +30,19 @@ fn Emitter.part(mut e: Emitter, id: spirv.Id, n: Number, part: u32) -> spirv.Id 
 }
 
 /// The input variable for a built-in, made on first use.
-priv fn Emitter.builtin(mut e: Emitter, b: spirv.BuiltIn, of: spirv.Id) -> spirv.Id {
+fn Emitter.builtin(mut e: Emitter, b: spirv.BuiltIn, of: spirv.Id) -> spirv.Id {
     if e.builtins.lookup(b.code()) is .Some(id) { return id }
     let id = e.m.global(.Input, of)
     e.m.decorate(id, .BuiltIn, .Some(b.code()))
+    let whole = b is .SampleId | .SampleMask | .SubgroupLocalInvocationId
+    if whole { e.m.decorate(id, .Flat) }
     e.builtins.insert(b.code(), id)
     id
 }
 
 /// Reads vertex attributes.
 fn Emitter.ald(mut e: Emitter, i: Instruction) fails { Error } {
-    if e.header.stage is .Fragment { fail e.refuse("ALD in a fragment shader") }
+    if e.header.stage != .Vertex { fail e.refuse("ALD outside a vertex shader") }
     for k in 0..=i.get(.Count) {
         let v = e.attribute(i.get(.Attribute) + k * 4)?
         let to = e.nth(i.get(.Dst), k)?
@@ -91,7 +93,7 @@ priv fn Emitter.input(mut e: Emitter, location: u32, kind: Interpolation, centro
 /// Reads an interpolated input. The header says how it's interpolated; for perspective the hardware
 /// gives the value divided by W, and the shader multiplies by W.
 fn Emitter.ipa(mut e: Emitter, i: Instruction) fails { Error } {
-    if e.header.stage is .Vertex { fail e.refuse("IPA in a vertex shader") }
+    if e.header.stage != .Fragment { fail e.refuse("IPA outside a fragment shader") }
     let at = i.get(.Attribute)
     let kind = i.get(.Kind)
     if i.get(.Where) > 1 { fail e.refuse("interpolation at an offset isn't supported") }
@@ -104,8 +106,13 @@ fn Emitter.ipa(mut e: Emitter, i: Instruction) fails { Error } {
         e.write(i.get(.Dst), v)
         return
     }
-    let v = if at >= POSITION && at < GENERIC && at % 4 == 0 {
-        if kind == 1 { fail e.refuse("a multiplied window position isn't supported") }
+    // Multiplying by W undoes a division by it. Nothing tells what another factor would do here.
+    let plain = kind != 1 || (i.get(.B) != RZ && e.held[i.get(.B)] is .W)
+    if at < GENERIC && at % 4 == 0 && !plain { fail e.refuse("a multiplied window position isn't supported") }
+    if at >= GENERIC_END && !plain { fail e.refuse("a multiplied point coordinate isn't supported") }
+    let v = if at == POINT_COORD || at == POINT_COORD + 4 {
+        e.point_coord(at / 4 % 4)
+    } else if at >= POSITION && at < GENERIC && at % 4 == 0 {
         e.frag_coord(at / 4 % 4)
     } else { e.varying(i, at, kind == 1)? }
     let limited = e.saturate(i, v)
@@ -117,6 +124,13 @@ priv fn Emitter.frag_coord(mut e: Emitter, part: u32) -> spirv.Id {
     let f = e.m.f32_type()
     let all = e.m.vector_type(f, 4)
     let id = e.builtin(.FragCoord, all)
+    e.part(id, .Float, part)
+}
+
+priv fn Emitter.point_coord(mut e: Emitter, part: u32) -> spirv.Id {
+    let f = e.m.f32_type()
+    let pair = e.m.vector_type(f, 2)
+    let id = e.builtin(.PointCoord, pair)
     e.part(id, .Float, part)
 }
 
@@ -141,11 +155,7 @@ priv fn Emitter.varying(mut e: Emitter, i: Instruction, at: u32, multiply: bool)
 
 /// Loads from a constant buffer at a computed offset.
 fn Emitter.ldc(mut e: Emitter, i: Instruction) fails { Error } {
-    let words: u32 = match i.get(.Size) {
-        4 => 1
-        5 => 2
-        _ => { fail e.refuse("only 32-bit and 64-bit LDC are supported") }
-    }
+    let words = e.words(i.get(.Size))?
     let base = e.read(i.get(.A))
     // Mesa's compilers and envytools disagree on whether larger offsets are negative.
     if i.get(.BankByte) >= 0x8000 { fail e.refuse("LDC offsets of 32 KB or more aren't supported") }
@@ -155,7 +165,8 @@ fn Emitter.ldc(mut e: Emitter, i: Instruction) fails { Error } {
     for k in 0..words {
         let more = e.n(k * 4)
         let at = e.uint(.IAdd, [start, more])
-        values.push(e.bank_at(i.get(.Bank), at))
+        let word = e.bank_at(i.get(.Bank), at)
+        values.push(e.narrow(word, at, i.get(.Size)))
     }
     for k in 0..words {
         let to = e.nth(i.get(.Dst), k)?
@@ -179,117 +190,24 @@ priv fn Emitter.bank_at(mut e: Emitter, bank: u32, at: spirv.Id) -> spirv.Id {
     e.uint(.Select, [inside, v, zero])
 }
 
-/// How a texture instruction picks the level of detail.
-@derive(Copy, Eq)
-enum Level { Automatic, Zero, Bias, Given }
-
-/// Samples a texture and stores part `parts[k]` of the result in register `to[k]`.
-priv fn Emitter.sample(mut e: Emitter, i: Instruction, x: u32, y: u32, level: Level, extra: u32, parts: [u32], to: [u32]) fails { Error } {
-    if level is .Automatic | .Bias && e.header.stage is .Vertex {
-        fail e.refuse("a vertex shader can't choose the level of detail by itself")
-    }
-    let kind = e.m.sampled_2d_type()
-    let id = e.sampler(i.get(.Handle), kind)
-    let f = e.m.f32_type()
-    let pair = e.m.vector_type(f, 2)
-    let four = e.m.vector_type(f, 4)
-    let u = e.float_register(x)
-    let v = e.float_register(y)
-    let at = e.m.op(.CompositeConstruct, pair, [u, v])
-    let more = e.float_register(extra)
-    let texture = e.m.op(.Load, kind, [id])
-    let color = match level {
-        .Automatic => e.m.sample(four, texture, at)
-        .Bias => e.m.sample(four, texture, at, .Some(more))
-        .Zero => {
-            let zero = e.m.f32(0.0)
-            e.m.sample_level(four, texture, at, zero)
-        }
-        .Given => e.m.sample_level(four, texture, at, more)
-    }
-    for k in 0..parts.len() {
-        let part = e.m.extract(f, color, parts[k])
-        e.write_float(to[k], part)
-    }
-}
-
-priv fn Emitter.float_register(mut e: Emitter, r: u32) -> spirv.Id {
+fn Emitter.float_register(mut e: Emitter, r: u32) -> spirv.Id {
     let bits = e.read(r)
     e.float(.Bitcast, [bits])
-}
-
-priv fn Emitter.sampler(mut e: Emitter, handle: u32, kind: spirv.Id) -> spirv.Id {
-    for s in e.samplers { if s.texture.handle == handle { return s.id } }
-    let binding = e.options.first_binding + (e.banks.len() + e.samplers.len()).to_u32()
-    let id = e.m.global(.UniformConstant, kind)
-    e.bind(id, binding)
-    e.samplers.push(Sampler { texture: Texture { handle, binding }, id })
-    id
-}
-
-fn Emitter.tex(mut e: Emitter, i: Instruction) fails { Error } {
-    let level: Level = match i.get(.Level) {
-        0 => .Automatic
-        1 => .Zero
-        2 => .Bias
-        _ => .Given
-    }
-    let parts = [k for k in 0..4u32 if (i.get(.Mask) >> k) & 1 == 1]
-    let to: Vec<u32> = []
-    for k in 0..parts.len() { to.push(e.nth(i.get(.Dst), k.to_u32())?) }
-    let y = e.nth(i.get(.A), 1)?
-    e.sample(i, i.get(.A), y, level, i.get(.B), parts, to)?
-}
-
-/// The short texture instruction. It writes up to two parts to each of two registers pairs.
-fn Emitter.texs(mut e: Emitter, i: Instruction) fails { Error } {
-    let a = i.get(.A)
-    let b = i.get(.B)
-    let high = i.get(.DstHigh)
-    let parts: Vec<u32> = match (high == RZ, i.get(.Mask)) {
-        (true, 0) => [0]
-        (true, 1) => [1]
-        (true, 2) => [2]
-        (true, 3) => [3]
-        (true, 4) => [0, 1]
-        (true, 5) => [0, 3]
-        (true, 6) => [1, 3]
-        (true, _) => [2, 3]
-        (false, 0) => [0, 1, 2]
-        (false, 1) => [0, 1, 3]
-        (false, 2) => [0, 2, 3]
-        (false, 3) => [1, 2, 3]
-        (false, 4) => [0, 1, 2, 3]
-        (false, _) => { fail e.refuse("unknown TEXS component mask") }
-    }
-    let to: Vec<u32> = []
-    for k in 0..parts.len() {
-        to.push(e.nth(if k < 2 { i.get(.Dst) } else { high }, k.to_u32() % 2)?)
-    }
-    match i.get(.Target) {
-        1 => { e.sample(i, a, b, .Automatic, RZ, parts, to)? }
-        2 => { e.sample(i, a, b, .Zero, RZ, parts, to)? }
-        3 => {
-            let y = e.nth(a, 1)?
-            e.sample(i, a, y, .Given, b, parts, to)?
-        }
-        _ => { fail e.refuse("only plain 2D textures are supported") }
-    }
 }
 
 // Outputs.
 
 /// Makes the vertex outputs that some instruction writes. Parts that aren't written are 0, 0, 0, 1.
-fn Emitter.open_rows(mut e: Emitter, g: Graph) fails { Error } {
+fn Emitter.open_rows(mut e: Emitter, g: Graph) {
     let used: Set<u32> = Set.new()
     for b in g.blocks {
         for i in b.code {
             if i.op != .Ast { continue }
             for k in 0..=i.get(.Count) {
                 let at = i.get(.Attribute) + k * 4
-                e.at = i.at
                 let known = at == POINT_SIZE || (at >= POSITION && at < GENERIC_END)
-                if !known || at % 4 != 0 { fail e.refuse("vertex output ${at} isn't supported") }
+                // `ast` will complain about the others.
+                if !known || at % 4 != 0 { continue }
                 let _ = used.insert(if at == POINT_SIZE { at } else { at / 16 * 16 })
             }
         }
@@ -318,7 +236,7 @@ fn Emitter.open_rows(mut e: Emitter, g: Graph) fails { Error } {
 
 /// Writes vertex outputs. They're kept in local variables until the shader ends.
 fn Emitter.ast(mut e: Emitter, i: Instruction) fails { Error } {
-    if e.header.stage is .Fragment { fail e.refuse("AST in a fragment shader") }
+    if e.header.stage != .Vertex { fail e.refuse("AST outside a vertex shader") }
     let f = e.m.f32_type()
     for k in 0..=i.get(.Count) {
         let at = i.get(.Attribute) + k * 4
@@ -336,20 +254,26 @@ fn Emitter.ast(mut e: Emitter, i: Instruction) fails { Error } {
 /// The local variable for an output that `open_rows` found.
 priv fn Emitter.output(e: Emitter, at: u32) -> spirv.Id fails { Error } {
     if at == POINT_SIZE && e.point_size is .Some(p) { return p.1 }
-    for r in e.rows { if r.at == at / 16 * 16 { return r.parts[at / 4 % 4] } }
+    for r in e.rows { if r.at == at / 16 * 16 && at % 4 == 0 { return r.parts[at / 4 % 4] } }
     fail e.refuse("vertex output ${at} isn't supported")
 }
 
-fn Emitter.open_targets(mut e: Emitter) fails { Error } {
-    if e.header.writes_sample_mask { fail e.refuse("writing the sample mask isn't supported") }
-    e.m.mode(.OriginUpperLeft)
+fn Emitter.open_targets(mut e: Emitter) {
+    e.m.mode(.OriginUpperLeft, [])
     for t in 0..8u32 {
         let used = (e.header.colors >> (t * 4)) & 15 != 0
         let n = number_at(e.options.colors, t)
         e.colors.push(if used { .Some(e.vector(.Output, n, t)) } else { .None })
     }
+    if e.header.writes_sample_mask {
+        let word = e.m.u32_type()
+        let one = e.m.array_type(word, 1)
+        let id = e.m.global(.Output, one)
+        e.m.decorate(id, .BuiltIn, .Some(spirv.BuiltIn.SampleMask.code()))
+        e.sample_mask = .Some(id)
+    }
     if e.header.writes_depth {
-        e.m.mode(.DepthReplacing)
+        e.m.mode(.DepthReplacing, [])
         let f = e.m.f32_type()
         let id = e.m.global(.Output, f)
         e.m.decorate(id, .BuiltIn, .Some(spirv.BuiltIn.FragDepth.code()))
@@ -360,7 +284,8 @@ fn Emitter.open_targets(mut e: Emitter) fails { Error } {
 /// Ends the shader and hands over its results.
 fn Emitter.exit(mut e: Emitter) {
     if !e.m.is_open() { return }
-    if e.header.stage is .Vertex { e.close_rows() } else { e.close_targets() }
+    if e.header.stage is .Vertex { e.close_rows() }
+    if e.header.stage is .Fragment { e.close_targets() }
     e.m.ret()
 }
 
@@ -401,6 +326,14 @@ priv fn Emitter.close_targets(mut e: Emitter) {
         let all = e.m.op(.CompositeConstruct, four, v)
         e.m.act(.Store, [id, all])
         r += 4
+    }
+    if e.sample_mask is .Some(id) {
+        let word = e.m.u32_type()
+        let p = e.m.pointer_type(.Output, word)
+        let zero = e.n(0)
+        let at = e.m.op(.AccessChain, p, [id, zero])
+        let v = e.read(r)
+        e.m.act(.Store, [at, v])
     }
     if e.depth is .Some(id) {
         let v = e.float_register(r + 1)

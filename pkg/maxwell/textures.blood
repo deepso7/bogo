@@ -1,0 +1,541 @@
+/// Texture instructions.
+namespace maxwell
+
+/// How a texture instruction picks the level of detail.
+@derive(Copy, Eq)
+priv enum Level { Automatic, Zero, Bias { register: u32 }, Given { register: u32 } }
+
+/// What a texture instruction asks for: a texture, and registers with a place in it. All forms of
+/// the instructions become this.
+priv struct Lookup {
+    handle: Handle
+    view: spirv.View
+    /// Register with the array layer, a whole number.
+    layer: Option<u32>
+    at: Vec<u32>
+    level: Level
+    offset: Option<u32>
+    /// A second register of offsets, when each texel of a gather has its own.
+    more_offsets: Option<u32>
+    reference: Option<u32>
+    sample: Option<u32>
+    /// For `Txd`: change in x and y for each coordinate.
+    slopes: Vec<u32>
+}
+
+/// Reads registers one after another.
+@derive(Copy)
+priv struct Cursor { at: u32 }
+
+priv fn Emitter.next(e: Emitter, mut c: Cursor) -> u32 fails { Error } {
+    let r = c.at
+    c.at = e.nth(r, 1)?
+    r
+}
+
+/// The handle an instruction names, or the one in register `r`.
+fn Emitter.handle(e: Emitter, i: Instruction, r: u32) -> Handle fails { Error } {
+    if i.find(.Handle) is .Some(index) { return .Bound(index) }
+    if e.known.of(r) is .Some(.Load(w)) { return .Loaded(w) }
+    fail e.refuse("the texture or image handle doesn't come straight from a constant buffer")
+}
+
+priv fn Emitter.fact(e: Emitter, h: Handle) -> Option<TextureFact> {
+    for f in e.options.textures { if f.handle == h { return .Some(f) } }
+    .None
+}
+
+/// The view for the shape bits of a long texture instruction.
+priv fn Emitter.view(e: Emitter, h: Handle, i: Instruction) -> spirv.View {
+    let shape: spirv.Shape = match i.get(.Shape) {
+        0 => .Line
+        1 => .Plane
+        2 => .Volume
+        _ => .Cube
+    }
+    let v = spirv.View { shape, layered: i.has(.Layered), multisampled: i.has(.Multisampled) }
+    // To a shader, a buffer is a one-dimensional texture.
+    if v.shape is .Line && !v.layered && e.fact(h) is .Some(f) && f.view is .Some(given) && given.shape is .Buffer { return given }
+    v
+}
+
+/// A lookup with nothing but a place, whose registers come from `c`.
+priv fn Emitter.place(e: Emitter, handle: Handle, view: spirv.View, mut c: Cursor) -> Lookup fails { Error } {
+    let layer: Option<u32> = if view.layered { .Some(e.next(mut c)?) } else { .None }
+    let at: Vec<u32> = []
+    for _ in 0..view.shape.parts() { at.push(e.next(mut c)?) }
+    Lookup {
+        handle, view, layer, at, level: .Zero, offset: .None, more_offsets: .None, reference: .None, sample: .None, slopes: []
+    }
+}
+
+/// The long instructions: layer and coordinates in the first registers, and in the second the handle
+/// if it isn't fixed, level of detail, offset, depth to compare with, and sample.
+priv fn Emitter.long_lookup(e: Emitter, i: Instruction) -> Lookup fails { Error } {
+    if i.op is .Txd { return e.gradient_lookup(i)? }
+    let a = Cursor { at: i.get(.A) }
+    let b = Cursor { at: i.get(.B) }
+    let handle = e.handle(i, b.at)?
+    if handle is .Loaded(_) { let _ = e.next(mut b)? }
+    let l = e.place(handle, e.view(handle, i), mut a)?
+    if i.op is .Tld {
+        if i.has(.Level) { l.level = .Given(e.next(mut b)?) }
+    } else {
+        l.level = match i.get(.Level) {
+            0 => .Automatic
+            1 => .Zero
+            2 => .Bias(e.next(mut b)?)
+            _ => .Given(e.next(mut b)?)
+        }
+    }
+    if i.has(.Offsets) {
+        if l.view.multisampled { fail e.refuse("a multisampled fetch with an offset isn't supported") }
+        l.offset = .Some(e.next(mut b)?)
+        if i.get(.Offsets) == 2 { l.more_offsets = .Some(e.next(mut b)?) }
+        if i.get(.Offsets) == 3 { fail e.refuse("unknown kind of texture offset") }
+    }
+    if i.has(.Compares) { l.reference = .Some(e.next(mut b)?) }
+    if l.view.multisampled { l.sample = .Some(e.next(mut b)?) }
+    l
+}
+
+/// `Txd` has its handle first, then coordinates, then the layer.
+priv fn Emitter.gradient_lookup(e: Emitter, i: Instruction) -> Lookup fails { Error } {
+    let a = Cursor { at: i.get(.A) }
+    let b = Cursor { at: i.get(.B) }
+    let handle = e.handle(i, a.at)?
+    if handle is .Loaded(_) { let _ = e.next(mut a)? }
+    let view = e.view(handle, i)
+    if view.shape is .Volume | .Cube { fail e.refuse("TXD of this texture shape isn't supported") }
+    let l = e.place(handle, spirv.View { layered: false, ..view }, mut a)?
+    l.view = view
+    if view.layered { l.layer = .Some(e.next(mut a)?) }
+    if i.has(.Offsets) {
+        if view.layered { fail e.refuse("TXD with both a layer and an offset isn't supported") }
+        l.offset = .Some(e.next(mut a)?)
+    }
+    for _ in 0..view.shape.parts() * 2 { l.slopes.push(e.next(mut b)?) }
+    l
+}
+
+/// How the short instructions lay out their sources, by their `Target` field: the texture's view, and
+/// which of the optional ones there are.
+@derive(Copy)
+priv struct Layout { shape: spirv.Shape, layered: bool = false, level: bool = false, automatic: bool = false, compares: bool = false }
+
+priv const TEXS: [Layout; 14] = [
+    Layout { shape: .Line }
+    Layout { shape: .Plane, automatic: true }
+    Layout { shape: .Plane }
+    Layout { shape: .Plane, level: true }
+    Layout { shape: .Plane, automatic: true, compares: true }
+    Layout { shape: .Plane, level: true, compares: true }
+    Layout { shape: .Plane, compares: true }
+    Layout { shape: .Plane, layered: true, automatic: true }
+    Layout { shape: .Plane, layered: true }
+    Layout { shape: .Plane, layered: true, compares: true }
+    Layout { shape: .Volume, automatic: true }
+    Layout { shape: .Volume }
+    Layout { shape: .Cube, automatic: true }
+    Layout { shape: .Cube, level: true }
+]
+
+/// The registers of a short instruction. Two sources go in `A` and `B`; with a third they fill the
+/// pair that starts at `A` first, and then the one at `B`.
+priv fn Emitter.short_sources(e: Emitter, i: Instruction, count: u32) -> Vec<u32> fails { Error } {
+    let a = i.get(.A)
+    let b = i.get(.B)
+    if count < 3 { return [a, b] }
+    [a, e.nth(a, 1)?, b, e.nth(b, 1)?]
+}
+
+priv fn Emitter.texs_lookup(e: Emitter, i: Instruction) -> Lookup fails { Error } {
+    let target = i.get(.Target)
+    if target.to_u64() >= TEXS.len() { fail e.refuse("unknown TEXS target") }
+    let y = TEXS[target]
+    let view = spirv.View { shape: y.shape, layered: y.layered }
+    let count = view.parts() + (if y.level { 1 } else { 0 }) + (if y.compares { 1 } else { 0 })
+    let from = e.short_sources(i, count)?
+    let next: u64 = if y.layered { 1 } else { 0 }
+    let l = Lookup {
+        handle: .Bound(i.get(.Handle)), view, layer: if y.layered { .Some(from[0]) } else { .None }, at: []
+        level: if y.automatic { .Automatic } else { .Zero }
+        offset: .None, more_offsets: .None, reference: .None, sample: .None, slopes: []
+    }
+    for _ in 0..view.shape.parts() {
+        l.at.push(from[next])
+        next += 1
+    }
+    if y.level {
+        l.level = .Given(from[next])
+        next += 1
+    }
+    if y.compares { l.reference = .Some(from[next]) }
+    l
+}
+
+priv fn Emitter.tlds_lookup(e: Emitter, i: Instruction) -> Lookup fails { Error } {
+    let handle = Handle.Bound(i.get(.Handle))
+    let a = i.get(.A)
+    let b = i.get(.B)
+    let plane = spirv.View { shape: .Plane }
+    let line = if e.fact(handle) is .Some(f) && f.view is .Some(given) && given.shape is .Buffer { given } else {
+        spirv.View { shape: .Line }
+    }
+    let l = Lookup {
+        handle, view: plane, layer: .None, at: [a], level: .Zero, offset: .None, more_offsets: .None, reference: .None
+        sample: .None, slopes: []
+    }
+    match i.get(.Target) {
+        0 => { l.view = line }
+        1 => {
+            l.view = line
+            l.level = .Given(b)
+        }
+        2 => { l.at.push(b) }
+        4 => {
+            l.at.push(e.nth(a, 1)?)
+            l.offset = .Some(b)
+        }
+        5 => {
+            l.at.push(e.nth(a, 1)?)
+            l.level = .Given(b)
+        }
+        6 => {
+            l.view = spirv.View { shape: .Plane, multisampled: true }
+            l.at.push(e.nth(a, 1)?)
+            l.sample = .Some(b)
+        }
+        7 => {
+            l.view = spirv.View { shape: .Volume }
+            l.at.push(e.nth(a, 1)?)
+            l.at.push(b)
+        }
+        8 => {
+            l.view = spirv.View { shape: .Plane, layered: true }
+            l.layer = .Some(a)
+            l.at = [b, e.nth(b, 1)?]
+        }
+        12 => {
+            l.at.push(e.nth(a, 1)?)
+            l.level = .Given(b)
+            l.offset = .Some(e.nth(b, 1)?)
+        }
+        _ => { fail e.refuse("unknown TLDS target") }
+    }
+    l
+}
+
+priv fn Emitter.tld4s_lookup(e: Emitter, i: Instruction) -> Lookup fails { Error } {
+    let extra = (if i.has(.Offsets) { 1 } else { 0 }) + (if i.has(.Compares) { 1 } else { 0 })
+    let from = e.short_sources(i, 2 + extra)?
+    let last = if extra == 2 { 3 } else { 2 }
+    Lookup {
+        handle: .Bound(i.get(.Handle)), view: spirv.View { shape: .Plane }, layer: .None, at: [from[0], from[1]]
+        level: .Automatic, offset: if i.has(.Offsets) { .Some(from[2]) } else { .None }, more_offsets: .None
+        reference: if i.has(.Compares) { .Some(from[last]) } else { .None }, sample: .None, slopes: []
+    }
+}
+
+priv fn Emitter.lookup(e: Emitter, i: Instruction) -> Lookup fails { Error } {
+    match i.op {
+        .Texs => e.texs_lookup(i)?
+        .Tlds => e.tlds_lookup(i)?
+        .Tld4s => e.tld4s_lookup(i)?
+        _ => e.long_lookup(i)?
+    }
+}
+
+/// Notes the view of every texture that something looks into.
+fn Emitter.find_views(mut e: Emitter, g: Graph) {
+    for k in 0..g.blocks.len() {
+        e.known = e.origins[k].clone()
+        for i in g.blocks[k].code {
+            if i.op is .Tex | .Texs | .Tld | .Tlds | .Tld4 | .Tld4s | .Txd && (try e.lookup(i)) is .Ok(l) {
+                e.views.push((l.handle, l.view))
+            }
+            if i.op is .Suld | .Sust | .Suatom | .SuatomSwap && (try e.handle(i, i.get(.C))) is .Ok(h) {
+                e.image_uses.push((h, i.clone()))
+            }
+            e.known.step(i)
+        }
+    }
+}
+
+/// The parts of the result that a texture instruction keeps, and the register for each.
+priv fn Emitter.results(e: Emitter, i: Instruction) -> (Vec<u32>, Vec<u32>) fails { Error } {
+    let first = i.get(.Dst)
+    let to: Vec<u32> = []
+    if i.find(.DstHigh) is .Some(high) {
+        let gathered: Vec<u32> = [k for k in 0..(if high == RZ { 2u32 } else { 4u32 })]
+        let parts = if i.op is .Tld4s { gathered } else { e.short_parts(high == RZ, i.get(.Mask))? }
+        for k in 0..parts.len() { to.push(e.nth(if k < 2 { first } else { high }, k.to_u32() % 2)?) }
+        return (parts, to)
+    }
+    let parts = [k for k in 0..4u32 if (i.get(.Mask) >> k) & 1 == 1]
+    for k in 0..parts.len() { to.push(e.nth(first, k.to_u32())?) }
+    (parts, to)
+}
+
+/// What the mask of a short instruction means, with one or two pairs of registers for the result.
+priv fn Emitter.short_parts(e: Emitter, one_pair: bool, mask: u32) -> Vec<u32> fails { Error } {
+    match (one_pair, mask) {
+        (true, 0) => [0]
+        (true, 1) => [1]
+        (true, 2) => [2]
+        (true, 3) => [3]
+        (true, 4) => [0, 1]
+        (true, 5) => [0, 3]
+        (true, 6) => [1, 3]
+        (true, _) => [2, 3]
+        (false, 0) => [0, 1, 2]
+        (false, 1) => [0, 1, 3]
+        (false, 2) => [0, 2, 3]
+        (false, 3) => [1, 2, 3]
+        (false, 4) => [0, 1, 2, 3]
+        (false, _) => { fail e.refuse("unknown component mask") }
+    }
+}
+
+/// The variable for a texture, made on first use, and the type of its image. One handle can have
+/// several, because the same texture may be used with and without comparison.
+priv fn Emitter.sampler(mut e: Emitter, handle: Handle, view: spirv.View, compares: bool) -> (spirv.Id, spirv.Id, Number) {
+    let number = if e.fact(handle) is .Some(f) { f.number } else { Number.Float }
+    let part = e.number_type(number)
+    let image = e.m.texture_type(part, view, compares)
+    let kind = if view.shape is .Buffer { image } else { e.m.sampled_type(image) }
+    let id: Option<spirv.Id> = .None
+    for t in e.textures { if t.0.handle == handle && t.0.view == view && t.0.compares == compares { id = .Some(t.1) } }
+    let variable = if id is .Some(known) { known } else {
+        let new = e.m.global(.UniformConstant, kind)
+        let binding = e.bind(new)
+        e.textures.push((Texture { handle, binding, view, compares, number }, new))
+        new
+    }
+    (e.m.op(.Load, kind, [variable]), image, number)
+}
+
+/// One coordinate, or a vector of several.
+priv fn Emitter.together(mut e: Emitter, part: spirv.Id, values: [spirv.Id]) -> spirv.Id {
+    if values.len() == 1 { return values[0] }
+    let all = e.m.vector_type(part, values.len().to_u32())
+    e.m.op(.CompositeConstruct, all, values)
+}
+
+/// The coordinates as floats, with the layer last.
+priv fn Emitter.float_place(mut e: Emitter, l: Lookup) -> spirv.Id {
+    let f = e.m.f32_type()
+    let values = [e.float_register(r) for r in l.at]
+    if l.layer is .Some(r) {
+        let bits = e.layer(r)
+        values.push(e.float(.ConvertUToF, [bits]))
+    }
+    e.together(f, values)
+}
+
+/// An array layer. Instructions may keep something else in the upper half.
+priv fn Emitter.layer(mut e: Emitter, r: u32) -> spirv.Id {
+    let bits = e.read(r)
+    let mask = e.n(0xFFFF)
+    e.uint(.BitwiseAnd, [bits, mask])
+}
+
+/// A constant offset with `bits` bits for each coordinate, starting at bit `first`.
+priv fn Emitter.offset(mut e: Emitter, r: u32, count: u32, bits: u32, first: u32) -> spirv.Id fails { Error } {
+    let .Some(packed) = e.known.constant(r) else { fail e.refuse("a texture offset that isn't constant isn't supported") }
+    let t = e.m.i32_type()
+    let parts: Vec<spirv.Id> = []
+    for k in 0..count {
+        let up = 32 - bits - first - k * bits
+        parts.push(e.m.i32(extend(packed << up, bits)))
+    }
+    if count == 1 { return parts[0] }
+    let all = e.m.vector_type(t, count)
+    e.m.composite(all, parts)
+}
+
+fn Emitter.texture(mut e: Emitter, i: Instruction) fails { Error } {
+    let l = e.lookup(i)?
+    let (parts, to) = e.results(i)?
+    let gathers = i.op is .Tld4 | .Tld4s
+    if l.reference is .Some(_) && !gathers && parts != [0u32] { fail e.refuse("a depth comparison with several results isn't supported") }
+    let (color, number) = match i.op {
+        .Tld | .Tlds => e.fetch(l)?
+        .Tld4 | .Tld4s => e.gather(l, i.get(.Component))?
+        _ => e.sample(l)?
+    }
+    let part = e.number_type(number)
+    for k in 0..parts.len() {
+        let v = if l.reference is .Some(_) && !gathers { color } else { e.m.extract(part, color, parts[k]) }
+        let bits = if number is .Uint { v } else { e.uint(.Bitcast, [v]) }
+        e.write(to[k], bits)
+    }
+}
+
+priv fn Emitter.sample(mut e: Emitter, l: Lookup) -> (spirv.Id, Number) fails { Error } {
+    let slopes = l.slopes.len() > 0
+    let automatic = !slopes && (l.level is .Automatic | .Bias(_))
+    if automatic && e.header.stage != .Fragment { fail e.refuse("only a fragment shader can choose the level of detail by itself") }
+    let (texture, _, number) = e.sampler(l.handle, l.view, l.reference is .Some(_))
+    let at = e.float_place(l)
+    let extra = spirv.Extra {}
+    if slopes { extra.gradient = .Some(e.gradient(l)) } else {
+        match l.level {
+            .Automatic => {}
+            .Zero => { extra.level = .Some(e.m.f32(0.0)) }
+            .Bias(r) => { extra.bias = .Some(e.float_register(r)) }
+            .Given(r) => { extra.level = .Some(e.float_register(r)) }
+        }
+    }
+    if l.offset is .Some(r) {
+        if l.view.shape is .Cube { fail e.refuse("a cube texture can't have an offset") }
+        extra.offset = .Some(e.offset(r, l.view.shape.parts(), 4, if slopes { 16 } else { 0 })?)
+    }
+    let part = e.number_type(number)
+    if l.reference is .Some(r) {
+        let depth = e.float_register(r)
+        let code: spirv.Op = if automatic { .ImageSampleDrefImplicitLod } else { .ImageSampleDrefExplicitLod }
+        return (e.m.image_op(code, part, [texture, at, depth], extra), number)
+    }
+    let four = e.m.vector_type(part, 4)
+    let code: spirv.Op = if automatic { .ImageSampleImplicitLod } else { .ImageSampleExplicitLod }
+    (e.m.image_op(code, four, [texture, at], extra), number)
+}
+
+/// The changes in x and y, each as a vector.
+priv fn Emitter.gradient(mut e: Emitter, l: Lookup) -> (spirv.Id, spirv.Id) {
+    let f = e.m.f32_type()
+    let x: Vec<spirv.Id> = []
+    let y: Vec<spirv.Id> = []
+    for k in 0..l.slopes.len() / 2 {
+        x.push(e.float_register(l.slopes[k * 2]))
+        y.push(e.float_register(l.slopes[k * 2 + 1]))
+    }
+    (e.together(f, x), e.together(f, y))
+}
+
+/// Reads one texel by its number.
+priv fn Emitter.fetch(mut e: Emitter, l: Lookup) -> (spirv.Id, Number) fails { Error } {
+    if l.view.shape is .Cube { fail e.refuse("TLD of a cube texture isn't supported") }
+    let (texture, kind, number) = e.sampler(l.handle, l.view, false)
+    let word = e.m.u32_type()
+    let values = [e.read(r) for r in l.at]
+    if l.layer is .Some(r) { values.push(e.layer(r)) }
+    let at = e.together(word, values)
+    let extra = spirv.Extra {}
+    let buffer = l.view.shape is .Buffer
+    if !buffer && !l.view.multisampled {
+        extra.level = .Some(if l.level is .Given(r) { e.read(r) } else { e.n(0) })
+    }
+    if l.sample is .Some(r) { extra.sample = .Some(e.read(r)) }
+    if l.offset is .Some(r) { extra.offset = .Some(e.offset(r, l.view.shape.parts(), 4, 0)?) }
+    let image = if buffer { texture } else { e.m.op(.Image, kind, [texture]) }
+    let part = e.number_type(number)
+    let four = e.m.vector_type(part, 4)
+    (e.m.image_op(.ImageFetch, four, [image, at], extra), number)
+}
+
+/// Reads one part of the four texels around a place.
+priv fn Emitter.gather(mut e: Emitter, l: Lookup, component: u32) -> (spirv.Id, Number) fails { Error } {
+    if l.view.shape != .Plane && l.view.shape != .Cube { fail e.refuse("TLD4 of this texture shape isn't supported") }
+    let (texture, _, number) = e.sampler(l.handle, l.view, l.reference is .Some(_))
+    let at = e.float_place(l)
+    let extra = spirv.Extra {}
+    if l.more_offsets is .Some(high) && l.offset is .Some(low) {
+        e.m.capability(.ImageGatherExtended)
+        let t = e.m.i32_type()
+        let pair = e.m.vector_type(t, 2)
+        let four = e.m.array_type(pair, 4)
+        let list = [e.offset(low, 2, 8, 0)?, e.offset(low, 2, 8, 16)?, e.offset(high, 2, 8, 0)?, e.offset(high, 2, 8, 16)?]
+        extra.offsets = .Some(e.m.composite(four, list))
+    } else if l.offset is .Some(r) { extra.offset = .Some(e.offset(r, 2, 8, 0)?) }
+    let part = e.number_type(number)
+    let four = e.m.vector_type(part, 4)
+    if l.reference is .Some(r) {
+        let depth = e.float_register(r)
+        return (e.m.image_op(.ImageDrefGather, four, [texture, at, depth], extra), number)
+    }
+    let which = e.n(component)
+    (e.m.image_op(.ImageGather, four, [texture, at, which], extra), number)
+}
+
+/// The view and value of the texture or image that a query is about, and whether it's an image. The
+/// instruction doesn't say what it is, but other uses do.
+priv fn Emitter.queried(mut e: Emitter, h: Handle) -> (spirv.View, spirv.Id, bool) fails { Error } {
+    let view: Option<spirv.View> = if e.fact(h) is .Some(f) { f.view } else { .None }
+    if view is .None { for v in e.views { if v.0 == h { view = .Some(v.1) } } }
+    if view is .Some(v) {
+        let (texture, kind, _) = e.sampler(h, v, false)
+        return (v, if v.shape is .Buffer { texture } else { e.m.op(.Image, kind, [texture]) }, false)
+    }
+    let use_: Option<Instruction> = .None
+    for u in e.image_uses { if u.0 == h { use_ = .Some(u.1.clone()) } }
+    if use_ is .Some(i) {
+        let k = e.image_variable(i, h)?
+        return (e.images[k].0.view, e.image_value(k), true)
+    }
+    fail e.refuse("a size query of a texture that nothing else says the shape of")
+}
+
+/// Asks for a texture's size: width, height, depth or layers, and number of levels. Or for its type,
+/// of which we only know the number of samples.
+fn Emitter.txq(mut e: Emitter, i: Instruction) fails { Error } {
+    let a = Cursor { at: i.get(.A) }
+    let handle = e.handle(i, a.at)?
+    if handle is .Loaded(_) { let _ = e.next(mut a)? }
+    let (view, image, stored) = e.queried(handle)?
+    // Only these have levels.
+    let plain = stored || view.shape is .Buffer || view.multisampled
+    e.m.capability(.ImageQuery)
+    let (parts, to) = e.results(i)?
+    let word = e.m.u32_type()
+    let one = e.n(1)
+    let values: [spirv.Id; 4] = match i.get(.Kind) {
+        1 => {
+            // A cube's depth isn't a size.
+            let count = view.parts() - (if view.shape is .Cube { 1 } else { 0 })
+            let several = if count == 1 { word } else { e.m.vector_type(word, count) }
+            let size = if plain { e.m.op(.ImageQuerySize, several, [image]) } else {
+                let level = e.read(a.at)
+                e.m.op(.ImageQuerySizeLod, several, [image, level])
+            }
+            let out = [one; 4]
+            for k in 0..count { out[k] = if count == 1 { size } else { e.m.extract(word, size, k) } }
+            if !plain { out[3] = e.m.op(.ImageQueryLevels, word, [image]) }
+            out
+        }
+        2 => {
+            if parts != [2u32] { fail e.refuse("TXQ of a texture's type isn't supported") }
+            if view.multisampled { [one, one, e.m.op(.ImageQuerySamples, word, [image]), one] } else { [one; 4] }
+        }
+        _ => { fail e.refuse("this kind of TXQ isn't supported") }
+    }
+    for k in 0..parts.len() { e.write(to[k], values[parts[k]]) }
+}
+
+/// Asks which level of detail sampling here would use. The results are counted in 256ths: first the
+/// level as computed, then the one after clamping.
+fn Emitter.tmml(mut e: Emitter, i: Instruction) fails { Error } {
+    if e.header.stage != .Fragment { fail e.refuse("TMML outside a fragment shader") }
+    let l = e.long_lookup(i)?
+    let (parts, to) = e.results(i)?
+    let (texture, _, _) = e.sampler(l.handle, l.view, false)
+    let f = e.m.f32_type()
+    let values = [e.float_register(r) for r in l.at]
+    let at = e.together(f, values)
+    let pair = e.m.vector_type(f, 2)
+    e.m.capability(.ImageQuery)
+    let both = e.m.op(.ImageQueryLod, pair, [texture, at])
+    let scale = e.m.f32(256.0)
+    for k in 0..parts.len() {
+        if parts[k] > 1 { fail e.refuse("TMML has only two results") }
+        let level = e.m.extract(f, both, 1 - parts[k])
+        let scaled = e.float(.FMul, [level, scale])
+        let t = e.m.i32_type()
+        let whole = e.m.op(.ConvertFToS, t, [scaled])
+        let bits = e.uint(.Bitcast, [whole])
+        let mask = e.n(0xFFFF)
+        let v = e.uint(.BitwiseAnd, [bits, mask])
+        e.write(to[k], v)
+    }
+}

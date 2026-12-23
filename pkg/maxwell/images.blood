@@ -1,0 +1,179 @@
+/// Storage images, which the hardware calls surfaces.
+namespace maxwell
+
+/// The view for the shape bits of an image instruction.
+priv fn Emitter.image_view(e: Emitter, shape: u32) -> spirv.View fails { Error } {
+    match shape {
+        0 => spirv.View { shape: .Line }
+        1 => spirv.View { shape: .Buffer }
+        2 => spirv.View { shape: .Line, layered: true }
+        3 => spirv.View { shape: .Plane }
+        4 => spirv.View { shape: .Plane, layered: true }
+        5 => spirv.View { shape: .Volume }
+        _ => { fail e.refuse("unknown image shape") }
+    }
+}
+
+/// The format in which `size` bytes are read or written without conversion.
+priv fn Emitter.raw_format(e: Emitter, size: u32) -> spirv.Format fails { Error } {
+    match size {
+        0 | 1 => .R8ui
+        2 | 3 => .R16ui
+        4 => .R32ui
+        5 => .Rg32ui
+        6 => .Rgba32ui
+        _ => { fail e.refuse("unknown size of an image access") }
+    }
+}
+
+/// The format an instruction needs, and how it sees the numbers if that isn't the caller's to say.
+priv fn Emitter.image_format(e: Emitter, i: Instruction) -> (spirv.Format, Option<Number>) fails { Error } {
+    if i.op is .Suatom | .SuatomSwap {
+        if i.get(.Size) > 1 { fail e.refuse("only 32-bit whole number atomics are supported") }
+        return if i.get(.Size) == 1 { (.R32i, .Some(.Int)) } else { (.R32ui, .Some(.Uint)) }
+    }
+    if i.find(.Size) is .Some(size) { return (e.raw_format(size)?, .Some(.Uint)) }
+    (.Unknown, .None)
+}
+
+/// The number of the image variable an instruction uses, made on first use.
+fn Emitter.image_variable(mut e: Emitter, i: Instruction, handle: Handle) -> u64 fails { Error } {
+    let (format, kind) = e.image_format(i)?
+    let view = e.image_view(i.get(.Shape))?
+    let number = kind ?? .Float
+    if kind is .None { for f in e.options.images { if f.handle == handle { number = f.number } } }
+    for k in 0..e.images.len() {
+        let known = e.images[k].0
+        if known.handle == handle && known.view == view && known.format == format && known.number == number { return k }
+    }
+    let part = e.number_type(number)
+    let t = e.m.storage_image_type(part, view, format)
+    let id = e.m.global(.UniformConstant, t)
+    e.m.decorate(id, .Aliased)
+    e.m.decorate(id, .Coherent)
+    let binding = e.bind(id)
+    e.images.push((Image { handle, binding, view, format, number, read: false, written: false }, id))
+    e.images.len() - 1
+}
+
+/// The image itself, loaded from its variable.
+fn Emitter.image_value(mut e: Emitter, k: u64) -> spirv.Id {
+    let (image, variable) = e.images[k]
+    let part = e.number_type(image.number)
+    let t = e.m.storage_image_type(part, image.view, image.format)
+    e.m.op(.Load, t, [variable])
+}
+
+/// The coordinates as whole numbers, with the layer last.
+priv fn Emitter.texel(mut e: Emitter, i: Instruction, view: spirv.View) -> spirv.Id fails { Error } {
+    let word = e.m.u32_type()
+    let values: Vec<spirv.Id> = []
+    for k in 0..view.parts() {
+        let r = e.nth(i.get(.A), k)?
+        values.push(e.read(r))
+    }
+    if values.len() == 1 { return values[0] }
+    let all = e.m.vector_type(word, values.len().to_u32())
+    e.m.op(.CompositeConstruct, all, values)
+}
+
+fn Emitter.image(mut e: Emitter, i: Instruction) fails { Error } {
+    match i.op {
+        .Suld => { e.image_load(i)? }
+        .Sust => { e.image_store(i)? }
+        _ => { e.image_atom(i)? }
+    }
+}
+
+/// Which parts of a texel an instruction moves, or none if the mask is one that hardware lacks.
+priv fn Emitter.texel_parts(e: Emitter, i: Instruction) -> u32 fails { Error } {
+    if i.find(.Size) is .Some(size) { return e.words(size)? }
+    match i.get(.Mask) {
+        1 => 1
+        3 => 2
+        15 => 4
+        _ => { fail e.refuse("unknown image component mask") }
+    }
+}
+
+priv fn Emitter.image_load(mut e: Emitter, i: Instruction) fails { Error } {
+    let raw = i.find(.Size)
+    let count = e.texel_parts(i)?
+    let handle = e.handle(i, i.get(.C))?
+    let k = e.image_variable(i, handle)?
+    e.images[k].0.read = true
+    if e.images[k].0.format is .Unknown { e.m.capability(.StorageImageReadWithoutFormat) }
+    let image = e.images[k].0
+    let part = e.number_type(image.number)
+    let four = e.m.vector_type(part, 4)
+    let variable = e.image_value(k)
+    let at = e.texel(i, image.view)?
+    let color = e.m.op(.ImageRead, four, [variable, at])
+    for n in 0..count {
+        let v = e.m.extract(part, color, n)
+        let bits = if image.number is .Uint { v } else { e.uint(.Bitcast, [v]) }
+        if raw is .Some(size) && size < 4 {
+            let zero = e.n(0)
+            bits = e.narrow(bits, zero, size)
+        }
+        let to = e.nth(i.get(.Dst), n)?
+        e.write(to, bits)
+    }
+}
+
+priv fn Emitter.image_store(mut e: Emitter, i: Instruction) fails { Error } {
+    let count = e.texel_parts(i)?
+    let handle = e.handle(i, i.get(.C))?
+    let k = e.image_variable(i, handle)?
+    e.images[k].0.written = true
+    if e.images[k].0.format is .Unknown { e.m.capability(.StorageImageWriteWithoutFormat) }
+    let image = e.images[k].0
+    let part = e.number_type(image.number)
+    let four = e.m.vector_type(part, 4)
+    let at = e.texel(i, image.view)?
+    let parts: Vec<spirv.Id> = []
+    for n in 0..4u32 {
+        let r = if n < count { e.nth(i.get(.Dst), n)? } else { RZ }
+        let bits = e.read(r)
+        parts.push(if image.number is .Uint { bits } else { e.m.op(.Bitcast, part, [bits]) })
+    }
+    let color = e.m.op(.CompositeConstruct, four, parts)
+    let branch = e.begin_guard()
+    let variable = e.image_value(k)
+    e.m.act(.ImageWrite, [variable, at, color])
+    e.end_guard(move branch)
+}
+
+priv fn Emitter.image_atom(mut e: Emitter, i: Instruction) fails { Error } {
+    let signed = i.get(.Size) == 1
+    let handle = e.handle(i, i.get(.C))?
+    let k = e.image_variable(i, handle)?
+    e.images[k].0.read = true
+    e.images[k].0.written = true
+    let image = e.images[k].0
+    let part = e.number_type(image.number)
+    let at = e.texel(i, image.view)?
+    let first = i.get(.B)
+    let data: Vec<spirv.Id> = [e.typed(first, part, signed)]
+    if i.op is .SuatomSwap {
+        let second = e.nth(first, 1)?
+        data.push(e.typed(second, part, signed))
+    }
+    let code: spirv.Op = if i.op is .SuatomSwap { .AtomicCompareExchange } else { e.atomic_op(i.get(.Kind), signed)? }
+    let branch = e.begin_guard()
+    let p = e.m.pointer_type(.Image, part)
+    let zero = e.n(0)
+    let texel = e.m.op(.ImageTexelPointer, p, [e.images[k].1, at, zero])
+    let scope = e.scope(false)
+    let old = if i.op is .SuatomSwap { e.m.op(code, part, [texel, scope, zero, zero, data[1], data[0]]) } else {
+        e.m.op(code, part, [texel, scope, zero, data[0]])
+    }
+    let bits = if signed { e.uint(.Bitcast, [old]) } else { old }
+    e.write(i.get(.Dst), bits)
+    e.end_guard(move branch)
+}
+
+priv fn Emitter.typed(mut e: Emitter, r: u32, part: spirv.Id, signed: bool) -> spirv.Id {
+    let bits = e.read(r)
+    if signed { e.m.op(.Bitcast, part, [bits]) } else { bits }
+}

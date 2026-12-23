@@ -1,0 +1,226 @@
+/// Memory that shaders write: global memory as storage buffers, memory shared by a workgroup, and
+/// each thread's own.
+namespace maxwell
+
+/// One place in memory: a pointer to its word, and its byte address there.
+@derive(Copy)
+priv struct Cell { word: spirv.Id, byte: spirv.Id }
+
+@derive(Copy, Eq)
+priv enum Space { Global { buffer: u32 }, Shared, Local }
+
+/// Makes the arrays for shared and private memory. Each has a spare word at the end, which stands
+/// for every address past it.
+fn Emitter.open_memory(mut e: Emitter) {
+    let word = e.m.u32_type()
+    let scratch = (e.header.scratch_bytes + 3) / 4
+    if scratch > 0 {
+        let array = e.m.array_type(word, scratch + 1)
+        let empty = e.m.null(array)
+        e.scratch = .Some((e.m.local(array, empty), scratch))
+    }
+    if e.options.compute is .Some(c) && c.shared_bytes > 0 {
+        let words = (c.shared_bytes + 3) / 4
+        let array = e.m.array_type(word, words + 1)
+        e.shared = .Some((e.m.global(.Workgroup, array), words))
+    }
+}
+
+/// How many words an access of this size takes.
+fn Emitter.words(e: Emitter, size: u32) -> u32 fails { Error } {
+    if size > 6 { fail e.refuse("unknown size of a memory access") }
+    size_words(size)
+}
+
+/// The byte or half that a small access reads from the word it's in, widened.
+fn Emitter.narrow(mut e: Emitter, word: spirv.Id, at: spirv.Id, size: u32) -> spirv.Id {
+    if size > 3 { return word }
+    let shift = e.bit_place(at, size)
+    let moved = e.uint(.ShiftRightLogical, [word, shift])
+    let bits: u32 = if size < 2 { 8 } else { 16 }
+    let up = e.n(32 - bits)
+    let top = e.uint(.ShiftLeftLogical, [moved, up])
+    e.uint(if size % 2 == 1 { .ShiftRightArithmetic } else { .ShiftRightLogical }, [top, up])
+}
+
+/// Which bit of its word a small access starts at.
+priv fn Emitter.bit_place(mut e: Emitter, at: spirv.Id, size: u32) -> spirv.Id {
+    let mask = e.n(if size < 2 { 3 } else { 2 })
+    let byte = e.uint(.BitwiseAnd, [at, mask])
+    let three = e.n(3)
+    e.uint(.ShiftLeftLogical, [byte, three])
+}
+
+/// The storage buffer that an address points into. Its registers have to hold a pointer from a
+/// constant buffer, perhaps with something added.
+priv fn Emitter.buffer(mut e: Emitter, i: Instruction) -> u32 fails { Error } {
+    if !i.has(.Wide) { fail e.refuse("memory access with a 32-bit address isn't supported") }
+    let r = i.get(.A)
+    let low = if e.known.of(r) is .Some(o) { o.words() } else { [] }
+    let high = if r != RZ && r + 1 < RZ && e.known.of(r + 1) is .Some(o) { o.words() } else { [] }
+    let bases = [w for w in low if high.contains(Word { bank: w.bank, byte: w.byte + 4 })]
+    if bases.len() != 1 { fail e.refuse("the address doesn't come from one pointer in a constant buffer") }
+    let base = bases[0]
+    for k in 0..e.buffers.len() { if e.buffers[k].0.pointer == base { return k.to_u32() } }
+    let block = e.m.open_block_type()
+    let id = e.m.global(.StorageBuffer, block)
+    // Two pointers may lead to the same memory, and other threads may use it too.
+    e.m.decorate(id, .Aliased)
+    e.m.decorate(id, .Coherent)
+    let binding = e.bind(id)
+    e.buffers.push((Buffer { pointer: base, binding, written: false }, id))
+    e.buffers.len().to_u32() - 1
+}
+
+/// The space and byte address that an instruction accesses.
+priv fn Emitter.address(mut e: Emitter, i: Instruction) -> (Space, spirv.Id) fails { Error } {
+    let space: Space = match i.op {
+        .LoadShared | .StoreShared | .AtomShared | .AtomSharedSwap => .Shared
+        .LoadLocal | .StoreLocal => .Local
+        _ => .Global(e.buffer(i)?)
+    }
+    let register = e.read(i.get(.A))
+    let offset = i.signed(.Offset) + i.signed(.WordOffset) * 4
+    let more = e.n(offset.to_u32())
+    let at = e.uint(.IAdd, [register, more])
+    let .Global(b) = space else { return (space, at) }
+    // The buffer is bound at the pointer rounded down to what the device can bind.
+    let from = e.buffers[b].0.pointer
+    let pointer = e.value(.Bank { bank: from.bank, byte: from.byte })
+    let mask = e.n(~(e.options.storage_alignment - 1))
+    let start = e.uint(.BitwiseAnd, [pointer, mask])
+    (space, e.uint(.ISub, [at, start]))
+}
+
+priv fn Emitter.cell(mut e: Emitter, space: Space, start: spirv.Id, word: u32) -> Cell fails { Error } {
+    let more = e.n(word * 4)
+    let byte = e.uint(.IAdd, [start, more])
+    let two = e.n(2)
+    let index = e.uint(.ShiftRightLogical, [byte, two])
+    let t = e.m.u32_type()
+    if space is .Global(b) {
+        let p = e.m.pointer_type(.StorageBuffer, t)
+        let zero = e.n(0)
+        return Cell { word: e.m.op(.AccessChain, p, [e.buffers[b].1, zero, index]), byte }
+    }
+    let shared = space is .Shared
+    let memory = if shared { e.shared } else { e.scratch }
+    let .Some((id, words)) = memory else {
+        fail e.refuse(if shared { "uses shared memory, but the shader is said to have none" } else { "uses private memory, but the shader is said to have none" })
+    }
+    let last = e.n(words)
+    let safe = e.umath(.UMin, [index, last])
+    let p = e.m.pointer_type(if shared { .Workgroup } else { .Function }, t)
+    Cell { word: e.m.op(.AccessChain, p, [id, safe]), byte }
+}
+
+fn Emitter.load(mut e: Emitter, i: Instruction) fails { Error } {
+    let size = i.get(.Size)
+    let words = e.words(size)?
+    let (space, start) = e.address(i)?
+    let values: Vec<spirv.Id> = []
+    for k in 0..words {
+        let c = e.cell(space, start, k)?
+        let v = e.uint(.Load, [c.word])
+        values.push(e.narrow(v, c.byte, size))
+    }
+    for k in 0..words {
+        let to = e.nth(i.get(.Dst), k)?
+        e.write(to, values[k])
+    }
+}
+
+/// Every write must come through here.
+priv fn Emitter.will_write(mut e: Emitter, space: Space) { if space is .Global(b) { e.buffers[b].0.written = true } }
+
+fn Emitter.store(mut e: Emitter, i: Instruction) fails { Error } {
+    let size = i.get(.Size)
+    let words = e.words(size)?
+    let (space, start) = e.address(i)?
+    e.will_write(space)
+    let values: Vec<spirv.Id> = []
+    for k in 0..words {
+        let from = e.nth(i.get(.Dst), k)?
+        values.push(e.read(from))
+    }
+    let branch = e.begin_guard()
+    for k in 0..words {
+        let c = e.cell(space, start, k)?
+        if size < 4 { e.store_part(space, c, values[k], size) } else { e.m.act(.Store, [c.word, values[k]]) }
+    }
+    e.end_guard(move branch)
+}
+
+/// Stores a byte or half. In memory that other threads see, atomic operations leave the rest of the
+/// word alone.
+priv fn Emitter.store_part(mut e: Emitter, space: Space, c: Cell, v: spirv.Id, size: u32) {
+    let shift = e.bit_place(c.byte, size)
+    let mask = e.n(if size < 2 { 0xFF } else { 0xFFFF })
+    let part = e.uint(.BitwiseAnd, [v, mask])
+    let new = e.uint(.ShiftLeftLogical, [part, shift])
+    let hole = e.uint(.ShiftLeftLogical, [mask, shift])
+    let others = e.uint(.Not, [hole])
+    if space is .Local {
+        let old = e.uint(.Load, [c.word])
+        let kept = e.uint(.BitwiseAnd, [old, others])
+        let all = e.uint(.BitwiseOr, [kept, new])
+        e.m.act(.Store, [c.word, all])
+        return
+    }
+    let _ = e.atomic(.AtomicAnd, space is .Shared, c.word, others)
+    let _ = e.atomic(.AtomicOr, space is .Shared, c.word, new)
+}
+
+/// The scope of atomic operations: this workgroup, or the device.
+fn Emitter.scope(mut e: Emitter, shared: bool) -> spirv.Id { e.n(if shared { 2 } else { 1 }) }
+
+fn Emitter.atomic(mut e: Emitter, code: spirv.Op, shared: bool, at: spirv.Id, v: spirv.Id) -> spirv.Id {
+    let scope = e.scope(shared)
+    let relaxed = e.n(0)
+    e.uint(code, [at, scope, relaxed, v])
+}
+
+/// The SPIR-V operation for an atomic instruction's kind.
+fn Emitter.atomic_op(e: Emitter, kind: u32, signed: bool) -> spirv.Op fails { Error } {
+    match kind {
+        0 => .AtomicIAdd
+        1 => if signed { .AtomicSMin } else { .AtomicUMin }
+        2 => if signed { .AtomicSMax } else { .AtomicUMax }
+        5 => .AtomicAnd
+        6 => .AtomicOr
+        7 => .AtomicXor
+        8 => .AtomicExchange
+        3 | 4 => { fail e.refuse("atomic INC and DEC aren't supported") }
+        _ => { fail e.refuse("unknown atomic operation") }
+    }
+}
+
+fn Emitter.atom(mut e: Emitter, i: Instruction) fails { Error } {
+    if i.get(.Size) > 1 { fail e.refuse("only 32-bit whole number atomics are supported") }
+    let code = e.atomic_op(i.get(.Kind), i.get(.Size) == 1)?
+    let (space, start) = e.address(i)?
+    e.will_write(space)
+    let c = e.cell(space, start, 0)?
+    let v = e.read(if i.op is .Red { i.get(.Dst) } else { i.get(.B) })
+    let branch = e.begin_guard()
+    let old = e.atomic(code, space is .Shared, c.word, v)
+    if i.op != .Red { e.write(i.get(.Dst), old) }
+    e.end_guard(move branch)
+}
+
+/// Stores the second data register if memory holds the first.
+fn Emitter.atom_swap(mut e: Emitter, i: Instruction) fails { Error } {
+    if i.get(.Size) != 0 { fail e.refuse("only 32-bit whole number atomics are supported") }
+    let (space, start) = e.address(i)?
+    e.will_write(space)
+    let c = e.cell(space, start, 0)?
+    let expected = e.read(i.get(.B))
+    let second = e.nth(i.get(.B), 1)?
+    let new = e.read(second)
+    let branch = e.begin_guard()
+    let scope = e.scope(space is .Shared)
+    let relaxed = e.n(0)
+    let old = e.uint(.AtomicCompareExchange, [c.word, scope, relaxed, relaxed, new, expected])
+    e.write(i.get(.Dst), old)
+    e.end_guard(move branch)
+}

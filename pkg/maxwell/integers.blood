@@ -7,23 +7,101 @@ priv fn Emitter.negate(mut e: Emitter, v: spirv.Id, on: bool) -> spirv.Id {
     e.uint(.ISub, [zero, v])
 }
 
+/// Adds, and stores the sum and whether it didn't fit. `minus` says which sources are negated: that
+/// means flipping their bits and adding one, or adding the carry instead when that's asked for.
+priv fn Emitter.add(mut e: Emitter, i: Instruction, a: spirv.Id, b: spirv.Id, minus: (bool, bool)) {
+    let x = if minus.0 { e.uint(.Not, [a]) } else { a }
+    let y = if minus.1 { e.uint(.Not, [b]) } else { b }
+    let sum = e.uint(.IAdd, [x, y])
+    let v = sum
+    let one_more = minus.0 != minus.1
+    if i.has(.CarryIn) {
+        let flag = e.carry_flag()
+        let carried = e.truth(.Load, [flag])
+        let more = e.choose(carried, 1, 0)
+        v = e.uint(.IAdd, [sum, more])
+    } else if one_more {
+        let one = e.n(1)
+        v = e.uint(.IAdd, [sum, one])
+    }
+    if i.has(.CarryOut) {
+        let first = e.truth(.ULessThan, [sum, x])
+        let second = e.truth(.ULessThan, [v, sum])
+        let carried = e.truth(.LogicalOr, [first, second])
+        let flag = e.carry_flag()
+        e.write_flag(flag, carried)
+    }
+    e.write(i.get(.Dst), v)
+}
+
 /// `Iadd`, and `Iscadd`, which shifts its first source left before adding.
-fn Emitter.iadd(mut e: Emitter, i: Instruction) {
+fn Emitter.iadd(mut e: Emitter, i: Instruction) fails { Error } {
     let a = e.read(i.get(.A))
     if i.op is .Iscadd {
         let by = e.n(i.get(.Shift))
         a = e.uint(.ShiftLeftLogical, [a, by])
     }
     let b = e.value(i.b())
-    // Negating both sources would be useless, so that encoding means "plus one" instead.
-    let plus_one = i.has(.NegA) && i.has(.NegB)
-    let x = e.negate(a, i.has(.NegA) && !plus_one)
-    let y = e.negate(b, i.has(.NegB) && !plus_one)
-    let v = e.uint(.IAdd, [x, y])
-    if plus_one {
+    if i.has(.NegA) && i.has(.NegB) {
+        // Negating both sources would be useless, so that encoding means "plus one" instead.
+        if i.has(.CarryIn) || i.has(.CarryOut) { fail e.refuse("IADD.PO with a carry isn't supported") }
+        let sum = e.uint(.IAdd, [a, b])
         let one = e.n(1)
-        v = e.uint(.IAdd, [v, one])
+        let v = e.uint(.IAdd, [sum, one])
+        e.write(i.get(.Dst), v)
+        return
     }
+    e.add(i, a, b, (i.has(.NegA), i.has(.NegB)))
+}
+
+/// Shifts the first source left and adds the second. `LeaHigh` takes the high word of the shift; the
+/// third source is the high word of what's shifted.
+fn Emitter.lea(mut e: Emitter, i: Instruction) {
+    let a = e.read(i.get(.A))
+    let by = i.get(.Shift)
+    let left = e.n(by)
+    let moved = if i.op is .Lea { e.uint(.ShiftLeftLogical, [a, left]) } else {
+        let high = e.value(i.c())
+        // A shift by 32 has no SPIR-V instruction, but then no bit of `a` gets here.
+        if by == 0 { high } else {
+            let right = e.n(32 - by)
+            let x = e.uint(.ShiftLeftLogical, [high, left])
+            let y = e.uint(.ShiftRightLogical, [a, right])
+            e.uint(.BitwiseOr, [x, y])
+        }
+    }
+    let b = e.value(i.b())
+    e.add(i, moved, b, (i.has(.NegA), false))
+}
+
+/// The low or high word of a product.
+priv fn Emitter.product(mut e: Emitter, i: Instruction, a: spirv.Id, b: spirv.Id) -> spirv.Id fails { Error } {
+    if !i.has(.HighWord) { return e.uint(.IMul, [a, b]) }
+    let signed = i.has(.SignedA)
+    if signed != i.has(.SignedB) { fail e.refuse("the high word of a mixed-sign product isn't supported") }
+    let word = e.m.u32_type()
+    let pair = e.m.pair_type(word)
+    let both = e.m.op(if signed { .SMulExtended } else { .UMulExtended }, pair, [a, b])
+    e.m.extract(word, both, 1)
+}
+
+fn Emitter.imul(mut e: Emitter, i: Instruction) fails { Error } {
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let v = e.product(i, a, b)?
+    e.write(i.get(.Dst), v)
+}
+
+fn Emitter.imad(mut e: Emitter, i: Instruction) fails { Error } {
+    if i.has(.HighWord) && i.has(.NegB) { fail e.refuse("the high word of a negated product isn't supported") }
+    if i.has(.NegB) && i.has(.NegC) { fail e.refuse("IMAD.PO isn't supported") }
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let c = e.value(i.c())
+    let product = e.product(i, a, b)?
+    let x = e.negate(product, i.has(.NegB))
+    let y = e.negate(c, i.has(.NegC))
+    let v = e.uint(.IAdd, [x, y])
     e.write(i.get(.Dst), v)
 }
 
@@ -147,6 +225,70 @@ fn Emitter.shift(mut e: Emitter, i: Instruction) {
     e.write(i.get(.Dst), v)
 }
 
+/// Shifts two words as one. The first source is the low word and the third the high one; a left shift
+/// keeps the high word of the result.
+fn Emitter.shift_double(mut e: Emitter, i: Instruction) fails { Error } {
+    let bits: u32 = match i.get(.Size) {
+        0 => 32
+        2 | 3 => 64
+        _ => { fail e.refuse("unknown SHF type") }
+    }
+    let low = e.read(i.get(.A))
+    let high = e.read(i.get(.C))
+    let asked = e.value(i.b())
+    let most = e.n(if i.has(.Wrap) { bits - 1 } else { bits })
+    let by = if i.has(.Wrap) { e.uint(.BitwiseAnd, [asked, most]) } else { e.umath(.UMin, [asked, most]) }
+    let size = e.n(32)
+    let rest = e.uint(.ISub, [size, by])
+    let beyond = e.uint(.ISub, [by, size])
+    let left = i.op is .ShfLeft
+    if left && i.has(.HighWord) { fail e.refuse("SHF.L.HI isn't supported") }
+    let signed = i.get(.Size) == 3
+    if i.has(.HighWord) {
+        let v = if signed { e.shift_signed(high, by) } else { e.shift_logical(.ShiftRightLogical, high, by) }
+        e.write(i.get(.Dst), v)
+        return
+    }
+    // Shifts by a negative number count as too far, and give 0.
+    let kept = if left { e.shift_logical(.ShiftLeftLogical, high, by) } else { e.shift_logical(.ShiftRightLogical, low, by) }
+    let across = if left { e.shift_logical(.ShiftRightLogical, low, rest) } else { e.shift_logical(.ShiftLeftLogical, high, rest) }
+    let far = if left { e.shift_logical(.ShiftLeftLogical, low, beyond) } else if signed {
+        let is_far = e.truth(.UGreaterThanEqual, [by, size])
+        let zero = e.n(0)
+        let filled = e.shift_signed(high, beyond)
+        e.uint(.Select, [is_far, filled, zero])
+    } else { e.shift_logical(.ShiftRightLogical, high, beyond) }
+    let near = e.uint(.BitwiseOr, [kept, across])
+    let v = e.uint(.BitwiseOr, [near, far])
+    e.write(i.get(.Dst), v)
+}
+
+priv fn Emitter.maybe_not(mut e: Emitter, i: Instruction) -> spirv.Id {
+    let v = e.value(i.b())
+    if i.has(.NotB) { e.uint(.Not, [v]) } else { v }
+}
+
+/// The place of the highest bit that says something, counted from bit 0, or from bit 31 with `Shift`.
+/// If there is none the result is all ones, either way: Mesa builds `findLSB` on that.
+fn Emitter.flo(mut e: Emitter, i: Instruction) {
+    let v = e.maybe_not(i)
+    let found = e.umath(if i.has(.SignedA) { .FindSMsb } else { .FindUMsb }, [v])
+    if i.has(.Shift) {
+        let top = e.n(31)
+        let none = e.n(0xFFFF_FFFF)
+        let missing = e.truth(.IEqual, [found, none])
+        let from_top = e.uint(.ISub, [top, found])
+        found = e.uint(.Select, [missing, none, from_top])
+    }
+    e.write(i.get(.Dst), found)
+}
+
+fn Emitter.popc(mut e: Emitter, i: Instruction) {
+    let from = e.maybe_not(i)
+    let v = e.uint(.BitCount, [from])
+    e.write(i.get(.Dst), v)
+}
+
 /// The position and length of a bit field, packed as `position | length << 8`.
 priv fn Emitter.span(mut e: Emitter, packed: spirv.Id) -> (spirv.Id, spirv.Id) {
     let mask = e.n(0xFF)
@@ -166,6 +308,7 @@ priv fn Emitter.low_bits(mut e: Emitter, count: spirv.Id) -> spirv.Id {
 /// Takes out a bit field.
 fn Emitter.bfe(mut e: Emitter, i: Instruction) {
     let a = e.read(i.get(.A))
+    if i.has(.Reverse) { a = e.uint(.BitReverse, [a]) }
     let packed = e.value(i.b())
     let (at, count) = e.span(packed)
     let v = if i.has(.SignedA) {
@@ -199,35 +342,65 @@ fn Emitter.bfi(mut e: Emitter, i: Instruction) {
     e.write(i.get(.Dst), v)
 }
 
-/// Builds a word from any four bytes of two registers. Each digit of the constant picks one; adding 8
+/// Builds a word from any four bytes of two registers. Each digit of the selector picks one; adding 8
 /// means eight copies of that byte's sign bit instead.
-fn Emitter.prmt(mut e: Emitter, i: Instruction) fails { Error } {
-    let picks: u32 = match i.b() {
-        .Constant(v) => v
-        .Register(RZ) => 0
-        _ => { fail e.refuse("only a constant PRMT is supported") }
-    }
+fn Emitter.prmt(mut e: Emitter, i: Instruction) {
     let sources = [e.read(i.get(.A)), e.value(i.c())]
-    let mask = e.n(0xFF)
     let v = e.n(0)
     for k in 0..4u32 {
-        let pick = (picks >> (k * 4)) & 15
-        let up = e.n(k * 8)
-        let from = sources[pick / 4 % 2]
-        let moved = if pick < 8 {
-            let down = e.n(pick % 4 * 8)
-            e.uint(.ShiftRightLogical, [from, down])
-        } else {
-            let left = e.n(24 - pick % 4 * 8)
-            let top = e.uint(.ShiftLeftLogical, [from, left])
-            let all = e.n(31)
-            e.uint(.ShiftRightArithmetic, [top, all])
+        let byte = match i.b() {
+            .Constant(picks) => e.picked_byte(sources, (picks >> (k * 4)) & 15)
+            .Register(RZ) => e.picked_byte(sources, 0)
+            _ => {
+                let picks = e.value(i.b())
+                e.found_byte(sources, picks, k)
+            }
         }
-        let byte = e.uint(.BitwiseAnd, [moved, mask])
+        let up = e.n(k * 8)
         let placed = e.uint(.ShiftLeftLogical, [byte, up])
         v = e.uint(.BitwiseOr, [v, placed])
     }
     e.write(i.get(.Dst), v)
+}
+
+/// The byte that a known digit picks.
+priv fn Emitter.picked_byte(mut e: Emitter, sources: [spirv.Id; 2], pick: u32) -> spirv.Id {
+    let from = sources[pick / 4 % 2]
+    let moved = if pick < 8 {
+        let down = e.n(pick % 4 * 8)
+        e.uint(.ShiftRightLogical, [from, down])
+    } else {
+        let left = e.n(24 - pick % 4 * 8)
+        let top = e.uint(.ShiftLeftLogical, [from, left])
+        let all = e.n(31)
+        e.uint(.ShiftRightArithmetic, [top, all])
+    }
+    let mask = e.n(0xFF)
+    e.uint(.BitwiseAnd, [moved, mask])
+}
+
+/// The byte that digit `k` of a selector picks.
+priv fn Emitter.found_byte(mut e: Emitter, sources: [spirv.Id; 2], picks: spirv.Id, k: u32) -> spirv.Id {
+    let zero = e.n(0)
+    let tests: Vec<spirv.Id> = []
+    for bit_ in [4u32, 8u32] {
+        let mask = e.n(bit_ << (k * 4))
+        let on = e.uint(.BitwiseAnd, [picks, mask])
+        tests.push(e.truth(.INotEqual, [on, zero]))
+    }
+    let from = e.uint(.Select, [tests[0], sources[1], sources[0]])
+    let down = e.n(k * 4)
+    let digit = e.uint(.ShiftRightLogical, [picks, down])
+    let three = e.n(3)
+    let index = e.uint(.BitwiseAnd, [digit, three])
+    let shift = e.uint(.ShiftLeftLogical, [index, three])
+    let moved = e.uint(.ShiftRightLogical, [from, shift])
+    let mask = e.n(0xFF)
+    let byte = e.uint(.BitwiseAnd, [moved, mask])
+    let top = e.n(0x80)
+    let high = e.truth(.UGreaterThanEqual, [byte, top])
+    let filled = e.uint(.Select, [high, mask, zero])
+    e.uint(.Select, [tests[1], filled, byte])
 }
 
 /// Stores a logic result, and what it says about the predicate if this form has one.
@@ -318,7 +491,20 @@ fn Emitter.i2f(mut e: Emitter, i: Instruction) fails { Error } {
     e.write_float(i.get(.Dst), v)
 }
 
+/// With `Saturate`, numbers that the other signedness can't hold become the nearest that it can.
 fn Emitter.i2i(mut e: Emitter, i: Instruction) fails { Error } {
+    if i.get(.SizeDst) != 2 { fail e.refuse("only I2I to 32 bits is supported") }
     let v = e.converted(i)?
+    if i.has(.Saturate) {
+        if i.has(.NegB) || i.has(.AbsB) { fail e.refuse("I2I.SAT with a sign change isn't supported") }
+        if i.has(.SignedB) && !i.has(.SignedDst) {
+            let zero = e.n(0)
+            v = e.umath(.SMax, [v, zero])
+        }
+        if !i.has(.SignedB) && i.has(.SignedDst) {
+            let most = e.n(0x7FFF_FFFF)
+            v = e.umath(.UMin, [v, most])
+        }
+    }
     e.write(i.get(.Dst), v)
 }

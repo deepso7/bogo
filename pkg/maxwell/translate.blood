@@ -3,29 +3,84 @@
 /// The machine code doesn't say everything. The caller knows the rest from the game's NVN calls and
 /// gives it in `Options`. These also need the caller, but outside the shader:
 /// - Alpha test and logic operations are pipeline state on Maxwell.
-/// - A texture handle is a word offset into the driver's constant buffer. Only the caller knows which
-///   texture is behind it, and whether it has the 2D float type this translator assumes.
+/// - What is behind a texture's or image's handle, and what a pointer points to. `Shader` says where
+///   the shader takes each from.
 /// - Window origin and Y direction. The shader's `FragCoord` and `Position` pass through unchanged.
 /// - Every generic input of a fragment shader needs an output from the vertex shader. Compare
 ///   `inputs` and `outputs`.
-/// - The constant buffers must be bound with 0 past their end (`robustBufferAccess2`) if the game
-///   reads there.
+/// - Buffers must be bound with 0 past their end (`robustBufferAccess2`), and images with 0 around
+///   them (`robustImageAccess`), if the game reads there. Loads that an instruction's guard turns
+///   off still run, and only their result is dropped.
 namespace maxwell
 
-/// How a shader sees the numbers in a vertex buffer or colour target.
+/// How a shader sees the numbers in a vertex buffer, texture, image or colour target.
 @derive(Copy, Eq, Show)
 pub enum Number { Float, Int, Uint }
+
+/// How an instruction names a texture or image.
+@derive(Copy, Eq, Hash, Show)
+pub enum Handle {
+    /// By a word offset into the constant buffer that the driver keeps handles in.
+    Bound { index: u32 }
+    /// With a handle that the shader itself loaded from a constant buffer.
+    Loaded { from: Word }
+}
+
+/// What the caller knows of a texture. Only needed where it differs from the defaults.
+@derive(Copy)
+pub struct TextureFact {
+    pub handle: Handle
+    pub number: Number = .Float
+    /// Needed for buffer textures, which to a shader look one-dimensional, and for textures the
+    /// shader only asks the size of.
+    pub view: Option<spirv.View> = .None
+}
+
+/// What the caller knows of a storage image that's read or written with format conversion.
+@derive(Copy)
+pub struct ImageFact { pub handle: Handle, pub number: Number = .Float }
+
+/// What a compute shader's launch says. It isn't in the shader.
+@derive(Copy)
+pub struct Compute {
+    /// How many threads a workgroup has along each axis.
+    pub size: [u32; 3]
+    pub shared_bytes: u32 = 0
+    /// Private memory of each thread. Other shaders say this in their header.
+    pub scratch_bytes: u32 = 0
+}
+
+/// What the device promises for 32-bit floats, from `VkPhysicalDeviceFloatControlsProperties`.
+@derive(Copy)
+pub struct FloatControls {
+    /// `shaderDenormFlushToZeroFloat32` and `shaderDenormPreserveFloat32`.
+    pub flushes_denormals: bool = false
+    pub keeps_denormals: bool = false
+    /// `shaderSignedZeroInfNanPreserveFloat32`.
+    pub keeps_special: bool = false
+}
 
 pub struct Options {
     /// The descriptor set for all resources, and the binding of the first one.
     pub set: u32 = 0
     pub first_binding: u32 = 0
-    /// By vertex attribute location; `Float` when missing.
+    /// By vertex attribute location; `Float` when missing. From the vertex attribute formats.
     pub attributes: Vec<Number> = []
-    /// By colour target; `Float` when missing.
+    /// By colour target; `Float` when missing. From the formats of the bound targets.
     pub colors: Vec<Number> = []
     /// Whether clip space depth goes from -1 to 1, as in OpenGL, and must become 0 to 1.
     pub signed_depth: bool = false
+    /// From the formats and targets of the textures and images the game binds.
+    pub textures: Vec<TextureFact> = []
+    pub images: Vec<ImageFact> = []
+    /// Makes this a compute shader. `program` then has no header.
+    pub compute: Option<Compute> = .None
+    /// Storage buffers are bound at their address rounded down to this power of two. It must be a
+    /// multiple of the device's `minStorageBufferOffsetAlignment`.
+    pub storage_alignment: u32 = 256
+    /// The constants that came with the program, if it jumps through tables.
+    pub constants: Vec<Constants> = []
+    pub floats: FloatControls = FloatControls {}
 }
 
 /// A constant buffer to bind as a uniform buffer.
@@ -38,9 +93,27 @@ pub struct Bank {
     pub bytes: u32
 }
 
-/// A texture to bind as a combined image sampler.
+/// A texture to bind as a combined image sampler, or as a uniform texel buffer if its shape is
+/// `Buffer`. If `compares`, its sampler must compare too.
 @derive(Copy, Eq, Show)
-pub struct Texture { pub handle: u32, pub binding: u32 }
+pub struct Texture { pub handle: Handle, pub binding: u32, pub view: spirv.View, pub compares: bool, pub number: Number }
+
+/// A storage image to bind, or a storage texel buffer. If `format` isn't `Unknown` the shader moves
+/// raw bits, and the view it's bound with must have that format.
+@derive(Copy, Eq, Show)
+pub struct Image {
+    pub handle: Handle
+    pub binding: u32
+    pub view: spirv.View
+    pub format: spirv.Format
+    pub number: Number
+    pub read: bool
+    pub written: bool
+}
+
+/// A storage buffer to bind. Its address is the 64-bit number at `pointer`.
+@derive(Copy, Eq, Show)
+pub struct Buffer { pub pointer: Word, pub binding: u32, pub written: bool }
 
 pub struct Shader {
     /// The SPIR-V module. Its entry point is `main`.
@@ -48,52 +121,88 @@ pub struct Shader {
     pub stage: spirv.Stage
     pub banks: Vec<Bank>
     pub textures: Vec<Texture>
+    pub images: Vec<Image>
+    pub buffers: Vec<Buffer>
     /// Locations read: vertex attributes, or generic varyings.
     pub inputs: Vec<u32>
     /// Locations written: generic varyings, or colour targets.
     pub outputs: Vec<u32>
 }
 
-/// `program` starts with the shader program header. Bytes after the shader's last instruction are
-/// ignored. The device needs the features `shaderDemoteToHelperInvocation`, and
-/// `shaderDrawParameters` if a vertex shader reads the instance number.
-pub fn translate(program: [u8], options: Options) -> Shader fails { Error } { convert(program, options, .Structured)? }
+/// Everything found that keeps a shader from being translated, in program order. After an unknown
+/// instruction the search goes on as if it did nothing, so if it was a jump, what comes later may be
+/// wrong.
+@derive(Eq, Show)
+pub struct Refused { pub problems: Vec<Error> }
+
+/// `program` starts with the shader program header, unless it's a compute shader. Bytes after the
+/// shader's last instruction are ignored. The device needs these features, if a shader does this:
+/// - `shaderDemoteToHelperInvocation`: discards pixels, or asks for helper threads.
+/// - `shaderDrawParameters`: a vertex shader reads the instance number.
+/// - `shaderStorageImageReadWithoutFormat` and `shaderStorageImageWriteWithoutFormat`,
+///   `shaderStorageImageExtendedFormats`, `imageCubeArray`, `shaderImageGatherExtended`,
+///   `sampleRateShading`: uses those.
+/// - `vertexPipelineStoresAndAtomics` and `fragmentStoresAndAtomics`: writes buffers or images there.
+/// - Quad operations of subgroups in fragment shaders: takes derivatives by itself.
+pub fn translate(program: [u8], options: Options) -> Shader fails { Refused } { convert(program, options, .Structured)? }
 
 /// How to write control flow. `Dispatched` skips the structurer, so that tests can compare the two.
 @derive(Copy, Eq)
 enum Flow { Structured, Dispatched }
 
-priv fn convert(program: [u8], options: Options, flow: Flow) -> Shader fails { Error } {
-    let header = Header.read(program)?
-    let graph = Graph.read(program[HEADER_BYTES.to_u64()..])?
+fn convert(program: [u8], options: Options, flow: Flow) -> Shader fails { Refused } {
+    let start: u32 = if options.compute is .Some(_) { 0 } else { HEADER_BYTES }
+    let problems: Vec<Error> = []
+    try { return convert_code(program, options, flow, start, mut problems)? } catch {
+        Error { at, why } => { problems.push(Error { at, why }) }
+    }
+    problems.sort_by_key({ p => p.at })
+    let out: Vec<Error> = []
+    for p in problems {
+        // A block can be written more than once.
+        let known = out.len() > 0 && out[out.len() - 1].at == p.at + start
+        if !known { out.push(Error { at: p.at + start, why: p.why.clone() }) }
+    }
+    fail Refused { problems: out }
+}
+
+/// `start` is where the code starts. Problems count from there.
+priv fn convert_code(program: [u8], options: Options, flow: Flow, start: u32, mut problems: Vec<Error>) -> Shader fails { Error } {
+    let header = if options.compute is .Some(c) { Header.compute(c.scratch_bytes) } else { Header.read(program)? }
+    let graph = Graph.read(program[start.to_u64()..], options.constants, mut problems)?
     let stage = header.stage
-    let e = Emitter.new(move header, graph, options)?
+    let e = Emitter.new(move header, graph, options)
     let steps = if flow is .Dispatched { Option<Vec<Step>>.None } else { structure(graph) }
     match steps {
         .Some(list) => {
             let around: Vec<spirv.Loop> = []
-            e.steps(graph, list, mut around)?
+            e.steps(graph, list, mut around)
         }
-        .None => { e.dispatch(graph)? }
+        .None => { e.dispatch(graph) }
+    }
+    let found = std.mem.take(mut e.problems)
+    if (try found.pop()).ok() is .Some(last) {
+        for p in found { problems.push(p.clone()) }
+        fail last
     }
     e.finish(stage)
 }
 
-priv fn Emitter.steps(mut e: Emitter, g: Graph, list: [Step], mut around: Vec<spirv.Loop>) fails { Error } {
+priv fn Emitter.steps(mut e: Emitter, g: Graph, list: [Step], mut around: Vec<spirv.Loop>) {
     for step in list {
         match step {
-            .Run(block) => { e.block(g.blocks[block])? }
+            .Run(block) => { e.block(g, block) }
             .If { on, yes, no } => {
-                let condition = e.predicate(on)
+                let condition = e.condition(on)
                 let branch = e.m.begin_if(condition)
-                e.steps(g, yes, mut around)?
+                e.steps(g, yes, mut around)
                 e.m.begin_else(mut branch)
-                e.steps(g, no, mut around)?
+                e.steps(g, no, mut around)
                 e.m.end_if(move branch)
             }
             .Loop(body) => {
                 around.push(e.m.begin_loop())
-                e.steps(g, body, mut around)?
+                e.steps(g, body, mut around)
                 let .Ok(l) = (try around.pop()) else { return }
                 e.m.end_loop(move l)
             }
@@ -108,7 +217,7 @@ priv fn Emitter.steps(mut e: Emitter, g: Graph, list: [Step], mut around: Vec<sp
 }
 
 /// Runs any graph at all: a loop around a switch on the number of the next block.
-priv fn Emitter.dispatch(mut e: Emitter, g: Graph) fails { Error } {
+priv fn Emitter.dispatch(mut e: Emitter, g: Graph) {
     let word = e.m.u32_type()
     let zero = e.n(0)
     let next = e.m.local(word, zero)
@@ -117,7 +226,7 @@ priv fn Emitter.dispatch(mut e: Emitter, g: Graph) fails { Error } {
     let s = e.m.begin_switch(now, g.blocks.len().to_u32())
     for k in 0..g.blocks.len() {
         e.m.begin_case(s, k.to_u32())
-        e.block(g.blocks[k])?
+        e.block(g, k.to_u32())
         match g.blocks[k].end {
             .Exit => { e.exit() }
             .Jump(to) => {
@@ -125,7 +234,7 @@ priv fn Emitter.dispatch(mut e: Emitter, g: Graph) fails { Error } {
                 e.m.act(.Store, [next, t])
             }
             .Branch { on, yes, no } => {
-                let condition = e.predicate(on)
+                let condition = e.condition(on)
                 let a = e.n(yes)
                 let b = e.n(no)
                 let t = e.uint(.Select, [condition, a, b])

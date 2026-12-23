@@ -1,0 +1,79 @@
+/// Jumps through a table. The compiler turns a `switch` into these instructions, perhaps with
+/// others between them, and puts the table in a constant buffer:
+///
+///     IMNMX  index = min(value, last)
+///     SHL    offset = index << 2
+///     LDC    distance = c[bank][offset + start]
+///     BRX    distance + base
+namespace maxwell
+
+/// What the first words of a constant buffer hold, if that never changes.
+pub struct Constants { pub bank: u32, pub words: Vec<u32> }
+
+@derive(Copy)
+struct Entry { value: u32, to: i64 }
+
+/// A jump table: the register jumped through, and where each value it can hold leads. The code from
+/// `from` to the jump must run as a whole.
+struct JumpTable { register: u32, entries: Vec<Entry>, from: u32 }
+
+priv const MAX_ENTRIES: u32 = 1024
+/// How many instructions before the jump we look at.
+priv const MAX_STEPS: u32 = 64
+
+fn Decoder.table(d: Decoder, code: [u8], jump: Instruction, constants: [Constants]) -> JumpTable fails { Error } {
+    let register = jump.get(.A)
+    let load = d.writer(code, jump.at, register)?
+    let direct = load.op is .Ldc && load.get(.Size) == 4 && load.get(.A) != RZ
+    if !direct { fail lost(jump.at) }
+    let shift = d.writer(code, load.at, load.get(.A))?
+    if shift.op != .Shl || shift.b() != Operand.Constant(2) { fail lost(jump.at) }
+    let limit = d.writer(code, shift.at, shift.get(.A))?
+    let smaller = limit.op is .Imnmx && !limit.has(.SignedA) && limit.get(.PredC) == PT && !limit.has(.PredCNot)
+    let .Constant(last) = limit.b() else { fail lost(jump.at) }
+    if !smaller || last >= MAX_ENTRIES { fail lost(jump.at) }
+
+    let bank = load.get(.Bank)
+    let first = (load.get(.BankByte) / 4).to_u64()
+    for c in constants {
+        if c.bank != bank { continue }
+        if first + last.to_u64() >= c.words.len() { break }
+        let out: Vec<Entry> = []
+        for k in first..=first + last.to_u64() {
+            let value = c.words[k]
+            let known = false
+            for e in out { if e.value == value { known = true } }
+            let to = jump.at.to_i64() + 8 + jump.signed(.Jump).to_i64() + value.to_i32().to_i64()
+            if !known { out.push(Entry { value, to: skip_schedule(to) }) }
+        }
+        return JumpTable { register, entries: out, from: limit.at }
+    }
+    fail Error { at: jump.at, why: "BRX jumps through a table in constant buffer $bank, whose contents weren't given" }
+}
+
+fn lost(at: u32) -> Error { Error { at, why: "can't find the jump table of this BRX" } }
+
+/// The instruction before `at` that sets `register`, if it always runs before `at`.
+priv fn Decoder.writer(d: Decoder, code: [u8], at: u32, register: u32) -> Instruction fails { Error } {
+    let from = at
+    for _ in 0..MAX_STEPS {
+        if from <= FIRST { break }
+        from = before(from)
+        let i = d.decode(code, from)?
+        if i.op is .Bra | .Brx | .Sync | .Brk | .Cont | .Cal | .Ret | .Exit { break }
+        if i.sets(register) {
+            if i.guard().always() { return i }
+            break
+        }
+    }
+    fail lost(at)
+}
+
+/// The instruction before `at`, which isn't the first.
+priv fn before(at: u32) -> u32 { if (at - 8) % 32 == 0 { at - 16 } else { at - 8 } }
+
+priv fn Instruction.sets(i: Instruction, register: u32) -> bool {
+    let (first, count) = i.writes()
+    let pair = i.high_pair() ?? RZ
+    (register >= first && register < first + count) || register == pair || register == pair + 1
+}

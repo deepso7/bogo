@@ -5,7 +5,14 @@ namespace maxwell
 pub enum End {
     Exit
     Jump { to: u32 }
-    Branch { on: Predicate, yes: u32, no: u32 }
+    Branch { on: Condition, yes: u32, no: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Condition {
+    When { predicate: Predicate }
+    /// One case of a jump through a table: whether the register holds this entry.
+    Equals { register: u32, value: u32 }
 }
 
 pub struct Block { pub code: Vec<Instruction>, pub end: End }
@@ -17,10 +24,15 @@ pub struct Graph { pub blocks: Vec<Block> }
 @derive(Copy, Eq, Hash, Show)
 priv struct Pending { op: Op, to: u32 }
 
-/// A block is an address and the jump targets pending there. `Sync`, `Brk` and `Cont` don't say
-/// where they go, so the same code reached with different pending targets becomes different blocks.
+/// A block is an address and the jump targets pending there. `Sync`, `Brk`, `Cont` and `Ret` don't
+/// say where they go, so the same code reached with different pending targets becomes different blocks.
 @derive(Eq, Hash)
-priv struct Place { at: u32, pending: Vec<Pending> }
+priv struct Place {
+    at: u32
+    pending: Vec<Pending>
+    /// For a jump through a table, which entry this block tests. Such a block has no code.
+    entry: Option<u32>
+}
 
 /// Stands for a block with no code that ends the shader. No instruction has this address, because a
 /// scheduling word is there.
@@ -34,15 +46,18 @@ priv struct Builder {
     decoder: Decoder
     /// Addresses that must start a block.
     leaders: Set<u32>
+    /// By the address of a `Brx`.
+    tables: Map<u32, JumpTable>
     numbers: Map<Place, u32>
     todo: Vec<Place>
 }
 
-pub fn Graph.read(code: [u8]) -> Graph fails { Error } {
-    let decoder = Decoder.new()
-    let leaders = find_leaders(decoder, code)?
-    let b = Builder { code, decoder, leaders, numbers: Map.new(), todo: [] }
-    let _ = b.number(Place { at: FIRST, pending: [] })?
+/// `constants` is what's known about the constant buffers, for jumps through a table. Unknown
+/// instructions go to `problems`, as if the shader went on after them.
+pub fn Graph.read(code: [u8], constants: [Constants], mut problems: Vec<Error>) -> Graph fails { Error } {
+    let b = Builder { code, decoder: Decoder.new(), leaders: Set.new(), tables: Map.new(), numbers: Map.new(), todo: [] }
+    b.walk(constants, mut problems)?
+    let _ = b.number(Place { at: FIRST, pending: [], entry: .None })?
     let blocks: Vec<Block> = []
     while blocks.len() < b.todo.len() {
         let place = b.todo[blocks.len()].clone()
@@ -51,39 +66,75 @@ pub fn Graph.read(code: [u8]) -> Graph fails { Error } {
     Graph { blocks }
 }
 
-priv fn jump_target(i: Instruction, code: [u8]) -> u32 fails { Error } {
-    let to = i.target()
-    if to < 0 || to >= code.len().to_i64() { fail Error { at: i.at + HEADER_BYTES, why: "jumps out of the program" } }
+priv fn inside(at: u32, to: i64, code: [u8]) -> u32 fails { Error } {
+    if to < 0 || to >= code.len().to_i64() { fail Error { at, why: "jumps out of the program" } }
     to.to_u32()
 }
 
-/// Follows every path once and collects the addresses that something jumps to.
-priv fn find_leaders(d: Decoder, code: [u8]) -> Set<u32> fails { Error } {
-    let leaders: Set<u32> = Set.new()
+priv fn jump_target(i: Instruction, code: [u8]) -> u32 fails { Error } { inside(i.at, i.target(), code)? }
+
+/// Follows every path once. Collects the addresses that something jumps to, and the jump tables.
+priv fn Builder.walk(mut b: Builder, constants: [Constants], mut problems: Vec<Error>) fails { Error } {
     let seen: Set<u32> = Set.new()
     let todo: Vec<u32> = [FIRST]
     while (try todo.pop()).ok() is .Some(start) {
         let at = start
         while seen.insert(at) {
-            let i = d.decode(code, at)?
-            if i.op is .Bra | .Ssy | .Pbk | .Pcnt {
-                let to = jump_target(i, code)?
-                let _ = leaders.insert(to)
+            let i = b.decoder.decode(b.code, at)?
+            if i.op is .Unknown { problems.push(Error { at, why: "unknown instruction ${hex(i.word)}" }) }
+            for to in b.targets(i, constants, mut problems)? {
+                let _ = b.leaders.insert(to)
                 todo.push(to)
             }
-            let leaves = i.op is .Bra | .Sync | .Brk | .Cont | .Exit
+            let leaves = i.op is .Bra | .Brx | .Sync | .Brk | .Cont | .Ret | .Exit
             if leaves && i.guard().always() { break }
             at = after(at)
         }
     }
-    leaders
+    b.check_tables(mut problems)
+}
+
+/// A jump from elsewhere into the code that computes an index could bring any index.
+priv fn Builder.check_tables(b: Builder, mut problems: Vec<Error>) {
+    for at in b.tables.keys() {
+        let from = if b.tables.lookup(at) is .Some(t) { t.from } else { at }
+        let next = after(from)
+        while next <= at {
+            if b.leaders.contains(next) { problems.push(lost(at)) }
+            next = after(next)
+        }
+    }
+}
+
+/// The addresses that `i` itself says something goes to.
+priv fn Builder.targets(mut b: Builder, i: Instruction, constants: [Constants], mut problems: Vec<Error>) -> Vec<u32> fails { Error } {
+    match i.op {
+        .Bra | .Ssy | .Pbk | .Pcnt | .Pret => [jump_target(i, b.code)?]
+        .Cal => [jump_target(i, b.code)?, after(i.at)]
+        .Brx => {
+            let table = try b.decoder.table(b.code, i, constants)
+            match table {
+                .Ok(t) => {
+                    let out: Vec<u32> = []
+                    for e in t.entries { out.push(inside(i.at, e.to, b.code)?) }
+                    b.tables.insert(i.at, move t)
+                    out
+                }
+                .Err(e) => {
+                    problems.push(e)
+                    []
+                }
+            }
+        }
+        _ => []
+    }
 }
 
 /// The block for `place`, queued if it's new.
 fn Builder.number(mut b: Builder, move place: Place) -> u32 fails { Error } {
     if b.numbers.lookup(place) is .Some(n) { return n }
     if b.todo.len() >= MAX_BLOCKS || place.pending.len() > MAX_PENDING {
-        fail Error { at: place.at + HEADER_BYTES, why: "control flow is too complex" }
+        fail Error { at: place.at, why: "control flow is too complex" }
     }
     let n = b.todo.len().to_u32()
     b.numbers.insert(place.clone(), n)
@@ -93,6 +144,7 @@ fn Builder.number(mut b: Builder, move place: Place) -> u32 fails { Error } {
 
 fn Builder.block(mut b: Builder, move place: Place) -> Block fails { Error } {
     if place.at == NOWHERE { return Block { code: [], end: .Exit } }
+    if place.entry is .Some(k) { return b.case_block(place, k)? }
     let code: Vec<Instruction> = []
     let at = place.at
     let pending = std.mem.take(mut place.pending)
@@ -100,49 +152,78 @@ fn Builder.block(mut b: Builder, move place: Place) -> Block fails { Error } {
         let i = b.decoder.decode(b.code, at)?
         let next = after(at)
         match i.op {
-            .Ssy | .Pbk | .Pcnt => { pending.push(Pending { op: i.op, to: jump_target(i, b.code)? }) }
-            .Bra | .Sync | .Brk | .Cont | .Exit if !i.guard().never() => {
+            .Ssy | .Pbk | .Pcnt | .Pret => { pending.push(Pending { op: opens(i.op), to: jump_target(i, b.code)? }) }
+            .Bra | .Brx | .Sync | .Brk | .Cont | .Cal | .Ret | .Exit if !i.guard().never() => {
                 let end = b.leave(i, pending, next)?
                 return Block { code, end }
             }
             _ => { if !i.guard().never() { code.push(move i) } }
         }
         if b.leaders.contains(next) {
-            let to = b.number(Place { at: next, pending })?
+            let to = b.number(Place { at: next, pending, entry: .None })?
             return Block { code, end: .Jump(to) }
         }
         at = next
     }
 }
 
-/// How the block ends at `i`, an instruction that may leave it.
-priv fn Builder.leave(mut b: Builder, i: Instruction, pending: Vec<Pending>, next: u32) -> End fails { Error } {
-    let on = i.guard()
-    if i.op is .Exit {
-        if on.always() { return .Exit }
-        let no = b.number(Place { at: next, pending: pending.clone() })?
-        let exit = b.number(Place { at: NOWHERE, pending: [] })?
-        return .Branch { on, yes: exit, no }
-    }
-    let to = b.number(destination(i, pending, b.code)?)?
-    if on.always() { return .Jump(to) }
-    let no = b.number(Place { at: next, pending: pending.clone() })?
-    .Branch { on, yes: to, no }
+/// Tests entry `k` of the jump table at `place`, and goes there or to the test of the next entry.
+priv fn Builder.case_block(mut b: Builder, place: Place, k: u32) -> Block fails { Error } {
+    let .Some(t) = b.tables.lookup(place.at) else { return Block { code: [], end: .Exit } }
+    let register = t.register
+    let last = k.to_u64() + 1 == t.entries.len()
+    let e = t.entries[k]
+    let yes = b.number(Place { at: e.to.to_u32(), pending: place.pending.clone(), entry: .None })?
+    if last { return Block { code: [], end: .Jump(yes) } }
+    let no = b.number(Place { at: place.at, pending: place.pending.clone(), entry: .Some(k + 1) })?
+    Block { code: [], end: .Branch { on: .Equals { register, value: e.value }, yes, no } }
 }
 
-/// Where a taken jump lands and what is still pending there.
-priv fn destination(i: Instruction, pending: Vec<Pending>, code: [u8]) -> Place fails { Error } {
-    let opener: Op = match i.op {
+/// How the block ends at `i`, an instruction that may leave it.
+priv fn Builder.leave(mut b: Builder, i: Instruction, pending: Vec<Pending>, next: u32) -> End fails { Error } {
+    let to = b.number(b.destination(i, pending, next)?)?
+    if i.op is .Exit && b.todo[to].at == NOWHERE && i.guard().always() { return .Exit }
+    // Calls have no guard.
+    if i.guard().always() { return .Jump(to) }
+    let no = b.number(Place { at: next, pending: pending.clone(), entry: .None })?
+    .Branch { on: .When(i.guard()), yes: to, no }
+}
+
+/// What the instruction that jumps to a pending target says opened it.
+priv fn opens(op: Op) -> Op {
+    match op {
         .Brk => .Pbk
         .Cont => .Pcnt
         .Sync => .Ssy
-        _ => { return Place { at: jump_target(i, code)?, pending: pending.clone() } }
+        .Pret | .Ret => .Cal
+        _ => op
     }
+}
+
+/// Where a taken jump lands and what is still pending there.
+priv fn Builder.destination(b: Builder, i: Instruction, pending: Vec<Pending>, next: u32) -> Place fails { Error } {
+    match i.op {
+        .Exit => { return Place { at: NOWHERE, pending: [], entry: .None } }
+        .Bra => { return Place { at: jump_target(i, b.code)?, pending: pending.clone(), entry: .None } }
+        // Without a table the walk has told why, and nobody will use this graph.
+        .Brx => {
+            if b.tables.lookup(i.at) is .None { return Place { at: NOWHERE, pending: [], entry: .None } }
+            return Place { at: i.at, pending: pending.clone(), entry: .Some(0) }
+        }
+        .Cal => {
+            let inner = pending.clone()
+            inner.push(Pending { op: .Cal, to: next })
+            return Place { at: jump_target(i, b.code)?, pending: inner, entry: .None }
+        }
+        _ => {}
+    }
+    let opener = opens(i.op)
     let left = pending.clone()
     while (try left.pop()).ok() is .Some(p) {
-        if p.op == opener { return Place { at: p.to, pending: left } }
-        // Leaving a loop drops the joins opened inside it. A join never crosses a loop.
-        if opener is .Ssy { break }
+        if p.op == opener { return Place { at: p.to, pending: left, entry: .None } }
+        // Leaving a loop or a function drops what was opened inside it. Nothing else is dropped: a
+        // join never crosses a loop, and a loop never crosses a call.
+        if opener is .Ssy || p.op is .Cal { break }
     }
-    fail Error { at: i.at + HEADER_BYTES, why: "nothing to jump to: no matching target is pending" }
+    fail Error { at: i.at, why: "nothing to jump to: no matching target is pending" }
 }

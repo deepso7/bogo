@@ -1,7 +1,38 @@
 /// Float arithmetic, comparisons and conversions.
 ///
-/// Denormal flushing (`Ftz`) is left to the driver, which Vulkan allows to flush or not.
+/// Vulkan sets the handling of denormals for a whole shader and Maxwell for each instruction (`Ftz`),
+/// so a shader that mixes both differs from the hardware: all of it flushes. On a device that offers
+/// no control, or for a shader that never flushes on one that can't keep denormals, the driver
+/// decides. Rounding is always to the nearest; the other modes are refused, because Vulkan has them
+/// for whole shaders only.
 namespace maxwell
+
+/// Asks the device for the float behaviour that the shader has, as far as it can be asked for.
+fn Emitter.open_float_modes(mut e: Emitter, g: Graph) {
+    let can = e.options.floats
+    let flushes = false
+    let floats = false
+    for b in g.blocks {
+        for i in b.code {
+            if i.find(.Ftz) is .Some(on) {
+                floats = true
+                if on == 1 { flushes = true }
+            }
+        }
+    }
+    if flushes && can.flushes_denormals {
+        e.m.capability(.DenormFlushToZero)
+        e.m.mode(.DenormFlushToZero, [32])
+    }
+    if floats && !flushes && can.keeps_denormals {
+        e.m.capability(.DenormPreserve)
+        e.m.mode(.DenormPreserve, [32])
+    }
+    if can.keeps_special {
+        e.m.capability(.SignedZeroInfNanPreserve)
+        e.m.mode(.SignedZeroInfNanPreserve, [32])
+    }
+}
 
 fn Emitter.fadd(mut e: Emitter, i: Instruction) {
     let a = e.float_a(i)
@@ -155,20 +186,59 @@ fn Emitter.round(mut e: Emitter, how: u32, v: spirv.Id) -> spirv.Id {
     }, [v])
 }
 
-/// Without `Whole` this is a copy, because a 32-bit float always fits in one.
-fn Emitter.f2f(mut e: Emitter, i: Instruction) {
-    let v = e.float_b(i)
+/// A 16-bit float in the low or high half of `v`, made 32-bit.
+priv fn Emitter.widen(mut e: Emitter, v: spirv.Id, high: bool) -> spirv.Id {
+    let f = e.m.f32_type()
+    let pair = e.m.vector_type(f, 2)
+    let both = e.m.math(.UnpackHalf2x16, pair, [v])
+    e.m.extract(f, both, if high { 1 } else { 0 })
+}
+
+/// `v` as a 16-bit float in the low half of a word.
+priv fn Emitter.shorten(mut e: Emitter, v: spirv.Id) -> spirv.Id {
+    let f = e.m.f32_type()
+    let pair = e.m.vector_type(f, 2)
+    let zero = e.m.f32(0.0)
+    let both = e.m.op(.CompositeConstruct, pair, [v, zero])
+    e.umath(.PackHalf2x16, [both])
+}
+
+/// Between 32-bit floats and without `Whole` this is a copy.
+fn Emitter.f2f(mut e: Emitter, i: Instruction) fails { Error } {
+    let from = i.get(.Size)
+    let to = i.get(.SizeDst)
+    if from == 0 || from == 3 || to == 0 || to == 3 { fail e.refuse("only 16-bit and 32-bit floats are supported") }
+    if from == 2 && i.has(.HighB) { fail e.refuse("half of a 32-bit float isn't supported") }
+    if to < from && i.get(.Round) != 0 && !i.has(.Whole) { fail e.refuse("only F2F that rounds to the nearest is supported") }
+    let bits = e.value(i.b())
+    if from == 1 {
+        let wide = e.widen(bits, i.has(.HighB))
+        bits = e.uint(.Bitcast, [wide])
+    }
+    let v = e.signs_b(i, bits)
     if i.has(.Whole) { v = e.round(i.get(.Round), v) }
     let limited = e.saturate(i, v)
-    e.write_float(i.get(.Dst), limited)
+    if to == 2 {
+        e.write_float(i.get(.Dst), limited)
+    } else {
+        let short = e.shorten(limited)
+        e.write(i.get(.Dst), short)
+    }
 }
 
 /// Numbers that don't fit become the nearest that does, and not-a-number becomes 0. SPIR-V leaves
 /// both undefined, so they're picked by hand.
-fn Emitter.f2i(mut e: Emitter, i: Instruction) {
+fn Emitter.f2i(mut e: Emitter, i: Instruction) fails { Error } {
     let from = e.float_b(i)
     let v = e.round(i.get(.Round), from)
     let signed = i.has(.SignedDst)
+    let bits: u32 = match i.get(.SizeDst) {
+        0 => 8
+        1 => 16
+        2 => 32
+        _ => { fail e.refuse("64-bit integers aren't supported") }
+    }
+    if signed && bits < 32 { fail e.refuse("F2I to a short signed number isn't supported") }
     let low = e.m.f32(if signed { -2147483648.0 } else { 0.0 })
     let end = e.m.f32(if signed { 2147483648.0 } else { 4294967296.0 })
     let above_low = e.truth(.FOrdGreaterThan, [v, low])
@@ -181,9 +251,11 @@ fn Emitter.f2i(mut e: Emitter, i: Instruction) {
     } else { e.uint(.ConvertFToU, [v]) }
     let lowest = e.n(if signed { 0x8000_0000 } else { 0 })
     let highest = e.n(if signed { 0x7FFF_FFFF } else { 0xFFFF_FFFF })
+    let limit = e.n(0xFFFF_FFFF >> (32 - bits))
     let zero = e.n(0)
     let x = e.uint(.Select, [above_low, inside, lowest])
     let y = e.uint(.Select, [above, highest, x])
     let z = e.uint(.Select, [nan, zero, y])
+    if bits < 32 { z = e.umath(.UMin, [z, limit]) }
     e.write(i.get(.Dst), z)
 }

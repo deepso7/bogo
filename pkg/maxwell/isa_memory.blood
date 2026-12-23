@@ -1,0 +1,126 @@
+/// The rows for instructions that reach outside the registers.
+namespace maxwell
+
+priv const DST: Slot = Slot { field: .Dst, at: 0, width: 8 }
+priv const A: Slot = Slot { field: .A, at: 8, width: 8 }
+priv const B: Slot = Slot { field: .B, at: 20, width: 8 }
+
+/// A guarded instruction with a destination and an address or first source.
+priv fn Table.access(mut t: Table, op: Op, top: u64, slots: [Slot], low: u64 = 0) {
+    let all: Vec<Slot> = [GUARD[0], GUARD[1], DST, A]
+    add(mut all, slots)
+    t.plain(op, top, all, low)
+}
+
+fn Table.attributes(mut t: Table) {
+    let g = GUARD[0]
+    let gn = GUARD[1]
+    // No indirect address and no other vertex.
+    let direct: u64 = (0xFF << 8) | (0xFF << 39)
+    t.plain(.Ald, 0xEFD8, [g, gn, DST, bits(.Attribute, 20, 10), bits(.Count, 47, 2)], direct)
+    t.plain(.Ast, 0xEFF0, [g, gn, DST, bits(.Attribute, 20, 10), bits(.Count, 47, 2), bit(.Hint, 32)], direct)
+    t.plain(.Ipa, 0xE000, [
+        g, gn, DST, B, bits(.Attribute, 28, 10), bit(.Saturate, 51), bits(.Where, 52, 2), bits(.Kind, 54, 2)
+    ], direct | (7 << 47))
+}
+
+fn Table.buffers(mut t: Table) {
+    let size = bits(.Size, 48, 3)
+    t.access(.Ldc, 0xEF90, [bits(.BankByte, 20, 16), bits(.Bank, 36, 5), size])
+
+    let near: Vec<Slot> = [bits(.Offset, 20, 24), bit(.Wide, 45), bits(.Hint, 46, 2), size]
+    t.access(.LoadGlobal, 0xEED0, near)
+    t.access(.StoreGlobal, 0xEED8, near)
+    // The predicate says whether the access failed.
+    let far: Vec<Slot> = [bits(.Offset, 20, 32), bit(.Wide, 52), bits(.Size, 53, 3), bits(.Hint, 56, 2)]
+    t.access(.LoadGlobal, 0x8000, far, 7 << 58)
+    t.access(.StoreGlobal, 0xA000, far, 7 << 58)
+
+    t.access(.LoadShared, 0xEF48, [bits(.Offset, 20, 24), size])
+    t.access(.StoreShared, 0xEF58, [bits(.Offset, 20, 24), size])
+    t.access(.LoadLocal, 0xEF40, [bits(.Offset, 20, 24), bits(.Hint, 44, 2), size])
+    t.access(.StoreLocal, 0xEF50, [bits(.Offset, 20, 24), bits(.Hint, 44, 2), size])
+
+    let atom = [B, bits(.Offset, 28, 20), bit(.Wide, 48)]
+    t.access(.Atom, 0xED00, [atom[0], atom[1], atom[2], bits(.Size, 49, 3), bits(.Kind, 52, 4)])
+    t.access(.AtomSwap, 0xEEF0, [atom[0], atom[1], atom[2], bit(.Size, 49)])
+    t.access(.Red, 0xEBF8, [bits(.Size, 20, 3), bits(.Kind, 23, 3), bits(.Offset, 28, 20), bit(.Wide, 48)])
+    t.access(.AtomShared, 0xEC00, [B, bits(.Size, 28, 2), bits(.WordOffset, 30, 22), bits(.Kind, 52, 4)])
+    t.access(.AtomSharedSwap, 0xEE40, [B, bits(.WordOffset, 30, 22), bit(.Size, 52)])
+}
+
+/// A texture instruction in both its forms: with the texture's handle in the instruction, and in a
+/// register that comes first among the second source's.
+priv fn Table.texture(mut t: Table, op: Op, bound: u64, bindless: u64, shared: [Slot], own_bound: [Slot], own_bindless: [Slot]) {
+    let shape = [bit(.Layered, 28), bits(.Shape, 29, 2), bits(.Mask, 31, 4), bit(.Hint, 49)]
+    let a: Vec<Slot> = [B, bits(.Handle, 36, 13)]
+    let b: Vec<Slot> = [B]
+    for own in [shape.to_vec(), shared.to_vec()] {
+        add(mut a, own)
+        add(mut b, own)
+    }
+    add(mut a, own_bound)
+    add(mut b, own_bindless)
+    t.access(op, bound, a)
+    t.access(op, bindless, b)
+}
+
+fn Table.textures(mut t: Table) {
+    let quad = bit(.Hint, 35)
+    let compares = bit(.Compares, 50)
+    let offset = bit(.Offsets, 35)
+    t.texture(.Tex, 0xC038, 0xDEB8, [quad, compares], [bit(.Offsets, 54), bits(.Level, 55, 2)], [
+        bit(.Offsets, 36), bits(.Level, 37, 2)
+    ])
+    t.texture(.Tld4, 0xC838, 0xDEF8, [quad, compares], [bits(.Offsets, 54, 2), bits(.Component, 56, 2)], [
+        bits(.Offsets, 36, 2), bits(.Component, 38, 2)
+    ])
+    t.texture(.Tld, 0xDC38, 0xDD38, [offset, bit(.Multisampled, 50), bit(.Level, 55)], [], [])
+    t.texture(.Txd, 0xDE38, 0xDE78, [offset], [], [])
+    t.texture(.Tmml, 0xDF58, 0xDF60, [quad], [], [])
+
+    let handle = bits(.Handle, 36, 13)
+    let query = [bits(.Kind, 22, 6), bits(.Mask, 31, 4), bit(.Hint, 49)]
+    t.access(.Txq, 0xDF48, [query[0], query[1], query[2], handle])
+    t.access(.Txq, 0xDF50, query)
+
+    let short = [B, bits(.DstHigh, 28, 8), handle, bit(.Hint, 49)]
+    let picks = [bits(.Mask, 50, 3), bits(.Target, 53, 4)]
+    t.access(.Texs, 0xD800, [short[0], short[1], short[2], short[3], picks[0], picks[1]])
+    t.access(.Tlds, 0xDA00, [short[0], short[1], short[2], short[3], picks[0], picks[1]])
+    t.access(.Tld4s, 0xDF00, [short[0], short[1], short[2], short[3], compares, bit(.Offsets, 51), bits(.Component, 52, 2)])
+}
+
+/// Storage images. Bit 51 says whether the handle is in the instruction or a register; bits 49 and
+/// 50 say what happens outside the image, and bits 24 and 25 how it's cached.
+fn Table.images(mut t: Table) {
+    let shape = bits(.Shape, 33, 3)
+    let edge = bits(.Hint, 49, 2)
+    let cache = bits(.Hint, 24, 2)
+    let raw: u64 = 1 << 52
+    for form in [(0u64, bits(.C, 39, 8)), (1u64 << 51, bits(.Handle, 36, 13))] {
+        for op in [(Op.Suld, 0xEB00u64), (Op.Sust, 0xEB20u64)] {
+            t.access(op.0, op.1, [form.1, shape, edge, cache, bits(.Mask, 20, 4)], form.0)
+            t.access(op.0, op.1, [form.1, shape, edge, cache, bits(.Size, 20, 3)], form.0 | raw)
+        }
+    }
+    let atom = [B, bits(.C, 39, 8), shape, edge, bits(.Size, 36, 3)]
+    t.access(.Suatom, 0xEA60, [atom[0], atom[1], atom[2], atom[3], atom[4], bits(.Kind, 29, 4)], raw)
+    t.access(.SuatomSwap, 0xEAC0, atom, raw)
+}
+
+fn Table.system(mut t: Table) {
+    let g = GUARD[0]
+    let gn = GUARD[1]
+    t.plain(.S2r, 0xF0C8, [g, gn, DST, bits(.System, 20, 8)])
+    t.plain(.S2r, 0x50C8, [g, gn, DST, bits(.System, 20, 8)])
+    t.plain(.Pixld, 0xEFE8, [g, gn, DST, bits(.Kind, 31, 3)], RZ_8 | (7 << 45))
+    // The lane and the size of its group are constants.
+    t.access(.Shfl, 0xEF10, [bits(.B, 20, 5), bits(.Count, 34, 13), bits(.Kind, 30, 2)], (3 << 28) | PT_48)
+    t.access(.Fswzadd, 0x50F8, [B, bits(.Lanes, 28, 8), bit(.Hint, 38), bit(.Ftz, 44)])
+    // Which barrier, and how many threads: compilers leave these as they are.
+    t.plain(.Bar, 0xF0A8, [g, gn, bits(.Hint, 8, 8), bits(.Hint, 20, 12)], 7 << 39)
+    t.plain(.Membar, 0xEF98, [g, gn, bits(.Hint, 8, 2)])
+    // Cache maintenance.
+    t.plain(.Nop, 0xEF60, [g, gn, bits(.Hint, 0, 4), bits(.Hint, 8, 8), bits(.Hint, 22, 31)])
+}

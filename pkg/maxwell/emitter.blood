@@ -14,9 +14,6 @@ struct Input { location: u32, id: spirv.Id, kind: Interpolation, centroid: bool 
 @derive(Copy)
 struct Row4 { at: u32, id: spirv.Id, parts: [spirv.Id; 4] }
 
-@derive(Copy)
-struct Sampler { texture: Texture, id: spirv.Id }
-
 struct Emitter {
     m: spirv.Module
     header: Header
@@ -24,12 +21,28 @@ struct Emitter {
     registers: Vec<Option<spirv.Id>>
     predicates: Vec<Option<spirv.Id>>
     held: Vec<Held>
-    /// The current instruction: where it is, and its guard if it has one.
+    /// The current instruction: where it is in the code, and its guard if it has one.
     at: u32
     guard: Option<spirv.Id>
     banks: Vec<Bank>
     bank_ids: Vec<spirv.Id>
-    samplers: Vec<Sampler>
+    /// The binding for the next resource.
+    next_binding: u32
+    textures: Vec<(Texture, spirv.Id)>
+    images: Vec<(Image, spirv.Id)>
+    buffers: Vec<(Buffer, spirv.Id)>
+    /// Memory shared by a workgroup, and memory of one thread. Arrays of words, and how many.
+    shared: Option<(spirv.Id, u32)>
+    scratch: Option<(spirv.Id, u32)>
+    /// Where the values in registers come from, at the start of each block and now.
+    origins: Vec<Origins>
+    known: Origins
+    /// The views that texture instructions use, for size queries, which don't say.
+    views: Vec<(Handle, spirv.View)>
+    /// An image instruction for each image handle, for the same reason.
+    image_uses: Vec<(Handle, Instruction)>
+    carry: Option<spirv.Id>
+    problems: Vec<Error>
     inputs: Vec<Input>
     /// Inputs that aren't generic, by `BuiltIn` code.
     builtins: Map<u32, spirv.Id>
@@ -37,30 +50,44 @@ struct Emitter {
     point_size: Option<(spirv.Id, spirv.Id)>
     /// By colour target.
     colors: Vec<Option<spirv.Id>>
+    sample_mask: Option<spirv.Id>
     depth: Option<spirv.Id>
 }
 
 const POINT_SIZE: u32 = 0x6C
+const POINT_COORD: u32 = 0x2E0
 const POSITION: u32 = 0x70
 const GENERIC: u32 = 0x80
 const GENERIC_END: u32 = 0x280
 const MAX_BANK_BYTES: u32 = 0x1_0000
 
-fn Emitter.new(move header: Header, g: Graph, options: Options) -> Emitter fails { Error } {
+fn Emitter.new(move header: Header, g: Graph, options: Options) -> Emitter {
     let e = Emitter {
         m: spirv.Module.new(), header, options: options.clone(), at: 0, guard: .None
         registers: [.None for _ in 0..RZ], predicates: [.None for _ in 0..PT], held: [.Unknown for _ in 0..RZ]
-        banks: find_banks(g, options.first_binding), bank_ids: [], samplers: [], inputs: [], builtins: Map.new()
-        rows: [], point_size: .None, colors: [], depth: .None
+        banks: find_banks(g, options.first_binding), bank_ids: [], next_binding: options.first_binding
+        textures: [], images: [], buffers: [], shared: .None, scratch: .None, origins: [], known: Origins.new(), views: [], image_uses: []
+        carry: .None, problems: [], inputs: [], builtins: Map.new()
+        rows: [], point_size: .None, colors: [], sample_mask: .None, depth: .None
     }
     for k in 0..e.banks.len() {
         let bank = e.banks[k]
         let block = e.m.words_block_type((bank.bytes + 15) / 16)
         let id = e.m.global(.Uniform, block)
-        e.bind(id, bank.binding)
+        let _ = e.bind(id)
         e.bank_ids.push(id)
     }
-    if e.header.stage is .Fragment { e.open_targets()? } else { e.open_rows(g)? }
+    if needs_origins(g) {
+        e.origins = trace(g)
+        e.find_views(g)
+    }
+    e.open_memory()
+    e.open_float_modes(g)
+    match e.header.stage {
+        .Vertex => { e.open_rows(g) }
+        .Fragment => { e.open_targets() }
+        .Compute => { if e.options.compute is .Some(c) { e.m.mode(.LocalSize, [c.size[0], c.size[1], c.size[2]]) } }
+    }
     e
 }
 
@@ -70,7 +97,7 @@ priv fn find_banks(g: Graph, first: u32) -> Vec<Bank> {
     for b in g.blocks {
         for i in b.code {
             let size: u32 = if i.op is .Ldc {
-                if i.get(.A) != RZ { MAX_BANK_BYTES } else { std.num.min(i.get(.BankByte) + 8, MAX_BANK_BYTES) }
+                if i.get(.A) != RZ { MAX_BANK_BYTES } else { std.num.min(i.get(.BankByte) + 16, MAX_BANK_BYTES) }
             } else if i.source is .Bank | .BankThird { i.get(.BankWord) * 4 + 4 } else { 0 }
             let index = i.get(.Bank)
             bytes[index] = std.num.max(bytes[index], size)
@@ -83,20 +110,26 @@ priv fn find_banks(g: Graph, first: u32) -> Vec<Bank> {
     out
 }
 
-fn Emitter.bind(mut e: Emitter, id: spirv.Id, binding: u32) {
+/// Gives a resource the next binding.
+fn Emitter.bind(mut e: Emitter, id: spirv.Id) -> u32 {
+    let binding = e.next_binding
+    e.next_binding += 1
     e.m.decorate(id, .DescriptorSet, .Some(e.options.set))
     e.m.decorate(id, .Binding, .Some(binding))
+    binding
 }
 
-fn Emitter.refuse(e: Emitter, why: str) -> Error { Error { at: e.at + HEADER_BYTES, why: why.clone() } }
+fn Emitter.refuse(e: Emitter, why: str) -> Error { Error { at: e.at, why: why.clone() } }
 
 fn Emitter.finish(move e: Emitter, stage: spirv.Stage) -> Shader {
     let inputs = [i.location for i in e.inputs]
     inputs.sort()
     let outputs = [(r.at - GENERIC) / 16 for r in e.rows if r.at >= GENERIC]
     for k in 0..e.colors.len() { if e.colors[k] is .Some(_) { outputs.push(k.to_u32()) } }
-    let textures = [s.texture for s in e.samplers]
-    Shader { words: e.m.finish(stage), stage, banks: e.banks, textures, inputs, outputs }
+    let textures = [t.0 for t in e.textures]
+    let images = [i.0 for i in e.images]
+    let buffers = [b.0 for b in e.buffers]
+    Shader { words: e.m.finish(stage), stage, banks: e.banks, textures, images, buffers, inputs, outputs }
 }
 
 // Values.
@@ -195,15 +228,54 @@ fn Emitter.predicate(mut e: Emitter, p: Predicate) -> spirv.Id {
     if p.inverted { e.truth(.LogicalNot, [v]) } else { v }
 }
 
+/// Whether a block ends the way its condition says.
+fn Emitter.condition(mut e: Emitter, on: Condition) -> spirv.Id {
+    match on {
+        .When(p) => e.predicate(p)
+        .Equals { register, value } => {
+            let a = e.read(register)
+            let b = e.n(value)
+            e.truth(.IEqual, [a, b])
+        }
+    }
+}
+
+/// The variable for the carry flag.
+fn Emitter.carry_flag(mut e: Emitter) -> spirv.Id {
+    if e.carry is .Some(id) { return id }
+    let t = e.m.bool_type()
+    let no = e.m.bool(false)
+    let id = e.m.local(t, no)
+    e.carry = .Some(id)
+    id
+}
+
 fn Emitter.write_predicate(mut e: Emitter, p: u32, v: spirv.Id) {
     if p == PT { return }
     let to = e.flag(p)
+    e.write_flag(to, v)
+}
+
+fn Emitter.write_flag(mut e: Emitter, to: spirv.Id, v: spirv.Id) {
     let new = v
     if e.guard is .Some(g) {
         let old = e.truth(.Load, [to])
         new = e.truth(.Select, [g, v, old])
     }
     e.m.act(.Store, [to, new])
+}
+
+/// Starts code that runs only if the instruction does, for effects that a `Select` can't undo.
+fn Emitter.begin_guard(mut e: Emitter) -> Option<spirv.If> {
+    let .Some(on) = e.guard else { return .None }
+    e.guard = .None
+    .Some(e.m.begin_if(on))
+}
+
+fn Emitter.end_guard(mut e: Emitter, move branch: Option<spirv.If>) {
+    let .Some(b) = branch else { return }
+    e.m.begin_else(mut b)
+    e.m.end_if(move b)
 }
 
 // Sources.
@@ -245,8 +317,11 @@ fn Emitter.float_a(mut e: Emitter, i: Instruction) -> spirv.Id {
 
 fn Emitter.float_b(mut e: Emitter, i: Instruction) -> spirv.Id {
     let v = e.value(i.b())
-    e.signs(v, i.has(.AbsB), i.has(.NegB))
+    e.signs_b(i, v)
 }
+
+/// The second source's absolute value and negation, for bits that aren't quite the source.
+fn Emitter.signs_b(mut e: Emitter, i: Instruction, bits: spirv.Id) -> spirv.Id { e.signs(bits, i.has(.AbsB), i.has(.NegB)) }
 
 fn Emitter.float_c(mut e: Emitter, i: Instruction) -> spirv.Id {
     let v = e.value(i.c())
@@ -296,9 +371,14 @@ fn Emitter.set_predicates(mut e: Emitter, i: Instruction, v: spirv.Id) fails { E
 
 // Instructions.
 
-fn Emitter.block(mut e: Emitter, b: Block) fails { Error } {
+/// Writes a block. An instruction that can't be translated is noted, and the rest goes on.
+fn Emitter.block(mut e: Emitter, g: Graph, number: u32) {
     for h in mut e.held { h = .Unknown }
-    for i in b.code { e.instruction(i)? }
+    if e.origins.len() > 0 { e.known = e.origins[number].clone() }
+    for i in g.blocks[number].code {
+        if (try e.instruction(i)) is .Err(problem) { e.problems.push(problem) }
+        if e.origins.len() > 0 { e.known.step(i) }
+    }
 }
 
 fn Emitter.instruction(mut e: Emitter, i: Instruction) fails { Error } {
@@ -327,25 +407,25 @@ fn Emitter.instruction(mut e: Emitter, i: Instruction) fails { Error } {
             e.write_float(i.get(.Dst), v)
         }
         .Mufu => { e.mufu(i)? }
-        .F2f => { e.f2f(i) }
-        .F2i => { e.f2i(i) }
+        .F2f => { e.f2f(i)? }
+        .F2i => { e.f2i(i)? }
         .I2f => { e.i2f(i)? }
         .I2i => { e.i2i(i)? }
-        .Iadd | .Iscadd => { e.iadd(i) }
+        .Iadd | .Iscadd => { e.iadd(i)? }
         .Iadd3 => { e.iadd3(i) }
-        .Imul => {
-            let a = e.read(i.get(.A))
-            let b = e.value(i.b())
-            let v = e.uint(.IMul, [a, b])
-            e.write(i.get(.Dst), v)
-        }
+        .Imul => { e.imul(i)? }
+        .Imad => { e.imad(i)? }
+        .Lea | .LeaHigh => { e.lea(i) }
+        .ShfLeft | .ShfRight => { e.shift_double(i)? }
+        .Flo => { e.flo(i) }
+        .Popc => { e.popc(i) }
         .Imnmx => { e.imnmx(i) }
         .Iset | .Isetp | .Icmp => { e.icompare(i)? }
         .Xmad => { e.xmad(i)? }
         .Shl | .Shr => { e.shift(i) }
         .Bfe => { e.bfe(i) }
         .Bfi => { e.bfi(i) }
-        .Prmt => { e.prmt(i)? }
+        .Prmt => { e.prmt(i) }
         .Lop => { e.lop(i) }
         .Lop3 => { e.lop3(i) }
         .Pset | .Psetp => { e.pset(i)? }
@@ -353,22 +433,32 @@ fn Emitter.instruction(mut e: Emitter, i: Instruction) fails { Error } {
         .Ast => { e.ast(i)? }
         .Ipa => { e.ipa(i)? }
         .Ldc => { e.ldc(i)? }
-        .Tex => { e.tex(i)? }
-        .Texs => { e.texs(i)? }
-        .Kil => { e.kil() }
-        .Nop | .Depbar => {}
-        .Exit | .Bra | .Ssy | .Sync | .Pbk | .Brk | .Pcnt | .Cont => { fail e.refuse("a jump inside a block") }
+        .LoadGlobal | .LoadShared | .LoadLocal => { e.load(i)? }
+        .StoreGlobal | .StoreShared | .StoreLocal => { e.store(i)? }
+        .Atom | .AtomShared | .Red => { e.atom(i)? }
+        .AtomSwap | .AtomSharedSwap => { e.atom_swap(i)? }
+        .Tex | .Texs | .Tld | .Tlds | .Tld4 | .Tld4s | .Txd => { e.texture(i)? }
+        .Txq => { e.txq(i)? }
+        .Tmml => { e.tmml(i)? }
+        .Suld | .Sust | .Suatom | .SuatomSwap => { e.image(i)? }
+        .S2r => { e.s2r(i)? }
+        .Pixld => { e.pixld(i)? }
+        .Shfl => { e.shfl(i)? }
+        .Fswzadd => { e.fswzadd(i)? }
+        .Bar => { e.barrier()? }
+        .Membar => { e.membar(i) }
+        .Kil => { e.kil()? }
+        .Nop | .Depbar | .Unknown => {}
+        .Exit | .Bra | .Brx | .Ssy | .Sync | .Pbk | .Brk | .Pcnt | .Cont | .Cal | .Pret | .Ret => {
+            fail e.refuse("a jump inside a block")
+        }
     }
 }
 
-priv fn Emitter.kil(mut e: Emitter) {
+priv fn Emitter.kil(mut e: Emitter) fails { Error } {
+    if e.header.stage != .Fragment { fail e.refuse("KIL outside a fragment shader") }
     e.m.capability(.DemoteToHelperInvocation)
-    let .Some(on) = e.guard else {
-        e.m.act(.DemoteToHelperInvocation, [])
-        return
-    }
-    let branch = e.m.begin_if(on)
+    let branch = e.begin_guard()
     e.m.act(.DemoteToHelperInvocation, [])
-    e.m.begin_else(mut branch)
-    e.m.end_if(move branch)
+    e.end_guard(move branch)
 }

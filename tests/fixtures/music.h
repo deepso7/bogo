@@ -1,4 +1,5 @@
-// The music of both scenes: slow notes over a low one, and a chime each time `gathered` grows.
+// The music of both scenes: slow notes over a low one, a chime each time `gathered` grows, and a bell
+// each time `struck` does.
 #pragma once
 #include "app.h"
 
@@ -13,13 +14,13 @@ static float sine(s32 at) {
 
 static float clamp(float v, float low, float high) { return v < low ? low : v > high ? high : v; }
 
-// Lights gathered so far.
-static u32 gathered;
+// Lights gathered so far, and how often the bell was struck.
+static u32 gathered, struck;
 
 #define RATE 48000
 static short sound[1024 * 2];
-static u32 sound_time, chimed, chime_left, chime_note;
-static float voices[4];
+static u32 sound_time, chimed, chime_left, chime_note, rung, bell_left;
+static float voices[7];
 
 static float note(u32 n) {
     // A pentatonic scale from A3 up.
@@ -47,6 +48,8 @@ static void plays(void *unused) {
         }
         u32 gather_now = load(&gathered);
         if (gather_now != chimed) chimed = gather_now, chime_note = 10 + chimed % 5, chime_left = RATE;
+        u32 struck_now = load(&struck);
+        if (struck_now != rung) rung = struck_now, bell_left = 2 * RATE;
         for (u32 i = 0; i < 1024; i++) {
             u32 at = sound_time + i, beat = at / (RATE / 3), within = at % (RATE / 3);
             float fade = 1.0f - (float)within / (RATE / 3), begin = clamp((float)within / 400.0f, 0, 1);
@@ -56,6 +59,12 @@ static void plays(void *unused) {
                 float left = (float)chime_left / RATE;
                 v += 0.2f * left * left * (play_voice(2, note(chime_note)) + 0.4f * play_voice(3, note(chime_note) * 3));
                 chime_left--;
+            }
+            if (bell_left) {
+                // A bell's higher tones aren't whole multiples of its lowest, and fade sooner.
+                float left = (float)bell_left / (2 * RATE), soon = left * left * left;
+                v += 0.16f * left * left * play_voice(4, 554.37f) + 0.12f * soon * play_voice(5, 554.37f * 2.76f) + 0.07f * soon * soon * play_voice(6, 554.37f * 5.4f);
+                bell_left--;
             }
             float side = 0.15f * sine((s32)(at / 256));
             sound[i * 2] = (short)(v * (1 - side) * 30000), sound[i * 2 + 1] = (short)(v * (1 + side) * 30000);

@@ -1,6 +1,6 @@
 // A small island at sunset, drawn by the GPU: carry a light around and gather the others. The left
 // stick or the arrow keys move it, a finger or the right stick turns the view, and A makes the
-// crystal flash. Every shape and texture is made here.
+// crystal flash and ring. Every shape and texture is made here.
 //
 // The host's argument picks what happens: 0 plays, 1 and 2 follow the steps in tests/scene.py, 2 with
 // a gamepad, and 3 draws fixed moments, prints their colours for tests/pictures.py and times frames.
@@ -500,7 +500,10 @@ static void move(const struct input *in, float time, float passed) {
     yaw += (turning - (float)in->right_x / 32767 * 2) * passed;
     pitch = clamp(pitch + (float)in->right_y / 32767 * passed, 0.05f, 1.1f);
 
+    static u32 pressed;
     if (in->buttons & BUTTON_A) flash = 1;
+    if (in->buttons & ~pressed & BUTTON_A) store(&struck, struck + 1);
+    pressed = in->buttons;
     flash -= flash * clamp(passed * 1.5f, 0, 1);
     for (u32 i = 0; i < FIREFLIES; i++) {
         vec d = add(firefly_at(i, time), scaled(wisp, -1));

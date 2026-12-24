@@ -48,7 +48,7 @@ priv enum Reaches {
     Anywhere
 }
 
-/// What the verifier found out about every function with a jump through `x18`.
+/// What the verifier found out about every function with a jump through `x18` or an exclusive sequence.
 priv struct JumpFacts {
     ways: Map<u64, Reaches>
     /// For each target, the registers that may still be read there, one bit each.
@@ -79,32 +79,122 @@ priv const MANY: u64 = 4096
 /// After this many changes at one place, sets and bounds that still grow are given up.
 priv const PATIENCE: u64 = 8
 
-priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) -> JumpFacts {
-    let out = JumpFacts { ways: Map.new(), live: Map.new() }
+priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) -> JumpFacts fails { Unsound } {
     let jumps: Vec<u64> = [s.at for s in r.sites if s.kind == .X18 && is_jump(word_at(m.bytes, s.at))]
-    if jumps.is_empty() { return out }
+    let traps: Vec<u64> = [s.at for s in r.sites if s.kind == .Exclusive && a64.decode(word_at(m.bytes, s.at)).op != .LoadExclusive]
+    if jumps.is_empty() && traps.is_empty() { return JumpFacts { ways: Map.new(), live: Map.new() } }
+    let places = all_exclusives(m.bytes, code)
+    for t in traps { places.push(t) }
+    let places = sorted(places)
     let s = Study {
         f: find_flow(m, Text { code: code.clone(), branches: index_branches(m.bytes, code, m.text.to) }), area: no_region(), sets: [], states: Map.new(), changes: Map.new(),
         leaders: Set.new(), targets: Set.new(), late: false, reached: Set.new(), work: [], ways: Map.new(), stored: Set.new(),
     }
-    for at in jumps {
-        if out.ways.contains(at) { continue }
-        s.area = no_region()
-        s.stored = Set.new()
-        if !study_function(mut s, m, at) { continue }
-        let sure = !s.area.jumps.any({ j => s.ways.get_view(j) is .None | .Some(.Anywhere) })
-        let live = live_registers(s, m.bytes)
-        for j in s.area.jumps {
-            if !sure { out.ways.insert(j, .Anywhere) } else if s.ways.get_view(j) is .Some(.Places(to)) {
-                for t in to { out.live.insert(t, live_at(s, live, t)) }
-                out.ways.insert(j, .Places(to.clone()))
-            } else if s.ways.get_view(j) is .Some(.Pointer(to)) {
-                for t in to { out.live.insert(t, live_at(s, live, t)) }
-                out.ways.insert(j, .Pointer(to.clone()))
-            } else if s.ways.get_view(j) is .Some(.Leaves { restored }) { out.ways.insert(j, .Leaves { restored }) }
+    s.f.changed = [x.at for x in r.sites]
+    loop {
+        let out = JumpFacts { ways: Map.new(), live: Map.new() }
+        let tables: Set<u64> = Set.new()
+        // The places in functions whose every jump is known.
+        let sure: Set<u64> = Set.new()
+        for at in jumps { if !out.ways.contains(at) && study_around(mut s, m, at, mut out, mut tables) { mark_places(s.area, places, mut sure) } }
+        // A table next to any exclusive can lead to a trap elsewhere, also when nothing in its own function
+        // is a trap.
+        let studied: Set<u64> = Set.new()
+        for at in places {
+            if sure.contains(at) || !studied.insert(stretch(s.f, at).from) { continue }
+            s.area = no_region()
+            // Without a jump there is no table to find, and nothing that isn't known.
+            let plain = grow(s.f, m.bytes, mut s.area, at) && s.area.jumps.is_empty()
+            if plain || study_around(mut s, m, at, mut out, mut tables) { mark_places(s.area, places, mut sure) }
+        }
+        let led: Vec<u64> = [t for t in tables.items_view() if is_filler(s.f, m.bytes, t)]
+        if led.is_empty() {
+            check_traps(m, r, s.f, traps, sure, tables)?
+            return out
+        }
+        for t in led { let _ = s.f.led.insert(t) }
+    }
+}
+
+/// Every load-exclusive and store-exclusive of the module, in order, whether or not it was copied.
+priv fn all_exclusives(bytes: [u8], code: [image.Span]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in code {
+        let at = s.from
+        while at < s.to {
+            let w = word_at(bytes, at)
+            if (w & 0x3F00_0000) == 0x0800_0000 && a64.decode(w).op is .LoadExclusive | .StoreExclusive { out.push(at) }
+            at += 4
         }
     }
     out
+}
+
+/// Adds the `places` that lie in a region to `sure`.
+priv fn mark_places(r: Region, places: [u64], mut sure: Set<u64>) {
+    for p in r.spans {
+        let k = std.slice.partition_point(places, { x => x < p.from })
+        while k < places.len() && places[k] < p.to {
+            let _ = sure.insert(places[k])
+            k += 1
+        }
+    }
+}
+
+/// Studies the function around `at`. Answers whether every jump in it is known.
+priv fn study_around(mut s: Study, m: image.Module, at: u64, mut out: JumpFacts, mut tables: Set<u64>) -> bool {
+    s.area = no_region()
+    s.stored = Set.new()
+    if !study_function(mut s, m, at) { return false }
+    let sure = !s.area.jumps.any({ j => s.ways.get_view(j) is .None | .Some(.Anywhere) })
+    for j in s.area.jumps { if s.ways.get_view(j) is .Some(.Places(to)) { for t in to { let _ = tables.insert(t) } } }
+    if s.area.jumps.is_empty() { return sure }
+    let live = live_registers(s, m.bytes)
+    for j in s.area.jumps {
+        if !sure { out.ways.insert(j, .Anywhere) } else if s.ways.get_view(j) is .Some(.Places(to)) {
+            for t in to { out.live.insert(t, live_at(s, live, t)) }
+            out.ways.insert(j, .Places(to.clone()))
+        } else if s.ways.get_view(j) is .Some(.Pointer(to)) {
+            for t in to { out.live.insert(t, live_at(s, live, t)) }
+            out.ways.insert(j, .Pointer(to.clone()))
+        } else if s.ways.get_view(j) is .Some(.Leaves { restored }) { out.ways.insert(j, .Leaves { restored }) }
+    }
+    sure
+}
+
+/// Most words followed back from one trap.
+priv const MAX_BEFORE_TRAP: u64 = 256
+
+/// Nothing known leads to a trap in the middle of a copied sequence. This goes back from each trap over
+/// the text as it will run, where a site leads only to its stub, until nothing comes before. It can't see
+/// a jump through a register in another function, which is what the trap is for.
+priv fn check_traps(m: image.Module, r: image.Rewritten, f: Flow, traps: [u64], sure: Set<u64>, tables: Set<u64>) fails { Unsound } {
+    // Control doesn't get past the sites of a sequence, except into its copy.
+    let closed: Set<u64> = Set.new()
+    for s in r.sites { if s.kind == .Exclusive { let _ = closed.insert(s.at) } }
+    let inside: Set<u64> = Set.new()
+    for trap in traps {
+        let nodes: Vec<u64> = [trap]
+        let i: u64 = 0
+        while i < nodes.len() {
+            let n = nodes[i]
+            i += 1
+            let _ = inside.insert(n)
+            let sources = before(r.bytes, f.text, n)
+            let original = before(m.bytes, f.text, n)
+            // A site of another kind comes back from its stub, to here.
+            let back = original.any({ p => !sources.contains(p) && !closed.contains(p) })
+            let unseen = original.is_empty() && !(sure.contains(trap) && is_filler(f, m.bytes, n))
+            if back || unseen || tables.contains(n) || has_address(f, n) || nodes.len() > MAX_BEFORE_TRAP { fail Unsound { at: trap, what: "something leads into the middle of a copied sequence" } }
+            for p in sources { if !nodes.contains(p) { nodes.push(p) } }
+        }
+    }
+    if inside.is_empty() { return }
+    let at: u64 = 0
+    while at < r.code.len() {
+        if branch_target(word_at(r.code, at), r.code_off + at) is .Some(to) && inside.contains(to) { fail Unsound { at: r.code_off + at, what: "something leads into the middle of a copied sequence" } }
+        at += 4
+    }
 }
 
 priv fn no_region() -> Region { Region { spans: [], bytes: 0, jumps: [], entries: Set.new() } }
@@ -129,7 +219,7 @@ priv fn study_function(mut s: Study, m: image.Module, at: u64) -> bool {
         for p in s.area.spans {
             let here = p.from
             while here < p.to {
-                if !s.reached.contains(here) && is_code(s.f.text.code, here) && a64.decode(word_at(m.bytes, here)).op != .Unknown {
+                if !s.reached.contains(here) && is_code(s.f.text.code, here) && a64.decode(word_at(m.bytes, here)).op != .Unknown && !is_filler(s.f, m.bytes, here) {
                     let _ = s.leaders.insert(here)
                     reach(mut s, here, unknown_state())
                     settle(mut s, m)
@@ -194,15 +284,14 @@ priv fn either(mut sets: Vec<Vec<u64>>, a: Value, b: Value, impatient: bool) -> 
         for v in sets[y] { all.push(v) }
         let all = sorted(all)
         if all.len() <= MANY && !(impatient && all.len() != sets[x].len()) { return among(mut sets, all) }
-        return NOT_KNOWN
     }
     let (x, y) = (loosely(sets, a), loosely(sets, b))
     let (.Any { id: i, mask: a_mask, most: m, low: l, pointer: p }, .Any { id: j, mask: b_mask, most: n, low: k, pointer: q }) = (x, y) else { return NOT_KNOWN }
-    let hurry = impatient && (n > m || k > l)
-    let largest = std.num.max(m, n)
-    // What fits in 32 bits often still does, whatever a loop does to it, so that bound goes last.
-    let most = if !hurry { largest } else if largest <= LOW32 { LOW32 } else { MAX64 }
-    .Any { id: if i == j && a_mask == b_mask { i } else { 0 }, mask: a_mask, most, low: if hurry { LOW32 } else { std.num.max(l, k) }, pointer: p && q }
+    let (most, low) = (std.num.max(m, n), std.num.max(l, k))
+    // A bound that still grows late goes up to the next power of two, less one. That takes 64 steps at
+    // most, and keeps what a loop never changes: that a value fits in 3 bits, or in 32.
+    let hurry = impatient && (most > m || low > l)
+    .Any { id: if i == j && a_mask == b_mask { i } else { 0 }, mask: a_mask, most: if hurry { all_ones(most) } else { most }, low: if hurry { all_ones(low) } else { low }, pointer: p && q }
 }
 
 /// The same value as an `Any`.
@@ -337,14 +426,19 @@ priv fn is_few(now: State, r: u32, sp: bool) -> bool {
     }
 }
 
-/// The numbers a register operand can be, when there are few.
+/// The numbers a register operand can be, in order, when there are few.
 priv fn numbers(s: Study, now: State, r: u32, wide: bool, sp: bool) -> Option<Vec<u64>> {
     if r == 31 && !sp { return .Some([0]) }
     match now.regs[r] {
-        .Among(n) => .Some(if wide { s.sets[n].clone() } else { [x & LOW32 for x in s.sets[n]] })
-        .Any { most, low, .. } => {
+        .Among(n) => {
+            if wide { return .Some(s.sets[n].clone()) }
+            let halves: Vec<u64> = [x & LOW32 for x in s.sets[n]]
+            .Some(sorted(halves))
+        }
+        .Any { id, mask, most, low, .. } => {
             let last = if wide { most } else { low }
-            if last < MANY { .Some([x for x in 0..last + 1]) } else { .None }
+            let bits = if id == 0 { MAX64 } else { mask }
+            if last < MANY { .Some([x for x in 0..last + 1 if x & ~bits == 0]) } else { .None }
         }
         .Entry { .. } => .None
     }
@@ -378,7 +472,9 @@ priv fn step(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) {
         }
     }
     if flags is .With { reg, id, mask, wide, last } {
-        now.flags = .With { reg: if i.writes() >> reg & 1 == 1 { 31 } else { reg }, id, mask, wide, last }
+        // On a later turn of a loop the result takes over the number of the value that was compared.
+        let old = id > at * 32 && id <= at * 32 + 32
+        now.flags = .With { reg: if i.writes() >> reg & 1 == 1 { 31 } else { reg }, id: if old { 0 } else { id }, mask, wide, last }
     } else if !a64.keeps_flags(w) { now.flags = .Nothing }
 }
 
@@ -420,6 +516,8 @@ priv fn one_result(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) -
     if (w & 0x7F80_0000) == 0x5300_0000 && (w >> 10) & 63 >= (w >> 16) & 63 {
         if table_of(s, bytes, at, w, now) is .None {
             let most = low_bits(((w >> 10) & 63) - ((w >> 16) & 63) + 1)
+            // Nor is there more than the shift leaves of what came in.
+            if now.regs[a64.field(w, 5)] is .Any { most: all, low, .. } { most = std.num.min(most, (if w >> 31 == 1 { all } else { low }) >> ((w >> 16) & 63)) }
             return .Some(.Any { id: fresh(mut now, at, d), mask: MAX64, most, low: std.num.min(most, LOW32), pointer: false })
         }
     }
@@ -427,7 +525,8 @@ priv fn one_result(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) -
     if i.memory != .None {
         if (w & 0x3E00_0000) != 0x3800_0000 || (w >> 22) & 3 == 0 { return .None }
         let bits: u32 = 8u32 << (w >> 30)
-        let most = if (w >> 22) & 3 == 1 { low_bits(bits) } else if (w >> 22) & 3 == 3 { LOW32 } else { MAX64 }
+        // In an atomic operation the two bits don't say which extension it is, so 64 bits are always whole.
+        let most = if (w >> 22) & 3 == 1 { low_bits(bits) } else if (w >> 22) & 3 == 3 && bits < 64 { LOW32 } else { MAX64 }
         return .Some(.Any { id: fresh(mut now, at, d), mask: MAX64, most, low: std.num.min(most, LOW32), pointer: bits == 64 })
     }
     .None
@@ -453,7 +552,7 @@ priv fn copied(mut now: State, at: u64, w: u32) -> Option<Value> {
     }
     let wide = w >> 31 == 1
     let move_whole = (w & 0x7FE0_FFE0) == 0x2A00_03E0
-    let (from, keeps): (u32, u64) = if move_whole { (m, if wide { MAX64 } else { LOW32 }) } else if (w & 0x7F80_0000) == 0x1200_0000 { (n, a64.logical_mask(w)) } else if (w & 0x7F9F_0000) == 0x5300_0000 || (w & 0xFFFF_0000) == 0xD340_0000 { (n, low_bits(((w >> 10) & 63) + 1)) } else { return .None }
+    let (from, keeps): (u32, u64) = if move_whole { (m, if wide { MAX64 } else { LOW32 }) } else if (w & 0x7F80_0000) == 0x1200_0000 { (n, a64.logical_mask(w)) } else if (w & 0x7FBF_0000) == 0x5300_0000 { (n, low_bits(((w >> 10) & 63) + 1)) } else { return .None }
     if from == 31 { return .None }
     let .Any { id, mask, most, low, pointer } = now.regs[from] else { return if move_whole && wide { .Some(now.regs[from]) } else { .None } }
     // A value that gets copied needs a number for the copy to share.
@@ -466,14 +565,16 @@ priv fn copied(mut now: State, at: u64, w: u32) -> Option<Value> {
     .Some(.Any { id: shared, mask: bits, most: largest, low: std.num.min(std.num.min(low, keeps & LOW32), largest), pointer: pointer && keeps == MAX64 })
 }
 
-/// Every result of an instruction whose inputs are all known, at most one of them with a choice.
+/// Every result of an instruction whose inputs are all known, at most one of them with a choice. `orr`
+/// and `bfm` can have two, since that is how an index is put together from small parts.
 priv fn table_of(s: Study, bytes: [u8], at: u64, w: u32, now: State) -> Option<Vec<u64>> {
     let i = a64.decode(w)
     if (i.op != .Plain && !(i.op is .Adr(_) | .Adrp(_))) { return .None }
+    let inserts = (w & 0x7F80_0000) == 0x3300_0000
     // Most instructions work on values nothing is known about.
     for k in 0..i.used {
         let u = i.slots[k]
-        if u.reads && !is_few(now, u.reg.to_u32(), u.sp) { return .None }
+        if u.reads && !is_few(now, u.reg.to_u32(), u.sp) && !(inserts && u.at == 5) { return .None }
     }
     let inputs: [Vec<u64>; 2] = [[0], [0]]
     let fields: [u32; 2] = [5, 16]
@@ -481,14 +582,16 @@ priv fn table_of(s: Study, bytes: [u8], at: u64, w: u32, now: State) -> Option<V
     for k in 0..i.used {
         let u = i.slots[k]
         if !u.reads { continue }
-        if u.count != 1 || (u.at != 5 && u.at != 16 && !(keeps && u.at == 0)) { return .None }
+        if u.count != 1 || (u.at != 5 && u.at != 16 && !((keeps || inserts) && u.at == 0)) { return .None }
         // An index register is given by its extension, which `run_one` applies.
         let wide = u.wide || i.memory != .None
         let known = numbers(s, now, u.reg.to_u32(), wide, u.sp)
         if known is .None && i.memory != .None && u.at == 16 && (w >> 13) & 3 == 2 { known = numbers(s, now, u.reg.to_u32(), false, false) }
-        inputs[if u.at.to_u32() == fields[1] { 1u64 } else { 0 }] = known ?? return .None
+        // Only the bits of the field count.
+        if known is .None && inserts && u.at == 5 { known = field_values(w) }
+        inputs[if u.at.to_u32() == fields[1] || (inserts && u.at == 0) { 1u64 } else { 0 }] = known ?? return .None
     }
-    if inputs[0].len() > 1 && inputs[1].len() > 1 { return .None }
+    if inputs[0].len() > 1 && inputs[1].len() > 1 && !(((w & 0x7F20_0000) == 0x2A00_0000 || inserts) && inputs[0].len() * inputs[1].len() <= MANY) { return .None }
     let out: Vec<u64> = []
     for a in inputs[0] { for b in inputs[1] {
         let .Some(v) = run_one(s.f, bytes, at, w, a, b) else { return .None }
@@ -497,7 +600,16 @@ priv fn table_of(s: Study, bytes: [u8], at: u64, w: u32, now: State) -> Option<V
     .Some(sorted(out))
 }
 
-/// Runs one instruction on real numbers: `a` for the register at bit 5 and `b` for the one at 16.
+/// Every number a `bfm` can tell apart in the register it takes its field from, when there are few.
+priv fn field_values(w: u32) -> Option<Vec<u64>> {
+    let (from, last) = ((w >> 16) & 63, (w >> 10) & 63)
+    let low = if last >= from { from } else { 0 }
+    if last - low >= 12 { return .None }
+    .Some([x << low for x in 0..1u64 << (last - low + 1)])
+}
+
+/// Runs one instruction on real numbers: `a` for the register at bit 5 and `b` for the one at 16, or
+/// for what a `bfm` puts its field into.
 @overflow(wrap)
 priv fn run_one(f: Flow, bytes: [u8], at: u64, w: u32, a: u64, b: u64) -> Option<u64> {
     let wide = w >> 31 == 1
@@ -545,6 +657,14 @@ priv fn run_one(f: Flow, bytes: [u8], at: u64, w: u32, a: u64, b: u64) -> Option
                 let down = if amount >= r { 63 - amount + r } else { 63 - amount - (size - r) }
                 if amount < r && 63 - amount < size - r { return .None }
                 if sub { v >> down } else { (v.to_i64() >> down.to_i64()).to_u64() }
+            }
+            0x13 if (w >> 23) & 1 == 0 && (w >> 29) & 3 == 1 => {
+                let from = (w >> 16) & 63
+                let ones = low_bits((if amount >= from { amount - from } else { amount }) + 1)
+                if amount >= from { (b & ~ones) | ((a >> from) & ones) } else {
+                    let up = (if wide { 64u32 } else { 32 }) - from
+                    (b & ~(ones << up)) | ((a & ones) << up)
+                }
             }
             0x18 | 0x19 if (w >> 26) & 1 == 0 => return run_load(f, bytes, w, a, b)
             _ => return .None
@@ -618,11 +738,6 @@ priv fn note_stored(mut s: Study, now: State, w: u32, pair: bool) {
         let .Among(n) = now.regs[r] else { continue }
         for v in s.sets[n] { if v % 4 == 0 && holds(s.area, v) && is_code(s.f.text.code, v) && !is_start(s.f, v) && is_label(s.f, v) { let _ = s.stored.insert(v) } }
     }
-}
-
-priv fn is_label(f: Flow, at: u64) -> bool {
-    let k = std.slice.partition_point(f.labels, { l => l.to < at })
-    k < f.labels.len() && f.labels[k].to == at
 }
 
 /// The registers each word of the function may still need, worked out for all of them at once.

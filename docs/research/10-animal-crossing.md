@@ -1,6 +1,6 @@
 # Animal Crossing: New Horizons: what it needs, and how we'll meet it
 
-Written 2026-12-24, before the game ran in bogo. It is version 3.0.3 with SDK 20.5.4, its owner's own copy.
+Written 2026-12-24, before the game ran in bogo; what its first runs showed is in the last section. It is version 3.0.3 with SDK 20.5.4, its owner's own copy.
 
 **[N]** is stated by nxnative (MIT, commit `90b7cef`), which runs the same build (the build ids of `main` agree), in `dm/games/01006F8002326000/README.md` and `dm/host`. **[M]** is measured or read here, in the copy or in bogo. **[S]** is on switchbrew. **[G]** is a guess until it runs.
 
@@ -53,7 +53,7 @@ Result codes: the public list [S] where it has one. For amiibo and local wireles
 
 The locks of this SDK use system call `0x36`, SynchronizePreemptionState. [M] It lets a thread finish that was asked to stop while a core was held for it. We never hold a core, so it does nothing.
 
-The game reserves no memory for the system, so the SDK asks for one heap, 3.09 GB in nxnative. [N] The KONKR has 11 GB. [M]
+The game reserves no memory for the system, so the SDK asks for one heap, 3.09 GB in nxnative. [N] The KONKR has 11 GB. [M] A program gets 3,285 MB, as on a Switch: with the 3 GB it got before, the game stopped, because one of its own heaps is 1.97 GB. [M]
 
 ## What nxnative met, and we should expect
 
@@ -67,10 +67,29 @@ The game reserves no memory for the system, so the SDK asks for one heap, 3.09 G
 
 ## Files on the device
 
-103,400 files in 243 folders, 9.8 GB, half of them below 8 KB. [M] Hades has a few hundred. `bogo pack` links them, but the copy to the device and Android's shared storage weren't made for that many. A single file with an index is planned; it isn't built or measured yet.
+103,400 files in 243 folders, 9.8 GB, half of them below 8 KB. [M] They stay files. A single file with an index would save little on the KONKR [M]:
+
+| | Files | One file |
+|---|---|---|
+| Copying 5,000 of them | 3.4 s | 2.2 s |
+| Copying 30,000 into one folder | 7.9 s | |
+| Opening and reading 2,000 of them, over `adb` | 1.65 s | |
+
+For all of them that is about half a minute at the first copy.
+
+## What the first runs showed
+
+All of this is measured, in qemu with software Vulkan and the first part in the emulator too.
+
+- The three modules load in about 2.2 s in the emulator. `main` is 91 MB packed.
+- The game also asks for `ectx:aw`, which notes the circumstances of errors. A stand-in is enough.
+- It waits for ever if there is no font. Roboto fits the space it gives its font reader.
+- It makes about 2,900 shader programs before the first picture.
+- It ties threads to a core without preferring one, and numbers its workers by the core they say they are on. Each must be told the core it is tied to.
+- It lends the GPU so many pieces of memory that 4,096 blocks of memory weren't enough. A Switch has 20,000 for a program.
+- It met a fault in our condition variables: a thread's wait has to be visible before its lock is free.
 
 ## Not known
 
-- Whether an Android font fits the space that the game gives its font reader. nxnative had to enlarge it. [N]
 - Whether the game goes on when the user has no picture.
-- Anything after the first call to NVN.
+- What its pictures look like, how fast it is on a real GPU, and anything after the title.

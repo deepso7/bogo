@@ -1,0 +1,195 @@
+/// Compares instructions with a model of them on many inputs that the drawn tests leave out: numbers
+/// near the smallest, and those halfway between two results.
+namespace maxwell
+
+/// How many threads run at a time, four words of memory for each.
+priv const THREADS: u32 = 64
+
+/// What `code` leaves in r7 for each set of r4, r5 and r6. It may use r8 to r15.
+priv fn results(code: [u64], inputs: [[u32; 3]], floats: FloatControls) -> Vec<u32> needs { std.Unsafe, C, Call } fails { Refused } {
+    let whole: Vec<u64> = [
+        encode(.S2r, .Register, [set(.Dst, 0), set(.System, 0x21)]), encode(.S2r, .Register, [set(.Dst, 1), set(.System, 0x25)])
+        encode(.Iscadd, .Register, [set(.Dst, 0), set(.A, 1), set(.B, 0), set(.Shift, 6)])
+        encode(.Shl, .Int, [set(.Dst, 1), set(.A, 0), set(.Imm, 4)])
+        encode(.Iadd, .Bank, [set(.Dst, 2), set(.A, 1), set(.Bank, 2), set(.BankWord, 4), set(.CarryOut)])
+        encode(.Iadd, .Bank, [set(.Dst, 3), set(.A, RZ), set(.Bank, 2), set(.BankWord, 5), set(.CarryIn)])
+        move_word(.LoadGlobal, 4, 2, 0, 6, [set(.Wide)])
+    ]
+    for w in code { whole.push(w) }
+    whole.append_copy([move_word(.StoreGlobal, 7, 2, 12, 4, [set(.Wide)]), exit()])
+    let bank: Vec<u32> = [0 for _ in 0..32]
+    bank[4] = ADDRESS
+    bank[5] = 7
+    let memory: Vec<u32> = [0, 0, 0, 0]
+    for i in inputs { memory.append_copy([i[0], i[1], i[2], 0]) }
+    let groups = (inputs.len() + THREADS.to_u64() - 1) / THREADS.to_u64()
+    while memory.len() < groups * THREADS.to_u64() * 4 + 4 { memory.push(0) }
+    let options = Options { compute: .Some(Compute { size: [THREADS, 1, 1] }), floats }
+    let shader = convert(bare(whole), options, .Structured)?
+    let got = run([Job { shader, banks: [(2, bank)], memory: [(POINTER, memory)], groups }])
+    [got[0][0][k * 4 + 7] for k in 0..inputs.len()]
+}
+
+/// The first input for which the model says something else, or nothing.
+priv fn differs(name: str, code: [u64], inputs: [[u32; 3]], floats: FloatControls, model: (u32, u32, u32) -> u32) -> str needs { std.Unsafe, C, Call } fails { Refused } {
+    let got = results(code, inputs, floats)?
+    for k in 0..inputs.len() {
+        let i = inputs[k]
+        let want = model(i[0], i[1], i[2])
+        if got[k] != want { return "$name of ${i[0]}, ${i[1]}, ${i[2]} gave ${got[k]}, not $want" }
+    }
+    ""
+}
+
+priv const KEEPS: FloatControls = FloatControls { keeps_denormals: true, keeps_special: true }
+priv const FLUSHES: FloatControls = FloatControls { flushes_denormals: true, keeps_special: true }
+
+/// Not-a-number has many forms, and the hardware's isn't known.
+priv fn is_nan_half(h: u32) -> bool { h & 0x7FFF > 0x7C00 }
+
+/// A 16-bit float as an instruction with FTZ sees it.
+priv fn flushed(h: u32) -> u32 { if h & 0x7C00 == 0 { h & 0x8000 } else { h & 0xFFFF } }
+
+/// Pairs of 16-bit floats, two and two. Every one is in there, and near its neighbours.
+priv fn half_pairs() -> Vec<[u32; 3]> {
+    let state: u64 = 99
+    let out: Vec<[u32; 3]> = []
+    for a in 0..0x1_0000u32 {
+        let near = [a ^ 0x8000, a ^ 1, a >> 1, 0x3FF, 0x400, 1, 0x8001, random(mut state) & 0xFFFF]
+        let (b, c) = (near[(a % 8).to_u64()], near[(random(mut state) % 8).to_u64()])
+        let d = random(mut state) & 0x83FF
+        // Sums of two infinities may be not-a-number, too.
+        if [a, b, c, d].any({ h => is_nan_half(h) }) || (a & b & 0x7C00) == 0x7C00 { continue }
+        out.push([a | c << 16, b | d << 16, 0xAAAA_5555])
+    }
+    out
+}
+
+test "sums of 16-bit floats, with and without flushing" {
+    let inputs = half_pairs()
+    provide { std.Unsafe, C } { provide { Call } {
+        for ftz in [0u32, 1] {
+            let code = [alu(.Hadd2, 7, 4, 5, [set(.Ftz, ftz)])]
+            let wrong = differs("HADD2 with FTZ $ftz", code, inputs, KEEPS, { a, b, _ =>
+                let out: u32 = 0
+                for at in [0u32, 16] {
+                    let (x, y) = ((a >> at) & 0xFFFF, (b >> at) & 0xFFFF)
+                    let sum = if ftz == 0 { to_half(from_half(x) + from_half(y)) } else { flushed(to_half(from_half(flushed(x)) + from_half(flushed(y)))) }
+                    out |= sum << at
+                }
+                out
+            })?
+            assert wrong == ""
+        }
+    } }
+}
+
+test "comparisons of 16-bit floats, with and without flushing" {
+    let inputs = half_pairs()
+    provide { std.Unsafe, C } { provide { Call } {
+        for ftz in [0u32, 1] {
+            // Not equal, as a register and as predicates.
+            let set_ = [alu(.Hset2, 7, 4, 5, [set(.Compare, 5), set(.PredC, PT), set(.Ftz, ftz)])]
+            let wrong = differs("HSET2 with FTZ $ftz", set_, inputs, KEEPS, { a, b, _ =>
+                let out: u32 = 0
+                for at in [0u32, 16] {
+                    let (x, y) = ((a >> at) & 0xFFFF, (b >> at) & 0xFFFF)
+                    let other = if ftz == 0 { from_half(x) != from_half(y) } else { from_half(flushed(x)) != from_half(flushed(y)) }
+                    if other { out |= 0xFFFF << at }
+                }
+                out
+            })?
+            assert wrong == ""
+            let predicates = [
+                encode(.Hsetp2, .Register, [set(.P, 0), set(.Q, 1), set(.A, 4), set(.B, 5), set(.Compare, 1), set(.PredC, PT), set(.Ftz, ftz)])
+                encode(.P2r, .Int, [set(.Dst, 7), set(.A, RZ), set(.Imm, 3)])
+            ]
+            let wrong = differs("HSETP2 with FTZ $ftz", predicates, inputs, KEEPS, { a, b, _ =>
+                let out: u32 = 0
+                for k in 0..2u32 {
+                    let (x, y) = ((a >> (k * 16)) & 0xFFFF, (b >> (k * 16)) & 0xFFFF)
+                    let less = if ftz == 0 { from_half(x) < from_half(y) } else { from_half(flushed(x)) < from_half(flushed(y)) }
+                    if less { out |= 1 << k }
+                }
+                out
+            })?
+            assert wrong == ""
+        }
+    } }
+}
+
+test "a 32-bit float becomes the nearest 16-bit one, and the even one of two as near" {
+    let state: u64 = 7
+    let inputs: Vec<[u32; 3]> = []
+    // Around every 16-bit float, and around what is halfway to the next.
+    for h in 0..0x7C00u32 {
+        let (low, high) = (from_half(h), if h == 0x7BFF { 65536.0 } else { from_half(h + 1) })
+        let middle = ((low + high) * 0.5).to_bits()
+        for v in [low.to_bits(), middle - 1, middle, middle + 1] { inputs.push([v | (random(mut state) & 0x8000_0000), 0, 0]) }
+    }
+    for _ in 0..4000 {
+        let v = random(mut state)
+        if v & 0x7FFF_FFFF <= 0x7F80_0000 && v & 0x7F80_0000 != 0 { inputs.push([v, 0, 0]) }
+    }
+    provide { std.Unsafe, C } { provide { Call } {
+        let code = [encode(.F2f, .Register, [set(.Dst, 7), set(.SizeDst, 1), set(.Size, 2), set(.B, 4)])]
+        let wrong = differs("F2F", code, inputs, KEEPS, { a, _, _ => to_half(std.f32.from_bits(a)) })?
+        assert wrong == ""
+    } }
+}
+
+test "products rounded toward 0, down to the smallest numbers" {
+    let state: u64 = 5
+    let inputs: Vec<[u32; 3]> = [
+        [0x80_0000, 0x3F00_0003, 0], [0x7F7F_FFFF, 0x7F7F_FFFF, 0], [1, 1, 0], [1, 0x3F40_0000, 0], [3, 0x3F00_0000, 0], [0x7F_FFFF, 0x3F80_0001, 0]
+        [0x80_0001, 0x3F7F_FFFF, 0], [0x7F80_0000, 0x3F80_0000, 0]
+    ]
+    for k in 0..60000u32 {
+        let (a, b) = (random(mut state), random(mut state))
+        // Results of ordinary size, near the smallest, and factors below it.
+        let other = match k % 4 {
+            0 => (b & 0x807F_FFFF) | ((100 + b >> 23 & 31) << 23)
+            1 => (b & 0x807F_FFFF) | (((255 + 126 - 24 + (random(mut state) % 28)) - std.num.min((a >> 23) & 255, 230)) % 255 << 23)
+            2 => b & 0x807F_FFFF
+            _ => b
+        }
+        let ordinary = [a, other].all({ v => v & 0x7F80_0000 != 0x7F80_0000 })
+        if ordinary { inputs.push([a, other, 0]) }
+    }
+    provide { std.Unsafe, C } { provide { Call } {
+        let wrong = differs("FMUL.RZ", [alu(.Fmul, 7, 4, 5, [set(.Round, 3)])], inputs, KEEPS, { a, b, _ =>
+            cut(std.f32.from_bits(a).to_f64() * std.f32.from_bits(b).to_f64())
+        })?
+        assert wrong == ""
+        let wrong = differs("FMUL.RZ.D8", [alu(.Fmul, 7, 4, 5, [set(.Round, 3), set(.Scale, 3), set(.NegB)])], inputs, KEEPS, { a, b, _ =>
+            cut(std.f32.from_bits(a).to_f64() * std.f32.from_bits(b).to_f64() * -0.125)
+        })?
+        assert wrong == ""
+        // With FTZ only ordinary numbers count. What is smaller may stay, as whatever reads it flushes it.
+        let large = [i for i in inputs if {
+            let v = cut(std.f32.from_bits(i[0]).to_f64() * std.f32.from_bits(i[1]).to_f64())
+            v & 0x7F80_0000 != 0 && i[0] & 0x7F80_0000 != 0 && i[1] & 0x7F80_0000 != 0
+        }]
+        let wrong = differs("FMUL.FTZ.RZ", [alu(.Fmul, 7, 4, 5, [set(.Round, 3), set(.Ftz)])], large, FLUSHES, { a, b, _ =>
+            cut(std.f32.from_bits(a).to_f64() * std.f32.from_bits(b).to_f64())
+        })?
+        assert wrong == ""
+    } }
+}
+
+test "both comparisons as one, with a predicate" {
+    let inputs = half_pairs()
+    provide { std.Unsafe, C } { provide { Call } {
+        // r4 has to be even for either result.
+        let code = [
+            encode(.Lop, .Int, [set(.Dst, 8), set(.A, 4), set(.Imm, 1), set(.Test, 2), set(.P, 2)])
+            encode(.Hsetp2, .Register, [set(.P, 0), set(.Q, 1), set(.A, 4), set(.B, 5), set(.Compare, 1), set(.PredC, 2), set(.Both)])
+            encode(.P2r, .Int, [set(.Dst, 7), set(.A, RZ), set(.Imm, 3)])
+        ]
+        let wrong = differs("HSETP2.H_AND", code, inputs, KEEPS, { a, b, _ =>
+            let less = from_half(a) < from_half(b) && from_half(a >> 16) < from_half(b >> 16)
+            if a & 1 == 1 { 0 } else if less { 1 } else { 2 }
+        })?
+        assert wrong == ""
+    } }
+}

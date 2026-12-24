@@ -138,7 +138,8 @@ def test_input(gamepad):
     s = wait_picture(420, 180)
     if s.shows(220, 180, MAGENTA):
         raise Failure("the dot is still where it was")
-    shell("input gamepad keyevent KEYCODE_BUTTON_A")
+    # The right button, which is A for the program.
+    shell("input gamepad keyevent KEYCODE_BUTTON_B")
     wait_line("scene: a 420 100")
     s = wait_picture(420, 100)
     x, y = s.at(150, 60)

@@ -10,8 +10,8 @@
 #
 # Variables, besides those of tests/common.sh:
 #   SECONDS_WATCHED   how long to watch, 40
-#   LAYOUT=nintendo   the right button is A and the lower one B, whatever is printed on them. Without it
-#                     a button is what Android calls it, which is what most devices have printed on them
+#   LAYOUT=label      a button is what Android calls it. Without it the right button is A, the lower one B,
+#                     the upper one X and the left one Y, whatever is printed on them
 set -eu
 [ $# = 2 ] || { sed -n '2,/^set -eu/s/^# \{0,1\}//p' "$0" | sed '$d' >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -39,7 +39,7 @@ build_app dev.bogo.doom Doom
 said=$("$ADB" install -r "$WORK/homebrew.apk" 2>&1) || stop "the app can't be installed: $said"
 put_program izdoom
 case ${LAYOUT:-} in
-nintendo) on_device "echo '{ \"nintendo_layout\": true }' >$app_files/settings.json" ;;
+label) on_device "echo '{ \"nintendo_layout\": false }' >$app_files/settings.json" ;;
 *) on_device "rm -f $app_files/settings.json" ;;
 esac
 
@@ -59,11 +59,13 @@ grep -E '^(frames|sound|warning|crash|result|bogo): ' "$results/log.txt" || true
 grep -q '^frames: ' "$results/log.txt" || fail "no frame times" "$(tail -n 20 "$results/log.txt")"
 ! grep -E '^(warning|crash|bogo): ' "$results/log.txt" >/dev/null || fail "Doom has problems" "see above"
 echo "$failures failures. Everything it said, and two screenshots, are in $results"
+[ "${LAYOUT:-}" != label ] || echo "With LAYOUT=label, A and B are where Android has them."
 cat <<'TEXT'
 "Doom" is installed on the device.
   Left stick or direction pad: move        Right stick: turn
   R2: shoot        L2: run                 L1, R1: change weapon
-  A: open doors, choose in menus           B: back
+  Right button (A): open doors, choose in menus
+  Lowest button (B): back
   Start: menu, with saving and leaving     Select: map
 TEXT
 [ "$failures" = 0 ]

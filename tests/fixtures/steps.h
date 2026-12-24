@@ -59,9 +59,10 @@ static int check_input(void) {
     return 1;
 }
 
-// Everything a gamepad has, held at once by the test's virtual one.
+// Everything a gamepad has, held at once by the test's virtual one. All but the lowest
+// button, which is B.
 static int check_gamepad(void) {
-    const u32 all = BUTTON_B | BUTTON_X | BUTTON_Y | BUTTON_L1 | BUTTON_R1 | BUTTON_R2 | BUTTON_SELECT | BUTTON_LEFT_STICK | BUTTON_RIGHT_STICK | BUTTON_LEFT | BUTTON_UP;
+    const u32 all = BUTTON_A | BUTTON_X | BUTTON_Y | BUTTON_L1 | BUTTON_R1 | BUTTON_R2 | BUTTON_SELECT | BUTTON_LEFT_STICK | BUTTON_RIGHT_STICK | BUTTON_LEFT | BUTTON_UP;
     u64 start = ticks();
     while ((now.buttons & all) != all && ticks() - start < MINUTE) marked_frame();
     say("buttons", now.buttons, all);

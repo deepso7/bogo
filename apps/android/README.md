@@ -42,7 +42,16 @@ The app runs the pack in `files/pack` in its external files folder, with `files/
 | `services.blood` | The screen, controller and sound for `systems/switch/services`, which homebrew uses |
 | `settings.blood` | What the user can choose, in `files/settings.json` |
 
-`files/settings.json` may hold `{ "nintendo_layout": true }`. The right button is then A and the upper one X, as on Nintendo's controllers. Without it the buttons are what Android calls them, which is what is printed on most devices.
+The buttons go by where they are, whatever is printed on them, so hands find them as on a Switch:
+
+| Button | Android calls it | The program gets |
+|---|---|---|
+| Lowest | A | B |
+| Right | B | A |
+| Left | X | Y |
+| Upper | Y | X |
+
+With `{ "nintendo_layout": false }` in `files/settings.json` a button is what Android calls it: A is A. That is for devices that already tell Android the letters of Nintendo's layout. AYN's built-in controls are reported to do so in their default style; we haven't tested that. Enter and Space on a keyboard are A, and Escape is B, either way.
 
 With `"start_incomplete": true` a program starts even if it needs functions that nobody provides, and stops when it calls one. Such a name may stand for data instead of a function, which can't be told apart; then the program reads nonsense, so this isn't the default.
 

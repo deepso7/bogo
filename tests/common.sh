@@ -438,13 +438,14 @@ test_controller() {
         sleep 0.5
         case $("$ADB" logcat -d -v raw -T "$since" -s bogo:V) in *watching*) break ;; esac
     done
+    # The lowest button is B, and the left one Y.
     for key in BUTTON_A BUTTON_X DPAD_UP BUTTON_R2; do "$ADB" shell input keyevent "KEYCODE_$key" </dev/null && sleep 0.3; done
     "$ADB" shell input keyevent KEYCODE_HOME </dev/null && sleep 2
     "$ADB" shell am start -n "$app/android.app.NativeActivity" </dev/null >/dev/null 2>&1 && sleep 2
     "$ADB" shell input keyevent KEYCODE_BUTTON_SELECT </dev/null && sleep 1
     output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V)
     heard=$(echo "$output" | sed -n 's/^\(pressed\|message\) 0*/\1 /p' | tr '\n' ' ')
-    expected="pressed 1 pressed 4 pressed 8192 pressed 512 message 15 message 16 pressed 2048 "
+    expected="pressed 2 pressed 8 pressed 8192 pressed 512 message 15 message 16 pressed 2048 "
     [ "$heard" = "$expected" ] && echo "app: the controller's buttons and the way back arrived" || fail "app: controller" "expected $expected
 heard    $heard
 $(echo "$output" | tail -n 6)"

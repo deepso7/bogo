@@ -5,13 +5,15 @@ namespace switch.graphics
 priv const MAX_PROGRAMS: u64 = 8192
 priv const MAX_SHADER_BYTES: u64 = 0x10_0000
 
-/// The shaders are in memory of ours. `ready` is the packed translation, or empty if the program was
-/// refused; it is there once `Shared.prepared` has passed this program.
+/// The shaders are in memory of ours. The rest is there once `Shared.prepared` has passed this program:
+/// `usable` if it wasn't refused, and `ready`, the packed translation, unless it's in the cache's folder.
+/// Games make thousands of programs and draw with few of them, so those in the folder stay there.
 @repr(C) @derive(Copy)
 struct Program {
     vertex: Range
     fragment: Range
     ready: Range
+    usable: u64
     /// An array of `Need`.
     needs: Range
     signed_depth: u64
@@ -42,7 +44,7 @@ fn add_program(g: Graphics, vertex: Code, fragment: Code, signed_depth: bool = f
     let fits = n.to_u64() < MAX_PROGRAMS
     if fits {
         program_place(g, n.to_u64()).write(Program {
-            vertex: Range { at: copy, bytes: vertex.range.bytes }, fragment: Range { at: copy + vertex.range.bytes, bytes: fragment.range.bytes }, ready: Range { at: 0, bytes: 0 }
+            vertex: Range { at: copy, bytes: vertex.range.bytes }, fragment: Range { at: copy + vertex.range.bytes, bytes: fragment.range.bytes }, ready: Range { at: 0, bytes: 0 }, usable: 0
             needs: Range { at: 0, bytes: 0 }, signed_depth: one_bit(signed_depth).to_u64(), compute: one_bit(compute.is_some()).to_u64(), launch: compute ?? NO_LAUNCH
             vertex_constants: vertex.constants, fragment_constants: fragment.constants
         })
@@ -75,6 +77,12 @@ fn prepared_program(g: Graphics, n: u32) -> Option<Program> needs { host.C, std.
     if known { let _ = wait_until(g, .None, { s => s.prepared > n }) }
     let _ = host.C.mutex_unlock(g.lock)
     if known { .Some(program_place(g, n.to_u64()).read()) } else { .None }
+}
+
+/// The packed translation of a program for these facts.
+fn translation_of(g: Graphics, p: Program, facts: [Fact]) -> Vec<u8> needs { host.Native, std.sys.Fs } fails { Refused } {
+    if facts.is_empty() && p.ready.bytes > 0 { return host.read_bytes(p.ready.at, p.ready.bytes) }
+    translated(source_of(p), facts, shared_of(g).floats, host.read_c_text(g.cache))?.packed
 }
 
 /// Translates programs for as long as the process runs.
@@ -115,12 +123,15 @@ priv fn prepare(g: Graphics, n: u32, folder: str) -> bool needs { host.Native, s
         }
     }
     if !found.doubts.is_empty() { say(g, "warning: shader program $n may be translated wrong:\n${std.text.join(found.doubts, "\n")}") }
-    let at = host.allocate(found.packed.len()) ?? { return false }
-    let _ = host.C.copy_in(at, found.packed)
+    let ready = Range { at: 0, bytes: 0 }
+    if !found.kept {
+        ready = Range { at: host.allocate(found.packed.len()) ?? { return false }, bytes: found.packed.len() }
+        let _ = host.C.copy_in(ready.at, found.packed)
+    }
     let needs = if unpack(found.packed) is .Some(r) { needs_of(r, p.compute != 0) } else { [] }
     let list = host.allocate(needs.len() * std.mem.size_of<Need>() + 1) ?? { return false }
     for k in 0..needs.len() { host.at<Need>(list).write_at(k, needs[k]) }
-    program_place(g, n.to_u64()).write(Program { ready: Range { at, bytes: found.packed.len() }, needs: Range { at: list, bytes: needs.len() * std.mem.size_of<Need>() }, ..p })
+    program_place(g, n.to_u64()).write(Program { ready, usable: 1, needs: Range { at: list, bytes: needs.len() * std.mem.size_of<Need>() }, ..p })
     found.known
 }
 

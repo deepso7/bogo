@@ -27,6 +27,8 @@ struct Renderer {
     /// Programs translated without facts, or none if that was refused, and whether they are compute
     /// shaders. To see which facts matter.
     plain: Map<u32, Option<(Ready, bool)>>
+    /// How much memory was in use when that was last said.
+    told: u64
     /// For drawing, and for compute shaders.
     draws: Chosen
     dispatches: Chosen
@@ -44,6 +46,8 @@ struct Renderer {
     said: Set<str>
 }
 
+/// A change in memory that is worth a line in the report.
+priv const MEMORY_NEWS: u64 = 0x400_0000
 /// After this many frames without new programs, what the driver compiled is worth keeping.
 priv const SETTLED: u64 = 60
 priv const MAX_LOSSES: u32 = 3
@@ -52,7 +56,7 @@ priv const MAX_FAILURES: u64 = 16
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], variants: Map.new(), plain: Map.new(), draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
+        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
         waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new()
     }
 }
@@ -222,7 +226,8 @@ priv fn Renderer.bind(mut r: Renderer, c: Chosen) -> Chosen needs { Drawing } {
 priv fn Renderer.facts_for(mut r: Renderer, program: u32) -> Vec<Fact> needs { Drawing } {
     if !r.plain.contains(program) {
         let known: Option<(Ready, bool)> = if prepared_program(r.g, program) is .Some(p) {
-            if unpack(host.read_bytes(p.ready.at, p.ready.bytes)) is .Some(ready) { .Some((ready, p.compute != 0)) } else { .None }
+            let packed: Vec<u8> = if p.usable != 0 { translation_of(r.g, p, []) ?? { [] } } else { [] }
+            if unpack(packed) is .Some(ready) { .Some((ready.without_words(), p.compute != 0)) } else { .None }
         } else { .None }
         r.plain.insert(program, move known)
     }
@@ -235,16 +240,14 @@ priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawin
         r.warn("there is no program ${v.program}")
         return .None
     }
-    let bytes = host.read_bytes(p.ready.at, p.ready.bytes)
-    if !v.facts.is_empty() {
-        bytes = try { translated(source_of(p), v.facts, shared_of(r.g).floats, host.read_c_text(r.g.cache))?.packed } catch {
-            Refused { why } => {
-                r.warn("shader program ${v.program} was refused for these formats:\n$why")
-                return .None
-            }
+    // Refused already, and the shader thread has said why.
+    if p.usable == 0 && v.facts.is_empty() { return .None }
+    let bytes = try { translation_of(r.g, p, v.facts)? } catch {
+        Refused { why } => {
+            r.warn("shader program ${v.program} was refused for these formats:\n$why")
+            return .None
         }
     }
-    // An empty one was refused, and the shader thread has said why.
     let ready = unpack(bytes)?
     if r.gpu.is_empty() { return .None }
     let result = if p.compute != 0 { try r.gpu[0].add_compute(ready.vertex) } else { try r.gpu[0].add_program(ready.vertex, ready.fragment) }
@@ -366,6 +369,11 @@ priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, upside_down: bool, mut 
 priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
     if r.gpu.is_empty() { return }
     let spent = r.gpu[0].times()
+    let u = r.gpu[0].usage()
+    if u.total() >= r.told + MEMORY_NEWS || u.total() + MEMORY_NEWS <= r.told {
+        r.told = u.total()
+        say(r.g, "graphics memory: images ${u.images >> 20} MB, buffers ${u.buffers >> 20}, copies of the program's memory ${u.copies >> 20}, ${u.pipelines} pipelines of ${r.variants.len()} programs")
+    }
     host.count_picture(host.at<host.Host>(r.g.host).read(), spent.recording + spent.submission)
 }
 

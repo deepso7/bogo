@@ -341,3 +341,76 @@ function s_with_middle
     add x0, x0, x17
     ret
     .size s_with_middle, . - s_with_middle
+
+// Loops around a switch whose cases leave no register from x0 to x17 free, so that the stub has to
+// compare x18 with each target.
+.macro crowd
+    .irp r, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17
+    mov x\r, #\r * 77
+    .endr
+    mov x5, #0
+    adrp x15, 7f
+    add x15, x15, :lo12:7f
+.endm
+.macro crowded_cases index
+    adr x18, 1f
+    ldrb w6, [x15, \index]
+    add x18, x18, x6, lsl #2
+    br x18
+1:  .irp r, 0, 2, 3, 4, 5, 6, 7, 8
+    add x1, x1, x\r
+    .endr
+2:  .irp r, 9, 10, 11, 12, 13, 14, 16, 17
+    add x1, x1, x\r
+    .endr
+    b 5f
+3:  eor x1, x1, x9
+4:  ror x1, x1, #7
+.endm
+.macro crowded_table
+.pushsection .rodata
+7:  .byte 0, (2b - 1b) / 4, (3b - 1b) / 4, (4b - 1b) / 4
+.popsection
+.endm
+
+function s_loop_same_index          // the index is computed once, then checked and used in every turn
+    crowd
+    sub w14, w0, #1
+    b 8f
+9:  eor x1, x1, #0xff               // the default has code of its own before both ways meet
+    b 5f
+8:  cmp w14, #3
+    b.hi 9b
+    crowded_cases x14
+5:  add x5, x5, #1
+    cmp x5, #20
+    b.ne 8b
+    mov x0, x1
+    ret
+    crowded_table
+    .size s_loop_same_index, . - s_loop_same_index
+
+function s_loop_fails_check_first   // the first turn's index is a constant that is out of range
+    crowd
+    mov w8, #0
+8:  sub w12, w8, #1
+    cmp w12, #3
+    b.hi 5f
+    crowded_cases x12
+5:  add w8, w0, w5
+    and w8, w8, #7
+    add x5, x5, #1
+    cmp x5, #20
+    b.ne 8b
+    crowded_table
+    mov x5, #0                      // a second switch, for a wrong idea of the first one's targets
+    and w12, w0, #7                 // to lead into
+8:  cmp w12, #3
+    b.hi 5f
+    crowded_cases x12
+5:  add x5, x5, #1
+    cmp x5, #20
+    b.ne 8b
+    mov x0, x1
+    ret
+    .size s_loop_fails_check_first, . - s_loop_fails_check_first

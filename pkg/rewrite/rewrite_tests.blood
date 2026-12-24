@@ -232,6 +232,95 @@ test "verify notices the loss of any instruction in a jump stub" {
     }
 }
 
+/// Four cases that together read every register from x0 to x17, so that a stub has to compare: the first
+/// falls into the second, which leaves, and the third into the last.
+const CROWDED: [u32; 20] = [
+    0x8B00_0021, 0x8B02_0021, 0x8B03_0021, 0x8B04_0021, 0x8B05_0021, 0x8B06_0021, 0x8B07_0021, 0x8B08_0021,
+    0x8B09_0021, 0x8B0A_0021, 0x8B0B_0021, 0x8B0C_0021, 0x8B0D_0021, 0x8B0E_0021, 0x8B10_0021, 0x8B11_0021,
+    0x1400_0003, 0xCA09_0021, 0x93C1_1C21, 0x9100_04A5,
+]
+/// Where the cases start, in words from the first. The fifth is what comes after them, for a check that
+/// lets one index too many through.
+const CROWDED_TABLE: [u32; 2] = [0x1211_0800, 0x0000_0013]
+
+/// A loop that checks and uses the same index in every turn.
+fn same_index() -> Vec<u32> {
+    // mov x5, #0; adr x15, table; sub w14, w0, #1; b 8f; 9: eor x1, x1, #0xff; b 5f; 8: cmp w14, #3; b.hi 9b;
+    // adr x18, cases; ldrb w6, [x15, x14]; add x18, x18, x6, lsl #2; br x18
+    let out: Vec<u32> = [0xD280_0005, 0x1000_044F, 0x5100_040E, 0x1400_0003, 0xD240_1C21, 0x1400_001A, 0x7100_0DDF, 0x54FF_FFA8, 0x1000_0092, 0x386E_69E6, 0x8B06_0A52, BR_X18]
+    for w in CROWDED { out.push(w) }
+    // 5: add x5, x5, #1, already there; cmp x5, #20; b.ne 8b; ret
+    for w in [0xF100_50BFu32, 0x54FF_FCA1, RET] { out.push(w) }
+    for w in CROWDED_TABLE { out.push(w) }
+    out
+}
+
+/// Two loops with a switch each. The index of the first turn is -1, and any other is loaded.
+fn late_index() -> Vec<u32> {
+    // adr x15, table; mov w8, #0; 8: sub w12, w8, #1; cmp w12, #3; b.hi 5f; then the switch as above
+    let out: Vec<u32> = [0x1000_076F, 0x5280_0008, 0x5100_050C, 0x7100_0D9F, 0x5400_0308, 0x1000_0092, 0x386C_69E6, 0x8B06_0A52, BR_X18]
+    for w in CROWDED[..19] { out.push(w) }
+    // 5: ldr w8, [x2], #4; cbnz w8, 8b; and w12, w0, #7; 8: cmp w12, #3; b.hi 5f; the switch
+    for w in [0xB840_4448u32, 0x35FF_FCA8, 0x1200_080C, 0x7100_0D9F, 0x5400_0308, 0x1000_0092, 0x386C_69E6, 0x8B06_0A52, BR_X18] { out.push(w) }
+    for w in CROWDED[..19] { out.push(w) }
+    // 5: subs x5, x5, #1; b.ne 8b; ret
+    for w in [0xF100_04A5u32, 0x54FF_FCC1, RET] { out.push(w) }
+    for w in CROWDED_TABLE { out.push(w) }
+    // Room for every place that a wrong index could lead to.
+    for _ in 0..240 { out.push(RET) }
+    out
+}
+
+test "a bound survives a loop, and a turn that can't reach the switch adds no targets" {
+    for words in [same_index(), late_index()] {
+        let m = module(words)
+        let r = rewrite.rewrite(m, options(.Android))?
+        assert damage(m, r) == "accepted"
+        // stp x16, x17, [sp, #-16]: it compares.
+        for s in r.sites { if words[s.at / 4] == BR_X18 { assert first_of(m, r, s.at) == 0xA93F_47F0 } }
+        for i in (r.sites[0].stub - r.code_off) / 4..r.code.len() / 4 {
+            let bad = rewrite.rewrite(m, options(.Android))?
+            put(mut bad.code, i * 4, NOP)
+            assert (i, damage(m, bad) != "accepted") == (i, true)
+        }
+    }
+}
+
+/// What `verify` says about the stubs of one program when the program is another, which differs in one
+/// word that isn't a site.
+fn with_word(words: Vec<u32>, n: u64, w: u32) -> str {
+    try {
+        let r = rewrite.rewrite(module(words), options(.Android))?
+        let other = words.clone()
+        other[n] = w
+        put(mut r.bytes, n * 4, w)
+        damage(module(other), r)
+    } catch {
+        rewrite.Fault.Range { what } => "range $what"
+        rewrite.Fault.Refused { at, reason } => "$reason at $at"
+    }
+}
+
+test "a loop's stub is refused when the loop doesn't bound the index as the stub needs" {
+    let (unknown, misses) = ("a jump compares with targets that aren't known", "a jump stub misses a target")
+    // cmp w14, #4: the fifth place in the table is one the stub doesn't compare with.
+    assert with_word(same_index(), 6, 0x7100_11DF) == misses
+    // sub x14, x0, #1: the check of w14 says nothing about the upper half.
+    assert with_word(same_index(), 2, 0xD100_040E) == unknown
+    // No check, and one that lets the wrong side through.
+    assert with_word(same_index(), 7, NOP) == unknown
+    assert with_word(same_index(), 7, 0x54FF_FFA9) == unknown
+    // cmp w12, #4 in either loop.
+    for n in [3u64, 31] { assert with_word(late_index(), n, 0x7100_119F) == misses }
+    // Without the first check, the constant does get to the switch; without the second, more indices do.
+    for n in [4u64, 32] { assert with_word(late_index(), n, NOP).starts_with("a jump ") }
+    // The first index is 4, which the check for at most 4 lets through, and no other turn gives another.
+    let words = late_index()
+    words[1] = 0x5280_00A8
+    words[28] = 0x5280_0008
+    assert with_word(words, 3, 0x7100_119F).starts_with("a jump ")
+}
+
 test "a table counts only if it can't change and its size is checked" {
     let m = module(switch_words(NOP, NOP))
     assert outcome(m) == "3 sites"

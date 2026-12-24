@@ -198,8 +198,11 @@ priv fn either(mut sets: Vec<Vec<u64>>, a: Value, b: Value, impatient: bool) -> 
     }
     let (x, y) = (loosely(sets, a), loosely(sets, b))
     let (.Any { id: i, mask: a_mask, most: m, low: l, pointer: p }, .Any { id: j, mask: b_mask, most: n, low: k, pointer: q }) = (x, y) else { return NOT_KNOWN }
-    let grows = n > m || k > l
-    .Any { id: if i == j && a_mask == b_mask { i } else { 0 }, mask: a_mask, most: if grows && impatient { MAX64 } else { std.num.max(m, n) }, low: if grows && impatient { LOW32 } else { std.num.max(l, k) }, pointer: p && q }
+    let hurry = impatient && (n > m || k > l)
+    let largest = std.num.max(m, n)
+    // What fits in 32 bits often still does, whatever a loop does to it, so that bound goes last.
+    let most = if !hurry { largest } else if largest <= LOW32 { LOW32 } else { MAX64 }
+    .Any { id: if i == j && a_mask == b_mask { i } else { 0 }, mask: a_mask, most, low: if hurry { LOW32 } else { std.num.max(l, k) }, pointer: p && q }
 }
 
 /// The same value as an `Any`.
@@ -249,8 +252,8 @@ priv fn run_from(mut s: Study, m: image.Module, start: u64, move now: State) {
             .Branch(d) => {
                 let to = wrapping_add(at, d.to_u64())
                 if d == 4 || !tells(now, w) { leave_for(mut s, to, now) } else {
-                    leave_for(mut s, to, narrowed(mut s.sets, now, w, true))
-                    now = narrowed(mut s.sets, now, w, false)
+                    if narrowed(mut s.sets, now, w, true) is .Some(there) { leave_for(mut s, to, there) }
+                    now = narrowed(mut s.sets, now, w, false) ?? return
                 }
             }
             .JumpRegister | .Return => {
@@ -298,20 +301,21 @@ priv fn is_entry(v: Value, r: u32) -> bool { if v is .Entry { reg, plus } { reg 
 /// Whether a conditional branch says how large a compared register is.
 priv fn tells(now: State, w: u32) -> bool { now.flags != .Nothing && (w & 0xFF00_0010) == 0x5400_0000 && ((w & 14) == 8 || (w & 14) == 2) }
 
-/// The state on one side of a conditional branch that `tells` something.
-priv fn narrowed(mut sets: Vec<Vec<u64>>, now: State, w: u32, taken: bool) -> State {
+/// The state on one side of a conditional branch that `tells` something. None when no value the
+/// register can have goes that way; if it gets more values, the branch is run again.
+priv fn narrowed(mut sets: Vec<Vec<u64>>, now: State, w: u32, taken: bool) -> Option<State> {
     let out = copy_of(now)
-    let .With { reg, id, mask, wide, last } = now.flags else { return out }
+    let .With { reg, id, mask, wide, last } = now.flags else { return .Some(out) }
     let holds = (w & 15) ^ (if taken { 0u32 } else { 1 })
-    if (holds != 9 && holds != 3) || (holds == 3 && last == 0) { return out }
+    if (holds != 9 && holds != 3) || (holds == 3 && last == 0) { return .Some(out) }
     let most_now = if holds == 3 { last - 1 } else { last }
     // The comparison was of these bits of the value.
     let seen = if wide { mask } else { mask & LOW32 }
     if id != 0 && !out.shown.any({ x => x.id == id && x.mask == seen && x.most <= most_now }) { out.shown.push(Shown { id, mask: seen, most: most_now }) }
     if reg < 31 && out.regs[reg] is .Among(n) {
         let left = [x for x in sets[n] if (if wide { x } else { x & LOW32 }) <= most_now]
-        // With nothing left, control never comes this way, and the wider set does no harm.
-        if !left.is_empty() { out.regs[reg] = among(mut sets, left) }
+        if left.is_empty() { return .None }
+        out.regs[reg] = among(mut sets, left)
     }
     for r in 0..31u32 {
         let .Any { id: own, mask: bits, most, low, pointer } = out.regs[r] else { continue }
@@ -320,7 +324,7 @@ priv fn narrowed(mut sets: Vec<Vec<u64>>, now: State, w: u32, taken: bool) -> St
         if !whole && r != reg && !(same && bits & LOW32 == seen & LOW32) { continue }
         out.regs[r] = .Any { id: own, mask: bits, most: if whole { std.num.min(most, most_now) } else { most }, low: std.num.min(low, most_now), pointer }
     }
-    out
+    .Some(out)
 }
 
 /// Whether the low half of a register has few possible values. If not, neither has the whole.

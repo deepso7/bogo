@@ -10,7 +10,8 @@ What the Switch's SDK would ask the system's services for: files, saves, control
 | `applet.blood` | `nn::oe`: news, focus, operation mode, language |
 | `controllers.blood` | `nn::hid`: the one controller, and vibration |
 | `sound.blood` | `nn::audio`'s outputs |
-| `system.blood` | The user, the network, the time, the screen, modules, and all the stand-ins |
+| `system.blood` | The user, the network, the time, the screen, the system's windows, and all the stand-ins |
+| `online.blood` | Loading a library of the program's own, and Epic Online Services, the one that bogo answers for |
 | `signals.blood` | The thread that signals the program's events |
 | `results.blood` | Result codes |
 
@@ -29,7 +30,7 @@ Each file has a table of linker names and an `enum`, and a `match` answers each.
 
 These do what they say: files, saves, folders, the controller, vibration if the device has it, sound, news about focus, the time, the language.
 
-These have one fixed answer, as on a console in that state: docked, 1920 by 1080, more performance; one user called Player; no network, no sockets, no add-ons, no other modules. A program that asks for a socket, a module or a clock speed is noted in the log once.
+These have one fixed answer, as on a console in that state: docked, 1920 by 1080, more performance; one user called Player; no network, no sockets, no microphone, no add-ons, no other modules. The system's own windows, such as the keyboard, can't be opened. A program that asks for a socket, a module or a clock speed is noted in the log once.
 
 Everything in `STAND_INS` does nothing. The log says so once for each function, and why that is all right.
 
@@ -83,6 +84,8 @@ The program's buffer is copied when it is handed over, and counts as played when
 
 It always looks switched off. Hades has a thread that asks for it without a pause, so a thread that asks more than 72 times in a tenth of a second sleeps 10 ms with each further question.
 
+A game that brings Epic Online Services loads it with `nn::ro` and stops if that fails. bogo says that it is loaded, and then `EOS_Initialize` answers "no connection". Nobody is logged in, and no request gets an answer. `docs/research/07-hades.md` compares this with loading the library.
+
 ## What was compared
 
 - **nxnative** (`dm/host/hle_*.c`) replaces the functions at the same place. Most names, many layouts and the order of `nn::oe` messages are from there; see `NOTICE`.
@@ -96,5 +99,6 @@ It always looks switched off. Hades has a thread that asks for it without a paus
 
 - More than one controller, motion, touch, separate halves.
 - `nn::audio`'s renderer and inputs. Hades mixes its own sound.
-- Error dialogs, the keyboard, choosing a user.
+- Error dialogs, the keyboard, web pages, choosing a user.
+- Loading modules while the program runs.
 - Limits on the size of a save: a program hears of 256 MB.

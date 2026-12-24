@@ -189,6 +189,21 @@ SDK(u32, find_symbol, "_ZN2nn2ro12LookupSymbolEPmPKc", u64 *, const char *);
 SDK(s32, list_add_ons, "_ZN2nn3aoc16ListAddOnContentEPiii", s32 *, s32, s32);
 SDK(u32, create_layer, "_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE", void **, void *);
 
+// `nn::time::CalendarTime` and what else is known about a day.
+struct calendar { s16 year; signed char month, day, hour, minute, second, unused; };
+struct calendar_extra { s32 weekday, day_of_year; char zone[8]; s32 summer, offset; };
+SDK(u32, calendar_time, "_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE", struct calendar *, struct calendar_extra *, const s64 *);
+SDK(u32, library_room, "_ZN2nn2ro13GetBufferSizeEPmPKv", u64 *, const void *);
+SDK(void, unload_module, "_ZN2nn2ro12UnloadModuleEPNS0_6ModuleE", void *);
+SDK(s32, list_recorders, "_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", void *, s32);
+SDK(u32, ask_for_controllers, "_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE", u32 *, const void *);
+SDK(u32, show_keyboard, "_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE", void *, const void *);
+SDK(s32, close_socket, "_ZN2nn6socket5CloseEi", s32);
+s32 EOS_Initialize(const void *options);
+const char *EOS_EResult_ToString(s32 result);
+void *EOS_Platform_Create(const void *options);
+s32 EOS_Auth_GetLoginStatus(void *auth, void *account);
+
 static int equal(const char *a, const char *b, u64 size) {
     for (u64 i = 0; i < size; i++) if (a[i] != b[i]) return 0;
     return 1;

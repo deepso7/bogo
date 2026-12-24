@@ -1,6 +1,6 @@
 # Hades: what it needs, and how we'll meet it
 
-Written 2026-12-23, without a copy of the game. The facts about the game come from nxnative (MIT, commit `90b7cef`): its notes on build 1.0.38233, a recorded list of the calls the game made in a 60-second run (`dm/games/0100535012974000/usage.tsv`), and its host code.
+Written 2026-12-23, without a copy of the game. On 2026-12-24 its owner's copy of the base version, build 34817, was read and compared; see [What the base version changes](#what-the-base-version-changes). The other facts about the game come from nxnative (MIT, commit `90b7cef`): its notes on build 1.0.38233, a recorded list of the calls the game made in a 60-second run (`dm/games/0100535012974000/usage.tsv`), and its host code.
 
 **[N]** is measured or stated by nxnative. **[M]** is measured here. **[S]** is read in another source, linked at the end. **[G]** is a guess until we see the real import list.
 
@@ -10,9 +10,36 @@ Written 2026-12-23, without a copy of the game. The facts about the game come fr
 - **Our kernel answers all 19 system calls the run made.** [N, M]
 - **71 other functions were answered by nxnative's host in that run.** [N] `systems/switch/sdk` now answers all but one, which nxnative only watches, and about 110 neighbours that a slightly different build may call. A test program calls most of the ones from the run. No game has.
 - **The target device reads the game's textures itself.** Its driver samples, filters and copies to all of BC1 to BC7, so no converter is needed. [M]
-- **Two things can't be settled yet:** the exact import list, and whether 1080p at 60 frames per second holds.
+- **The import list is known now:** 608 functions, and every one that isn't optional has an answer. Whether 1080p at 60 frames per second holds isn't.
 
-`bogo inspect` prints the exact list once there is a copy: every import by library, and which ones we answer.
+`bogo inspect` prints the list: every import by library, and which ones we answer.
+
+## What the base version changes
+
+Read from build 34817 with a disassembler, not seen running. [M]
+
+| Subject | What we assumed | What this build does | What we did |
+|---|---|---|---|
+| The online library | `ro::RegisterModuleInfo`, which may be refused | `ro::GetBufferSize` and `LoadModule` at the start, and it **stops itself if either fails** | See below |
+| The date | `localtime` | `time::ToCalendarTime`, and it doesn't look whether that worked | Real answer |
+| Microphones | Not known | FMOD lists them: `audio::ListAudioIns` | There are none |
+| The system's windows | Not known | Can ask for the keyboard, a web page, a controller and an online account | Each hears that the window can't open, except that the controller is always there |
+| Looking up addresses, SSL, proxies | Only `socket` and `nifm` | Also `nsd`, `ssl` and `GetAddrInfo` | There is no network |
+| Memory | `SetHeapSize` once | Asks how much there is and takes all of it, in 2 MB steps | Nothing to do |
+| Vulkan | About 100 functions | Exactly 100 | All were there |
+| Videos | The decoder seems to be inside `main` | Nothing it imports decodes video | Nothing to do |
+
+**The online library**, Epic Online Services, is a file of the game's own, 15 MB. All 35 `EOS_*` functions that nobody else has are in it.
+
+| | Load it | Answer for it |
+|---|---|---|
+| Work | Rewrite 11 MB of code on the device or in the pack, link modules at run time, then real sockets and SSL below it | 35 fixed answers |
+| What the game sees | No network, after the library has tried | The library's start fails with "no connection" |
+| Risk | All of the library's threads and system calls | A game that waits for an answer to a request it could never send |
+
+**Choice: answer for it.** Both ways end offline. The game has a branch for a library that doesn't start: it notes that and leaves its online state at "off", and every other `EOS_*` call is behind that state or behind a login. Nobody is ever logged in, and saves stay local. `systems/switch/sdk/online.blood` has it; any other library is still refused.
+
+**Changes our mind:** a game that needs a library of its own for more than being online. Then `bogo pack` could rewrite every NRO it finds, and `nn::ro` would load those.
 
 ## The target
 
@@ -68,7 +95,7 @@ Every stock Adreno 750 driver with a report, and the Pocket FIT Elite's own, **f
 | 4 | `account::Initialize`, `TryOpenPreselectedUser`, `GetLastOpenedUser` | Have |
 | 5 | `fs::QueryMountRomCacheSize`, `MountRom`, `EnsureSaveData`, `MountSaveData`, then files | Have |
 | 6 | `oe`: language, notifications, performance and boost mode | Have |
-| 7 | `ro::Initialize`, `RegisterModuleInfo` for the online library, which may be refused | Have, and it is refused |
+| 7 | `ro::Initialize`, then `RegisterModuleInfo`, or `GetBufferSize` and `LoadModule`, for the online library | Have: bogo answers for it |
 | 8 | `nv::SetGraphicsAllocator`, `InitializeGraphics`, `vi::OpenDefaultDisplay`, `CreateLayer`, `GetNativeWindow` | Have, as names only |
 | 9 | `vkCreateInstance` to `vkCreateSwapchainKHR` | Have |
 | 10 | `hid` set-up, `audio` output, `time`, `socket::Initialize`, `nifm::Initialize` | Have |
@@ -98,7 +125,7 @@ One thread breaks this picture. `NetworkPollThread` asked 952 million times in a
 | Saves | Write, flush, `Commit`; three files in the run | Have: a commit is whole or not there |
 | Input | `GetNpadState` and styles each frame, vibration often | Have |
 | Audio | FMOD mixes in the game and fills four buffers through `AudioOut`, 45 a second | Have |
-| Video | `.bik` and `.bik_atlas` files. The decoder seems to be inside `main` | Probably nothing to do [G] |
+| Video | `.bik` and `.bik_atlas` files. The decoder seems to be inside `main` | Nothing to do |
 | Online | Epic's login and cross-save (`EOS_*`) | Stays offline |
 | Shaders | 74 SPIR-V files, given to `vkCreateShaderModule` as they are | Nothing to translate |
 | Vulkan extensions | `VK_NN_vi_surface`, swapchain, and five that are part of Vulkan 1.1 | Have |
@@ -213,7 +240,7 @@ The game makes 1,856 pipelines in a minute, and the usage list shows no pipeline
 3. Done: `systems/switch/sdk`: start-up and `diag`, files and saves, `oe`, account, `vi` and `nv`, `hid`, audio, time, then offline `nifm`, `socket`, `ro`, `aoc`, `pctl`.
 4. Done: performance hints, quiet yields and priorities. A commit of the save no longer waits for the disk; `systems/switch/sdk/README.md` has the numbers.
 5. Done: `tests/fixtures/load`, a program that does as much as the recorded minute did. `tests/device.sh` runs it for a minute with an empty pipeline cache, then with a full one, then with pipelines made by the thread that draws. Not run on the device yet.
-6. With a copy: `bogo inspect`, compare with this file, and fill the gaps in the order the game meets them.
+6. With a copy: `bogo inspect` and the comparison are done. Next is to fill the gaps in the order the game meets them.
 
 **Risks:** drivers compile pipelines on the calling thread. Our host threads have 1 MB of stack for that, a guess at what is enough.
 

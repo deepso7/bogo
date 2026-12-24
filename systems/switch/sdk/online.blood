@@ -1,0 +1,88 @@
+/// Epic Online Services, which some games bring as a library of their own and load when they start.
+/// There is no network, so bogo answers for the library instead of loading it: it can't start, which a
+/// game must expect anyway, and nobody is logged in. Nothing here pretends otherwise.
+namespace switch.sdk
+
+/// `EOS_EResult`, from Epic's public list.
+priv const NO_CONNECTION: u64 = 1
+/// For whoever goes on after `EOS_Initialize` has failed.
+priv const NOT_CONFIGURED: u64 = 14
+
+/// What each function answers. 0 is also "not logged in", "no account", no interface and no request.
+const ONLINE_CALLS: [(str, u64); 35] = [
+    ("EOS_Initialize", NO_CONNECTION), ("EOS_Shutdown", NOT_CONFIGURED), ("EOS_EResult_ToString", 0)
+    ("EOS_Logging_SetCallback", NOT_CONFIGURED), ("EOS_Logging_SetLogLevel", NOT_CONFIGURED)
+    ("EOS_Platform_Create", 0), ("EOS_Platform_Release", 0), ("EOS_Platform_Tick", 0), ("EOS_Platform_GetAuthInterface", 0)
+    ("EOS_Platform_GetConnectInterface", 0), ("EOS_Platform_GetPlayerDataStorageInterface", 0)
+    ("EOS_EpicAccountId_IsValid", 0), ("EOS_ProductUserId_IsValid", 0)
+    ("EOS_Auth_Login", 0), ("EOS_Auth_Logout", 0), ("EOS_Auth_DeletePersistentAuth", 0), ("EOS_Auth_GetLoginStatus", 0)
+    ("EOS_Auth_GetLoggedInAccountsCount", 0), ("EOS_Auth_GetLoggedInAccountByIndex", 0)
+    ("EOS_Auth_CopyUserAuthToken", NOT_CONFIGURED), ("EOS_Auth_Token_Release", 0)
+    ("EOS_Connect_Login", 0), ("EOS_Connect_CreateUser", 0), ("EOS_Connect_GetLoginStatus", 0), ("EOS_Connect_GetLoggedInUsersCount", 0)
+    ("EOS_Connect_GetLoggedInUserByIndex", 0), ("EOS_Connect_AddNotifyAuthExpiration", 0), ("EOS_Connect_RemoveNotifyAuthExpiration", 0)
+    ("EOS_PlayerDataStorage_QueryFileList", 0), ("EOS_PlayerDataStorage_CopyFileMetadataAtIndex", NOT_CONFIGURED)
+    ("EOS_PlayerDataStorage_FileMetadata_Release", 0), ("EOS_PlayerDataStorage_ReadFile", 0), ("EOS_PlayerDataStorage_WriteFile", 0)
+    ("EOS_PlayerDataStorage_DeleteFile", 0), ("EOS_PlayerDataStorageFileTransferRequest_Release", 0)
+]
+
+fn Call.online(c: Call, n: u64) -> u64 needs { host.Native } {
+    match ONLINE_CALLS[n].0 {
+        "EOS_Initialize" => c.once("Epic's online services can't start, because there is no network. Saves stay on this machine")
+        "EOS_EResult_ToString" => return c.online_result_name()
+        // A program that asks for something here gets no answer later either, so whoever looks for the
+        // reason of a wait finds it in the log.
+        _ => c.once("Epic's online services didn't start, so this does nothing")
+    }
+    ONLINE_CALLS[n].1
+}
+
+priv fn Call.online_result_name(c: Call) -> u64 needs { host.Native } {
+    let page = c.shared_page()
+    if page == 0 { return 0 }
+    let name = std.bytes.of_str(match c.arg32(0) {
+        0 => "EOS_Success"
+        1 => "EOS_NoConnection"
+        14 => "EOS_NotConfigured"
+        _ => "EOS_UnexpectedError"
+    })
+    name.push(0)
+    let _ = host.C.copy_in(page + SHARED_RESULT, name)
+    page + SHARED_RESULT
+}
+
+// Loading it. `nn::ro` gets the library's file in memory, an NRO.
+
+/// Part of the name that the linker left in the file of a library whose functions are all here.
+priv const OWN_LIBRARIES: [str; 1] = ["EOSSDK"]
+priv const NRO: u32 = 0x304F_524E
+
+/// How much memory for its variables the library at `at` asks for, if bogo answers for it.
+priv fn Call.own_library(c: Call, at: u64) -> Option<u32> needs { host.Native } {
+    // Checked first, so that the sums below can't overflow.
+    if at >= host.ADDRESS_END || c.get<u32>(at + 0x10) != .Some(NRO) { return .None }
+    let read_only = c.get<u32>(at + 0x28) ?? return .None
+    let bss = c.get<u32>(at + 0x38) ?? return .None
+    let name = host.guest_text(c.guest, at + read_only.to_u64() + 8, MAX_TEXT) ?? return .None
+    let text = std.text.from_utf8_lossy(name)
+    if OWN_LIBRARIES.any({ l => text.contains(l) }) { .Some(bss) } else { .None }
+}
+
+fn Call.refuse_module(c: Call) -> u64 needs { host.Native } {
+    c.once("the program wants to load another module, which isn't possible yet")
+    NOT_ALLOWED
+}
+
+/// `nn::ro::GetBufferSize(size, file)`
+fn Call.module_room(c: Call) -> u64 needs { host.Native } {
+    match c.own_library(c.arg(1)) {
+        .Some(bss) => c.give(0, bss.to_u64())
+        .None => c.refuse_module()
+    }
+}
+
+/// `nn::ro::LoadModule(module, file, ..)`
+fn Call.load_module(c: Call) -> u64 needs { host.Native } {
+    if c.own_library(c.arg(1)) is .None { return c.refuse_module() }
+    c.once("bogo answers for this library itself, so it isn't loaded")
+    SUCCESS
+}

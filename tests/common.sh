@@ -286,6 +286,16 @@ test_report() {
     [ "$failures" != "$before" ] || echo "$1: the reports are complete"
 }
 
+# With another app in front, the game in $1 starts only when told to.
+test_start_politely() {
+    on_device "am start -W -a android.intent.action.OPEN_DOCUMENT_TREE" >/dev/null
+    output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$1" 2>&1)
+    case $output in *"result: "*) fail "installing with another app in front" "$output" ;; *"not started: "*"documentsui is in front"*) ;; *) fail "installing with another app in front" "$output" ;; esac
+    case $(on_device "dumpsys activity activities | grep topResumedActivity") in *documentsui*) ;; *) fail "installing took the screen from another app" "$output" ;; esac
+    output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$1" --start 2>&1)
+    case $output in *"result: returned 0"*) echo "app: a game waited while another app was in front" ;; *) fail "installing with --start" "$output" ;; esac
+}
+
 # From two folders to a game that runs in the app, after a copy that was cut off.
 test_install() {
     game=$WORK/game
@@ -298,6 +308,7 @@ test_install() {
     head -c 1500000 "$game/romfs/a folder/large é.bin" | "$ADB" shell "cat >'$app_files/rom/a folder/large é.bin.part'"
     output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$game/out" 2>&1) || { fail "installing a game" "$output"; return; }
     case $output in *"going on after 1 MB"*"result: returned 0"*) ;; *) fail "installing a game" "$output" ;; esac
+    test_start_politely "$game/out"
     on_device "touch $app_files/pack/from-tests"
     there=$(on_device "cd $app_files/rom && find . -type f -exec sha256sum {} +" | LC_ALL=C sort)
     here=$(cd "$game/out/rom" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)

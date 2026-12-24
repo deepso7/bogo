@@ -1,6 +1,6 @@
 """Copies a game to the installed app, keeps other programs aside, starts it, and fetches reports. install.sh
 starts this, with ADB and ANDROID_SERIAL set."""
-import hashlib, json, os, subprocess, sys, tarfile, time
+import hashlib, json, os, re, subprocess, sys, tarfile, time
 
 ADB, APP, ACTIVITY = os.environ["ADB"], "dev.bogo.app", "dev.bogo.app/android.app.NativeActivity"
 FILES = f"/sdcard/Android/data/{APP}/files"
@@ -210,13 +210,15 @@ def allow_incomplete():
     shell(f"cat >{FILES}/settings.json", json.dumps(settings).encode())
 
 
-def install(game, incomplete):
+def install(game, incomplete, told_to):
     with open(f"{game}/pack/pack.json") as f:
         title = title_in(f.read())
     if not title:
         stop(f"{game}/pack doesn't say which program it is")
     if "yes" not in shell(f"[ -d {FILES} ] && echo yes || true"):
         # The app makes its own folder, the first time it starts.
+        if why := reason_to_wait(told_to):
+            stop(f"the app has to start once before the copy, but {why}")
         shell(f"am start -W -n {ACTIVITY}")
         time.sleep(2)
     shell(f"am force-stop {APP}")
@@ -233,13 +235,32 @@ def install(game, incomplete):
 
 # Running
 
+def packages(text):
+    return set(re.findall(r"([\w.]+)/[\w.$]+", text))
+
+
+def reason_to_wait(told_to):
+    """Why nothing may take the device's screen now, or None. Homes, the settings and the app itself may lose it."""
+    if "Awake" not in shell("dumpsys power | grep mWakefulness="):
+        return "the device is asleep. Wake it and open 'bogo'"
+    if told_to:
+        return None
+    front = packages(shell("dumpsys activity activities | grep -E '[rR]esumedActivity[=:] *ActivityRecord' || true"))
+    free = packages(shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME; "
+                          "cmd package query-activities --brief -a android.settings.SETTINGS"))
+    others = front - free - {APP}
+    if front and not others:
+        return None
+    return f"{', '.join(sorted(others)) or 'something unknown'} is in front. Open 'bogo' when that is done, or add --start"
+
+
 def report():
     return shell(f"cat {FILES}/report.txt 2>/dev/null || true")
 
 
-def start():
-    if "Awake" not in shell("dumpsys power | grep mWakefulness="):
-        print("the device is asleep. Wake it and open 'bogo'")
+def start(told_to):
+    if why := reason_to_wait(told_to):
+        print(f"not started: {why}")
         return
     shell(f"cd {FILES} && [ ! -f report.txt ] || mv report.txt report.old.txt")
     shell(f"am start -n {ACTIVITY}")
@@ -270,7 +291,10 @@ try:
     if sys.argv[1] == "--report":
         fetch_report(sys.argv[2] if len(sys.argv) > 2 else "report.txt")
     else:
-        install(sys.argv[1].rstrip("/"), "--incomplete" in sys.argv[2:])
-        start()
+        options = sys.argv[2:]
+        if unknown := set(options) - {"--incomplete", "--start"}:
+            stop(f"unknown option {' '.join(sorted(unknown))}")
+        install(sys.argv[1].rstrip("/"), "--incomplete" in options, "--start" in options)
+        start("--start" in options)
 except OSError as e:
     stop(e)

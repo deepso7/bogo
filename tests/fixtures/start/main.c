@@ -35,7 +35,7 @@ EXPORT void nnMain(void) {
     if (what == 1 || what == 4) { save_until_killed(what == 4 ? 200 * MILLISECOND : 0); return; }
     if (what == 2) { check_killed_save(); return; }
     if (what == 3) { watch(); return; }
-    if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && applet_and_pad() && sound() && rarer() && others()) call_print((u64)"started well\n", 13, 0, 0);
+    if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && applet_and_pad() && sound() && rarer() && online_library() && others()) call_print((u64)"started well\n", 13, 0, 0);
 }
 
 // Offset 0 of the module, where a program without `nnMain` would start.

@@ -1,13 +1,14 @@
 #!/bin/sh
 # Puts a game on a phone or a handheld console and starts it, or fetches the report of its last run.
 #
-# usage: apps/android/install.sh SERIAL GAME [--incomplete]   GAME is what `bogo pack EXEFS ROMFS -o GAME` wrote
+# usage: apps/android/install.sh SERIAL GAME [--incomplete] [--start]   GAME is what `bogo pack EXEFS ROMFS -o GAME` wrote
 #        apps/android/install.sh SERIAL --report [FILE]       into FILE, report.txt
 #
 # SERIAL is as `adb devices` lists it. If anything interrupts the copy, start the same again: what is
 # there already stays, and a large file goes on where it stopped. Another program that is in the app,
 # with its files and saves, is kept aside on the device and comes back when it is installed again.
 # --incomplete starts a game that needs functions nobody provides yet, until it calls one.
+# The game starts only if a home screen, the settings or the app itself is in front, or with --start.
 #
 # APK is an app that is built already; otherwise this builds it, with the tools tests/common.sh names.
 set -eu

@@ -198,6 +198,8 @@ static int others(void) {
 }
 
 // What fewer games call.
+static u8 page_of_library[0x5000];
+
 static int rarer(void) {
     struct user user, stranger = {1, 2};
     struct user_handle handle;
@@ -260,6 +262,33 @@ static int rarer(void) {
     wait_for_network();
     CHECK(is_on_hold() == 0 && own_address(&address) != 0 && find_host("example.com") == 0 && socket_error() != 0);
     CHECK(load_module(first, first, second, 128, 0) != 0 && find_symbol(&symbol, "x") != 0 && list_add_ons(&id, 0, 1) == 0 && create_layer(&layer, 0) == 0 && layer);
+
+    struct calendar date;
+    struct calendar_extra more;
+    CHECK(calendar_time(&date, &more, &time) == 0 && calendar_time(&date, 0, &time) == 0 && calendar_time(NOWHERE, 0, &time) != 0);
+    CHECK(date.year == parts.year + 1900 && date.month == parts.month + 1 && date.day == parts.day && date.hour == parts.hour && date.minute == parts.minute && date.second == parts.second);
+    CHECK(more.weekday == parts.weekday && more.day_of_year == parts.day_of_year && more.offset == parts.offset && more.zone[0] == parts.zone[0]);
+    CHECK(list_recorders(NOWHERE, 4) == 0 && show_keyboard(0, 0) != 0 && close_socket(3) == -1 && ask_for_controllers(info, 0) == 0 && info[0] == 1);
+    return 1;
+}
+
+// A game loads its online library, which bogo answers for. Any other library is refused.
+static int online_library(void) {
+    static struct { u32 start[4], magic, version, size, flags, text[2], read_only[2], data[2], bss, unused, name[2]; char text_of_name[32]; } file;
+    static u64 module[32];
+    u64 room;
+    file.magic = 0x304F524E, file.bss = 0x5000, file.read_only[0] = 0x40;
+    const char ours[] = "D:/EOSSDK-Some.nrs", other[] = "D:/Another.nrs";
+    for (u32 i = 0; i < sizeof other; i++) file.text_of_name[i] = other[i];
+    CHECK(library_room(&room, &file) != 0 && load_module(module, &file, page_of_library, 0x5000, 1) != 0);
+    for (u32 i = 0; i < sizeof ours; i++) file.text_of_name[i] = ours[i];
+    CHECK(library_room(&room, &file) == 0 && room == 0x5000 && load_module(module, &file, page_of_library, room, 1) == 0);
+    CHECK(library_room(&room, NOWHERE) != 0 && library_room(&room, (void *)-8L) != 0 && library_room(NOWHERE, &file) != 0);
+    file.read_only[0] = 0xFFFFFFF0;
+    CHECK(library_room(&room, &file) != 0);
+    s32 result = EOS_Initialize(0);
+    CHECK(result != 0 && equal(EOS_EResult_ToString(result), "EOS_NoConnection", 17) && EOS_Platform_Create(0) == 0 && EOS_Auth_GetLoginStatus(0, 0) == 0);
+    unload_module(module);
     return 1;
 }
 

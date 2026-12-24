@@ -19,7 +19,7 @@ apps/android/install.sh SERIAL --report
 | and only the update's exefs | The update's program with the base's files, with a note: right only if the update changed no files |
 | and only the update's romfs | Refused: the old program can't be expected to read new files |
 
-`install.sh` builds and installs the app, copies the game and starts it. It compares every file by its SHA-256, so starting it again after an interruption copies only what is missing, and files over 32 MB go on where they stopped. `files/installing` says that a copy isn't finished. Another program that is in the app moves to `files/others`, saves included, and comes back when it is installed again. `--incomplete` starts a game that needs functions nobody provides.
+`install.sh` builds and installs the app, copies the game and starts it. It compares every file by its SHA-256, so starting it again after an interruption copies only what is missing, and files over 32 MB go on where they stopped. `files/installing` says that a copy isn't finished. Another program that is in the app moves to `files/others`, saves included, and comes back when it is installed again. `--incomplete` starts a game that needs functions nobody provides. The game starts only if a home screen, the settings or bogo itself is in front, so that it never takes the screen from another game; `--start` starts it anyway.
 
 ## What the app does
 

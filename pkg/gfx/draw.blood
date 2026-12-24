@@ -345,7 +345,7 @@ priv fn Gpu.refresh_slots(mut g: Gpu, program: u32, stage: Stage) needs { Native
     }
     for n in 0..g.programs[program].shaders[s].shader.textures.len() {
         let r = g.programs[program].shaders[s].shader.textures[n]
-        if r.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, r.slot, false)?.span)? } else { let _ = g.image(g.bound_texture(stage, r.slot)?.view_.texture)? }
+        if r.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, r.slot, false)?.span)? } else { let _ = g.image(g.bound_texture(stage, r)?.view_.texture)? }
     }
 }
 
@@ -375,9 +375,16 @@ priv fn Gpu.bound_texels(g: Gpu, stage: Stage, slot: u32, image: bool) -> BoundT
     fail bad("no buffer of texels is bound to ${if image { "image " } else { "" }}slot $slot of the $stage shader")
 }
 
-priv fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: u32) -> BoundTexture fails { Error } {
-    for t in g.state.textures { if t.stage == stage && t.slot == slot { return t } }
-    fail bad("no texture is bound to slot $slot of the $stage shader")
+priv fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: TextureSlot) -> BoundTexture fails { Error } {
+    for t in g.state.textures {
+        if t.stage != stage || t.slot != slot.slot { continue }
+        let format = t.view_.texture.format
+        // Games copy depth to colour textures and compare with those. Vulkan only does it with depth.
+        let depth: Format = if format is .R32Float { .D32Float } else if format is .R16 { .D16 } else { format }
+        if !slot.compares || depth == format { return t }
+        return BoundTexture { view_: View { texture: Texture { format: depth, ..t.view_.texture }, ..t.view_ }, ..t }
+    }
+    fail bad("no texture is bound to slot ${slot.slot} of the $stage shader")
 }
 
 /// Finds what a shader uses, and makes its images ready.
@@ -421,7 +428,7 @@ priv fn Gpu.find_image_texels(mut g: Gpu, stage: Stage, slot: ImageSlot) -> Texe
 }
 
 priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled needs { Native, Tiling } fails { Error } {
-    let t = g.bound_texture(stage, slot.slot)?
+    let t = g.bound_texture(stage, slot)?
     let range_ = sampled_range(t.view_, slot)?
     let k = g.image(t.view_.texture)?
     if !g.images[k].is_ready(range_, SAMPLED) {

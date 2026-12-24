@@ -15,10 +15,10 @@ pub fn verify(m: image.Module, r: image.Rewritten, options: Options) fails { Uns
     if r.bytes.len() != m.bytes.len() { fail Unsound { at: 0, what: "the module changed size" } }
     if r.code_off != image.code_offset(m) || r.code.len() % 4 != 0 { fail Unsound { at: r.code_off, what: "generated code is misplaced" } }
     check_changes(m, r, code)?
-    check_text(r, code)?
+    check_text(m, r, code)?
     check_generated(r)?
     let gate = r.code_off
-    let facts = study_jumps(m, code, r)
+    let facts = study_jumps(m, code, r)?
     for s in r.sites { check_site(m, r, s, gate, facts, options.counter_hz)? }
     check_imports(m, r, gate)?
     check_windows(r, code)?
@@ -68,12 +68,16 @@ priv fn equal_word(a: [u8], b: [u8], at: u64) -> bool {
     true
 }
 
-/// Nothing Android can't run is left in the text.
-priv fn check_text(r: image.Rewritten, code: [image.Span]) fails { Unsound } {
+/// Nothing Android can't run is left in the text, and what literal loads read is unchanged.
+priv fn check_text(m: image.Module, r: image.Rewritten, code: [image.Span]) fails { Unsound } {
     for s in code {
         let at = s.from
         while at < s.to {
             if forbidden(a64.decode(word_at(r.bytes, at))) { fail Unsound { at, what: "an instruction that needed a stub is left" } }
+            let w = word_at(m.bytes, at)
+            if (w & 0x3B00_0000) == 0x1800_0000 && literal(at, w) is .Some(l) {
+                for k in l.from..std.num.max(l.from, std.num.min(l.to, m.bytes.len())) { if m.bytes[k] != r.bytes[k] { fail Unsound { at, what: "a constant that code loads changed" } } }
+            }
             at += 4
         }
     }
@@ -109,7 +113,7 @@ priv fn check_site(m: image.Module, r: image.Rewritten, s: image.Site, gate: u64
         (.ReadTpidr, .Mrs(a64.TPIDR_EL0)) | (.WriteTpidr, .Msr(a64.TPIDR_EL0)) | (.Exclusive, .LoadExclusive) => follow(m, r, s, hz)?
         (.X18, _) if i.names(18) && is_jump(w) => check_jump(r, s, facts)?
         (.X18, _) if i.names(18) => follow(m, r, s, hz)?
-        // Reached only by a jump this tool could not see, so it must stop.
+        // `check_traps` has shown that only a jump this tool can't see gets here, so it must stop.
         (.Exclusive, _) => if new_word(r, s.stub)? != a64.brk(TRAP) { fail Unsound { at: s.at, what: "the middle of a copied sequence is not a trap" } }
         _ => fail Unsound { at: s.at, what: "a site's kind does not match its instruction" }
     }

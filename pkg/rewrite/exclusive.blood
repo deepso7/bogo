@@ -2,8 +2,8 @@
 /// held, which can make the store fail forever, so a sequence with a site in it is copied whole.
 ///
 /// Sequences are found backwards from each store-exclusive, over every direct branch in the text.
-/// If all paths back reach a load-exclusive, the words on them are the whole sequence, and no
-/// direct branch elsewhere lands inside it.
+/// Alignment `nop`s that never run are left out. If all paths back reach a load-exclusive, the words on
+/// them are the whole sequence, and no direct branch elsewhere lands inside it.
 namespace rewrite
 
 /// Longest sequence followed, in words. The architecture promises progress only within 32.
@@ -14,6 +14,10 @@ priv struct Window {
     nodes: Vec<u64>
     /// Something other than a load-exclusive leads into it.
     open: bool
+    /// Filler was left out of it.
+    filler: bool
+    /// It has a site in it, so it must be copied.
+    copied: bool
 }
 
 /// Sources of the direct branches in the text, grouped by the 4 KB page of their target.
@@ -21,18 +25,19 @@ priv struct Branches { first: Vec<u32>, from: Vec<u32> }
 
 priv struct Text { code: Vec<image.Span>, branches: Branches }
 
-/// The sequences that must be copied, in order.
-priv fn exclusive_copies(m: image.Module, t: Text, scan: Scan, mut refused: Vec<Refusal>) -> Vec<Window> fails { Fault } {
+/// The sequences that must be copied, and those that filler was left out of, in order.
+priv fn exclusive_copies(m: image.Module, f: Flow, scan: Scan, mut refused: Vec<Refusal>) -> Vec<Window> fails { Fault } {
     if scan.store_exclusives.is_empty() { return [] }
     let windows: Vec<Window> = []
     let owner: Map<u64, u64> = Map.new()
-    for s in scan.store_exclusives { try { join(mut windows, mut owner, trace_back(m.bytes, t, s)?) } catch { e => note(mut refused, e)? } }
+    for s in scan.store_exclusives { try { join(mut windows, mut owner, trace_back(m.bytes, f, s)?) } catch { e => note(mut refused, e)? } }
 
     let out: Vec<Window> = []
     for w in windows {
-        if !w.nodes.any({ n => kind_of(a64.decode(word_at(m.bytes, n))) is .Some(_) }) { continue }
-        try { check_movable(m.bytes, w)? } catch { e => note(mut refused, e)? }
-        out.push(Window { nodes: w.nodes.clone(), open: w.open })
+        let copied = w.nodes.any({ n => kind_of(a64.decode(word_at(m.bytes, n))) is .Some(_) })
+        if w.nodes.is_empty() || !(copied || w.filler) { continue }
+        if copied { try { check_movable(m.bytes, w)? } catch { e => note(mut refused, e)? } }
+        out.push(Window { nodes: w.nodes.clone(), open: w.open, filler: w.filler, copied })
     }
     out.sort_by { a, b => a.nodes[0].cmp(b.nodes[0]) }
     out
@@ -108,14 +113,15 @@ priv fn before(bytes: [u8], t: Text, at: u64) -> Vec<u64> {
 }
 
 /// The sequence that ends with the store-exclusive at `store`.
-priv fn trace_back(bytes: [u8], t: Text, store: u64) -> Window fails { Fault } {
-    let out = Window { nodes: [store], open: false }
+priv fn trace_back(bytes: [u8], f: Flow, store: u64) -> Window fails { Fault } {
+    let out = Window { nodes: [store], open: false, filler: false, copied: false }
     let i: u64 = 0
     while i < out.nodes.len() {
         let n = out.nodes[i]
         i += 1
         if a64.decode(word_at(bytes, n)).op == .LoadExclusive { continue }
-        let sources = before(bytes, t, n)
+        let sources: Vec<u64> = []
+        for p in before(bytes, f.text, n) { if is_filler(f, bytes, p) { out.filler = true } else { sources.push(p) } }
         if sources.is_empty() || out.nodes.len() > REACH { fail Fault.Refused { at: store, reason: .UnpairedStoreExclusive } }
         for p in sources {
             if out.nodes.contains(p) { continue }
@@ -123,7 +129,7 @@ priv fn trace_back(bytes: [u8], t: Text, store: u64) -> Window fails { Fault } {
                 // These end any reservation, as does the exception return after a system call.
                 .ClearExclusive | .StoreExclusive | .Svc(_) => out.open = true
                 .Call(_) | .CallRegister => {
-                    refuse_reserved_call(bytes, t, p, store)?
+                    refuse_reserved_call(bytes, f.text, p, store)?
                     out.open = true
                 }
                 _ => out.nodes.push(p)
@@ -155,12 +161,13 @@ priv fn refuse_reserved_call(bytes: [u8], t: Text, call: u64, store: u64) fails 
 
 /// Adds a sequence, merged with any it shares words with.
 priv fn join(mut windows: Vec<Window>, mut owner: Map<u64, u64>, w: Window) {
-    let merged = Window { nodes: w.nodes.clone(), open: w.open }
+    let merged = Window { nodes: w.nodes.clone(), open: w.open, filler: w.filler, copied: false }
     for n in w.nodes {
         let old = owner.lookup(n) ?? windows.len()
         if old == windows.len() { continue }
         for other in windows[old].nodes { if !merged.nodes.contains(other) { merged.nodes.push(other) } }
         merged.open = merged.open || windows[old].open
+        merged.filler = merged.filler || windows[old].filler
         windows[old].nodes.clear()
         for k in merged.nodes { let _ = owner.remove(k) }
     }
@@ -183,21 +190,42 @@ priv fn check_movable(bytes: [u8], w: Window) fails { Fault } {
     if w.open { fail Fault.Refused { at: w.nodes[0], reason: .ExclusiveEnteredMidway } }
 }
 
-/// Indirect branches can't be followed, but the addresses they could use can be checked: no
-/// symbol, relocation, function start, `adr` or jump table may point past the start of a copied
-/// sequence.
-priv fn refuse_entries(m: image.Module, scan: Scan, windows: [Window], table_targets: [u64], mut refused: Vec<Refusal>) {
-    let inside: Set<u64> = Set.new()
+/// Finds where the jumps go in the functions around the sequences, and what that is read from. Filler was
+/// left out because nothing leads there, so then every jump in the function must be known.
+priv fn solve_around(m: image.Module, f: Flow, windows: [Window], mut plans: Plans) {
     for w in windows {
-        for n in w.nodes { if a64.decode(word_at(m.bytes, n)).op != .LoadExclusive { let _ = inside.insert(n) } }
+        let store = w.nodes[w.nodes.find_index({ n => a64.decode(word_at(m.bytes, n)).op == .StoreExclusive }) ?? 0]
+        let ts = new_terms()
+        let k = Known { area: no_region(), targets: Map.new(), sources: Map.new() }
+        let ways = solve(mut ts, m, f, mut k, store)
+        let known = k.area.bytes <= MAX_REGION
+        for j in k.area.jumps {
+            match ways.get_view(j) {
+                .Some(.Table { to, read }) => {
+                    for t in to { plans.targets.push(t) }
+                    for b in read { plans.tables.push(b) }
+                }
+                .Some(.Pointer) => {}
+                _ => known = false
+            }
+        }
+        if w.filler && !known { plans.refused.push(Refusal { at: store, reason: .UnpairedStoreExclusive }) }
     }
-    if inside.is_empty() { return }
-    let entries: Vec<u64> = [s.value for s in m.symbols if s.defined]
-    for f in m.functions { entries.push(f.from) }
-    for r in m.relocs { if r.kind == .Relative { entries.push(r.addend.to_u64()) } }
-    for a in scan.addresses { entries.push(a) }
-    for t in table_targets { entries.push(t) }
-    for at in entries { if inside.contains(at) { refused.push(Refusal { at, reason: .ExclusiveEnteredMidway }) } }
+}
+
+/// Not every indirect branch can be followed, but the addresses they could use can be checked: no
+/// symbol, relocation, function start, exception handler, address made in code or jump table found may
+/// point past the start of a copied sequence. Anything else that leads there stops at a trap.
+priv fn refuse_entries(m: image.Module, f: Flow, windows: [Window], table_targets: [u64], mut refused: Vec<Refusal>) {
+    let tables: Set<u64> = Set.new()
+    for t in table_targets { let _ = tables.insert(t) }
+    for w in windows {
+        if !w.copied { continue }
+        for n in w.nodes {
+            if a64.decode(word_at(m.bytes, n)).op == .LoadExclusive { continue }
+            if tables.contains(n) || has_address(f, n) { refused.push(Refusal { at: n, reason: .ExclusiveEnteredMidway }) }
+        }
+    }
 }
 
 /// Registers that stand in for guest values throughout a copied sequence.

@@ -1,0 +1,450 @@
+/// Compares what both analyses think an instruction does with a model of what it does. The model works
+/// bit by bit, as the Arm manual describes the instructions, and shares nothing with either.
+namespace rewrite
+
+/// A machine with a few registers and memory that never changes.
+priv struct Machine {
+    regs: [u64; 32]
+    /// The two operands of the last comparison, and whether all 64 bits count. None after anything
+    /// else that sets the flags.
+    flags: Option<(u64, u64, bool)>
+}
+
+priv fn bit_of(v: u64, k: u64) -> u64 { if k > 63 { 0 } else { (v >> k.to_u32()) & 1 } }
+
+/// Bit `k` of the result comes from `pick(k)`.
+priv fn built(size: u64, pick: u64 -> u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..size { v |= pick(k) << k.to_u32() }
+    v
+}
+
+priv fn model_shift(v: u64, size: u64, kind: u32, by: u64) -> u64 {
+    built(size) { k => match kind {
+        0 => if k >= by { bit_of(v, k - by) } else { 0 }
+        1 => if k + by < size { bit_of(v, k + by) } else { 0 }
+        2 => bit_of(v, std.num.min(k + by, size - 1))
+        _ => bit_of(v, (k + by) % size)
+    } }
+}
+
+priv fn model_extend(v: u64, option: u32, up: u64) -> u64 {
+    let bits: u64 = 8u64 << (option & 3)
+    built(64) { k => if k < up { 0 } else if k - up < bits { bit_of(v, k - up) } else if option >= 4 { bit_of(v, bits - 1) } else { 0 } }
+}
+
+/// `DecodeBitMasks`, one bit at a time.
+priv fn model_mask(w: u32, size: u64) -> u64 {
+    let marks = ((w >> 22) & 1) << 6 | (~(w >> 10) & 63)
+    let element: u64 = 64
+    while element.to_u32() & marks == 0 { element /= 2 }
+    let (turn, last) = (((w >> 16) & 63).to_u64() % element, ((w >> 10) & 63).to_u64() % element)
+    built(size) { k => if (k % element + turn) % element <= last { 1 } else { 0 } }
+}
+
+@overflow(wrap)
+priv fn hashed(at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..size {
+        let h = (at + k) * 0x9E37_79B9_7F4A_7C15
+        // Many small values, as in tables.
+        let byte = (h >> 32) & (if (h >> 60) & 1 == 1 { 0xFF } else { 7 })
+        v |= byte << (k * 8).to_u32()
+    }
+    v
+}
+
+/// The bytes that both a constant table and any other memory hold.
+priv fn memory(f: Flow, bytes: [u8], at: u64, size: u64) -> u64 { read_constant(f, bytes, at, size) ?? hashed(at, size) }
+
+/// A register, where 31 is zero.
+priv fn or_zero(c: Machine, r: u64) -> u64 { if r == 31 { 0 } else { c.regs[r] } }
+
+/// Runs an instruction that isn't a branch. Which way a `csel` goes is up to `coin`.
+@overflow(wrap)
+priv fn model(mut c: Machine, f: Flow, bytes: [u8], at: u64, w: u32, coin: bool) {
+    let wide = w >> 31 == 1
+    let size: u64 = if wide { 64 } else { 32 }
+    let (dn, nn, mn) = ((w & 31).to_u64(), ((w >> 5) & 31).to_u64(), ((w >> 16) & 31).to_u64())
+    let all = if wide { MAX64 } else { 0xFFFF_FFFF }
+    let (n, m, d) = (or_zero(c, nn) & all, or_zero(c, mn) & all, or_zero(c, dn) & all)
+    let n_sp = c.regs[nn] & all
+    let imms = ((w >> 10) & 63).to_u64()
+    let sub = (w >> 30) & 1 == 1
+    let sets = (w >> 29) & 1 == 1
+    let family = (w >> 24) & 0x1F
+    if family == 0x10 {
+        let imm = ((w >> 5) & 0x7_FFFF) << 2 | (w >> 29) & 3
+        let delta = ((imm << 11).to_i32() >> 11).to_i64().to_u64()
+        c.regs[dn] = if wide { (at >> 12 << 12) + (delta << 12) } else { at + delta }
+        return
+    }
+    if family == 0x11 || family == 0x0B {
+        let from_sp = family == 0x11 || (w >> 21) & 1 == 1
+        let a = if from_sp { n_sp } else { n }
+        let b = all & (if family == 0x11 { ((w >> 10) & 0xFFF).to_u64() << (if (w >> 22) & 1 == 1 { 12 } else { 0 }) } else if from_sp { model_extend(or_zero(c, mn), (w >> 13) & 7, imms & 7) } else { model_shift(m, size, (w >> 22) & 3, imms) })
+        let v = all & (if sub { a - b } else { a + b })
+        if dn != 31 || (from_sp && !sets) { c.regs[dn] = v }
+        if sets { c.flags = if sub { .Some((a, b, wide)) } else { .None } }
+        return
+    }
+    if family == 0x18 || family == 0x19 {
+        let scale = w >> 30
+        let bytes_wide = 1u64 << scale
+        let base = c.regs[nn]
+        let raise = ((w << 11).to_i32() >> 23).to_i64().to_u64()
+        let kind = (w >> 22) & 3
+        let mode = (w >> 10) & 3
+        if family == 0x18 && (w >> 21) & 1 == 1 && mode == 0 {
+            // An atomic operation: the old value goes to `rt`, without a sign.
+            if dn != 31 { c.regs[dn] = memory(f, bytes, base, bytes_wide) }
+            return
+        }
+        let from: u64 = if family == 0x19 { base + (((w >> 10) & 0xFFF).to_u64() << scale) } else if (w >> 21) & 1 == 1 { base + model_extend(or_zero(c, mn), (w >> 13) & 7, if (w >> 12) & 1 == 1 { scale.to_u64() } else { 0 }) } else if mode == 1 { base } else { base + raise }
+        let raw = memory(f, bytes, from, bytes_wide)
+        let v = if kind == 1 { raw } else {
+            let full = model_extend(raw, 4 + scale, 0)
+            if kind == 3 { full & 0xFFFF_FFFF } else { full }
+        }
+        if family == 0x18 && (w >> 21) & 1 == 0 && mode & 1 == 1 { c.regs[nn] = base + raise }
+        if dn != 31 { c.regs[dn] = v }
+        return
+    }
+    let v: u64 = match family {
+        0x0A => {
+            let b = model_shift(m, size, (w >> 22) & 3, imms)
+            let b = if (w >> 21) & 1 == 1 { ~b } else { b }
+            match (w >> 29) & 3 {
+                1 => n | b
+                2 => n ^ b
+                _ => n & b
+            }
+        }
+        0x12 if (w >> 23) & 1 == 0 => match (w >> 29) & 3 {
+            1 => n | model_mask(w, size)
+            2 => n ^ model_mask(w, size)
+            _ => n & model_mask(w, size)
+        }
+        0x12 => {
+            let up = ((w >> 21) & 3).to_u64() * 16
+            let imm = ((w >> 5) & 0xFFFF).to_u64()
+            let kind = (w >> 29) & 3
+            built(size) { k => {
+                let new = if k >= up && k < up + 16 { bit_of(imm, k - up) } else { 0 }
+                if kind == 0 { 1 - new } else if kind == 3 && (k < up || k >= up + 16) { bit_of(d, k) } else { new }
+            } }
+        }
+        0x13 if (w >> 23) & 1 == 1 => built(size) { k => if k + imms < size { bit_of(m, k + imms) } else { bit_of(n, k + imms - size) } }
+        0x13 => {
+            let from = ((w >> 16) & 63).to_u64()
+            let kind = (w >> 29) & 3
+            let (low, width) = if imms >= from { (0u64, imms - from + 1) } else { (size - from, imms + 1) }
+            let source = if imms >= from { from } else { 0u64 }
+            built(size) { k => if k >= low && k < low + width { bit_of(n, source + k - low) } else if kind == 1 { bit_of(d, k) } else if kind == 0 && k >= low + width { bit_of(n, imms) } else { 0 } }
+        }
+        _ => {
+            // csel, csinc, csinv and csneg.
+            if coin { n } else {
+                match (sub, (w >> 10) & 1) {
+                    (false, 0) => m
+                    (false, _) => m + 1
+                    (true, 0) => ~m
+                    _ => 0 - m
+                }
+            }
+        }
+    }
+    let to_sp = family == 0x12 && (w >> 23) & 1 == 0 && (w >> 29) & 3 != 3
+    if dn != 31 || to_sp { c.regs[dn] = v & all }
+    if (family == 0x0A || (family == 0x12 && (w >> 23) & 1 == 0)) && (w >> 29) & 3 == 3 { c.flags = .None }
+}
+
+priv fn few_registers(k: u64) -> u32 { if k == 7 { 31 } else if k == 6 { 0 } else { k.to_u32() } }
+
+/// An instruction the model knows, over `x0` to `x5` and sometimes register 31.
+priv fn random_word(mut random: std.rand.Rng) -> u32 {
+    loop {
+        let r = random.next()
+        let family: u32 = [0x11u32, 0x0B, 0x0B, 0x0A, 0x12, 0x12, 0x13, 0x13, 0x13, 0x18, 0x19, 0x1A][random.below(12)]
+        let w = family << 24 | (r & 0x00FF_FFFF).to_u32() | random.below(8).to_u32() << 29
+        w = w & ~0x3FFu32 | few_registers((r >> 32) & 7) | few_registers((r >> 35) & 7) << 5
+        if family != 0x12 && family != 0x13 && family != 0x11 { w = w & ~(31u32 << 16) | few_registers((r >> 38) & 7) << 16 }
+        if (r >> 41) & 3 == 0 && family == 0x11 { w &= ~0x003F_F000u32 }
+        if (r >> 41) & 3 == 0 && family == 0x0B { w = w & ~0x00E0_FC00u32 | 0x6000_0000 | 31 }
+        if (r >> 41) & 1 == 0 && family == 0x13 { w = w & ~0x0040_0000u32 | (w >> 31) << 22 }
+        if family == 0x1A { w = w & ~0x2060_0800u32 | 0x0080_0000 }
+        if family == 0x18 || family == 0x19 { w = w & ~0x0400_0000u32 | 0x2000_0000 }
+        let i = a64.decode(w)
+        if i.op != .Plain || (i.memory == .None) == (family == 0x18 || family == 0x19) { continue }
+        // The minimum and maximum of a constant, and tagged addresses.
+        if family == 0x11 && (w >> 23) & 1 == 1 { continue }
+        if family == 0x1A && (w & 0x3FE0_0800) != 0x1A80_0000 { continue }
+        if family == 0x18 || family == 0x19 {
+            // Loads that write a register, and atomics that read and write memory.
+            if (w >> 21) & 1 == 1 && family == 0x18 && (w >> 10) & 3 != 2 {
+                if (w >> 10) & 3 != 0 || (w >> 12) & 15 > 8 { continue }
+            } else if (w >> 22) & 3 == 0 || w >> 30 == 3 && (w >> 22) & 3 != 1 { continue }
+            // Its base moving as well as its result is undefined.
+            if w & 31 == (w >> 5) & 31 { continue }
+        }
+        return w
+    }
+}
+
+priv fn random_value(mut random: std.rand.Rng) -> u64 {
+    let v = random.next()
+    match random.below(8) {
+        0 => v & 3
+        1 => v & 15
+        2 => v & 0xFFF
+        3 => v & LOW32
+        4 => (v & 3) | (v >> 32 << 32)
+        5 => (v & 7) << 32
+        6 => ~(v & 0xFF)
+        _ => v
+    }
+}
+
+/// A module with bytes to load, but nothing to run.
+priv fn plain_module(move bytes: Vec<u8>, text: u64) -> image.Module {
+    let end = bytes.len()
+    let none = image.Span { from: end, to: end }
+    image.Module { name: "t", build_id: [], bytes, text: image.Span { from: 0, to: text }, ro: image.Span { from: text, to: end }, data: none, bss: none, text_data: [], functions: [], handlers: .Some([]), dynamic: .None, relocs: [], symbols: [] }
+}
+
+priv fn table_module() -> image.Module {
+    let bytes: Vec<u8> = []
+    for k in 0..4096u64 { bytes.push(if k < 16 { 0 } else { (k * 7 % 256).to_u8() }) }
+    plain_module(bytes, 16)
+}
+
+priv fn study_of(m: image.Module) -> Study {
+    let code = [m.text]
+    Study {
+        f: find_flow(m, Text { code: [m.text], branches: index_branches(m.bytes, code, m.text.to) }), area: no_region(), sets: [], states: Map.new(), changes: Map.new(),
+        leaders: Set.new(), targets: Set.new(), late: false, reached: Set.new(), work: [], ways: Map.new(), stored: Set.new(),
+    }
+}
+
+/// What an instruction sees of the register in the field at `at`.
+priv fn as_read(i: a64.Insn, v: u64, at: u32) -> u64 {
+    for k in 0..i.used { if i.slots[k].at.to_u32() == at && !i.slots[k].wide { return v & LOW32 } }
+    v
+}
+
+test "the verifier runs an instruction as the machine does" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let m = table_module()
+    let s = study_of(m)
+    let followed: u64 = 0
+    for _ in 0..30_000 {
+        let w = random_word(mut random)
+        let c = Machine { regs: [0; 32], flags: .None }
+        for k in 0..31 { c.regs[k] = random_value(mut random) }
+        if random.below(2) == 0 { c.regs[31] = 0 }
+        let (n, r, d) = (a64.field(w, 5).to_u64(), a64.field(w, 16).to_u64(), a64.field(w, 0).to_u64())
+        let reads = a64.decode(w)
+        let has_sp = reads.slots[..reads.used].any({ u => u.at == 5 && u.sp })
+        let a = as_read(reads, if has_sp { c.regs[n] } else { or_zero(c, n) }, 5)
+        let b = as_read(reads, or_zero(c, r), 16)
+        let family = (w >> 24) & 0x1F
+        if family == 0x13 && (w >> 29) & 3 == 1 { b = as_read(reads, or_zero(c, d), 0) }
+        if family == 0x12 && (w >> 23) & 1 == 1 && (w >> 29) & 3 == 3 { a = as_read(reads, or_zero(c, d), 0) }
+        if family == 0x1A || d == 31 { continue }
+        let .Some(got) = run_one(s.f, m.bytes, 0x40, w, a, b) else { continue }
+        let after = Machine { regs: c.regs, flags: .None }
+        model(mut after, s.f, m.bytes, 0x40, w, false)
+        assert (w, a, b, got) == (w, a, b, after.regs[d])
+        followed += 1
+    }
+    assert followed > 10_000
+}
+
+priv fn some_bound(v: u64, k: u64) -> u64 { if k == 0 { v } else if k == 1 { all_ones(v) } else { MAX64 } }
+
+/// An abstract value that covers `x`. Those with a number belong to the value `whole`.
+priv fn random_cover(mut random: std.rand.Rng, mut sets: Vec<Vec<u64>>, x: u64) -> Value {
+    if random.below(4) == 0 {
+        let all: Vec<u64> = [x]
+        for _ in 0..random.below(4) { all.push(random_value(mut random)) }
+        return among(mut sets, sorted(all))
+    }
+    let most = some_bound(x, random.below(3))
+    let low = std.num.min(some_bound(x & LOW32, random.below(3)), std.num.min(most, LOW32))
+    .Any { id: 0, mask: random_value(mut random), most, low, pointer: false }
+}
+
+/// Whether the state covers the machine. All that is said about one numbered value must fit together.
+priv fn covers(sets: [Vec<u64>], now: State, c: Machine) -> str {
+    let known: Vec<(u64, u64, u64)> = []
+    for r in 0..32u64 {
+        let x = c.regs[r]
+        match now.regs[r] {
+            .Among(n) => if !sets[n].contains(x) { return "x$r is $x, not one of ${sets[n].len()}" }
+            .Any { id, mask, most, low, .. } => {
+                if x > most || x & LOW32 > low { return "x$r is $x, over $most or $low" }
+                if id != 0 {
+                    if x & ~mask != 0 { return "x$r is $x, outside its mask $mask" }
+                    known.push((id, mask, x))
+                }
+            }
+            .Entry { .. } => {}
+        }
+    }
+    if now.flags is .With { reg, id, mask, wide, last } {
+        let .Some((a, b, whole)) = c.flags else { return "the flags are not those of a comparison" }
+        if whole != wide || b > last { return "compared with $b, not at most $last" }
+        if reg < 31 && (if wide { c.regs[reg] } else { c.regs[reg] & LOW32 }) != a { return "x$reg is not what was compared" }
+        if id != 0 { known.push((id, if wide { mask } else { mask & LOW32 }, a)) }
+    }
+    for (id, mask, x) in known {
+        for (other, bits, y) in known { if id == other && (x ^ y) & mask & bits != 0 { return "value $id is both $x and $y" } }
+        for k in now.shown { if k.id == id && k.mask & ~mask == 0 && x & k.mask > k.most { return "value $id is $x, over ${k.most}" } }
+    }
+    ""
+}
+
+test "what the verifier knows after an instruction is true" (seed: u64) {
+    let random = std.rand.seeded(seed + 77)
+    let m = table_module()
+    let s = study_of(m)
+    let narrowings: u64 = 0
+    for round in 0..4000 {
+        if round % 100 == 0 { s.sets = [] }
+        let c = Machine { regs: [0; 32], flags: .None }
+        let now = unknown_state()
+        for r in 0..32u64 {
+            c.regs[r] = random_value(mut random)
+            now.regs[r] = if r == 31 { NOT_KNOWN } else { random_cover(mut random, mut s.sets, c.regs[r]) }
+        }
+        let program: Vec<u32> = [random_word(mut random) for _ in 0..6]
+        // Not in order, and more than once, as in a loop.
+        let story = ""
+        for _ in 0..14 {
+            let k = random.below(6)
+            let w = program[k]
+            let at = 0x4000 + k * 4
+            let coin = random.below(2) == 0
+            step(mut s, m.bytes, at, w, mut now)
+            model(mut c, s.f, m.bytes, at, w, coin)
+            story.push(" ${word_text(w)}")
+            assert "$story: ${covers(s.sets, now, c)}" == "$story: "
+            let cond = [8u32, 9, 2, 3][random.below(4)]
+            let branch = 0x5400_0040 | cond
+            if !tells(now, branch) || random.below(3) == 0 { continue }
+            let .Some((a, b, _)) = c.flags else {
+                assert story == "flags known after an instruction that didn't compare"
+                continue
+            }
+            let taken = match cond {
+                8 => a > b
+                9 => a <= b
+                2 => a >= b
+                _ => a < b
+            }
+            let side = narrowed(mut s.sets, now, branch, taken)
+            narrowings += 1
+            story.push(" b$cond:$taken")
+            let .Some(next) = side else {
+                assert story == "a way that was taken counts as impossible"
+                continue
+            }
+            now = next
+            assert "$story: ${covers(s.sets, now, c)}" == "$story: "
+        }
+    }
+    assert narrowings > 500
+}
+
+priv fn word_text(w: u32) -> str {
+    let out = ""
+    for k in 0..8u32 { out.push(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"][(w >> (28 - k * 4)) & 15]) }
+    out
+}
+
+test "a merged value covers both" (seed: u64) {
+    let random = std.rand.seeded(seed + 99)
+    for _ in 0..20_000 {
+        let sets: Vec<Vec<u64>> = []
+        let (x, y) = (random_value(mut random), random_value(mut random))
+        let (a, b) = (random_cover(mut random, mut sets, x), random_cover(mut random, mut sets, y))
+        let v = either(mut sets, a, b, random.below(2) == 0)
+        for z in [x, y] {
+            let c = Machine { regs: [z; 32], flags: .None }
+            let now = unknown_state()
+            now.regs = [v; 32]
+            assert (z, covers(sets, now, c)) == (z, "")
+        }
+    }
+}
+
+/// Every value of the expression when registers and memory are as given; none if it says nothing.
+@overflow(wrap)
+priv fn meanings(ts: Terms, f: Flow, bytes: [u8], c: Machine, n: u32) -> Option<Vec<u64>> {
+    let (a, b): (u32, u32) = match ts.all[n] {
+        .Opaque(_) | .Index { .. } => return .None
+        .Const(x) => return .Some([x])
+        .Reg(r) => return .Some([c.regs[r]])
+        .Bits(mask) => return .Some([x for x in 0..mask + 1 if x & ~mask == 0])
+        .Add { a, b } | .Or { a, b } => (a, b)
+        .And { a, .. } | .Shl { a, .. } | .Lsr { a, .. } | .Sext { a, .. } => (a, a)
+        .Load { addr, .. } => (addr, addr)
+    }
+    let .Some(xs) = meanings(ts, f, bytes, c, a) else { return .None }
+    let ys: Vec<u64> = [0]
+    if a != b || ts.all[n] is .Add { .. } | .Or { .. } {
+        let .Some(more) = meanings(ts, f, bytes, c, b) else { return .None }
+        ys = more
+    }
+    if xs.len() * ys.len() > 4096 { return .None }
+    let out: Vec<u64> = []
+    for x in xs {
+        for y in ys {
+            out.push(match ts.all[n] {
+                .Add { .. } => x + y
+                .Or { .. } => x | y
+                .And { mask, .. } => x & mask
+                .Shl { by, .. } => x << by
+                .Lsr { by, .. } => x >> by
+                .Sext { bits, .. } => built(64) { k => bit_of(x, std.num.min(k, bits.to_u64() - 1)) }
+                .Load { size, .. } => memory(f, bytes, x, size.to_u64())
+                _ => 0
+            })
+        }
+    }
+    .Some(sorted(out))
+}
+
+test "the rewriter's expressions mean what the machine does" (seed: u64) {
+    let random = std.rand.seeded(seed + 55)
+    let m = table_module()
+    let f = study_of(m).f
+    let followed: u64 = 0
+    for _ in 0..6000 {
+        let ts = new_terms()
+        let c = Machine { regs: [0; 32], flags: .None }
+        for r in 0..32u64 { c.regs[r] = random_value(mut random) }
+        let program: Vec<u32> = [random_word(mut random) for _ in 0..1 + random.below(4)]
+        let after = Machine { regs: c.regs, flags: .None }
+        for k in 0..program.len() { model(mut after, f, m.bytes, 0x4000 + k * 4, program[k], false) }
+        let story = ""
+        for w in program { story.push(" ${word_text(w)}") }
+        for r in [a64.field(program[program.len() - 1], 0), a64.field(program[program.len() - 1], 5)] {
+            let term = intern(mut ts, .Reg(r))
+            for back in 0..program.len() {
+                let k = program.len() - 1 - back
+                // The one `csel` that this run took the second way of.
+                let word = readings(program[k])
+                let pairs = effects(mut ts, word[word.len() - 1], 0x4000 + k * 4)
+                term = swap(mut ts, term, pairs)
+            }
+            let real = after.regs[r]
+            let most = limit_of(ts, term)
+            assert if real <= most { "" } else { "$story: x$r is $real, over $most" } == ""
+            let .Some(all) = meanings(ts, f, m.bytes, c, term) else { continue }
+            assert if all.contains(real) { "" } else { "$story: x$r is $real, not one of ${all.len()}" } == ""
+            followed += 1
+        }
+    }
+    assert followed > 2000
+}

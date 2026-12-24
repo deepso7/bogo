@@ -306,3 +306,31 @@ test "a jump through a table is refused if a loop writes over what its load read
     code[7] = mov_imm(10, 0x100)
     assert (try translate(bare(code), o)) is .Ok(_)
 }
+
+/// Puts a pointer aside in shared memory, `address` making r8 the place, and stores through it afterwards.
+priv fn put_aside(address: [u64]) -> Vec<u64> {
+    let code = start()
+    for w in address { code.push(w) }
+    code.append_copy([
+        move_word(.StoreShared, 2, 8, 0, 4, []), move_word(.StoreShared, 3, 8, 4, 4, []), mov_imm(2, 0), mov_imm(3, 0)
+        move_word(.LoadShared, 10, 8, 0, 4, []), move_word(.LoadShared, 11, 8, 4, 4, []), store(0, 10, 0x10), exit()
+    ])
+    code
+}
+
+test "a pointer put aside in shared memory is known only if each thread has its own place" {
+    // Eight bytes for each thread, as 16-bit products make them.
+    let own = [encode(.Xmad, .Half, [set(.Dst, 8), set(.A, 0), set(.Half, 8), set(.C, RZ)])]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(put_aside(own), options(), [], [0, 0, 0, 0, 0, 1, 2, 3])? } }
+    let four = [encode(.Shl, .Int, [set(.Dst, 8), set(.A, 0), set(.Imm, 2)])]
+    let two = [encode(.Lop, .Int, [set(.Dst, 8), set(.A, 0), set(.Imm, 2), set(.P, PT)])]
+    // One place for all, places that overlap, and one that nobody knows.
+    for address in [[mov_imm(8, 0)], four, two] { assert (try translate(bare(put_aside(address)), options())) is .Err(e) && e.problems.len() == 1 }
+    // Places past the end of the memory are all the same one.
+    let little = Options { compute: .Some(Compute { size: [4, 1, 1], shared_bytes: 24 }) }
+    assert (try translate(bare(put_aside(own)), little)) is .Err(_)
+    // Another access may be to any place.
+    let more = put_aside(own)
+    more[7] = move_word(.StoreShared, 5, 6, 0, 4, [])
+    assert (try translate(bare(more), options())) is .Err(_)
+}

@@ -18,11 +18,14 @@ enum Origin {
     Joined { first: Word, second: Word }
     /// A sum of something unknown and each of these words, if it's the address of something.
     Sum { of: Vec<Word> }
+    /// `base`, and for each axis `by` times the thread's place along it in its workgroup. It never
+    /// wraps around.
+    Placed { base: u32, by: [u32; 3] }
 }
 
 fn Origin.words(o: Origin) -> Vec<Word> {
     match o {
-        .Constant(_) | .Joined { .. } => []
+        .Constant(_) | .Joined { .. } | .Placed { .. } => []
         .Load(w) => [w]
         .Sum(ws) => ws.clone()
     }
@@ -41,13 +44,19 @@ struct Origins {
     /// What the shader put aside in private or shared memory because it ran out of registers. Only while
     /// all places are found from the same register.
     priv spilled: Map<Spill, Origin>
+    /// How many threads a workgroup has along each axis, or 0 where that isn't known.
+    priv size: [u32; 3]
+    /// Whether no thread writes to what another one puts aside in shared memory.
+    priv apart: bool
 }
 
 /// A word in private or shared memory, from the address in a register.
 @derive(Copy, Eq, Hash)
 priv struct Spill { shared: bool, base: u32, offset: i32 }
 
-fn Origins.new() -> Origins { Origins { known: Map.new(), guarded: Map.new(), now: Predicate { index: PT, inverted: false }, spilled: Map.new() } }
+fn Origins.new(size: [u32; 3] = [0; 3], apart: bool = false) -> Origins {
+    Origins { known: Map.new(), guarded: Map.new(), now: Predicate { index: PT, inverted: false }, spilled: Map.new(), size, apart }
+}
 
 /// From here on, answers are for an instruction with this guard.
 fn Origins.ask_for(mut o: Origins, i: Instruction) { o.now = i.guard() }
@@ -107,6 +116,7 @@ priv fn Origins.put_aside(o: Origins, s: Spill) -> Option<Origin> {
 /// Follows a write to private or shared memory.
 priv fn Origins.spill(mut o: Origins, i: Instruction) {
     let shared = !(i.op is .StoreLocal)
+    if shared && !o.apart { return }
     let base = i.get(.A)
     if !(i.op is .StoreShared | .StoreLocal) || o.spilled.keys().any({ s => s.shared == shared && s.base != base }) {
         // It could be any of those places.
@@ -186,8 +196,15 @@ priv fn Origins.results(o: Origins, i: Instruction) -> Vec<Option<Origin>> {
             let terms: Vec<Word> = []
             if !i.has(.NegA) { add_words(mut terms, o.of(i.get(.A))) }
             if !i.has(.NegB) { add_words(mut terms, b) }
-            [sum(terms)]
+            let plain = !i.has(.NegA) && !i.has(.NegB) && !i.has(.CarryIn)
+            [if terms.is_empty() && plain { o.placed(o.of(i.get(.A)), 1, b) } else { sum(terms) }]
         }
+        .S2r if i.get(.System) >= 0x21 && i.get(.System) <= 0x23 => {
+            let by: [u32; 3] = [0; 3]
+            by[(i.get(.System) - 0x21).to_u64()] = 1
+            [o.placed(.Some(.Placed { base: 0, by }), 1, .Some(.Constant(0)))]
+        }
+        .Shl => [if i.b() is .Constant(k) && k < 32 { o.placed(o.of(i.get(.A)), 1 << k, .Some(.Constant(0))) } else { .None }]
         .Iadd3 => {
             let terms: Vec<Word> = []
             if !i.has(.NegA) { add_words(mut terms, o.of(i.get(.A))) }
@@ -195,12 +212,89 @@ priv fn Origins.results(o: Origins, i: Instruction) -> Vec<Option<Origin>> {
             if !i.has(.NegC) { add_words(mut terms, c) }
             [sum(terms)]
         }
+        .Iscadd if !i.has(.NegA) && !i.has(.NegB) && added(b).is_none() => [o.placed(o.of(i.get(.A)), 1 << i.get(.Shift), b)]
         .Iscadd if !i.has(.NegB) => [added(b)]
         .Lea | .LeaHigh => [added(b)]
         .Imad if !i.has(.NegC) => [added(c)]
-        .Xmad if i.get(.Carry) == 0 && !i.has(.Merge) => [added(c)]
+        .Xmad if i.get(.Carry) == 0 && !i.has(.Merge) => {
+            let whole = ![Field.HighA, .HighB, .SignedA, .SignedB, .Shift].any({ f => i.has(f) }) && added(c).is_none()
+            // Only the low halves are multiplied, so there must be nothing else.
+            [if whole && b is .Some(.Constant(k)) && k < 0x1_0000 && o.largest(o.of(i.get(.A))) < 0x1_0000 { o.placed(o.of(i.get(.A)), k, c) } else { added(c) }]
+        }
         _ => []
     }
+}
+
+/// A number that is the same for all threads or depends on their place, as its base and factors.
+priv fn linear(from: Option<Origin>) -> Option<(u64, [u64; 3])> {
+    match from {
+        .Some(.Constant(v)) => .Some((v.to_u64(), [0; 3]))
+        .Some(.Placed { base, by }) => .Some((base.to_u64(), [by[0].to_u64(), by[1].to_u64(), by[2].to_u64()]))
+        _ => .None
+    }
+}
+
+/// The largest that such a number is in any thread, or more than fits if it isn't one.
+priv fn Origins.largest(o: Origins, from: Option<Origin>) -> u64 {
+    let .Some((most, by)) = linear(from) else { return TOO_LARGE }
+    for k in 0..3 { most += by[k] * (std.num.max(o.size[k], 1) - 1).to_u64() }
+    most
+}
+
+priv const TOO_LARGE: u64 = 0x1_0000_0000
+
+/// `times * a + b`, if that depends on the thread's place and doesn't wrap around in any thread.
+priv fn Origins.placed(o: Origins, a: Option<Origin>, times: u32, b: Option<Origin>) -> Option<Origin> {
+    if [n for n in o.size if n == 0 || n > MAX_SIDE].len() > 0 { return .None }
+    let (.Some((from, factors)), .Some((base, by))) = (linear(a), linear(b)) else { return .None }
+    base += from * times.to_u64()
+    for k in 0..3 {
+        by[k] += factors[k] * times.to_u64()
+        if by[k] >= TOO_LARGE { return .None }
+    }
+    if base >= TOO_LARGE || by == [0u64; 3] { return .None }
+    let out: Origin = .Placed { base: base.to_u32(), by: [by[0].to_u32(), by[1].to_u32(), by[2].to_u32()] }
+    if o.largest(.Some(out.clone())) < TOO_LARGE { .Some(out) } else { .None }
+}
+
+/// More threads than any Maxwell workgroup has along an axis, and altogether.
+priv const MAX_SIDE: u32 = 1536
+priv const MAX_THREADS: u64 = 1536
+
+/// Whether each thread keeps to a part of shared memory of its own, so that what it puts there stays.
+/// That's so if every access starts from the same number, which depends on the thread's place, and
+/// neighbours are far enough apart.
+priv fn keeps_apart(g: Graph, starts: [Origins], c: Compute) -> bool {
+    let place: Option<Origin> = .None
+    let (first, end): (i64, i64) = (0, 0)
+    for b in 0..g.blocks.len() {
+        let now = starts[b].clone()
+        for i in g.blocks[b].code {
+            now.ask_for(i)
+            if i.op is .LoadShared | .StoreShared | .AtomShared | .AtomSharedSwap {
+                let from = now.of(i.get(.A))
+                if linear(from).is_none() || place.is_some() && place != from { return false }
+                place = from
+                let at = i.signed(.Offset).to_i64() + i.signed(.WordOffset).to_i64() * 4
+                first = std.num.min(first, at)
+                // Whole words, so an access that isn't aligned doesn't count as less than it touches.
+                end = std.num.max(end, at + size_words(i.get(.Size)).to_i64() * 4)
+            }
+            now.step(i)
+        }
+    }
+    let .Some((base, by)) = linear(place) else { return true }
+    let threads = c.size[0].to_u64() * c.size[1].to_u64() * c.size[2].to_u64()
+    if threads > MAX_THREADS || end - first > c.shared_bytes.to_i64() { return false }
+    let places: Vec<i64> = []
+    for x in 0..c.size[0].to_u64() { for y in 0..c.size[1].to_u64() { for z in 0..c.size[2].to_u64() {
+        let at = (base + by[0] * x + by[1] * y + by[2] * z).to_i64()
+        if at % 4 != 0 || at + first < 0 || at + end > c.shared_bytes.to_i64() { return false }
+        places.push(at)
+    } } }
+    places.sort()
+    for k in 1..places.len() { if places[k] - places[k - 1] < end - first { return false } }
+    true
 }
 
 /// Two words with OR between them, such as the handles of a texture and a sampler.
@@ -276,9 +370,16 @@ fn needs_origins(g: Graph) -> bool {
 }
 
 /// What is known at the start of every block, whichever way it's reached.
-fn trace(g: Graph) -> Vec<Origins> {
+fn trace(g: Graph, compute: Option<Compute>) -> Vec<Origins> {
+    let .Some(c) = compute else { return follow(g, Origins.new()) }
+    // As if the threads kept apart. If that then turns out true, no access was the first to break it.
+    let all = follow(g, Origins.new(c.size, true))
+    if keeps_apart(g, all, c) { all } else { follow(g, Origins.new(c.size)) }
+}
+
+priv fn follow(g: Graph, first: Origins) -> Vec<Origins> {
     let starts: Vec<Option<Origins>> = [.None for _ in 0..g.blocks.len()]
-    starts[0] = .Some(Origins.new())
+    starts[0] = .Some(first.clone())
     let todo: Vec<u32> = [0]
     while (try todo.pop()).ok() is .Some(b) {
         let .Some(start) = starts[b] else { continue }

@@ -18,6 +18,7 @@ fn Gpu.drop_frames(mut g: Gpu, v: u64) {
 fn Gpu.set_targets(mut g: Gpu, colors: [Slice], depth: Option<Slice>) needs { Native, Tiling } fails { Error } {
     if g.state.colors.view_of().eq(colors) && g.state.depth == depth { return }
     g.leave_pass()?
+    g.state.shared.clear()
     g.state.colors = colors.to_vec()
     g.state.depth = depth
     g.state.ready = false
@@ -74,6 +75,11 @@ fn Gpu.clear_color(mut g: Gpu, target: u32, value: [u32; 4]) needs { Native, Til
 fn Gpu.clear_depth(mut g: Gpu, depth: Option<f32>, stencil: Option<u32>) needs { Native, Tiling } fails { Error } {
     let .Some(target) = g.state.depth else { fail bad("there is no depth target to clear") }
     let has_stencil = target.texture.format.storage().kind is .DepthStencil
+    // A pass that only reads its depth can't clear it.
+    if g.state.shared.len() > 0 {
+        g.leave_pass()?
+        g.state.shared.clear()
+    }
     if !g.state.drawing && g.state.covers(target) {
         if depth is .Some(d) { g.state.clear_depth = .Some(d) }
         if has_stencil && stencil is .Some(s) { g.state.clear_stencil = .Some(s) }
@@ -117,18 +123,20 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
         let c = colors[k]
         let format = c.texture.format
         if !g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { fail bad("this GPU can't draw to $format") }
-        g.use_image(commands, images[k], Range { layer: c.texture.array_layer(c.layer), level: c.level }, DRAWN_TO)
+        let how = g.state.use_of(images[k], DRAWN_TO)
+        g.use_image(commands, images[k], Range { layer: c.texture.array_layer(c.layer), level: c.level }, how)
         views.push(g.view_of(images[k], format, .Plane, Range { layer: c.layer, level: c.level }, PLAIN_PARTS, .Target)?)
-        key.colors.push(ColorKey { format: format.storage().vk, clear: g.state.clear_colors[k].is_some() })
+        key.colors.push(ColorKey { format: format.storage().vk, clear: g.state.clear_colors[k].is_some(), layout: how.layout })
         clears.push(g.state.clear_colors[k] ?? [0; 4])
         g.mark_ahead(images[k])
     }
     if g.state.depth is .Some(d) {
         let k = images[colors.len()]
-        g.use_image(commands, k, Range { layer: d.layer, level: d.level }, DEPTH_USE)
+        let how = g.state.use_of(k, DEPTH_USE)
+        g.use_image(commands, k, Range { layer: d.layer, level: d.level }, how)
         views.push(g.view_of(k, d.texture.format, .Plane, Range { layer: d.layer, level: d.level }, PLAIN_PARTS, .Target)?)
         key.depth = .Some(DepthKey {
-            format: g.images[k].format.storage().vk, clear: g.state.clear_depth.is_some(), clear_stencil: g.state.clear_stencil.is_some()
+            format: g.images[k].format.storage().vk, clear: g.state.clear_depth.is_some(), clear_stencil: g.state.clear_stencil.is_some(), layout: how.layout
         })
         clears.push([(g.state.clear_depth ?? 0.0).to_bits(), g.state.clear_stencil ?? 0, 0, 0])
         g.mark_ahead(k)
@@ -218,6 +226,7 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
 
     let reads = g.vertex_reads(indices.is_some(), records)?
     g.bring_up_to_date(program, stages, reads, true)?
+    g.share_targets(program, stages)?
     let found = [g.find_slots(program, s)? for s in stages]
     g.put_resources_in_order(found, reads)?
     g.enter_pass()?
@@ -431,9 +440,10 @@ priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled
     let t = g.bound_texture(stage, slot)?
     let range_ = sampled_range(t.view_, slot)?
     let k = g.image(t.view_.texture)?
-    if !g.images[k].is_ready(range_, SAMPLED) {
+    let how = g.state.use_of(k, SAMPLED)
+    if !g.images[k].is_ready(range_, how) || how.writes && !g.state.drawing {
         g.leave_pass()?
-        g.use_image(g.commands(), k, range_, SAMPLED)
+        g.use_image(g.commands(), k, range_, how)
     }
     g.images[k].used = g.submission
     let s = if slot.compares { t.sampler } else { Sampler { compare: .None, ..t.sampler } }
@@ -521,10 +531,55 @@ priv fn shape_range(v: View, shape: TextureShape) -> Range fails { Error } {
     Range { layer: t.array_layer(v.layer), layers, level: v.first_level, levels: if v.levels == 0 { t.levels - v.first_level } else { v.levels } }
 }
 
+/// Finds targets that the draw's shaders have as textures too. Programs do it in two ways: they draw a
+/// level of a texture from the others, with all of them bound, or read the depth they don't change.
+priv fn Gpu.share_targets(mut g: Gpu, program: u32, stages: [Stage]) needs { Native, Tiling } fails { Error } {
+    let shared: Vec<(u64, Use)> = []
+    for stage in stages {
+        for n in 0..g.programs[program].shaders[stage.set_index()].shader.textures.len() {
+            let slot = g.programs[program].shaders[stage.set_index()].shader.textures[n]
+            if slot.shape is .Buffer { continue }
+            let v = g.bound_texture(stage, slot)?.view_
+            let r = sampled_range(v, slot)?
+            let how = g.state.how_shared(v.texture, r) ?? { continue }
+            shared.push((g.image(v.texture)?, how))
+        }
+    }
+    if g.state.drawing {
+        // What the open pass already does can stay, unless this draw changes the depth.
+        let holds = true
+        for s in g.state.shared { holds = holds && !(s.1 == DEPTH_READ && g.state.writes_depth()) }
+        for s in shared { holds = holds && g.state.use_of(s.0, UNUSED) == s.1 }
+        if holds { return }
+    }
+    if !g.state.drawing && g.state.shared.view_of().eq(shared) { return }
+    g.leave_pass()?
+    g.state.shared = shared
+}
+
+priv fn Range.has(r: Range, s: Slice) -> bool {
+    let layer = s.texture.array_layer(s.layer)
+    s.level >= r.level && s.level < r.level + r.levels && layer >= r.layer && layer < r.layer + r.layers
+}
+
+/// Not at all, or as both a texture and a target.
+priv fn State.how_shared(s: State, t: Texture, r: Range) -> Option<Use> {
+    let whole = Texture { format: t.format.plain(), ..t }
+    if s.depth is .Some(d) && d.texture == whole && r.has(d) {
+        if !s.writes_depth() { return .Some(DEPTH_READ) }
+        if r.levels * r.layers > 1 { return .Some(DRAWN_AND_SAMPLED) }
+    }
+    for c in s.colors {
+        let target = Texture { format: c.texture.format.plain(), ..c.texture }
+        if target == whole && r.levels * r.layers > 1 && r.has(c) { return .Some(DRAWN_AND_SAMPLED) }
+    }
+    .None
+}
+
 /// A shader can't sample what the same draw or dispatch writes.
 priv fn Gpu.check_feedback(g: Gpu, found: [Found]) fails { Error } {
     for f in found {
-        for t in f.textures { if !g.images[t.image].is_ready(t.range_, SAMPLED) { fail bad("a draw reads the texture it draws to") } }
+        for t in f.textures { if !g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { fail bad("a draw reads the texture it draws to") } }
         for i in f.images {
             let l = i.range_.layer * g.images[i.image].texture.levels + i.range_.level
             if g.images[i.image].uses[l].layout != STORED.layout { fail bad("a draw uses an image it also draws to") }
@@ -545,7 +600,7 @@ priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Nativ
     let info = g.d.scratch.put(vk.SamplerCreateInfo {
         mag_filter: filter_of(known.grow), min_filter: filter_of(known.shrink)
         mipmap_mode: if known.mix is .Linear { vk.SAMPLER_MIPMAP_MODE_LINEAR } else { vk.SAMPLER_MIPMAP_MODE_NEAREST }
-        address_mode_u: wrap(known.wrap_x), address_mode_v: wrap(known.wrap_y), address_mode_w: wrap(known.wrap_z)
+        address_mode_u: g.d.wrap(known.wrap_x), address_mode_v: g.d.wrap(known.wrap_y), address_mode_w: g.d.wrap(known.wrap_z)
         mip_lod_bias: known.bias, min_lod: known.min_level, max_lod: known.max_level
         compare_enable: flag(known.compare.is_some()), compare_op: compare_op(known.compare ?? .Always)
         anisotropy_enable: flag(known.anisotropy > 1.0), max_anisotropy: known.anisotropy
@@ -564,12 +619,13 @@ priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Nativ
 
 priv fn filter_of(f: Filter) -> u32 { if f is .Linear { vk.FILTER_LINEAR } else { vk.FILTER_NEAREST } }
 
-priv fn wrap(w: Wrap) -> u32 {
+priv fn Device.wrap(d: Device, w: Wrap) -> u32 {
     match w {
         .Repeat => vk.SAMPLER_ADDRESS_MODE_REPEAT
         .Mirror => vk.SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
         .Edge => vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
         .Border => vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+        .MirrorOnce => if d.can.mirror_once { vk.SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE } else { vk.SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT }
     }
 }
 
@@ -582,7 +638,8 @@ priv fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) ->
     let restart = asked && (g.d.list_restart || shape is .LineStrip | .TriangleStrip | .TriangleFan)
     PipelineKey {
         program, shape, restart, attributes: g.state.attributes.clone(), streams: g.state.streams.clone()
-        cull: g.state.raster.cull, front_clockwise: g.state.raster.front_clockwise, depth: s, blends: g.state.blends.clone()
+        cull: g.state.raster.cull, front_clockwise: g.state.raster.front_clockwise
+        clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, depth: s, blends: g.state.blends.clone()
         colors: [c.texture.format.storage().vk for c in g.state.colors]
         depth_format: if g.state.depth is .Some(d) { (g.d.stored(d.texture.format) ?? d.texture.format).storage().vk } else { 0 }
         samples: g.state.samples()
@@ -597,6 +654,7 @@ priv fn Gpu.set_dynamic(mut g: Gpu, commands: u64) needs { Native } {
     g.d.f.cmd_set_scissor(commands, 0, 1, scissor)
     let r = g.state.raster
     g.d.f.cmd_set_depth_bias(commands, r.bias, if g.d.can.bias_limit { r.bias_limit } else { 0.0 }, r.slope_bias)
+    g.d.f.cmd_set_line_width(commands, std.num.max(std.num.min(r.line_width, g.d.can.line_width), 1.0))
     g.d.f.cmd_set_blend_constants(commands, g.d.scratch.list(g.state.blend_constant))
     let (front, back) = (g.state.depth_state.front, g.state.depth_state.back)
     for side in [(1u32, front), (2u32, back)] {
@@ -647,8 +705,9 @@ priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, foun
     }
     for t in found.textures {
         let view_ = g.view_of(t.image, t.view_.texture.format, t.slot.shape, t.range_, t.view_.parts, .Sample)?
-        writes.push(g.d.image_write(t.slot.binding, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, t.sampler, view_, SAMPLED.layout))
-        for x in [view_, t.sampler] { key.push(x) }
+        let layout = g.state.use_of(t.image, SAMPLED).layout
+        writes.push(g.d.image_write(t.slot.binding, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, t.sampler, view_, layout))
+        for x in [view_, t.sampler, layout.to_u64()] { key.push(x) }
     }
     if writes.len() == 0 { return }
     let set_ = g.sets.lookup(key) ?? 0

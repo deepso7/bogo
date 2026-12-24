@@ -293,6 +293,59 @@ test "vertex buffers that aren't bound are zeros, and don't matter if nothing is
     } }
 }
 
+test "packed vertices, wide lines, and depth past the ends" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let can = b.g.abilities()
+        // A line through the middle, with 1, -1, a half and 1 in 10, 10, 10 and 2 bits as its colour.
+        // Then a box behind the far plane.
+        let packed: Vec<u8> = [0xFF, 0x01, 0x08, 0x50]
+        let vertices: Vec<u8> = []
+        for x in [-1.0f32, 1.0] {
+            vertices.append_copy(floats([x, 1.0 / 32.0, 0.0, 1.0]))
+            vertices.append_copy(packed)
+        }
+        for v in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            vertices.append_copy(floats([v.0, v.1, 1.5, 1.0]))
+            vertices.append_copy(packed)
+        }
+        b.write(VERTICES, vertices)
+        let ready: Vec<Command> = [
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: BLACK }
+            .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetProgram(p)
+            .SetVertexLayout {
+                attributes: [Attribute { location: 0, format: .Rgba32Float }, Attribute { location: 1, offset: 16, format: .Rgb10a2Snorm }]
+                streams: [Stream { stride: 20 }]
+            }
+            .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 160 } }
+        ]
+        for width in [1.0f32, 5.0] {
+            let commands = ready.clone()
+            commands.push(.SetRaster(Raster { line_width: width }))
+            commands.push(.Draw { shape: .Lines, first: 0, count: 2, instances: 1, first_instance: 0 })
+            b.g.submit(commands)?
+            let image = b.g.read(Slice { texture: target() })?
+            let rows: f32 = 0.0
+            for y in 0..SIDE {
+                let c = pixel(image, 9, y)
+                if c == [0; 4] { continue }
+                rows += 1.0
+                assert c[0] == 255 && c[1] == 0 && c[2] >= 127 && c[2] <= 129 && c[3] == 255
+            }
+            assert rows == (if can.line_width >= width { width } else { 1.0 })
+        }
+        for clamp_depth in [false, true] {
+            let commands = ready.clone()
+            commands.push(.SetRaster(Raster { clamp_depth }))
+            commands.push(draw(2, 6))
+            b.g.submit(commands)?
+            assert (pixel(b.g.read(Slice { texture: target() })?, 9, 9)[0] == 255) == (clamp_depth && can.clamp_depth)
+        }
+        b.close()?
+    } }
+}
+
 test "several targets, levels, layers and scaled copies" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?

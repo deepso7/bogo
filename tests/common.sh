@@ -470,6 +470,16 @@ test_audio_pauses() {
     case $going$output in yes*"no frame for two seconds"*) fail "app audio: a program waited for a frame that didn't come" "$output" ;; yes*"result: closed"*) ;; *) fail "app audio: the sound didn't go on, or the app didn't close" "$output"; return ;; esac
     read_report app
     echo "$output" | sed -n 's/^.*sound: renderer/app: renderer/p'
+    check_lateness "$output"
+}
+
+# Prints how many frames came late in the report $1, and how far ahead the renderer was at the end. A busy
+# machine makes some late, so only the most it can be ahead is a failure: then it was late again and again.
+check_lateness() {
+    late=$(echo "$1" | sed -n 's/^.*sound: renderer .* \([0-9]*\) late, .*/\1/p' | awk '{ n += $1 } END { print n + 0 }')
+    lead=$(echo "$1" | sed -n 's/^.*sound: renderer .* \([0-9]*\) ms ahead.*/\1/p' | tail -1)
+    echo "app: late frames, and milliseconds ahead at the end $late ${lead:-none}"
+    [ "${lead:-200}" -lt 200 ] || fail "app audio: the renderer was late until it was as far ahead as it can be" "$1"
 }
 
 # The app's controller and its way to the background and back, as the program hears of them.

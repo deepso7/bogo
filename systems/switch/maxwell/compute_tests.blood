@@ -2,13 +2,13 @@
 namespace maxwell
 
 /// Where the tests keep a pointer, its high word, and an image's handle.
-priv const POINTER: Word = Word { bank: 2, byte: 0x10 }
+const POINTER: Word = Word { bank: 2, byte: 0x10 }
 priv const HANDLE: u32 = 0x40
 /// 16 bytes into what gets bound, and close enough to 4 GB that adding to it carries.
-priv const ADDRESS: u32 = 0xFFFF_FF10
+const ADDRESS: u32 = 0xFFFF_FF10
 
 /// A program without a header.
-priv fn bare(code: [u64]) -> Vec<u8> { assemble([], code)[HEADER_BYTES.to_u64()..].to_vec() }
+fn bare(code: [u64]) -> Vec<u8> { assemble([], code)[HEADER_BYTES.to_u64()..].to_vec() }
 
 priv fn options() -> Options {
     Options { compute: .Some(Compute { size: [4, 1, 1], shared_bytes: 32, scratch_bytes: 32 }) }
@@ -49,7 +49,7 @@ priv fn point(dst: u32, index: u32) -> [u64; 2] {
     ]
 }
 
-priv fn move_word(op: Op, data: u32, a: u32, offset: u32, size: u32, more: [Fill]) -> u64 {
+fn move_word(op: Op, data: u32, a: u32, offset: u32, size: u32, more: [Fill]) -> u64 {
     let all: Vec<Fill> = [set(.Dst, data), set(.A, a), set(.Offset, offset), set(.Size, size)]
     for m in more { all.push(m) }
     encode(op, .Register, all)
@@ -66,7 +66,7 @@ priv fn start() -> Vec<u64> {
     ]
 }
 
-priv fn exit() -> u64 { encode(.Exit, .Register, []) }
+fn exit() -> u64 { encode(.Exit, .Register, []) }
 
 priv fn plus(dst: u32, a: u32, v: u32) -> u64 { encode(.Iadd, .Int, [set(.Dst, dst), set(.A, a), set(.Imm, v)]) }
 
@@ -285,4 +285,24 @@ test "threads count each other" {
         // Lavapipe's subgroups are smaller than 32 and may cut the workgroup in two, but then pairs stay together.
         check_memory(code, options(), [], [8, 8, 8, 8, 2])?
     } }
+}
+
+test "a jump through a table is refused if a loop writes over what its load reads" {
+    let brx = 8u64
+    let code = start()
+    code.append_copy([
+        encode(.Imnmx, .Int, [set(.Dst, 4), set(.A, 0), set(.Imm, 2), set(.PredC, PT)])
+        encode(.Shl, .Int, [set(.Dst, 9), set(.A, 4), set(.Imm, 2)]), ldc(5, 3, 8, 9), mov_imm(9, 0x100)
+        encode(.Brx, .Register, [set(.A, 5)])
+        // The first case goes back to the load.
+        mov_imm(6, 1), jump(.Bra, 10, 6, []), exit()
+    ])
+    let table: Vec<u32> = [0, 0]
+    for to in [9u64, 11, 11] { table.push(place(to) - place(brx) - 8) }
+    let o = options()
+    o.constants = [Constants { bank: 3, words: table }]
+    assert (try translate(bare(code), o)) is .Err(e) && [p.at for p in e.problems] == [place(brx)]
+    // Another register may change.
+    code[7] = mov_imm(10, 0x100)
+    assert (try translate(bare(code), o)) is .Ok(_)
 }

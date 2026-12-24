@@ -37,7 +37,7 @@ priv fn check_memory(code: [u64], options: Options, memory: [u32], want: [u32], 
     }
 }
 
-priv fn ldc(dst: u32, bank: u32, byte: u32, index: u32 = RZ) -> u64 {
+fn ldc(dst: u32, bank: u32, byte: u32, index: u32 = RZ) -> u64 {
     encode(.Ldc, .Register, [set(.Dst, dst), set(.A, index), set(.Bank, bank), set(.BankByte, byte), set(.Size, 4)])
 }
 
@@ -413,4 +413,71 @@ test "a jump through a table needs its entry in a register" {
     let o = options()
     o.constants = [Constants { bank: 3, words: [0, 0, 0, 8, 8] }]
     assert (try translate(bare(code), o)) is .Err(e) && e.problems.len() == 1
+}
+
+/// `P2R.CC` or `R2P.CC` with r8, under a guard.
+priv fn trip(op: Op, more: [Fill]) -> u64 {
+    let all: Vec<Fill> = [if op is .P2r { set(.Dst, 8) } else { set(.A, 8) }, set(.Imm, 15), set(.Codes)]
+    if op is .P2r { all.push(set(.A, RZ)) }
+    for m in more { all.push(m) }
+    encode(op, .Int, all)
+}
+
+test "codes put aside under a guard come back under the same one" {
+    let on = [set(.Guard, 0)]
+    let off = [set(.Guard, 0), set(.GuardNot)]
+    let (keep, back) = (trip(.P2r, on), trip(.R2p, on))
+    let change = encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 4), set(.PredC, PT)])
+    let other = encode(.Mov, .Word, [set(.Dst, 8), set(.Word, 1), off[0], off[1]])
+    let same = encode(.Mov, .Word, [set(.Dst, 8), set(.Word, 1), on[0]])
+    let good: Vec<Vec<u64>> = [
+        [keep, back], [keep, other, back], [keep, other, back, same, look_at(8)], [trip(.P2r, off), trip(.R2p, off)]
+        [keep, trip(.P2r, off), trip(.R2p, [])], [trip(.P2r, []), back]
+    ]
+    let bad: Vec<Vec<u64>> = [
+        [keep, change, back], [keep, trip(.R2p, off)], [keep, trip(.R2p, [])], [keep, same, back], [keep, trip(.R2p, [set(.Guard, 1)])], [keep, look_at(8)]
+    ]
+    for (list, fine) in [(good, true), (bad, false)] { for code in list {
+        let all = start()
+        for w in code { all.push(w) }
+        all.push(exit())
+        assert (try translate(bare(all), options())) is .Ok(_) == fine
+    } }
+}
+
+test "codes may lie next to registers that are read" {
+    // An address in shared or private memory is one register, the lane of SHFL is a number, and RZ is
+    // always zeros.
+    let atom = encode(.AtomShared, .Register, [set(.Dst, 9), set(.A, 7), set(.B, 7)])
+    for more in [move_word(.StoreShared, 0, 7, 0, 4, []), move_word(.LoadLocal, 0, 7, 0, 4, []), atom, encode(.R2p, .Int, [set(.A, RZ), set(.Imm, 15), set(.Codes)])] {
+        assert takes_codes(8, [more, trip(.R2p, [])], [])
+    }
+    let lane = encode(.Shfl, .Register, [set(.Dst, 4), set(.A, 5), set(.B, 1), set(.Count, 0x1C03), set(.Kind, 3)])
+    assert takes_codes(1, [lane, encode(.R2p, .Int, [set(.A, 1), set(.Imm, 15), set(.Codes)]), mov_imm(1, 0)], fragment_header(0))
+}
+
+test "where ways meet, what holds under a guard doesn't hold without it" {
+    // r9 is a handle plus something, but the handle itself if P0. Both ways end with that guard.
+    let on = set(.Guard, 0)
+    let handle = encode(.Ldc, .Register, [set(.Dst, 9), set(.A, RZ), set(.Bank, 2), set(.BankByte, HANDLE), set(.Size, 4), on])
+    let image = [set(.Dst, 8), set(.A, 0), set(.C, 9), set(.Shape, 3), set(.Mask, 1)]
+    let under: Vec<Fill> = image.to_vec()
+    under.push(on)
+    let code: Vec<u64> = [
+        ldc(0, 2, 0), ldc(9, 2, HANDLE), encode(.Iadd, .Register, [set(.Dst, 9), set(.A, 9), set(.B, 0)]), handle
+        jump(.Bra, 4, 6, [set(.Guard, 1)]), encode(.Mov, .Word, [set(.Dst, 20), set(.Word, 1), on])
+        encode(.Suld, .Register, under), exit()
+    ]
+    assert (try translate(bare(code), options())) is .Ok(_)
+    code[6] = encode(.Suld, .Register, image)
+    assert (try translate(bare(code), options())) is .Err(e) && [p.at for p in e.problems] == [place(6)]
+}
+
+test "threads share memory if nobody knows how many there are" {
+    let code = put_aside([mov_imm(8, 0)])
+    for size in [[0u32, 1, 1], [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF]] {
+        assert (try translate(bare(code), Options { compute: .Some(Compute { size, shared_bytes: 32 }) })) is .Err(_)
+    }
+    // Alone, a thread has everything for itself.
+    assert (try translate(bare(code), Options { compute: .Some(Compute { size: [1, 1, 1], shared_bytes: 32 }) })) is .Ok(_)
 }

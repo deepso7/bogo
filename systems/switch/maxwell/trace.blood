@@ -90,7 +90,11 @@ priv fn both(move a: Option<Origin>, move b: Option<Origin>) -> Option<Origin> {
     sum(shared)
 }
 
-priv fn Origins.merge(mut o: Origins, with: Origins) {
+priv fn Origins.merge(mut o: Origins, move with: Origins) {
+    // Not under the guards of the last instructions, but for all that follows.
+    let whatever = Predicate { index: PT, inverted: false }
+    o.now = whatever
+    with.now = whatever
     let out: Map<u32, Origin> = Map.new()
     for r in o.known.keys() {
         if both(o.of(r), with.of(r)) is .Some(v) { out.insert(r, v) }
@@ -155,8 +159,7 @@ fn Origins.step(mut o: Origins, i: Instruction) {
         o.set(r, .None, true)
         if r + 1 < RZ { o.set(r + 1, .None, true) }
     }
-    if i.op is .R2p { for p in 0..PT { o.forget(p) } }
-    for f in [Field.P, Field.Q] { if i.find(f) is .Some(p) { o.forget(p) } }
+    for p in 0..PT { if i.may_set(p) { o.forget(p) } }
 }
 
 priv fn Origins.set(mut o: Origins, r: u32, v: Option<Origin>, always: bool) {
@@ -284,6 +287,7 @@ priv fn keeps_apart(g: Graph, starts: [Origins], c: Compute) -> bool {
         }
     }
     let .Some((base, by)) = linear(place) else { return true }
+    if c.size.any({ n => n == 0 || n > MAX_SIDE }) { return false }
     let threads = c.size[0].to_u64() * c.size[1].to_u64() * c.size[2].to_u64()
     if threads > MAX_THREADS || end - first > c.shared_bytes.to_i64() { return false }
     let places: Vec<i64> = []
@@ -357,18 +361,8 @@ fn Instruction.high_pair(i: Instruction) -> Option<u32> {
     }
 }
 
-/// Whether an instruction surely writes the whole of a register, if its guard lets it run.
-fn Instruction.fills(i: Instruction, register: u32) -> bool {
-    // HADD2 can keep half of what was there.
-    if register == RZ || (i.op is .Hadd2 && i.get(.HalvesDst) > 1) { return false }
-    let (first, count) = i.writes()
-    // Only 64-bit atomics write a second register, and we refuse those.
-    if i.op is .Atom | .AtomSwap | .AtomShared | .AtomSharedSwap { count = 1 }
-    if register >= first && register < first + count { return true }
-    let .Some(pair) = i.high_pair() else { return false }
-    // With a second pair, the masks of the short instructions below 4 have three parts.
-    register == pair || (register == pair + 1 && (i.op is .Tld4s || i.get(.Mask) == 4))
-}
+/// Whether an instruction may change a predicate.
+fn Instruction.may_set(i: Instruction, p: u32) -> bool { (i.op is .R2p && !i.has(.Codes)) || i.find(.P) == .Some(p) || i.find(.Q) == .Some(p) }
 
 /// Whether anything in the shader needs `trace`.
 fn needs_origins(g: Graph) -> bool {
@@ -406,7 +400,7 @@ priv fn follow(g: Graph, first: Origins) -> Vec<Origins> {
                 }
                 .Some(old) => {
                     let merged = old.clone()
-                    merged.merge(now)
+                    merged.merge(now.clone())
                     let differs = merged.known != old.known || merged.guarded != old.guarded || merged.spilled != old.spilled
                     if differs { starts[to] = .Some(merged) }
                     differs

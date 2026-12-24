@@ -14,7 +14,7 @@ Because the instructions already speak the phone's language, bogo does not trans
 - Uses of the `x18` register, which Android reserves
 - Thread pointer and counter reads
 
-After patching, a separate check has to prove that the result is safe. If it cannot, bogo refuses the program and names the place.
+After patching, a separate check has to prove that the result is safe. If it cannot, bogo refuses the program and reports where it failed.
 
 Keeping the game's code means replacing what is around it: system calls, files and saves, controllers, vibration, sound, graphics, and one offline user. Games that use Vulkan have their calls passed on to the device's own driver. For games that use NVN, Nintendo's graphics library, there is an early replacement that translates shaders at run time. No game has used it yet.
 
@@ -28,7 +28,7 @@ bogo is written almost entirely in [Blood](https://github.com/anomalyco/blood), 
 | --- | --- |
 | Hades (base version) | Starts, plays, saves, and loads on a KONKR Pocket FIT (Snapdragon G3 Gen 3, Android 14) at 60 frames a second at 1080p, in the menu and a short play session. Long sessions have not been tested. Only commercial game tried so far. |
 | Doom (IZDOOM homebrew, shareware episode) | Playable with sound, controller, and saves at its normal 35 frames a second on the same device. |
-| libnx homebrew (drawn with the processor) | 84 console programs pass patching and the check. The example programs that were run gave the right results within what bogo supports. |
+| libnx homebrew (CPU-rendered) | 84 console programs pass patching and the check. The example programs that were run gave the right results within what bogo supports. |
 | bogo's own 3D demo | 60 frames a second at 1080p on the same device. |
 
 ![Doom running in bogo](tests/homebrew/doom.png)
@@ -39,7 +39,7 @@ bogo is written almost entirely in [Blood](https://github.com/anomalyco/blood), 
 - No game has run through the NVN layer; features are missing.
 - Homebrew that drives the GPU directly (SDL2 with OpenGL, deko3d) doesn't run.
 - No online play. The network always looks switched off.
-- Games show Switch button names. Buttons go by position: the right face button is A, and the lowest is B.
+- Games show Switch button names. Buttons go by position: the right face button is A, and the bottom one is B.
 - Some system functions are stand-ins that do nothing; each says so once in the log.
 
 ## What you need
@@ -62,9 +62,9 @@ apps/android/install.sh SERIAL GAME
 apps/android/install.sh SERIAL --report
 ```
 
-- `inspect` lists what a game asks for and which of it bogo answers.
+- `inspect` lists what a game asks for and which parts bogo handles.
 - `pack` checks the folders, says what is missing or still encrypted, and writes a playable folder.
-- `install.sh` builds the app, copies the game, and starts it. `SERIAL` is what `adb devices` lists. An interrupted copy goes on where it stopped.
+- `install.sh` builds the app, copies the game, and starts it. `SERIAL` is what `adb devices` lists. An interrupted copy resumes where it left off.
 - `--report` fetches `report.txt`: what was missing, frame times, memory, and any crash.
 
 ### Doom homebrew

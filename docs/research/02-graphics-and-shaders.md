@@ -123,6 +123,7 @@ It also uses `Spv.Generator` (9,470 lines) and parts of `Ryujinx.Common`. A smal
 | Compute +0x748 / +0x754 | thread-group size / shared memory bytes |
 | Code header | 0x30 bytes, magic `0x12345678` graphics, `0x12345679` compute |
 | After it (graphics) | 0x50-byte shader program header, then instructions |
+| After it (compute) | zeros and instructions from 0x100 on (`dmsh_build.py`, one game), or instructions right away; some compute shaders have no code header |
 | GLSLC output magic | `0x19866891` |
 
 The c1 constants sit in the code area between +0x700 and +0x704 (`dmsh_build.py:479`, `:527`). They hold jump tables for `BRX`; without them control flow is wrong (comment in `Program.cs`). [V]

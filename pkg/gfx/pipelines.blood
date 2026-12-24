@@ -108,13 +108,28 @@ priv const SPIRV_MAGIC: u32 = 0x0723_0203
 /// `OpCapability`.
 priv const CAPABILITY: u32 = 17
 
-/// Fails if the shader needs something the GPU lacks. SPIR-V starts with a list of what it needs.
-priv fn Device.check_needs(d: Device, s: Shader, stage: Stage) fails { Error } {
+priv fn stage_bit(stage: Stage) -> u32 {
+    match stage {
+        .Vertex => vk.SHADER_STAGE_VERTEX_BIT
+        .Fragment => vk.SHADER_STAGE_FRAGMENT_BIT
+        .Compute => vk.SHADER_STAGE_COMPUTE_BIT
+    }
+}
+
+/// What of `lacks` a shader needs. SPIR-V starts with a list of what it needs.
+fn needed(lacks: [Lack], words: [u32], stage: Stage) -> Option<Lack> {
+    let place = stage_bit(stage)
     let at: u64 = 5
-    while at + 1 < s.words.len() && s.words[at] & 0xFFFF == CAPABILITY {
-        for l in d.lacks { if l.capability == s.words[at + 1] { fail bad("this GPU's shaders can't ${l.what}") } }
+    while at + 1 < words.len() && words[at] & 0xFFFF == CAPABILITY {
+        for l in lacks { if l.capability == words[at + 1] && l.stages & place != 0 { return .Some(l.clone()) } }
         at += 2
     }
+    .None
+}
+
+/// Fails if the shader needs something the GPU lacks.
+priv fn Device.check_needs(d: Device, s: Shader, stage: Stage) fails { Error } {
+    if needed(d.lacks, s.words, stage) is .Some(l) { fail bad("this GPU's $stage shaders can't ${l.what}") }
     let can_write = match stage {
         .Vertex => d.vertex_writes
         .Fragment => d.fragment_writes
@@ -134,11 +149,7 @@ priv fn Gpu.make_shader(mut g: Gpu, s: Shader, stage: Stage) -> Made needs { Nat
     let out = g.d.scratch.take(8)
     ok(g.d.f.create_shader_module(g.d.at, info, 0, out), "making a shader")?
     let module_: u64 = load(out)
-    let of = match stage {
-        .Vertex => vk.SHADER_STAGE_VERTEX_BIT
-        .Fragment => vk.SHADER_STAGE_FRAGMENT_BIT
-        .Compute => vk.SHADER_STAGE_COMPUTE_BIT
-    }
+    let of = stage_bit(stage)
     let moves = s.uniforms.len() <= g.d.limits.max_descriptor_set_uniform_buffers_dynamic / 2
     let bindings: Vec<vk.DescriptorSetLayoutBinding> = [binding(u.binding, uniform_kind(moves), of) for u in s.uniforms]
     for b in s.storage { bindings.push(binding(b.binding, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, of)) }

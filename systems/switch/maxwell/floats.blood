@@ -54,20 +54,17 @@ fn Emitter.fmul(mut e: Emitter, i: Instruction) fails { Error } {
     let a = e.float_a(i)
     let b = e.float_b(i)
     if i.get(.Round) == 1 || i.get(.Round) == 2 { fail e.refuse("FMUL that rounds up or down isn't supported") }
-    let v = e.float(.FMul, [a, b])
-    if i.get(.Round) == 3 { v = e.toward_zero(a, b, v) }
-    let scale: f32 = match i.get(.Scale) {
-        0 => 1.0
-        1 => 0.5
-        2 => 0.25
-        3 => 0.125
-        4 => 8.0
-        5 => 4.0
-        6 => 2.0
-        _ => { fail e.refuse("unknown FMUL scale") }
+    // Two to the power of this is another factor.
+    let scale: i32 = match i.get(.Scale) {
+        7 => { fail e.refuse("unknown FMUL scale") }
+        s if s < 4 => -s.to_i32()
+        s => 7 - s.to_i32()
     }
-    if scale != 1.0 {
-        let by = e.m.f32(scale)
+    let v = e.float(.FMul, [a, b])
+    let exact = i.get(.Round) == 3 && !i.has(.Ftz)
+    if exact { v = e.exact_toward_zero(a, b, v, scale) } else if i.get(.Round) == 3 { v = e.toward_zero(a, b, v) }
+    if scale != 0 && !exact {
+        let by = e.m.f32(std.f32.from_bits((127 + scale).to_u32() << 23))
         v = e.float(.FMul, [v, by])
     }
     if i.has(.ZeroWins) {
@@ -79,8 +76,9 @@ fn Emitter.fmul(mut e: Emitter, i: Instruction) fails { Error } {
     e.write_float(i.get(.Dst), limited)
 }
 
-/// The product `v` of `a` and `b` as if it had been rounded toward 0. The bits of all three as whole
-/// numbers tell whether it's too large; it can only be off by one.
+/// The product `v` of `a` and `b` as if it had been rounded toward 0, for instructions that flush
+/// denormals. The bits of all three as whole numbers tell whether it's too large; it can only be off by
+/// one.
 priv fn Emitter.toward_zero(mut e: Emitter, a: spirv.Id, b: spirv.Id, v: spirv.Id) -> spirv.Id {
     let low = e.n(0x7F_FFFF)
     let hidden = e.n(0x80_0000)
@@ -117,6 +115,53 @@ priv fn Emitter.toward_zero(mut e: Emitter, a: spirv.Id, b: spirv.Id, v: spirv.I
     let bits = e.uint(.Bitcast, [v])
     let less = e.uint(.ISub, [bits, one])
     e.float(.Bitcast, [e.uint(.Select, [wrong, less, bits])])
+}
+
+/// The product of `a`, `b` and two to the power of `scale`, rounded toward 0, down to the smallest
+/// denormal. Whole numbers do all of it, because a device may flush denormals anyway. `v` is the product
+/// where a factor is infinite or not a number.
+priv fn Emitter.exact_toward_zero(mut e: Emitter, a: spirv.Id, b: spirv.Id, v: spirv.Id, scale: i32) -> spirv.Id {
+    let (zero, one, most) = (e.n(0), e.n(1), e.n(31))
+    let (places, large) = (e.n(23), e.n(255))
+    let odd = e.m.bool(false)
+    let parts: Vec<(spirv.Id, spirv.Id)> = []
+    for x in [a, b] {
+        let bits = e.uint(.Bitcast, [x])
+        let digits = e.uint(.BitwiseAnd, [bits, e.n(0x7F_FFFF)])
+        let exponent = e.uint(.BitwiseAnd, [e.uint(.ShiftRightLogical, [bits, places]), large])
+        let hidden = e.uint(.ShiftLeftLogical, [e.umath(.UMin, [exponent, one]), places])
+        parts.push((e.uint(.BitwiseOr, [digits, hidden]), e.umath(.UMax, [exponent, one])))
+        odd = e.truth(.LogicalOr, [odd, e.truth(.IEqual, [exponent, large])])
+    }
+    let word = e.m.u32_type()
+    let pair = e.m.pair_type(word)
+    let product = e.m.op(.UMulExtended, pair, [parts[0].0, parts[1].0])
+    let (low, high) = (e.m.extract(word, product, 0), e.m.extract(word, product, 1))
+    // The result's exponent, at least 1: where the highest bit is, and what the factors' say.
+    let wide = e.truth(.INotEqual, [high, zero])
+    let top = e.umath(.FindUMsb, [e.uint(.Select, [wide, high, low])])
+    top = e.uint(.IAdd, [top, e.choose(wide, 32, 0)])
+    let sum = e.uint(.IAdd, [e.uint(.IAdd, [parts[0].1, parts[1].1]), e.n(scale.to_u32())])
+    let exponent = e.umath(.SMax, [e.uint(.IAdd, [e.uint(.IAdd, [top, sum]), e.n((0 - 173i32).to_u32())]), one])
+    // How far down its digits are in the product. If that's negative there are fewer than 24.
+    let down = e.uint(.ISub, [e.uint(.IAdd, [exponent, e.n(150)]), sum])
+    let up = e.uint(.ISub, [zero, down])
+    let near = e.uint(.BitwiseOr, [
+        e.uint(.ShiftRightLogical, [low, e.uint(.BitwiseAnd, [down, most])])
+        // In two steps, as moving by 32 isn't defined.
+        e.uint(.ShiftLeftLogical, [e.uint(.ShiftLeftLogical, [high, one]), e.uint(.BitwiseAnd, [e.uint(.Not, [down]), most])])
+    ])
+    let far = e.uint(.ShiftRightLogical, [high, e.uint(.BitwiseAnd, [down, most])])
+    let digits = e.uint(.Select, [e.truth(.ULessThan, [down, e.n(32)]), near, far])
+    digits = e.uint(.Select, [e.truth(.ULessThan, [down, e.n(64)]), digits, zero])
+    digits = e.uint(.Select, [e.truth(.SLessThan, [down, zero]), e.uint(.ShiftLeftLogical, [low, e.uint(.BitwiseAnd, [up, most])]), digits])
+    let size = e.uint(.IAdd, [e.uint(.ShiftLeftLogical, [e.uint(.ISub, [exponent, one]), places]), digits])
+    size = e.uint(.Select, [e.truth(.UGreaterThanEqual, [exponent, large]), e.n(0x7F7F_FFFF), size])
+    let none = e.truth(.IEqual, [e.uint(.BitwiseOr, [low, high]), zero])
+    size = e.uint(.Select, [none, zero, size])
+    let sign = e.uint(.BitwiseAnd, [e.uint(.BitwiseXor, [e.uint(.Bitcast, [a]), e.uint(.Bitcast, [b])]), e.n(0x8000_0000)])
+    let out = e.uint(.Select, [odd, e.uint(.Bitcast, [v]), e.uint(.BitwiseOr, [size, sign])])
+    e.float(.Bitcast, [out])
 }
 
 fn Emitter.ffma(mut e: Emitter, i: Instruction) {
@@ -236,16 +281,34 @@ fn Emitter.widen(mut e: Emitter, v: spirv.Id, high: bool) -> spirv.Id {
     e.m.extract(f, both, if high { 1 } else { 0 })
 }
 
-/// `v` as a 16-bit float in the low half of a word.
-priv fn Emitter.shorten(mut e: Emitter, v: spirv.Id) -> spirv.Id {
-    let f = e.m.f32_type()
-    let pair = e.m.vector_type(f, 2)
-    let zero = e.m.f32(0.0)
-    let both = e.m.op(.CompositeConstruct, pair, [v, zero])
-    e.umath(.PackHalf2x16, [both])
+/// `v` as a 16-bit float in the low half of a word: the nearest, and of two as near the even one.
+/// `PackHalf2x16` may choose either neighbour, so whole numbers do it here.
+fn Emitter.shorten(mut e: Emitter, v: spirv.Id) -> spirv.Id {
+    let one = e.n(1)
+    let bits = e.uint(.Bitcast, [v])
+    let size = e.uint(.BitwiseAnd, [bits, e.n(0x7FFF_FFFF)])
+    // Ordinary 16-bit floats have the same digits, less 13. The others count in steps of 2^-24.
+    let ordinary = e.truth(.UGreaterThanEqual, [size, e.n(0x3880_0000)])
+    let moved = e.uint(.ISub, [size, e.n(0x3800_0000)])
+    let digits = e.uint(.BitwiseOr, [e.uint(.BitwiseAnd, [size, e.n(0x7F_FFFF)]), e.n(0x80_0000)])
+    let exponent = e.uint(.ShiftRightLogical, [size, e.n(23)])
+    // 25 drops them all, and half of the last step too.
+    let steps = e.umath(.UMin, [e.uint(.ISub, [e.n(126), exponent]), e.n(25)])
+    let from = e.uint(.Select, [ordinary, moved, digits])
+    let by = e.uint(.Select, [ordinary, e.n(13), steps])
+    // Half a step more, or a bit less if the result would be even without it.
+    let odd = e.uint(.BitwiseAnd, [e.uint(.ShiftRightLogical, [from, by]), one])
+    let half = e.uint(.ShiftLeftLogical, [one, e.uint(.ISub, [by, one])])
+    let sum = e.uint(.IAdd, [from, e.uint(.IAdd, [e.uint(.ISub, [half, one]), odd])])
+    let near = e.umath(.UMin, [e.uint(.ShiftRightLogical, [sum, by]), e.n(0x7C00)])
+    let nan = e.truth(.UGreaterThan, [size, e.n(0x7F80_0000)])
+    let short = e.uint(.Select, [nan, e.n(0x7E00), near])
+    let sign = e.uint(.BitwiseAnd, [e.uint(.ShiftRightLogical, [bits, e.n(16)]), e.n(0x8000)])
+    e.uint(.BitwiseOr, [short, sign])
 }
 
-/// Between 32-bit floats and without `Whole` this is a copy.
+/// Between 32-bit floats and without `Whole` this is a copy. `Ftz` leaves 16-bit denormals alone, as
+/// Mesa found on this generation.
 fn Emitter.f2f(mut e: Emitter, i: Instruction) fails { Error } {
     let from = i.get(.Size)
     let to = i.get(.SizeDst)

@@ -1,0 +1,96 @@
+/// Condition codes put aside in a register and taken back.
+///
+/// We don't keep all that the hardware does in them, so their bits in a register are our own. That's only
+/// right if nothing else looks at them, and if nothing else is taken for them. This finds out.
+namespace maxwell
+
+/// What a register may hold at one point, as bits: codes from its byte 0 to 3, or anything else.
+priv const OTHER: u32 = 16
+
+/// By register, for those that ever hold codes.
+priv struct Kept { registers: Vec<u32>, may: Vec<u32> }
+
+fn check_codes(g: Graph, h: Header, mut problems: Vec<Error>) {
+    let registers: Vec<u32> = []
+    let used = false
+    for b in g.blocks { for i in b.code {
+        if !i.has(.Codes) { continue }
+        used = true
+        if i.op is .P2r && !registers.contains(i.get(.Dst)) { registers.push(i.get(.Dst)) }
+    } }
+    if !used { return }
+    let starts: Vec<Option<Vec<u32>>> = [.None for _ in 0..g.blocks.len()]
+    starts[0] = .Some([OTHER for _ in registers])
+    let todo: Vec<u32> = [0]
+    while (try todo.pop()).ok() is .Some(b) {
+        let .Some(may) = starts[b] else { continue }
+        let now = Kept { registers: registers.clone(), may: may.clone() }
+        for i in g.blocks[b].code { now.step(i) }
+        for to in successors(g.blocks[b].end) {
+            let new = now.may.clone()
+            if starts[to] is .Some(old) {
+                for k in 0..old.len() { new[k] |= old[k] }
+                if new == old { continue }
+            }
+            starts[to] = .Some(new)
+            todo.push(to)
+        }
+    }
+    for b in 0..g.blocks.len() {
+        let .Some(may) = starts[b] else { continue }
+        let now = Kept { registers: registers.clone(), may: may.clone() }
+        let last: u32 = 0
+        for i in g.blocks[b].code {
+            if now.misuses(i) { problems.push(astray(i.at)) }
+            now.step(i)
+            last = i.at
+        }
+        // A fragment shader leaves its colours and depth in the first registers.
+        if g.blocks[b].end is .Exit {
+            for k in 0..registers.len() { if registers[k] < h.results() && now.may[k] != OTHER { problems.push(astray(last)) } }
+        }
+    }
+}
+
+priv fn astray(at: u32) -> Error { Error { at, why: "condition codes in a register are only supported if they go back where they came from" } }
+
+priv fn Kept.misuses(s: Kept, i: Instruction) -> bool {
+    let back = i.op is .R2p && i.has(.Codes)
+    let found = false
+    for k in 0..s.registers.len() {
+        if back && i.get(.A) == s.registers[k] {
+            found = true
+            if s.may[k] != 1 << i.get(.Byte) { return true }
+        } else if s.may[k] != OTHER && i.may_read(s.registers[k]) { return true }
+    }
+    back && !found
+}
+
+priv fn Kept.step(mut s: Kept, i: Instruction) {
+    let puts = i.op is .P2r && i.has(.Codes)
+    for k in 0..s.registers.len() {
+        if !i.sets(s.registers[k]) { continue }
+        let new = if puts { 1u32 << i.get(.Byte) } else { OTHER }
+        s.may[k] = if i.guard().always() { new } else { s.may[k] | new }
+    }
+}
+
+/// Whether an instruction may read a register. Texture and image instructions, which take different
+/// numbers of them, count as if they took the most.
+fn Instruction.may_read(i: Instruction, r: u32) -> bool {
+    // How many registers each source takes, and the destination, where stores have what they store.
+    let (sources, stored): (u32, u32) = match i.op {
+        .Tex | .Texs | .Tld | .Tlds | .Tld4 | .Tld4s | .Txd | .Txq | .Tmml | .Suld | .Sust | .Suatom | .SuatomSwap => (8, 8)
+        .Ast => (1, i.get(.Count) + 1)
+        .StoreGlobal | .StoreShared | .StoreLocal => (2, size_words(i.get(.Size)))
+        .LoadGlobal | .Atom | .AtomSwap | .AtomShared | .AtomSharedSwap | .Red => (2, 2)
+        // These may keep half of their destination, or have the third source there.
+        .Hadd2 if i.get(.HalvesDst) > 1 => (1, 1)
+        .Ffma if i.source is .Word => (1, 1)
+        _ => (1, 0)
+    }
+    for f in [Field.A, .B, .C] {
+        if i.find(f) is .Some(first) && r >= first && r < first + sources { return true }
+    }
+    r >= i.get(.Dst) && r < i.get(.Dst) + stored
+}

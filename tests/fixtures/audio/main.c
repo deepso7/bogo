@@ -17,12 +17,13 @@ static struct parameter usual(void) {
 
 static u64 milliseconds(u64 since) { return (ticks() - since) / TICKS_PER_MILLISECOND; }
 
-static int next_frame(struct event *e) {
+static int frame_within(struct event *e, u32 milliseconds) {
     u32 index;
-    if (call_wait(&index, &e->reader, 1, 2000 * MILLISECOND) != 0) return 0;
+    if (call_wait(&index, &e->reader, 1, milliseconds * MILLISECOND) != 0) return 0;
     call_reset_signal(e->reader, 0, 0, 0);
     return 1;
 }
+static int next_frame(struct event *e) { return frame_within(e, 2000); }
 
 // As a service would have it: the program's own object is only used to wait.
 static NOINLINE u32 open_from_stack(struct handle *h, struct event *mine, const struct parameter *p, void *memory, u64 size) {
@@ -56,15 +57,31 @@ static int plays(void) {
     CHECK(frames >= took / 5 * 8 / 10 && frames <= took / 5 * 12 / 10 + 50);
     CHECK(load(&n->forgotten) == 0 && load(&n->overlaps) == 0);
 
-    // A program that updates without waiting forgets no effect, and goes no faster than its sound.
-    start = ticks();
-    for (int i = 0; i < 200; i++) CHECK(update(h, &tone_and_effect) == 0);
-    CHECK(milliseconds(start) >= 700);
-    CHECK(load(&n->forgotten) == 0 && load(&n->overlaps) == 0);
+    // A program that was slow has a frame's signal waiting. After an update, only a frame that has it counts.
+    for (int i = 0; i < 20; i++) {
+        call_sleep(12 * MILLISECOND, 0, 0, 0);
+        CHECK(update(h, &tone_and_effect) == 0);
+        frames = load(&n->frames);
+        CHECK(next_frame(&frame) && load(&n->frames) > frames);
+    }
+    CHECK(load(&n->forgotten) == 0);
 
+    // An update neither renders nor waits, so one that asks again and again isn't held up.
+    frames = load(&n->frames), start = ticks();
+    for (int i = 0; i < 200; i++) CHECK(update(h, &tone) == 0);
+    took = milliseconds(start);
+    CHECK(took < 500 && load(&n->frames) - frames < 100 && load(&n->overlaps) == 0);
+
+    // Nothing goes on while it is stopped, but for the frame in which it fades.
     stop_renderer(h);
     CHECK(renderer_state(h) == 1);
-    for (int i = 0; i < 5; i++) CHECK(next_frame(&frame) && update(h, &tone) == 0);
+    call_reset_signal(frame.reader, 0, 0, 0);
+    call_sleep(50 * MILLISECOND, 0, 0, 0);
+    frames = load(&n->frames);
+    CHECK(!frame_within(&frame, 100) && load(&n->frames) == frames);
+    // Stopped and started at once, it goes on too.
+    CHECK(start_renderer(h) == 0);
+    stop_renderer(h);
     CHECK(start_renderer(h) == 0);
     for (int i = 0; i < 20; i++) CHECK(next_frame(&frame) && update(h, &tone) == 0);
 
@@ -126,7 +143,62 @@ static int again_and_several(void) {
     close_renderer(h[2]), close_renderer(h[0]);
     for (int i = 0; i < 20; i++) CHECK(next_frame(&frame[1]) && update(h[1], &tone) == 0);
     close_renderer(h[1]), close_renderer(h[3]);
-    CHECK(load(&n->threads) == 0 && load(&n->strangers) == 0 && load(&n->forgotten) == 0 && load(&n->overlaps) == 0);
+    CHECK(load(&n->threads) == 0 && load(&n->strangers) == 0 && load(&n->overlaps) == 0);
+    return 1;
+}
+
+static int is_free(const void *at) {
+    struct memory_info info;
+    return call_query(&info, (u64)at) == 0 && info.type == 0;
+}
+
+// A third of a second of other sound waits already, when a renderer opens.
+static int after_other_sound(void) {
+    static s16 samples[16000 * 2];
+    static u8 out[128] __attribute__((aligned(16)));
+    static struct event played;
+    struct sound_buffer buffer;
+    struct sound_parameter wanted;
+    struct parameter p = usual();
+    struct handle h;
+    struct event frame;
+    // What the renderers before this one left has to run out, or there is no room.
+    call_sleep(300 * MILLISECOND, 0, 0, 0);
+    sound_defaults(&wanted);
+    CHECK(open_sound(out, &played, &wanted) == 0 && start_output(out) == 0);
+    set_buffer(&buffer, samples, sizeof samples, sizeof samples);
+    CHECK(append(out, &buffer) == 1);
+    CHECK(open_from_stack(&h, &frame, &p, work[0], sizeof work[0]) == 0 && start_renderer(h) == 0);
+    u64 start = ticks();
+    for (int i = 0; i < 20; i++) CHECK(frame_within(&frame, 200) && update(h, &tone) == 0);
+    CHECK(milliseconds(start) < 300);
+    CHECK(!is_free(h.renderer));
+    close_renderer(h), close_sound(out);
+    // The SDK's memory is gone with it.
+    CHECK(is_free(h.renderer));
+    call_close(frame.reader, 0, 0, 0), call_close(frame.writer, 0, 0, 0);
+    return 1;
+}
+
+// With no handle left, nothing that needs an event may seem to work.
+static int without_handles(void) {
+    static u32 ends[4096][2];
+    static struct event e;
+    static u8 out[128] __attribute__((aligned(16)));
+    struct sound_parameter wanted;
+    struct parameter p = usual();
+    struct handle h;
+    u32 count = 0;
+    sound_defaults(&wanted);
+    while (count < 4096 && call_create_event(&ends[count][0], &ends[count][1]) == 0) count++;
+    CHECK(count > 100 && count < 4096);
+    u32 opened = open_with_event(&h, &e, &p, work[0], sizeof work[0]), watched = watch_devices(&e), played = open_sound(out, &e, &wanted);
+    while (count-- > 0) call_close(ends[count][0], 0, 0, 0), call_close(ends[count][1], 0, 0, 0);
+    CHECK(opened != 0 && watched != 0 && played != 0);
+    // It took no place: all four are free.
+    struct handle four[4];
+    for (int i = 0; i < 4; i++) CHECK(open_renderer(&four[i], &p, work[i], sizeof work[i]) == 0);
+    for (int i = 0; i < 4; i++) close_renderer(four[i]);
     return 1;
 }
 
@@ -134,15 +206,20 @@ static int wrong_use(void) {
     struct parameter p = usual();
     struct handle h;
     CHECK(open_renderer(NOWHERE, &p, work[0], sizeof work[0]) != 0 && open_renderer(&h, NOWHERE, work[0], sizeof work[0]) != 0);
-    // It still opens without a usable event or memory, and is silent.
-    CHECK(open_with_event(&h, NOWHERE, &p, NOWHERE, 0x1000) == 0 && update(h, &tone) == 0 && update(h, &tone) == 0);
+    CHECK(open_with_event(&h, NOWHERE, &p, work[0], sizeof work[0]) != 0);
+    // It still opens without usable memory, and is silent.
+    CHECK(open_renderer(&h, &p, NOWHERE, 0x1000) == 0 && update(h, &tone) == 0 && update(h, &tone) == 0);
     close_renderer(h);
-    // Nor does it leave a program waiting that would play only when told to.
+    // Nor does it leave a program waiting, even one that has nothing to pass.
     struct event frame;
     CHECK(open_from_stack(&h, &frame, &p, NOWHERE, 0x1000) == 0 && start_renderer(h) == 0);
-    for (int i = 0; i < 20; i++) CHECK(next_frame(&frame) && update(h, &tone) == 0);
+    u64 start = ticks();
+    for (int i = 0; i < 100; i++) CHECK(next_frame(&frame) && (i % 2 || update(h, &tone) == 0));
+    CHECK(milliseconds(start) >= 400);
+    stop_renderer(h), call_sleep(20 * MILLISECOND, 0, 0, 0), call_reset_signal(frame.reader, 0, 0, 0);
+    CHECK(!frame_within(&frame, 50));
     close_renderer(h);
-    CHECK(load(&sdk_counts()->threads) == 0 && load(&sdk_counts()->forgotten) == 0);
+    CHECK(load(&sdk_counts()->threads) == 0);
 
     static char names[4][256];
     CHECK(list_devices(names, 4) == 3 && list_devices(names, 1) == 1 && list_devices(names, -1) == 0 && list_devices(NOWHERE, 1) == 0);
@@ -154,7 +231,7 @@ static int wrong_use(void) {
     set_device_volume(names[3], 1.0f);
     static struct event change;
     u32 index;
-    CHECK(watch_devices(&change) == 0 && watch_devices(&change) != 0 && call_wait(&index, &change.reader, 1, 0) == TIMED_OUT);
+    CHECK(watch_devices(NOWHERE) != 0 && watch_devices(&change) == 0 && watch_devices(&change) != 0 && call_wait(&index, &change.reader, 1, 0) == TIMED_OUT);
     return 1;
 }
 
@@ -182,7 +259,7 @@ static int decodes(void) {
     for (int i = 2; i < 66; i++) CHECK((hardware_start(decoders[i], 48000, 1, memory, size, 0) == 0) == (i < 64));
     for (int i = 0; i < 66; i++) hardware_end(decoders[i]);
     hardware_end(NOWHERE), hardware_reset(NOWHERE);
-    CHECK(load(&n->decoders) == 1 && load(&n->strangers) == 0 && hardware_channels(decoders[5]) == 0);
+    CHECK(load(&n->decoders) == 0 && load(&n->strangers) == 0 && hardware_channels(decoders[5]) == 0);
     return 1;
 }
 
@@ -233,7 +310,7 @@ EXPORT void nnMain(void) {
     struct parameter hidden = usual();
     hidden.performance = 77;
     if (what == 1) { play_on(); return; }
-    if (what == 2 ? in_silence(hidden) : what == 3 ? refusals() : plays() && again_and_several() && wrong_use() && decodes()) call_print((u64)"sound: all right\n", 17, 0, 0);
+    if (what == 2 ? in_silence(hidden) : what == 3 ? refusals() : plays() && again_and_several() && after_other_sound() && without_handles() && wrong_use() && decodes()) call_print((u64)"sound: all right\n", 17, 0, 0);
 }
 
 HIDDEN int fixture_entry(void) { return 99; }

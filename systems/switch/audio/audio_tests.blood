@@ -14,11 +14,19 @@ priv fn test_play(heard: u64, samples: u64, count: u64) -> u64 {
     count
 }
 
+/// The same with room for 300 frames.
+@c_fn("bogo_audio_test_play_some")
+priv fn test_play_some(heard: u64, samples: u64, count: u64) -> u64 {
+    let room = provide { std.Unsafe } { std.u64.saturating_sub(300, host.at<u64>(heard).read_at(1)) }
+    test_play(heard, samples, std.num.min(count, room))
+}
+
 @c_fn("bogo_audio_test_queued")
 priv fn test_queued(heard: u64, _a: u64, _b: u64) -> u64 { provide { std.Unsafe } { host.at<u64>(heard).read_at(1) } }
 
 priv shareable extern service Machine {
     @c_symbol("bogo_audio_test_play") fn play() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_audio_test_play_some") fn play_some() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_audio_test_queued") fn queued() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
 }
 
@@ -59,6 +67,29 @@ test "a renderer holds the line back, and is mixed with what plays meanwhile" {
         for _ in 0..80u64 { let _ = add(line, 0, 0, 2, 0.0, from, 1000) }
         assert heard_at(heard, 40_000, 1) == [0, 0]
     } }
+}
+
+test "what the machine has no room for stays, and doesn't count as played" {
+    provide { host.C, std.Unsafe, Machine } { provide { host.Call } {
+        let (heard, from) = (host.allocate(0x10_0000)?, host.allocate(0x1000)?)
+        let line = new_line(Output { data: heard, play: Machine.play_some().raw(), queued: Machine.queued().raw(), gaps: 0 }, 0)?
+        for i in 0..1000u64 { host.at<i16>(from).write_at(i, (i + 1).to_i16()) }
+        assert add(line, 0, 0, 1, 1.0, from, 500) == 500
+        assert waiting(line, 0) == 300 && played(line, 0) == 0
+        // It has played those, and takes the rest when asked again.
+        host.at<u64>(heard).write_at(1, 0)
+        assert played(line, 0) == 300
+        push(line, 0)
+        assert waiting(line, 0) == 200 && played(line, 0) == 300
+        assert heard_at(heard, 299, 3) == [300, 300, 301, 301, 302, 302] && heard_at(heard, 499, 2) == [500, 500, 0, 0]
+    } }
+}
+
+test "the clock sets the pace, and other sound that waits only slows it a little" {
+    assert pace(720, 720) == FRAME_NS && pace(480, 720) == FRAME_NS
+    assert pace(24_000, 720) == 5_500_000 && pace(0, 720) == 4_500_000
+    // Whatever may be added, there is room for it in the line, and in the app's queue of as many frames.
+    assert MOST_THERE + FRAME <= LINE_FRAMES
 }
 
 test "two renderers go forward together" {

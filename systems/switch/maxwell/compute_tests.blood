@@ -356,6 +356,53 @@ test "condition codes in a register only go back where they came from" {
     }
 }
 
+/// Whether a shader is accepted that puts condition codes in register `at`, and then does `more`.
+priv fn takes_codes(at: u32, more: [u64], header: Vec<u32>) -> bool {
+    let code: Vec<u64> = [
+        mov_imm(at, 5), encode(.I2i, .Register, [set(.Dst, RZ), set(.B, at), set(.Size, 2), set(.SizeDst, 2), set(.CarryOut)])
+        encode(.P2r, .Int, [set(.Dst, at), set(.A, RZ), set(.Imm, 15), set(.Codes)])
+    ]
+    code.append_copy(more.to_vec())
+    code.push(exit())
+    if header.is_empty() { (try translate(bare(code), options())) is .Ok(_) } else { (try translate(assemble(header, code), Options {})) is .Ok(_) }
+}
+
+/// Something that looks at a register.
+priv fn look_at(r: u32) -> u64 { move_word(.StoreShared, r, RZ, 0, 4, []) }
+
+test "codes in a register are gone only once something surely writes there" {
+    // TEXS with three results leaves the last register it could write alone; with four it doesn't.
+    let short = [set(.Dst, 4), set(.DstHigh, 7), set(.A, 0), set(.B, 1), set(.Handle, 8), set(.Target, 1)]
+    let three = encode(.Texs, .Register, short)
+    let four: Vec<Fill> = short.to_vec()
+    four.push(set(.Mask, 4))
+    assert !takes_codes(8, [three, look_at(8)], []) && takes_codes(7, [three, look_at(7)], []) && takes_codes(8, [encode(.Texs, .Register, four), look_at(8)], [])
+    // A 32-bit atomic writes one register, where a 64-bit one would write two.
+    let atom = encode(.AtomShared, .Register, [set(.Dst, 7), set(.A, RZ), set(.B, 0)])
+    assert !takes_codes(8, [atom, look_at(8)], []) && takes_codes(7, [atom, look_at(7)], [])
+    // RZ keeps nothing.
+    assert takes_codes(RZ, [look_at(RZ)], [])
+}
+
+test "loads may write over codes, and stores may not take them" {
+    let image = [set(.Dst, 8), set(.A, 0), set(.C, 9), set(.Shape, 3), set(.Mask, 1)]
+    let loads = [
+        encode(.Suld, .Register, image), encode(.Tex, .Register, [set(.Dst, 8), set(.A, 0), set(.B, 1), set(.Handle, 8), set(.Shape, 1), set(.Mask, 1), set(.Level, 1)])
+        move_word(.LoadShared, 8, RZ, 0, 4, []), encode(.AtomShared, .Register, [set(.Dst, 8), set(.A, RZ), set(.B, 0)])
+    ]
+    for load in loads { assert takes_codes(8, [ldc(9, 2, HANDLE), load, look_at(8)], []) }
+    for store in [encode(.Sust, .Register, image), look_at(8)] { assert !takes_codes(8, [ldc(9, 2, HANDLE), store], []) }
+}
+
+test "a register counts as a fragment shader's result only if the header says so" {
+    // One colour in r0 to r3, then the sample mask in r4 and depth in r5, if there are any. The rest is free.
+    for (last, fourth, fifth) in [(0u32, true, true), (1, false, true), (2, true, false), (3, false, false)] {
+        let header = fragment_header(0)
+        header[19] = last
+        assert !takes_codes(3, [], header) && takes_codes(4, [], header) == fourth && takes_codes(5, [], header) == fifth && takes_codes(6, [], header)
+    }
+}
+
 test "a jump through a table needs its entry in a register" {
     // As above, but with RZ, which nothing can write.
     let code = start()

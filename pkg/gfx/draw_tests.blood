@@ -587,3 +587,36 @@ test "depth targets of several sizes take turns in the same memory" {
         b.close()?
     } }
 }
+
+priv fn small(at: u64) -> Slice { Slice { texture: Texture { at, format: .Rgba8, width: 16, height: 16, layout: .Linear { stride: 64 } } } }
+
+test "targets that overlap are written back in order, and only if somebody reads the memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let (all, first, second) = (Slice { texture: target() }, small(TARGET), small(TARGET + 512))
+        let (red, green, blue) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0), color(0.0, 0.0, 1.0, 1.0))
+        let clear = [
+            Command.SetTargets { colors: [all], depth: .None }, .ClearColor { target: 0, value: red }
+            .SetTargets { colors: [first], depth: .None }, .ClearColor { target: 0, value: green }
+            .SetTargets { colors: [second], depth: .None }, .ClearColor { target: 0, value: blue }
+        ]
+        b.g.submit(clear)?
+        let before = b.g.work().submissions
+        for _ in 0..3 { b.g.submit(clear)? }
+        assert b.g.work().submissions == before + 3
+        let image = b.g.read(all)?
+        // Rows of 128 bytes: 4 of the first, 8 of the second, and the rest.
+        for t in [(0u32, [0u8, 255, 0, 255]), (3, [0, 255, 0, 255]), (4, [0, 0, 255, 255]), (11, [0, 0, 255, 255]), (12, [255, 0, 0, 255]), (31, [255, 0, 0, 255])] {
+            assert pixel(image, 7, t.0) == t.1
+        }
+        // The first is older than what the whole one got since, so nothing of it may come back.
+        b.g.submit([.SetTargets { colors: [first], depth: .None }, .ClearColor { target: 0, value: green }])?
+        b.g.submit([.SetTargets { colors: [all], depth: .None }, .ClearColor { target: 0, value: blue }])?
+        assert pixel(b.g.read(first)?, 3, 3, 16) == [0, 0, 255, 255]
+        // What the guest writes between lists is seen, also below what was drawn.
+        b.g.wait_all()?
+        b.write(TARGET, [9, 9, 9, 9])
+        assert pixel(b.g.read(all)?, 0, 0) == [9, 9, 9, 9]
+        b.close()?
+    } }
+}

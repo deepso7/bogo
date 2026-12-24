@@ -21,8 +21,14 @@ pub struct Gpu {
     known: Map<Texture, u64>
     /// Images that shaders have written, or read without a sampler.
     stored: Set<Texture>
-    /// Images the GPU changed since guest memory last had their contents.
+    /// Images the GPU changed since guest memory last had their contents. Where two of them share
+    /// memory, the later one has what is there now.
     ahead: Vec<u64>
+    /// Those of them that are on their way to guest memory.
+    leaving: Vec<u64>
+    /// Counts the calls that run commands. The guest only changes memory between them, so copies are
+    /// compared with it once in each.
+    round: u64
     buffers: Vec<Buffer>
     nothing: Option<StreamBuffer>
     order: Order
@@ -89,6 +95,9 @@ pub struct Work {
     /// What of it went to the GPU as textures and as buffers.
     pub textures: u64 = 0
     pub texturing: u64 = 0
+    /// Images that went back to guest memory.
+    pub returned: u64 = 0
+    pub returning: u64 = 0
     pub buffers: u64 = 0
     pub uniforms: u64 = 0
     pub sets: u64 = 0
@@ -102,6 +111,7 @@ pub fn Work.since(a: Work, b: Work) -> Work {
     Work {
         submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
         compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
+        returned: a.returned - b.returned, returning: a.returning - b.returning
         buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
         pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
     }
@@ -194,7 +204,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], buffers: [], nothing: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], round: 0, buffers: [], nothing: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}
     }
     for _ in 0..SLOTS {
@@ -325,6 +335,7 @@ pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fail
 priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
     let spans = [m.span for m in g.memory]
     check(commands, spans)?
+    g.round += 1
     g.begin()?
     let problem: Option<Error> = .None
     for k in 0..commands.len() {
@@ -427,6 +438,7 @@ pub fn Gpu.wait_all(mut g: Gpu) needs { Native, Tiling } fails { Error } { g.fin
 pub fn Gpu.read(mut g: Gpu, slice: Slice) -> Vec<u8> needs { Native, Tiling } fails { Error } {
     let spans = [m.span for m in g.memory]
     check([.Present(slice)], spans)?
+    g.round += 1
     g.begin()?
     let result = try g.keep(slice)
     g.end()?
@@ -621,18 +633,38 @@ fn Gpu.finish_landings(mut g: Gpu, span: Span, written: bool) needs { Native, Ti
 }
 
 fn Gpu.settle_images(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
-    let k: u64 = 0
-    while k < g.ahead.len() {
-        let n = g.ahead[k]
-        let i = g.images[n]
-        let same = own is .Some(t) && t == i.texture
-        if same || !i.span.overlaps(span) {
-            k += 1
-            continue
-        }
-        let _ = try g.ahead.swap_remove(k)
-        if !(replaced && span.holds(i.span)) { g.write_back(n)? }
+    if replaced {
+        // What is only partly under the new contents is older than them, and may never be needed.
+        g.ahead = [n for n in g.ahead if !span.holds(g.images[n].span)]
+        return
     }
+    let count = g.ahead.len()
+    let wanted = [g.images[n].span.overlaps(span) for n in g.ahead]
+    if own is .Some(t) {
+        // Contents that nothing else was drawn over since can be used as they are.
+        for k in 0..count {
+            if g.images[g.ahead[k]].texture != t { continue }
+            let newer = false
+            for n in k + 1..count { newer = newer || wanted[n] }
+            if !newer { return }
+        }
+    }
+    // Going from the newest to the oldest finds everything that must be in memory before another is.
+    for k in 0..count {
+        let n = count - 1 - k
+        for later in n + 1..count { if wanted[later] && g.images[g.ahead[n]].span.overlaps(g.images[g.ahead[later]].span) { wanted[n] = true } }
+    }
+    let out = [g.ahead[k] for k in 0..count if wanted[k]]
+    if out.len() == 0 { return }
+    g.ahead = [g.ahead[k] for k in 0..count if !wanted[k]]
+    for n in out {
+        g.write_back(n)?
+        g.leaving.push(n)
+    }
+    let now = g.submission
+    g.flush()?
+    g.finish(now)?
+    g.leaving.clear()
 }
 
 /// Everything read from this range so far must be read again.
@@ -675,5 +707,9 @@ priv fn Gpu.land(mut g: Gpu, l: Landing) needs { Native, Tiling } {
             store(at, if adds { std.u32.wrapping_add(load<u32>(at), value) } else { value })
         }
     }
-    if l.span.bytes > 0 { g.touch(l.span) }
+    if l.span.bytes == 0 { return }
+    let own: Option<(u64, u64)> = if l.what is .Level { image, .. } { .Some((image, g.images[image].checked)) } else { .None }
+    g.touch(l.span)
+    // An image has what it wrote itself.
+    if own is .Some(o) { g.images[o.0].checked = o.1 }
 }

@@ -238,8 +238,8 @@ priv fn Gpu.is_same(g: Gpu, k: u64, at: u64, bytes: u64) -> bool needs { C } {
 
 /// Copies levels the guest changed since the last time.
 priv fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling } fails { Error } {
-    if g.images[k].checked == g.submission { return }
-    g.images[k].checked = g.submission
+    if g.images[k].checked == g.round { return }
+    g.images[k].checked = g.round
     let t = g.images[k].texture
     if t.samples > 1 {
         if g.images[k].fresh { g.clear_new(k) }
@@ -474,8 +474,8 @@ fn Gpu.keep(mut g: Gpu, s: Slice) needs { Native, Tiling } fails { Error } {
     g.expect(Landing { span: NOWHERE, what: .Keep(f) })
 }
 
-/// Gives guest memory the contents of an image, and waits for that. Contents that can't be the
-/// guest's stay with the GPU.
+/// Gives guest memory the contents of an image once this submission is done. Contents that can't be
+/// the guest's stay with the GPU.
 fn Gpu.write_back(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
     if !g.images[k].can_return() { return }
     let t = g.images[k].texture
@@ -486,20 +486,36 @@ fn Gpu.write_back(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
             g.expect(Landing { span: g.images[k].span, what: .Level { from, image: k, level, layer } })
         }
     }
-    let now = g.submission
-    g.flush()?
-    g.finish(now)?
 }
 
 /// Writes a level to guest memory, unless the guest has written there itself since.
 fn Gpu.land_level(mut g: Gpu, from: Fetched, k: u64, level: u32, layer: u32) needs { Native, Tiling } {
+    let before = g.now()
     let l = g.images[k].places.levels[level]
     let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
-    if !g.is_same(k, at, l.bytes) { return }
+    if !g.is_same(k, at, l.bytes) {
+        g.images[k].checked = 0
+        return
+    }
     let bytes = read_bytes(g.images[k].shadow + at, l.bytes)
     tile(g.images[k].texture, l, from.rows(), mut bytes)
     let _ = C.copy_in(g.images[k].shadow + at, bytes)
-    let _ = C.copy_in(g.host(g.images[k].span.at) + at, bytes)
+    let start = g.images[k].span.at + at
+    let _ = C.copy_in(g.host(start), bytes)
+    // Newer images here must not take this for something the guest wrote.
+    let newer = g.ahead.clone()
+    let found = false
+    for n in g.leaving {
+        if found { newer.push(n) }
+        found = found || n == k
+    }
+    for n in newer {
+        let s = g.images[n].span
+        let (from, to) = (std.num.max(s.at, start), std.num.min(s.end(), start + l.bytes))
+        if from < to && g.images[n].texture.samples == 1 { let _ = C.copy(g.images[n].shadow + (from - s.at), g.host(from), to - from) }
+    }
+    g.work.returned += l.bytes
+    g.work.returning += g.now() - before
 }
 
 // Copies the guest asks for.

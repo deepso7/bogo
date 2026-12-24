@@ -99,9 +99,23 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false) -> u64 needs { Nati
     let texture = Texture { format: t.format.plain(), ..t }
     let known = g.known.lookup(texture)
     let k = if known is .Some(n) { n } else { g.add_image(texture)? }
+    // The rest of an array or the other levels aren't replaced by drawing to one of them.
+    let all = replaced && t.levels == 1 && t.layers == 1 && t.depth == 1
+    // This can end the submission, which does the clears that wait. If they are for this image, they
+    // would be lost when it's read from guest memory afterwards.
+    let (colors, depth, stencil) = (g.state.clear_colors, g.state.clear_depth, g.state.clear_stencil)
+    g.state.forget_clears()
+    let result = try g.update_image(k, texture, all)
+    g.state.clear_colors = colors
+    g.state.clear_depth = depth
+    g.state.clear_stencil = stencil
+    result?
+    k
+}
+
+priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool) needs { Native, Tiling } fails { Error } {
     g.settle(g.images[k].span, .Some(texture), replaced)?
     g.refresh_image(k, replaced)?
-    k
 }
 
 fn Texture.can_be_cube(t: Texture) -> bool { t.form is .Plane && t.samples == 1 && t.width == t.height && t.layers >= 6 }
@@ -234,8 +248,6 @@ priv fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Ti
     }
     let fresh = g.images[k].fresh
     g.images[k].fresh = false
-    // The rest of an array or the other levels aren't replaced by drawing to one of them.
-    let skip = replaced && t.levels == 1 && t.layers == 1 && t.depth == 1
     let host = g.host(t.at)
     let (start, before) = (g.now(), g.work.texturing)
     for layer in 0..t.layers {
@@ -247,7 +259,7 @@ priv fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Ti
                 if g.is_same(k, at, l.bytes) { continue }
             }
             let _ = C.copy(g.images[k].shadow + at, host + at, l.bytes)
-            if !skip { g.upload(k, level, layer, g.images[k].shadow + at)? }
+            if !replaced { g.upload(k, level, layer, g.images[k].shadow + at)? }
         }
     }
     g.work.comparing += g.now() - start - (g.work.texturing - before)

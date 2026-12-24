@@ -546,3 +546,44 @@ test "a condition leaves draws and clears out, and numbers are announced in orde
         b.close()?
     } }
 }
+
+test "depth targets of several sizes take turns in the same memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let sampled = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        let depth = Slice { texture: target(DEPTH_TARGET, .D32Float) }
+        let picture = Slice { texture: target() }
+        // The last ones end inside the big one, after 8 and 16 of its rows.
+        let small = [Slice { texture: Texture { at: DEPTH_TARGET, format: .D32Float, width: side, height: side, layout: .Linear { stride: side * 4 } } } for side in [22u32, 16]]
+        b.g.submit(setup(target(), p, 192))?
+        // Whether each part is a submission of its own, and whether something comes between clear and draw.
+        for t in [(true, true), (true, false), (false, true), (false, false)] {
+            let (apart, between) = t
+            for z in [0.25f32, 0.5, 0.75, 0.5, 0.25] {
+                let parts: Vec<Vec<Command>> = []
+                parts.push([.Update { at: VERTICES, bytes: box(-1.0, -1.0, 1.0, 1.0, z, [1.0, 0.0, 0.0, 1.0]) }, .SetProgram(p), .SetTargets { colors: [picture], depth: .None }, .ClearColor { target: 0, value: BLACK }])
+                for s in small { parts.push([.SetTargets { colors: [], depth: .Some(s) }, .ClearDepth { depth: .Some(1.0), stencil: .None }, .Update { at: RESULT, bytes: [1, 2, 3, 4] }]) }
+                parts.push([.SetTargets { colors: [picture], depth: .Some(depth) }, .ClearDepth { depth: .Some(1.0), stencil: .None }])
+                if between { parts.push([.Update { at: RESULT, bytes: [1, 2, 3, 4] }]) }
+                parts.push([.SetBlend { targets: [Blend { write_mask: 0 }], constant: [0.0; 4] }, .SetDepth(Depth { on: true, write: true, compare: .LessEqual }), draw(0, 6)])
+                parts.push([
+                    .SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .Some(depth) }, .SetProgram(sampled), .SetDepth(Depth {})
+                    .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: depth.texture }, sampler: Sampler {} }, draw(0, 6)
+                ])
+                parts.push([
+                    .SetTargets { colors: [picture], depth: .Some(depth) }, .SetProgram(p), .SetBlend { targets: [Blend {}], constant: [0.0; 4] }
+                    .SetDepth(Depth { on: true, compare: .Equal }), draw(0, 6)
+                ])
+                if apart { for c in parts { b.g.submit(c)? } } else {
+                    let all: Vec<Command> = []
+                    for c in parts { add(mut all, c) }
+                    b.g.submit(all)?
+                }
+                let image = b.g.read(picture)?
+                for y in 0..SIDE { assert pixel(image, 3, y)[0] == 255 }
+            }
+        }
+        b.close()?
+    } }
+}

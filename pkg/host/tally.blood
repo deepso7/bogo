@@ -1,0 +1,78 @@
+/// Counts each distinct call of each thread and what it answers, if `Options.calls` asks for it. For a
+/// program that runs but doesn't go on: an early table beside a late one shows what it asks again and
+/// again, and which answers never change.
+namespace host
+
+/// `TALLIES` for each thread. Only the thread writes there, apart from `take_tallies`.
+priv const TALLIES: u64 = 1024
+/// How far from its place an entry may be. A call that finds none isn't counted.
+priv const TALLY_STEPS: u64 = 32
+priv const TALLY_BYTES: u64 = MAX_THREADS * TALLIES * 48
+
+/// One place in the program that calls one function. Unused if `pc` is 0.
+@repr(C) @derive(Copy)
+priv struct Tally {
+    pc: u64
+    caller: u64
+    /// `x0` after the call, the first time since the table was last written, and the last time.
+    first: u64
+    last: u64
+    code: u32
+    times: u32
+    /// How many times the answer was another than the time before.
+    changes: u32
+    unused: u32
+}
+
+priv fn count_call(list: u64, pc: u64, caller: u64, code: u32, answer: u64) needs { std.Unsafe } {
+    let table = at<Tally>(list)
+    let start = std.u64.wrapping_mul(pc / 4 ^ caller * 8, 0x9E37_79B9_7F4A_7C15) >> 54
+    for step in 0..TALLY_STEPS {
+        let n = (start + step) % TALLIES
+        let t = table.read_at(n)
+        if t.pc == 0 {
+            table.write_at(n, Tally { pc, caller, first: answer, last: answer, code, times: 1, changes: 0, unused: 0 })
+            return
+        }
+        if t.pc != pc || t.caller != caller { continue }
+        let changed = t.times > 0 && t.last != answer
+        table.write_at(n, Tally {
+            first: if t.times == 0 { answer } else { t.first }, last: answer
+            times: std.u32.saturating_add(t.times, 1), changes: std.u32.saturating_add(t.changes, if changed { 1 } else { 0 }), ..t
+        })
+        return
+    }
+}
+
+/// What was counted since the last time, and starts again. The thread goes on meanwhile, so a call
+/// may be missing.
+priv fn take_tallies(list: u64) -> Vec<Tally> needs { std.Unsafe } {
+    let table = at<Tally>(list)
+    let out: Vec<Tally> = []
+    for n in 0..TALLIES {
+        let t = table.read_at(n)
+        if t.times == 0 { continue }
+        out.push(t)
+        table.write_at(n, Tally { times: 0, changes: 0, ..t })
+    }
+    out
+}
+
+/// The table of all threads. It has addresses of the program's data in it, but none of the data.
+priv fn call_table(h: Host, pictures: u64) -> str needs { C, std.Unsafe } {
+    let out = "calls during $pictures pictures:\n"
+    for i in 0..MAX_THREADS {
+        let list = take_tallies(h.tallies + i * TALLIES * std.mem.size_of<Tally>())
+        if list.is_empty() { continue }
+        out.push("guest thread $i calls\n")
+        for t in list {
+            let name = call_name(h, Recent { pc: t.pc, code: t.code, times: t.times })
+            out.push("  $name from ${short_place(h, t.caller)}: ${answers(t)}\n")
+        }
+    }
+    out
+}
+
+priv fn answers(t: Tally) -> str {
+    if t.changes == 0 { "${t.times} times, always ${hex(t.last)}" } else { "${t.times} times, changed ${t.changes} times, ${hex(t.first)} to ${hex(t.last)}" }
+}

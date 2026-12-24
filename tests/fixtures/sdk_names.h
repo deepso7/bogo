@@ -127,7 +127,7 @@ SDK(u32, native_window, "_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", void **, v
 
 // Assembly, because so many different types aren't worth declaring.
 #define CALL_READY(name) "mov x0, xzr\n mov x1, xzr\n mov x2, xzr\n mov x3, xzr\n bl " name "\n cbnz x0, 1f\n"
-static NOINLINE u64 get_ready(void) {
+__attribute__((unused)) static NOINLINE u64 get_ready(void) {
     register u64 result __asm__("x0");
     __asm__ volatile(READY(CALL_READY) "1:\n" : "=r"(result) : : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "cc", "memory");
     return result;
@@ -204,12 +204,12 @@ const char *EOS_EResult_ToString(s32 result);
 void *EOS_Platform_Create(const void *options);
 s32 EOS_Auth_GetLoginStatus(void *auth, void *account);
 
-static int equal(const char *a, const char *b, u64 size) {
+__attribute__((unused)) static int equal(const char *a, const char *b, u64 size) {
     for (u64 i = 0; i < size; i++) if (a[i] != b[i]) return 0;
     return 1;
 }
 
-static u32 write_some(const char *name, const void *from, u64 size) {
+__attribute__((unused)) static u32 write_some(const char *name, const void *from, u64 size) {
     u64 file;
     u32 flush = 1, result = open_file(&file, name, WRITE | APPEND);
     if (result) return result;

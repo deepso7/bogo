@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load"
+fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -429,6 +429,47 @@ test_killed_save() {
     keep_save=
     [ "$checked" -ge 5 ] || fail "$1: a killed program's save" "only $checked programs had saved anything before they were killed"
     echo "$1: $bad of $checked saves were wrong after the program was killed"
+}
+
+# Sound that the program's own SDK renders, and what is said when it can't. $2 is how often the app goes home.
+test_audio() {
+    expect "$1" audio 0 0 '*sound: all right*result: returned 0' || return 0
+    if [ "$1" != shell ]; then
+        read_report "$1"
+        case $output in *"sound: renderer 0 made "*" frames of 5 ms in "*) ;; *) fail "$1 audio: the report has no line about the renderer" "$output" ;; esac
+    fi
+    expect "$1" audio 2 0 "*what the program's SDK renders isn't where bogo looks for it*sound: all right*" || true
+    expect "$1" audio 3 0 "*no revision where it should be*refuses to render on the main processor*unknown processor or mode*sound: all right*" || true
+    if [ "$1" = app ]; then test_audio_pauses "$2"; else echo "$1: the program's SDK rendered its sound"; fi
+}
+
+audio_log() { "$ADB" logcat -d -v raw -T "$since" -s bogo:V </dev/null; }
+
+# Waits until the tone has played for $1 more seconds, about.
+tone_goes_on() {
+    wanted=$(($(audio_log | grep -c '^milliseconds for 200 frames') + $1))
+    for _ in $(seq 60); do
+        [ "$(audio_log | grep -c '^milliseconds for 200 frames')" -lt "$wanted" ] || return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+test_audio_pauses() {
+    open_app audio 1
+    going=yes
+    tone_goes_on 12 || going=
+    for i in $(seq "$1"); do
+        "$ADB" shell input keyevent KEYCODE_HOME </dev/null && sleep "1.$((i % 10))"
+        "$ADB" shell am start -n "$app/android.app.NativeActivity" </dev/null >/dev/null 2>&1
+        [ -n "$going" ] && tone_goes_on 2 || going=
+    done
+    tone_goes_on 6 || going=
+    "$ADB" shell input keyevent KEYCODE_BACK </dev/null && sleep 2
+    output=$(audio_log)
+    case $going$output in yes*"no frame for two seconds"*) fail "app audio: a program waited for a frame that didn't come" "$output" ;; yes*"result: closed"*) ;; *) fail "app audio: the sound didn't go on, or the app didn't close" "$output"; return ;; esac
+    read_report app
+    echo "$output" | sed -n 's/^.*sound: renderer/app: renderer/p'
 }
 
 # The app's controller and its way to the background and back, as the program hears of them.

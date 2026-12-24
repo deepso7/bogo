@@ -7,6 +7,7 @@ pub shareable extern service Entry {
     @c_symbol("bogo_sdk_call") fn call() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("bogo_sdk_signals") fn signals() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_sdk_keep_saves") fn keep_saves() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_sdk_vsync") fn vsync() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_audio_call") fn audio_call() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("bogo_audio_render") fn audio_render() -> std.ffi.CFn<fn(u64, u64, u64)>
 }
@@ -34,6 +35,8 @@ pub struct Options {
     pub save: str = ""
     /// One of the Switch's names for a language; see `language_for`.
     pub language: str = "en-US"
+    /// The time zone's place, such as "Europe/Berlin".
+    pub zone: str = "UTC"
     pub devices: Devices = NO_DEVICES
 }
 
@@ -56,6 +59,9 @@ struct Fixed {
     committed: u64
     /// Guards the `Sound` and the line.
     sound_lock: u64
+    /// Held while the font is read.
+    font_lock: u64
+    font: u64
     state: u64
     files: u64
     sound: u64
@@ -73,6 +79,7 @@ struct Fixed {
     rom: u64
     save: u64
     language: u64
+    zone: u64
     devices: Devices
     // From `connect`.
     host: u64
@@ -88,28 +95,37 @@ struct State {
     shared: u32
     /// The next question about the network request is the first since it was made.
     on_hold: u32
+    clock: ClockContext
+    /// What each session is; see sessions.blood.
+    sessions: [u8; 64]
+    /// The handles of the events for a new picture, and whether the thread for them runs.
+    vsync: [u32; 4]
+    vsync_runs: u32
 }
+
+/// Where the `State` is, behind the `Fixed`.
+const STATE_PLACE: u64 = 0x1000
 
 /// Prepares the records. The program's folders aren't touched before it asks for them.
 pub fn new_sdk(o: Options) -> System needs { host.C, std.Unsafe } fails { host.Error } {
     // The low bits of the address say which function was called; see `functions`.
     let page = image.align_up(host.allocate(image.HOST_PAGE * 4)?, image.HOST_PAGE)
     let locks = page + 0x800
-    for n in 0..5u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
+    for n in 0..6u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
     let bell = locks + 0x200
     let _ = host.C.sem_init(bell, 0, 0)
     let _ = host.C.sem_init(bell + 64, 0, 0)
     let line = switch.audio.new_line(switch.audio.Output { data: o.devices.data, play: o.devices.play, queued: o.devices.queued, gaps: o.devices.gaps }, locks + 192)?
     let s = Fixed {
-        lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, settle_lock: locks + 256, bell, committed: bell + 64
-        state: page + 0x1000, files: host.allocate(std.mem.size_of<Files>())?, sound: host.allocate(std.mem.size_of<Sound>())?, line, audio: switch.audio.new_audio(line, bell)?
+        lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, settle_lock: locks + 256, font_lock: locks + 320, bell, committed: bell + 64
+        font: host.allocate(std.mem.size_of<Font>())?, state: page + STATE_PLACE, files: host.allocate(std.mem.size_of<Files>())?, sound: host.allocate(std.mem.size_of<Sound>())?, line, audio: switch.audio.new_audio(line, bell)?
         polls: host.allocate(host.MAX_THREADS * std.mem.size_of<Poll>())?
         page: image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE), told: page + image.HOST_PAGE
-        rom: store_text(o.rom)?, save: store_text(o.save)?, language: store_text(o.language)?, devices: o.devices
+        rom: store_text(o.rom)?, save: store_text(o.save)?, language: store_text(o.language)?, zone: store_text(o.zone)?, devices: o.devices
         host: 0, create_event: 0, writing_end: 0
     }
     host.at<Fixed>(page).write(s)
-    host.at<State>(s.state).write(State { applet: NEW_APPLET, controllers: NEW_CONTROLLERS, shared: 0, on_hold: 0 })
+    host.at<State>(s.state).write(State { applet: NEW_APPLET, controllers: NEW_CONTROLLERS, shared: 0, on_hold: 0, clock: NO_CONTEXT, sessions: [0; 64], vsync: [0; 4], vsync_runs: 0 })
     set_up_files(s)
     System { address: page }
 }
@@ -157,6 +173,11 @@ priv const AREA_SOUND: u64 = 3
 priv const AREA_SYSTEM: u64 = 4
 priv const AREA_STAND_INS: u64 = 5
 priv const AREA_ONLINE: u64 = 6
+priv const AREA_CLOCKS: u64 = 7
+priv const AREA_FONTS: u64 = 8
+priv const AREA_SESSIONS: u64 = 9
+priv const AREA_SENSORS: u64 = 10
+priv const AREA_OFFLINE: u64 = 11
 
 /// What the program can call.
 pub fn functions(s: System) -> Vec<host.Function> needs { std.Unsafe, Entry } {
@@ -168,6 +189,11 @@ pub fn functions(s: System) -> Vec<host.Function> needs { std.Unsafe, Entry } {
     add_names(mut out, s, AREA_SYSTEM, [c.0.clone() for c in SYSTEM_CALLS])
     add_names(mut out, s, AREA_STAND_INS, [c.0.clone() for c in STAND_INS])
     add_names(mut out, s, AREA_ONLINE, [c.0.clone() for c in ONLINE_CALLS])
+    add_names(mut out, s, AREA_CLOCKS, [c.0.clone() for c in CLOCK_CALLS])
+    add_names(mut out, s, AREA_FONTS, [c.0.clone() for c in FONT_CALLS])
+    add_names(mut out, s, AREA_SESSIONS, [c.0.clone() for c in SESSION_CALLS])
+    add_names(mut out, s, AREA_SENSORS, [c.0.clone() for c in SENSOR_CALLS])
+    add_names(mut out, s, AREA_OFFLINE, [c.0.clone() for c in OFFLINE_CALLS])
     out
 }
 
@@ -193,6 +219,11 @@ priv fn call(ctx: u64, guest: u64, data: u64) {
             AREA_SOUND => c.sound(SOUND_CALLS[n].1)
             AREA_SYSTEM => c.system(SYSTEM_CALLS[n].1)
             AREA_ONLINE => c.online(n)
+            AREA_CLOCKS => c.clocks(CLOCK_CALLS[n].1)
+            AREA_FONTS => c.fonts(FONT_CALLS[n].1)
+            AREA_SESSIONS => c.sessions(SESSION_CALLS[n].1)
+            AREA_SENSORS => c.sensors(SENSOR_CALLS[n].1)
+            AREA_OFFLINE => c.offline(n)
             _ => c.stand_in(STAND_INS[n].1, STAND_INS[n].2)
         }
         host.at<u64>(ctx).write(answer)
@@ -229,6 +260,11 @@ priv fn Call.name(c: Call) -> str {
         AREA_SOUND => SOUND_CALLS[n].0.clone()
         AREA_SYSTEM => SYSTEM_CALLS[n].0.clone()
         AREA_ONLINE => ONLINE_CALLS[n].0.clone()
+        AREA_CLOCKS => CLOCK_CALLS[n].0.clone()
+        AREA_FONTS => FONT_CALLS[n].0.clone()
+        AREA_SESSIONS => SESSION_CALLS[n].0.clone()
+        AREA_SENSORS => SENSOR_CALLS[n].0.clone()
+        AREA_OFFLINE => OFFLINE_CALLS[n].0.clone()
         _ => STAND_INS[n].0.clone()
     })
 }
@@ -273,6 +309,16 @@ fn Call.shared_page(c: Call) -> u64 needs { host.Native } {
         State { shared: if works { 1 } else { 0 }, ..s }
     })
     if works { c.s.page } else { 0 }
+}
+
+/// Puts a short text in the shared page, and answers where.
+fn Call.shared_text(c: Call, text: str) -> u64 needs { host.Native } {
+    let page = c.shared_page()
+    if page == 0 { return 0 }
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    let _ = host.C.copy_in(page + SHARED_RESULT, bytes)
+    page + SHARED_RESULT
 }
 
 /// What is where in the shared page.

@@ -10,13 +10,19 @@ What the Switch's SDK would ask the system's services for: files, saves, control
 | `applet.blood` | `nn::oe`: news, focus, operation mode, language |
 | `controllers.blood` | `nn::hid`: the one controller, and vibration |
 | `sound.blood` | `nn::audio`'s outputs. The renderer and Opus are in `systems/switch/audio` |
-| `system.blood` | The user, the network, the time, the screen, the system's windows, and all the stand-ins |
+| `time.blood` | `nn::time`: clocks, dates, time zones |
+| `fonts.blood` | `nn::pl`: one of Android's fonts in place of the system's |
+| `sensors.blood` | Motion, touch, keyboard and mouse, none of which is there |
+| `sessions.blood` | Services that a program talks to itself |
+| `offline.blood` | Local wireless, amiibo, friends, news, reports, the album: what a console without them says |
+| `vsync.blood` | The event for a new picture |
+| `system.blood` | The user, the network, the screen, the system's windows, and all the stand-ins |
 | `online.blood` | Loading a library of the program's own, and Epic Online Services, the one that bogo answers for |
 | `signals.blood` | The thread that signals the program's events |
 | `results.blood` | Result codes |
 
 ```blood
-let s = sdk.new_sdk(sdk.Options { rom, save, language, devices })?
+let s = sdk.new_sdk(sdk.Options { rom, save, language, zone, devices })?
 options.functions = sdk.functions(s)      // for host.Options
 let p = host.load(dir, options)?
 sdk.connect(s, p)?                        // before host.run
@@ -28,11 +34,11 @@ Each file has a table of linker names and an `enum`, and a `match` answers each.
 
 ## Real, and stand-ins
 
-These do what they say: files, saves, folders, the controller, vibration if the device has it, sound, news about focus, the time, the language.
+These do what they say: files, saves, folders, the controller, vibration if the device has it, sound, news about focus, clocks and dates, random numbers, the language.
 
-These have one fixed answer, as on a console in that state: docked, 1920 by 1080, more performance; one user called Player; no network, no sockets, no microphone, no add-ons, no other modules. The system's own windows, such as the keyboard, can't be opened. A program that asks for a socket, a module or a clock speed is noted in the log once.
+These have one fixed answer, as on a console in that state: docked, 1920 by 1080, more performance; one user called Player; no network, no sockets, no microphone, no add-ons, no other modules, no local wireless, no amiibo reader, no friends, no album. The controller lies still, and nobody can touch the screen, as on a television. No name counts as a bad word. The system's own windows, such as the keyboard, can't be opened. A program that asks for a socket, a module or a clock speed is noted in the log once.
 
-Everything in `STAND_INS` does nothing. The log says so once for each function, and why that is all right.
+Everything in `STAND_INS` and `offline.blood` does nothing. The log says so once for each function, and why that is all right.
 
 ## Files
 
@@ -86,6 +92,16 @@ It always looks switched off. Hades has a thread that asks for it without a paus
 
 A game that brings Epic Online Services loads it with `nn::ro` and stops if that fails. bogo says that it is loaded, and then `EOS_Initialize` answers "no connection". Nobody is logged in, and no request gets an answer. `docs/research/07-hades.md` compares this with loading the library.
 
+## Services that a program asks itself
+
+Some programs bring the client of a service and only use the SDK to send its messages. `sessions.blood` gives them a session if the service is in `SERVED`: every request succeeds, and all that comes back is 0. A service may only be there if that is true. `olsc:u` is, because "no save is backed up online" is 0 for every user. Other services are refused, as if they weren't there, and the log names them. A session's message must fit into the 256 bytes that every thread has for it.
+
+If the SDK itself asks for a service that bogo should have answered for, its name appears in the same place.
+
+## Fonts
+
+Nintendo's fonts can't be given away, so all six are the same one of Android's, Roboto. The signs for the console's buttons aren't in it, nor are Chinese, Japanese and Korean. Android has those in a collection of fonts, which would have to be taken apart first. Games bring fonts of their own for nearly everything.
+
 ## What was compared
 
 - **nxnative** (`dm/host/hle_*.c`) replaces the functions at the same place. Most names, many layouts and the order of `nn::oe` messages are from there; see `NOTICE`.
@@ -97,7 +113,7 @@ A game that brings Epic Online Services loads it with `nn::ro` and stops if that
 
 ## Not there
 
-- More than one controller, motion, touch, separate halves.
+- More than one controller, real motion, touch, separate halves.
 - `nn::audio`'s inputs. Its renderer is in `systems/switch/audio`.
 - Error dialogs, the keyboard, web pages, choosing a user.
 - Loading modules while the program runs.

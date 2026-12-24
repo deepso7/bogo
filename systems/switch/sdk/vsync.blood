@@ -1,0 +1,56 @@
+/// The event for a new picture on the screen, which programs may pace themselves by. A thread of ours
+/// signals it 60 times a second, however fast the real screen is.
+namespace switch.sdk
+
+const MAX_VSYNC: u64 = 4
+priv const PICTURE_NS: u64 = 16_666_667
+
+/// `nn::vi::GetDisplayVsyncEvent(event, display)`
+fn Call.vsync_event(c: Call) -> u64 needs { host.Native, Entry } {
+    let handle = c.make_event(c.arg(0), true)
+    if handle == 0 { return BAD_POINTER }
+    let (found, first) = (false, false)
+    change_state(c.s, { s =>
+        let all = s.vsync
+        for i in 0..MAX_VSYNC {
+            if all[i] != 0 { continue }
+            all[i] = handle
+            found = true
+            first = s.vsync_runs == 0
+            return State { vsync: all, vsync_runs: 1, ..s }
+        }
+        s
+    })
+    if !found { c.once("the program has more than $MAX_VSYNC events for the screen, so this one never comes") }
+    let id: u64 = 0
+    if first && host.C.pthread_create(mut id, 0, Entry.vsync(), c.s.state - STATE_PLACE) != 0 { c.once("warning: there is no thread for the screen's event, so it never comes") }
+    SUCCESS
+}
+
+@c_fn("bogo_sdk_vsync")
+priv fn run_vsync(address: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        host.name_thread("bogo vsync")
+        host.set_own_nice(-10)
+        let s = fixed_at(address)
+        let clock = host.at<host.Host>(s.host).read().clock
+        let next = host.clock_time(clock)
+        while true {
+            let now = host.clock_time(clock)
+            // What was missed stays missed.
+            next = std.num.max(next + PICTURE_NS, now)
+            host.sleep_on(clock, next - now)
+            for h in state_of(s).vsync { if h != 0 && !host.signal(host.at<host.Host>(s.host).read(), h) { forget_vsync(s, h) } }
+        }
+    } }
+    0
+}
+
+/// The program has closed the event.
+priv fn forget_vsync(s: Fixed, handle: u32) needs { host.C, std.Unsafe } {
+    change_state(s, { s =>
+        let all = s.vsync
+        for i in 0..MAX_VSYNC { if all[i] == handle { all[i] = 0 } }
+        State { vsync: all, ..s }
+    })
+}

@@ -18,22 +18,33 @@ struct Program {
     /// Whether it's a compute shader, in `vertex`, that starts as `launch` says.
     compute: u64
     launch: Launch
+    /// Where the shaders have their constants, or 0.
+    vertex_constants: u64
+    fragment_constants: u64
 }
 
-priv const NO_LAUNCH: Launch = Launch { size: [1; 3], shared_bytes: 0 }
+/// A shader's machine code with its header, if it's not a compute shader, and its own constants after it,
+/// `constants` bytes from the start. 0 if there are none.
+@derive(Copy)
+pub struct Code { pub range: Range, pub constants: u64 = 0 }
+
+const NO_CODE: Code = Code { range: Range { at: 0, bytes: 0 } }
+
+priv const NO_LAUNCH: Launch = Launch { size: [1; 3], shared_bytes: 0, scratch_bytes: 0 }
 
 fn program_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Program> needs { std.Unsafe } { host.at<Program>(g.programs + n * std.mem.size_of<Program>()) }
 
 /// Copies a program's shaders and answers its number. `.None` if there is no room.
-fn add_program(g: Graphics, vertex: Range, fragment: Range, signed_depth: bool = false, compute: Option<Launch> = .None) -> Option<u32> needs { host.C, std.Unsafe } {
-    let copy = store_bytes(vertex, fragment) ?? { return .None }
+fn add_program(g: Graphics, vertex: Code, fragment: Code, signed_depth: bool = false, compute: Option<Launch> = .None) -> Option<u32> needs { host.C, std.Unsafe } {
+    let copy = store_bytes(vertex.range, fragment.range) ?? { return .None }
     let _ = host.C.mutex_lock(g.lock)
     let n = host.at<Shared>(g.shared).read().program_count
     let fits = n.to_u64() < MAX_PROGRAMS
     if fits {
         program_place(g, n.to_u64()).write(Program {
-            vertex: Range { at: copy, bytes: vertex.bytes }, fragment: Range { at: copy + vertex.bytes, bytes: fragment.bytes }, ready: Range { at: 0, bytes: 0 }
+            vertex: Range { at: copy, bytes: vertex.range.bytes }, fragment: Range { at: copy + vertex.range.bytes, bytes: fragment.range.bytes }, ready: Range { at: 0, bytes: 0 }
             needs: Range { at: 0, bytes: 0 }, signed_depth: one_bit(signed_depth).to_u64(), compute: one_bit(compute.is_some()).to_u64(), launch: compute ?? NO_LAUNCH
+            vertex_constants: vertex.constants, fragment_constants: fragment.constants
         })
         host.at<Shared>(g.shared).write(Shared { program_count: n + 1, ..host.at<Shared>(g.shared).read() })
     }
@@ -51,7 +62,10 @@ priv fn store_bytes(a: Range, b: Range) -> Option<u64> needs { host.C } {
 }
 
 fn source_of(p: Program) -> Source needs { host.C } {
-    Source { vertex: host.read_bytes(p.vertex.at, p.vertex.bytes), fragment: host.read_bytes(p.fragment.at, p.fragment.bytes), signed_depth: p.signed_depth != 0, compute: if p.compute != 0 { .Some(p.launch) } else { .None } }
+    Source {
+        vertex: host.read_bytes(p.vertex.at, p.vertex.bytes), fragment: host.read_bytes(p.fragment.at, p.fragment.bytes), signed_depth: p.signed_depth != 0
+        compute: if p.compute != 0 { .Some(p.launch) } else { .None }, vertex_constants: p.vertex_constants, fragment_constants: p.fragment_constants
+    }
 }
 
 /// Program `n`, once it has been translated. `.None` if there is no such program.

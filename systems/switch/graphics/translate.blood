@@ -3,7 +3,7 @@ namespace switch.graphics
 
 /// Raise this when the same shader starts to translate differently, or old results stay in use. The
 /// test "a new translator needs a new version" says when.
-priv const VERSION: u32 = 6
+priv const VERSION: u32 = 7
 
 /// A program as it gave it to us: the machine code of its shaders, with their headers. Without a
 /// fragment shader only depth is drawn. A compute shader is alone, in the place of the vertex shader,
@@ -38,10 +38,41 @@ pub struct Launch {
 }
 
 /// Something that changes the translation and isn't in the shaders: that a vertex attribute, colour
-/// target, texture or image holds whole numbers, or that a texture is a buffer. Whatever has no fact
-/// holds floats and isn't one.
+/// target, texture or image holds whole numbers, or that a texture isn't a plane with one sample. What
+/// has no fact holds floats and is one, or a cube or several planes, which shaders always say themselves.
 @derive(Copy, Eq, Hash)
-struct Fact { about: About, index: u32, number: gfx.Number, buffer: bool = false }
+struct Fact { about: About, index: u32, number: gfx.Number, form: BoundForm = .Plane }
+
+@derive(Copy, Eq, Hash)
+enum BoundForm { Plane, Samples, Line, Volume, Buffer }
+
+fn form_of(t: gfx.Texture) -> BoundForm {
+    match t.form {
+        .Line => .Line
+        .Plane => if t.samples > 1 { .Samples } else { .Plane }
+        .Volume => .Volume
+    }
+}
+
+/// How a shader sees a texture of this form that it says nothing else about.
+priv fn view_for(f: BoundForm) -> Option<spirv.View> {
+    match f {
+        .Plane => .None
+        .Samples => .Some(spirv.View { shape: .Plane, multisampled: true })
+        .Line => .Some(spirv.View { shape: .Line })
+        .Volume => .Some(spirv.View { shape: .Volume })
+        .Buffer => .Some(spirv.View { shape: .Buffer })
+    }
+}
+
+priv fn BoundForm.fits(f: BoundForm, t: gfx.TextureSlot) -> bool {
+    match f {
+        .Plane | .Samples => t.multisampled == (f == .Samples) && !(t.shape is .Line | .Lines | .Volume | .Buffer)
+        .Line => t.shape is .Line | .Lines
+        .Volume => t.shape is .Volume
+        .Buffer => t.shape is .Buffer
+    }
+}
 
 @derive(Copy, Eq, Hash)
 enum About { Attribute, Color, VertexTexture, FragmentTexture, ComputeTexture, VertexImage, FragmentImage, ComputeImage }
@@ -122,13 +153,12 @@ fn float_bits(can: gfx.Abilities) -> u32 {
 }
 
 priv fn options(stage: gfx.Stage, facts: [Fact], floats: u32) -> maxwell.Options {
-    let buffer: Option<spirv.View> = .Some(spirv.View { shape: .Buffer })
     maxwell.Options {
         // pkg/gfx has a descriptor set for each stage.
         set: if stage == .Fragment { 1 } else { 0 }
         attributes: [to_maxwell(number_of(facts, .Attribute, n)) for n in 0..32u32]
         colors: [to_maxwell(number_of(facts, .Color, n)) for n in 0..8u32]
-        textures: [maxwell.TextureFact { handle: handle_of(f.index), number: to_maxwell(f.number), view: if f.buffer { buffer } else { .None } } for f in facts if f.about == texture_of(stage)]
+        textures: [maxwell.TextureFact { handle: handle_of(f.index), number: to_maxwell(f.number), view: view_for(f.form) } for f in facts if f.about == texture_of(stage)]
         images: [maxwell.ImageFact { handle: handle_of(f.index), number: to_maxwell(f.number) } for f in facts if f.about == image_of(stage)]
         floats: maxwell.FloatControls { flushes_denormals: floats & 1 != 0, keeps_denormals: floats & 2 != 0, keeps_special: floats & 4 != 0 }
         storage_alignment: gfx.STORAGE_ALIGNMENT.to_u32()
@@ -268,13 +298,14 @@ fn matters(f: Fact, r: Ready, compute: bool) -> bool {
 }
 
 priv fn uses(s: gfx.Shader, stage: gfx.Stage, f: Fact) -> bool {
-    if f.about == texture_of(stage) { return s.textures.any({ t => t.slot == f.index }) }
+    if f.about == texture_of(stage) { return s.textures.any({ t => t.slot == f.index && (f.number != .Float || !f.form.fits(t)) }) }
     f.about == image_of(stage) && s.images.any({ i => i.slot == f.index })
 }
 
 // Results as bytes, for files and for handing them to the render thread.
 
 priv const NUMBERS: [gfx.Number; 3] = [.Float, .Int, .Uint]
+priv const FORMS: [BoundForm; 5] = [.Plane, .Samples, .Line, .Volume, .Buffer]
 priv const TEXTURE_SHAPES: [gfx.TextureShape; 8] = [.Plane, .Layers, .Cube, .Line, .Lines, .Volume, .Cubes, .Buffer]
 priv const RAW_FORMATS: [Option<gfx.Format>; 7] = [.None, .Some(.R8Uint), .Some(.R16Uint), .Some(.R32Uint), .Some(.R32Sint), .Some(.Rg32Uint), .Some(.Rgba32Uint)]
 
@@ -349,7 +380,7 @@ priv fn cache_name(s: Source, facts: [Fact], floats: u32) -> str {
     let all = std.bytes.Bytes.new()
     for n in [VERSION, floats | (if s.signed_depth { 0x8000_0000 } else { 0 }), s.vertex.len().to_u32(), facts.len().to_u32(), one_bit(s.compute.is_some()), s.vertex_constants.to_u32(), s.fragment_constants.to_u32()] { all.push_u32_le(n) }
     if s.compute is .Some(l) { for n in [l.size[0], l.size[1], l.size[2], l.shared_bytes, l.scratch_bytes] { all.push_u32_le(n) } }
-    for f in facts { for n in [place_in(ABOUTS, f.about), f.index, place_in(NUMBERS, f.number), one_bit(f.buffer)] { all.push_u32_le(n) } }
+    for f in facts { for n in [place_in(ABOUTS, f.about), f.index, place_in(NUMBERS, f.number), place_in(FORMS, f.form)] { all.push_u32_le(n) } }
     all.push_bytes(s.vertex)
     all.push_bytes(s.fragment)
     std.enc.hex_32(std.crypto.sha256(all))

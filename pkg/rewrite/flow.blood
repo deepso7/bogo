@@ -23,6 +23,10 @@ priv struct Flow {
     patched: Set<u64>
     /// Where exception handlers begin, in order, if that is known.
     handlers: Option<Vec<u64>>
+    /// Targets of jump tables that looked like filler, but aren't since something leads there.
+    led: Set<u64>
+    /// Words that differ in the module that will run, in order. They aren't constant data.
+    changed: Vec<u64>
 }
 
 /// Largest piece of code analysed around one jump, in bytes.
@@ -54,7 +58,7 @@ priv fn find_flow(m: image.Module, move text: Text) -> Flow {
             at += 4
         }
     }
-    let f = Flow { text: move text, end: m.text.to, starts: in_code(text.code, starts), pointed: [], labels, pages: sorted(pages), constant: [m.text, m.ro], patched, handlers: m.handlers.clone() }
+    let f = Flow { text: move text, end: m.text.to, starts: in_code(text.code, starts), pointed: [], labels, pages: sorted(pages), constant: [m.text, m.ro], patched, handlers: m.handlers.clone(), led: Set.new(), changed: [] }
     f.pointed = [p for p in in_code(f.text.code, pointed) if !is_start(f, p)]
     f.labels.sort_by { a, b => a.to.cmp(b.to) }
     f
@@ -111,8 +115,8 @@ priv const MAX_ALIGNMENT: u64 = 64
 /// Whether the word at `at` is one of the `nop`s that a compiler puts after a jump, so that the code
 /// after them starts at an aligned address. They never run: control can't fall into them, nothing in
 /// the module has the address of one, and no exception handler begins there. Without knowing the
-/// handlers the answer is no, since an empty one would look the same. Whoever finds a jump table has
-/// to check that it doesn't lead here.
+/// handlers the answer is no, since an empty one would look the same. Whoever finds a jump table that
+/// leads here has to add that to `led` and start over.
 priv fn is_filler(f: Flow, bytes: [u8], at: u64) -> bool {
     let .Some(handlers) = f.handlers else { return false }
     if word_at(bytes, at) != a64.NOP { return false }
@@ -126,7 +130,7 @@ priv fn is_filler(f: Flow, bytes: [u8], at: u64) -> bool {
     if to - from >= std.num.min(to & (~to + 1), MAX_ALIGNMENT) { return false }
     let n = from
     while n < to {
-        if is_named(f, bytes, n) || on_named_page(f, n) || is_start(f, n) || (try f.pointed.binary_search(n)).is_ok() || (try handlers.binary_search(n)).is_ok() { return false }
+        if f.led.contains(n) || is_named(f, bytes, n) || on_named_page(f, n) || is_start(f, n) || (try f.pointed.binary_search(n)).is_ok() || (try handlers.binary_search(n)).is_ok() { return false }
         n += 4
     }
     true
@@ -144,6 +148,12 @@ priv fn is_named(f: Flow, bytes: [u8], at: u64) -> bool {
 
 /// Whether an address is made from the page `at` lies on, without showing which.
 priv fn on_named_page(f: Flow, at: u64) -> bool { (try f.pages.binary_search(at / 4096 * 4096)).is_ok() }
+
+/// Whether something other than a direct branch is known to have the address `at`.
+priv fn has_address(f: Flow, at: u64) -> bool {
+    let handled = if f.handlers is .Some(all) { (try all.binary_search(at)).is_ok() } else { false }
+    handled || is_start(f, at) || is_label(f, at) || (try f.pointed.binary_search(at)).is_ok()
+}
 
 priv fn is_label(f: Flow, at: u64) -> bool {
     let k = std.slice.partition_point(f.labels, { l => l.to < at })
@@ -236,6 +246,8 @@ priv fn read_constant(f: Flow, bytes: [u8], at: u64, size: u64) -> Option<u64> {
     if at > bytes.len() || bytes.len() - at < size || size > 8 { return .None }
     if !f.constant.any({ s => s.from <= at && at + size <= s.to }) { return .None }
     if f.patched.contains(at / 8) || f.patched.contains((at + size - 1) / 8) { return .None }
+    let next = std.slice.partition_point(f.changed, { c => c + 4 <= at })
+    if next < f.changed.len() && f.changed[next] < at + size { return .None }
     let v: u64 = 0
     for k in 0..size { v |= bytes[at + k].to_u64() << (k * 8).to_u32() }
     .Some(v)

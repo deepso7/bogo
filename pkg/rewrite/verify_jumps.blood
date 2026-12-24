@@ -79,32 +79,85 @@ priv const MANY: u64 = 4096
 /// After this many changes at one place, sets and bounds that still grow are given up.
 priv const PATIENCE: u64 = 8
 
-priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) -> JumpFacts {
-    let out = JumpFacts { ways: Map.new(), live: Map.new() }
+priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) -> JumpFacts fails { Unsound } {
     let jumps: Vec<u64> = [s.at for s in r.sites if s.kind == .X18 && is_jump(word_at(m.bytes, s.at))]
-    if jumps.is_empty() { return out }
+    let traps: Vec<u64> = [s.at for s in r.sites if s.kind == .Exclusive && a64.decode(word_at(m.bytes, s.at)).op != .LoadExclusive]
+    if jumps.is_empty() && traps.is_empty() { return JumpFacts { ways: Map.new(), live: Map.new() } }
     let s = Study {
         f: find_flow(m, Text { code: code.clone(), branches: index_branches(m.bytes, code, m.text.to) }), area: no_region(), sets: [], states: Map.new(), changes: Map.new(),
         leaders: Set.new(), targets: Set.new(), late: false, reached: Set.new(), work: [], ways: Map.new(), stored: Set.new(),
     }
-    for at in jumps {
-        if out.ways.contains(at) { continue }
-        s.area = no_region()
-        s.stored = Set.new()
-        if !study_function(mut s, m, at) { continue }
-        let sure = !s.area.jumps.any({ j => s.ways.get_view(j) is .None | .Some(.Anywhere) })
-        let live = live_registers(s, m.bytes)
-        for j in s.area.jumps {
-            if !sure { out.ways.insert(j, .Anywhere) } else if s.ways.get_view(j) is .Some(.Places(to)) {
-                for t in to { out.live.insert(t, live_at(s, live, t)) }
-                out.ways.insert(j, .Places(to.clone()))
-            } else if s.ways.get_view(j) is .Some(.Pointer(to)) {
-                for t in to { out.live.insert(t, live_at(s, live, t)) }
-                out.ways.insert(j, .Pointer(to.clone()))
-            } else if s.ways.get_view(j) is .Some(.Leaves { restored }) { out.ways.insert(j, .Leaves { restored }) }
+    s.f.changed = [x.at for x in r.sites]
+    loop {
+        let out = JumpFacts { ways: Map.new(), live: Map.new() }
+        let tables: Set<u64> = Set.new()
+        for at in jumps { if !out.ways.contains(at) { let _ = study_around(mut s, m, at, mut out, mut tables) } }
+        // The traps in functions whose every jump is known.
+        let sure: Set<u64> = Set.new()
+        for at in traps { if !sure.contains(at) && study_around(mut s, m, at, mut out, mut tables) { for t in traps { if holds(s.area, t) { let _ = sure.insert(t) } } } }
+        let led: Vec<u64> = [t for t in tables.items_view() if is_filler(s.f, m.bytes, t)]
+        if led.is_empty() {
+            check_traps(m, r, s.f, traps, sure, tables)?
+            return out
+        }
+        for t in led { let _ = s.f.led.insert(t) }
+    }
+}
+
+/// Studies the function around `at`. Answers whether every jump in it is known.
+priv fn study_around(mut s: Study, m: image.Module, at: u64, mut out: JumpFacts, mut tables: Set<u64>) -> bool {
+    s.area = no_region()
+    s.stored = Set.new()
+    if !study_function(mut s, m, at) { return false }
+    let sure = !s.area.jumps.any({ j => s.ways.get_view(j) is .None | .Some(.Anywhere) })
+    for j in s.area.jumps { if s.ways.get_view(j) is .Some(.Places(to)) { for t in to { let _ = tables.insert(t) } } }
+    if s.area.jumps.is_empty() { return sure }
+    let live = live_registers(s, m.bytes)
+    for j in s.area.jumps {
+        if !sure { out.ways.insert(j, .Anywhere) } else if s.ways.get_view(j) is .Some(.Places(to)) {
+            for t in to { out.live.insert(t, live_at(s, live, t)) }
+            out.ways.insert(j, .Places(to.clone()))
+        } else if s.ways.get_view(j) is .Some(.Pointer(to)) {
+            for t in to { out.live.insert(t, live_at(s, live, t)) }
+            out.ways.insert(j, .Pointer(to.clone()))
+        } else if s.ways.get_view(j) is .Some(.Leaves { restored }) { out.ways.insert(j, .Leaves { restored }) }
+    }
+    sure
+}
+
+/// Most words followed back from one trap.
+priv const MAX_BEFORE_TRAP: u64 = 256
+
+/// Nothing known leads to a trap in the middle of a copied sequence. This goes back from each trap over
+/// the text as it will run, where a site leads only to its stub, until nothing comes before. It can't see
+/// a jump through a register in another function, which is what the trap is for.
+priv fn check_traps(m: image.Module, r: image.Rewritten, f: Flow, traps: [u64], sure: Set<u64>, tables: Set<u64>) fails { Unsound } {
+    // Control doesn't get past the sites of a sequence, except into its copy.
+    let closed: Set<u64> = Set.new()
+    for s in r.sites { if s.kind == .Exclusive { let _ = closed.insert(s.at) } }
+    let inside: Set<u64> = Set.new()
+    for trap in traps {
+        let nodes: Vec<u64> = [trap]
+        let i: u64 = 0
+        while i < nodes.len() {
+            let n = nodes[i]
+            i += 1
+            let _ = inside.insert(n)
+            let sources = before(r.bytes, f.text, n)
+            let original = before(m.bytes, f.text, n)
+            // A site of another kind comes back from its stub, to here.
+            let back = original.any({ p => !sources.contains(p) && !closed.contains(p) })
+            let unseen = original.is_empty() && !(sure.contains(trap) && is_filler(f, m.bytes, n))
+            if back || unseen || tables.contains(n) || has_address(f, n) || nodes.len() > MAX_BEFORE_TRAP { fail Unsound { at: trap, what: "something leads into the middle of a copied sequence" } }
+            for p in sources { if !nodes.contains(p) { nodes.push(p) } }
         }
     }
-    out
+    if inside.is_empty() { return }
+    let at: u64 = 0
+    while at < r.code.len() {
+        if branch_target(word_at(r.code, at), r.code_off + at) is .Some(to) && inside.contains(to) { fail Unsound { at: r.code_off + at, what: "something leads into the middle of a copied sequence" } }
+        at += 4
+    }
 }
 
 priv fn no_region() -> Region { Region { spans: [], bytes: 0, jumps: [], entries: Set.new() } }

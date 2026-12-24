@@ -114,9 +114,20 @@ priv fn attempt(m: image.Module, options: Options) -> (image.Rewritten, Vec<Refu
     let plans = Plans { plans: Map.new(), refused: [], targets: [], tables: [] }
     if !scan.store_exclusives.is_empty() || !scan.jumps.is_empty() {
         let flow = find_flow(m, move text)
-        copies = exclusive_copies(m, flow, scan, mut refused)?
-        plans = plan_jumps(m, flow, scan.jumps)
-        refuse_entries(m, flow, copies, plans.targets, mut refused)
+        loop {
+            let unproven: Vec<Refusal> = []
+            copies = exclusive_copies(m, flow, scan, mut unproven)?
+            plans = plan_jumps(m, flow, scan.jumps)
+            solve_around(m, flow, copies, mut plans)
+            // Only now is every table known. If one leads to filler, what was proven without it is void.
+            let led: Vec<u64> = [t for t in plans.targets if is_filler(flow, m.bytes, t)]
+            if led.is_empty() {
+                refuse_entries(m, flow, copies, plans.targets, mut unproven)
+                for r in unproven { refused.push(r) }
+                break
+            }
+            for t in led { let _ = flow.led.insert(t) }
+        }
     }
     for r in plans.refused { refused.push(r) }
 
@@ -130,6 +141,7 @@ priv fn attempt(m: image.Module, options: Options) -> (image.Rewritten, Vec<Refu
     let sites: Vec<image.Site> = Vec.with_capacity(scan.sites.len())
     let in_copy: Set<u64> = Set.new()
     for g in copies {
+        if !g.copied { continue }
         try { copy_window(mut o, m.bytes, g, trap, mut sites)? } catch { e => note(mut refused, e)? }
         for n in g.nodes { let _ = in_copy.insert(n) }
     }
@@ -227,18 +239,21 @@ priv fn scan_word(mut out: Scan, at: u64, w: u32) {
     let i = a64.decode(w)
     match i.op {
         .StoreExclusive => out.store_exclusives.push(at)
-        .LoadLiteral(d) => {
-            let vector = (w >> 26) & 1 == 1
-            let size: u64 = if vector { 4u64 << (w >> 30) } else if w >> 30 == 1 { 8 } else { 4 }
-            if at.to_i64() + d >= 0 {
-                let from = (at.to_i64() + d).to_u64()
-                out.literals.push(Literal { from, to: from + size })
-            }
-        }
+        .LoadLiteral(_) => if literal(at, w) is .Some(l) { out.literals.push(l) }
         _ => {}
     }
     if i.names(18) && is_jump(w) { out.jumps.push(at) }
     if kind_of(i) is .Some(kind) { out.sites.push(Found { at, kind }) }
+}
+
+/// The bytes that a literal load at `at` reads.
+priv fn literal(at: u64, w: u32) -> Option<Literal> {
+    let .LoadLiteral(d) = a64.decode(w).op else { return .None }
+    let vector = (w >> 26) & 1 == 1
+    let size: u64 = if vector { 4u64 << (w >> 30) } else if w >> 30 == 1 { 8 } else { 4 }
+    if at.to_i64() + d < 0 { return .None }
+    let from = (at.to_i64() + d).to_u64()
+    .Some(Literal { from, to: from + size })
 }
 
 /// What makes an instruction a site, if anything does.

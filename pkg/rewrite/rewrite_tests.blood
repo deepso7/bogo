@@ -451,6 +451,90 @@ test "a switch through any register can lead to a nop" {
     }
 }
 
+/// `rewrite` on one module, and `verify` on its stubs for a second module that differs in one word.
+fn both_judge(words: [u32], starts: [u64], n: u64, w: u32) -> str {
+    let symbols = [symbol("f", at, true) for at in starts]
+    let good = module(words)
+    good.symbols = [symbol("f", at, true) for at in starts]
+    let other: Vec<u32> = [x for x in words]
+    other[n] = w
+    let bad = module(other)
+    bad.symbols = symbols
+    let r = rewrite.rewrite(good, options(.Android)) catch { _ => return "refused at first" }
+    if damage(good, r) != "accepted" { return "unsound at first" }
+    put(mut r.bytes, n * 4, w)
+    let said = try rewrite.rewrite(bad, options(.Android))
+    let first = match said {
+        .Ok(_) => "accepted"
+        .Err(rewrite.Fault.Refused { at, reason }) => "$reason at $at"
+        .Err(rewrite.Fault.Range { what }) => "range $what"
+    }
+    "$first; ${damage(bad, r)}"
+}
+
+/// A function with a sequence of its own, which starts at word `at`. Its switch through x9 counts the
+/// bytes of the table, 7 words on, in words from the first word of the module.
+fn far_switch(at: u32, table: u32) -> Vec<u32> {
+    // adr x15, table; cmp w1, #1; b.hi 3f; adr x9, 0; ldrb w10, [x15, w1, uxtw]; add x9, x9, x10, lsl #2; br x9
+    let back = 0x1000_0009 | ((0xFFFF_FFFFu32 - (at + 2)) & 0x7_FFFF) << 5
+    [0x1000_00EF, 0x7100_043F, 0x5400_0148, back, 0x3861_49EA, 0x8B0A_0929, 0xD61F_0120, table, LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET]
+}
+
+const TRAPPED: str = "something leads into the middle of a copied sequence"
+
+test "a table found later can lead into a sequence checked before" {
+    let words: Vec<u32> = [LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET, RET, RET, RET]
+    for w in far_switch(8, 0x1414) { words.push(w) }
+    // Its second case becomes the word after the first load-exclusive.
+    assert both_judge(words, [0, 32], 15, 0x0114) == "Reason.ExclusiveEnteredMidway at 4; $TRAPPED"
+}
+
+test "a table found later can lead to a nop left out before" {
+    // The loop of the test below, whose nops are words 2 and 3.
+    let words: Vec<u32> = [0xD280_0009, 0x1400_0005, NOP, NOP, 0xC809_7C12, 0x3400_0089, 0xC85F_FC08, 0xB4FF_FFA8, 0xD503_3F5F, RET, RET, RET]
+    for w in far_switch(12, 0x1818) { words.push(w) }
+    for table in [0x0218u32, 0x0318] { assert both_judge(words, [0, 48], 19, table) == "Reason.UnpairedStoreExclusive at 16; $TRAPPED" }
+    // `verify` has no trap to start from when the sequence has no site and stays where it is, so there it is up to `rewrite`: x18 becomes x7.
+    words[4] = 0xC809_7C07
+    for table in [0x0218u32, 0x0318] { assert both_judge(words, [0, 48], 19, table).starts_with("Reason.UnpairedStoreExclusive at 16; ") }
+}
+
+test "the words a table is read from stay as they are, whatever the table is for" {
+    // As in the test above, with one case, 0xE0 words from `0:`. The table is a word that reads as mov x0, x18.
+    let words: Vec<u32> = [
+        0x1000_00EF, 0x7100_003F, 0x5400_01E8, 0x1000_00A9, 0x3861_49EA, 0x8B0A_0929, 0xD61F_0120, 0xAA12_03E0,
+        0xD280_0009, 0x1400_0005, NOP, NOP, 0xC809_7C12, 0x3400_0089, 0xC85F_FC08, 0xB4FF_FFA8, 0xD503_3F5F, RET, 0x0000_00E0,
+    ]
+    for _ in 0..240 { words.push(RET) }
+    let elsewhere = words.clone()
+    // adr x15 leads to word 18, which holds the same table.
+    elsewhere[0] = 0x1000_024F
+    assert both_judge(elsewhere, [0], 0, words[0]) == "Reason.ReadAsData at 28; $TRAPPED"
+    // A literal is another way to read it: ldr x0, .-8, then the same from the end.
+    let loads: Vec<u32> = [0xAA12_03E0, RET, 0x5800_0040, RET, RET, RET]
+    assert both_judge(loads, [], 2, 0x58FF_FFC0) == "Reason.ReadAsData at 0; a constant that code loads changed"
+}
+
+test "a handler or a label in the middle of a copied sequence is a way in" {
+    let words = [LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET, NOP, RET]
+    let r = rewrite.rewrite(module(words), options(.Android))?
+    let m = module(words)
+    m.handlers = .Some([8])
+    assert outcome(m) == "Reason.ExclusiveEnteredMidway at 8" && damage(m, r) == TRAPPED
+    let m = module(words)
+    m.symbols = [symbol("s", 4, true)]
+    assert outcome(m) == "Reason.ExclusiveEnteredMidway at 4" && damage(m, r) == TRAPPED
+    let m = module(words)
+    m.relocs = [image.Reloc { at: 0x8000, kind: .Relative, symbol: 0, addend: 4 }]
+    assert outcome(m) == "Reason.ExclusiveEnteredMidway at 4" && damage(m, r) == TRAPPED
+    // adr x1, .-16 and b .-16 in place of the nop
+    assert both_judge(words, [], 5, 0x10FF_FF81) == "Reason.ExclusiveEnteredMidway at 4; $TRAPPED"
+    assert both_judge(words, [], 5, 0x17FF_FFFC).ends_with(TRAPPED)
+    // A ret that becomes mov x9, x9 goes on into the middle. Nothing leads there, but it isn't filler.
+    let after = [LDXR_X5_X0, 0x1400_0003, NOP, RET, ADD_X18, STXR_W6_X5_X0, RET]
+    assert both_judge(after, [], 3, 0xAA09_03E9) == "Reason.UnpairedStoreExclusive at 20; $TRAPPED"
+}
+
 test "an index made of parts is refused when a part can be more than the stub knows" {
     let misses = "a jump stub misses a target"
     // and x8, x4, #6 gives indices up to 7; without the mask on the other part, any.

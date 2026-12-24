@@ -1,0 +1,62 @@
+/// For a program that seems stuck: what each of its threads does or waits for.
+namespace host
+
+/// Room for what the system says a thread waits for.
+pub const WAIT_TEXT: u64 = 512
+
+/// Threads at the same place share its lines: programs keep many idle ones.
+priv struct Doing { threads: str, place: str }
+
+/// `text` is the address of `WAIT_TEXT` bytes that only the caller uses.
+priv fn what_threads_do(h: Host, text: u64) -> str needs { Native } {
+    let found: Vec<Doing> = []
+    for i in 0..MAX_THREADS {
+        let new = what_thread_does(h, i, text) ?? continue
+        let known = false
+        for j in 0..found.len() {
+            if found[j].place != new.place { continue }
+            found[j].threads.push(new.threads)
+            known = true
+        }
+        if !known { found.push(new) }
+    }
+    let out: str = "what the program's threads do:\n"
+    for d in found { out.push("${d.threads}${d.place}") }
+    out
+}
+
+/// `.None` if thread `i` doesn't run.
+priv fn what_thread_does(h: Host, i: u64, text: u64) -> Option<Doing> needs { Native } {
+    let _ = C.mutex_lock(h.lock)
+    let id = at<LinuxThread>(h.threads).read_at(i).id
+    let context = at<Guest>(h.slots + i * SLOT_SIZE + SLOT_GUEST).read().context
+    if id == 0 || context == 0 {
+        let _ = C.mutex_unlock(h.lock)
+        return .None
+    }
+    let size = Call.call(h.system.waiting, h.system.data, i, text)
+    let wait = std.text.from_utf8_lossy(read_bytes(text, std.num.min(size, WAIT_TEXT)))
+    let c = at<image.Context>(context).read()
+    let from = return_addresses(h, c)
+    let _ = C.mutex_unlock(h.lock)
+
+    let list = h.recent + i * RECENT_SIZE
+    let last = at<Recent>(list + 16).read_at(at<u64>(list).read())
+    let doing: str = if !wait.is_empty() { wait.clone() } else if sleeps(proc_text_of(id)) { "waits in the host" } else { "runs" }
+    .Some(Doing { threads: "guest thread $i $doing\n", place: "  last call: ${call_name(h, last)}\n${caller_lines(h, from)}" })
+}
+
+priv fn proc_text_of(id: i32) -> str needs { C, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str("/proc/self/task/$id/stat") ?? return ""
+        proc_text(path)
+    }
+}
+
+/// Whether a thread with this `stat` of Linux's waits for something. Its state follows its name, which
+/// is in brackets and may hold anything.
+priv fn sleeps(stat: str) -> bool {
+    let state = ""
+    for part in stat.split(") ") { state = part.clone() }
+    state.starts_with("S") || state.starts_with("D")
+}

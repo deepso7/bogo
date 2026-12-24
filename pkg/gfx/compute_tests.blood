@@ -242,8 +242,52 @@ test "memory taken back has what the GPU did, and can come again" {
             let unknown = try b.g.submit([.SetVertexBuffer { index: 0, span: Span { at: corners_, bytes: 192 } }])
             assert unknown is .Err(_)
         }
-        let part = try b.g.remove_memory(Span { at: BASE, bytes: 4096 })
-        assert part is .Err(_)
+        b.close()?
+    } }
+}
+
+priv const PAGES: u64 = BASE + MEMORY * 2
+
+/// `count` pages after the first `from`, of which the host has the first at `host`.
+priv fn pages(host: u64, from: u64, count: u64) -> Memory { Memory { span: Span { at: PAGES + from * 0x1000, bytes: count * 0x1000 }, host: host + from * 0x1000 } }
+
+test "memory comes and goes in parts" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let adds = b.g.add_compute(adding_compute())?
+        let host = zeroed(0x4000)?
+        let start = PAGES
+        // The two in the middle meet, and the third covers what is known.
+        for m in [pages(host, 1, 1), pages(host, 2, 1), pages(host, 0, 4)] { b.g.add_memory(m)? }
+        assert b.g.known_memory() == [Span { at: BASE, bytes: MEMORY }, Span { at: start, bytes: 0x4000 }]
+        let elsewhere = try b.g.add_memory(Memory { host: host + 0x1000, ..pages(host, 0, 1) })
+        assert elsewhere is .Err(_)
+
+        b.write(SOURCE, squares(0))
+        b.write(UNIFORMS, words([3]))
+        // The numbers are half in the third page and half in the last one.
+        let commands: Vec<Command> = [.SetComputeProgram(adds)]
+        add(mut commands, add_to(SOURCE, start + 0x2F00, 256, UNIFORMS))
+        add(mut commands, add_to(SOURCE, start + 0x3000, 256, UNIFORMS))
+        b.g.submit(commands)?
+        b.g.remove_memory(pages(host, 3, 1).span)?
+        assert read_bytes(host + 0x2F00, 256) == squares(3) && read_bytes(host + 0x3000, 256) == squares(3)
+        assert b.g.known_memory() == [Span { at: BASE, bytes: MEMORY }, Span { at: start, bytes: 0x3000 }]
+
+        // What reached into it isn't set any more, and what is left still works.
+        let gone = try b.g.submit([.Dispatch([1, 1, 1])])
+        assert gone is .Err(_)
+        let ended = try b.g.submit(add_to(SOURCE, start + 0x2F80, 256, UNIFORMS))
+        assert ended is .Err(_)
+        b.g.submit(add_to(start + 0x2F00, start, 256, UNIFORMS))?
+        // Nobody used the second page, and what isn't there can go too.
+        b.g.remove_memory(pages(host, 1, 1).span)?
+        b.g.remove_memory(pages(host, 1, 1).span)?
+        assert b.g.known_memory() == [Span { at: BASE, bytes: MEMORY }, pages(host, 0, 1).span, pages(host, 2, 1).span]
+        b.g.wait_all()?
+        b.g.remove_memory(Span { at: start, bytes: 0x4000 })?
+        assert read_bytes(host, 256) == squares(6)
+        C.free(host)
         b.close()?
     } }
 }

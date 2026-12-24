@@ -32,7 +32,7 @@ What to know when recording:
 - `CopyTexture` scales, mirrors, and converts between colours. Depth can be scaled and mirrored too, but only into the same format, and compressed textures only copied as they are.
 - `Announce` writes or adds a number when everything before it is done.
 - Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.
-- `remove_memory` takes back a range given to `add_memory`. Guest memory then has all that the GPU did there.
+- `add_memory` can cover memory that is known already, and `remove_memory` takes back any part. Guest memory then has all that the GPU did there. It only waits for the GPU if something used that part.
 - When `is_lost` says the GPU stopped working, nothing works any more but `remove_memory` and `close`. Open a new `Gpu` and give it everything again.
 - Restarting strips in lists of points, lines and triangles needs `VK_EXT_primitive_topology_list_restart`. Without it, the highest index is an ordinary one there.
 - ASTC, BC and D24S8 textures are converted on the CPU for GPUs that lack them.

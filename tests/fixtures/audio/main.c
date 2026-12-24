@@ -61,8 +61,7 @@ static int plays(void) {
     for (int i = 0; i < 20; i++) {
         call_sleep(12 * MILLISECOND, 0, 0, 0);
         CHECK(update(h, &tone_and_effect) == 0);
-        frames = load(&n->frames);
-        CHECK(next_frame(&frame) && load(&n->frames) > frames);
+        CHECK(next_frame(&frame) && load(&n->frames) > load(&n->frames_before));
     }
     CHECK(load(&n->forgotten) == 0);
 

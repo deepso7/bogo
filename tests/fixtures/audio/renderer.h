@@ -50,6 +50,8 @@ SDK(u32, hardware_decode, "_ZN2nn5codec33DecodeOpusInterleavedWithHardwareEPNS0_
 
 struct counts {
     u32 frames, updates;
+    // How many frames there were at the last update.
+    u32 frames_before;
     // A new effect was forgotten before a frame prepared it, and a frame and an update at the same time.
     u32 forgotten, overlaps;
     // Threads of the SDK's that run now, decoders that are open, and calls with a wrong object.

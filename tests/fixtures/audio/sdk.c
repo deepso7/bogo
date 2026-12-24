@@ -115,6 +115,8 @@ NOINLINE void *upsampler(void *manager) {
 u32 update(struct handle h, const struct config *c) {
     struct renderer *r = enter(h);
     add_to(&counts.updates, 1);
+    // Here, because the next frame may come before the program can look.
+    counts.frames_before = load(&counts.frames);
     if (r->new_effect) add_to(&counts.forgotten, 1);
     r->new_effect = c->new_effect != 0, r->loud = c->loud;
     // Long enough to be caught in the middle.

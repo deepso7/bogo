@@ -1,6 +1,6 @@
 # The audio renderer: what it needs, and how we'll meet it
 
-Written 2026-12-24, before Animal Crossing ran in bogo. C has since been built, in `systems/switch/audio`, whose README says how it works now. It was run with a stand-in for the `sdk`, not with a game.
+Written 2026-12-24, before Animal Crossing ran in bogo. C has since been built, in `systems/switch/audio`, whose README says how it works now. It was run with a stand-in for the `sdk`, and with a small program of ours on the real `sdk` of Hades and of Animal Crossing: a voice with a tone of 200 Hz came out at its exact level at 48 kHz, and at 32 kHz within what a filter adds. No game has played through it yet.
 
 **[N]** is stated by nxnative (MIT, commit `90b7cef`) in `dm/host/hle_audren.c`, `docs/reference/audio.md` or the game's README. **[L]** is read in libnx (ISC, `7644c9b`), **[S]** on switchbrew. **[M]** is measured or read here, in Hades' `sdk` 9.3.0, in Animal Crossing's 20.5.4 or in bogo. **[G]** is a guess.
 
@@ -75,7 +75,7 @@ What was planned. Some of it became simpler, see below.
 ## Not known yet
 
 - What a frame costs on the phone with this game's voices and effects.
-- Whether it works with a game. SDKs other than 9.3 and 20.5 were not looked at.
+- Whether it works with a game: effects, sub mixes and many voices at once were not tried on a real `sdk`. SDKs other than 9.3 and 20.5 were not looked at.
 
 ## Sources
 

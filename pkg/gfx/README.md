@@ -24,8 +24,10 @@ What to know when recording:
 
 - Guest memory is compared with what the GPU last got, once per submitted list and range. The guest may change it between lists, but not while a list that uses it runs.
 - Commands see what those before them did, however they did it: draws, dispatches, copies and indirect records wait for each other where they have to.
+- `set_quiet` names memory the guest promises not to write. Copies of it are only compared after commands wrote there.
+- `work` counts draws, bytes and the time of each kind of work, to find out what a picture costs.
 - What shaders write to buffers is in guest memory once a later `Signal` is done. What they change next to the guest's own writes is merged byte by byte.
-- What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil.
+- What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil. Targets that overlap are kept in order of age, so one that is cleared before anybody reads it never goes back.
 - `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
 - `SetConstants` brings a uniform buffer's bytes with the command, for what isn't in guest memory.
 - `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to write one of them, it draws.

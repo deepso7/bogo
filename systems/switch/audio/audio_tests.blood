@@ -1,0 +1,230 @@
+namespace switch.audio
+
+// The line
+
+/// What the machine was given, at `heard`: a count of frames, then the frames, and how many still wait.
+@c_fn("bogo_audio_test_play")
+priv fn test_play(heard: u64, samples: u64, count: u64) -> u64 {
+    provide { host.C, std.Unsafe } {
+        let done = host.at<u64>(heard).read()
+        let _ = host.C.copy(heard + 16 + done * 4, samples, count * 4)
+        host.at<u64>(heard).write(done + count)
+        host.at<u64>(heard).write_at(1, host.at<u64>(heard).read_at(1) + count)
+    }
+    count
+}
+
+@c_fn("bogo_audio_test_queued")
+priv fn test_queued(heard: u64, _a: u64, _b: u64) -> u64 { provide { std.Unsafe } { host.at<u64>(heard).read_at(1) } }
+
+priv shareable extern service Machine {
+    @c_symbol("bogo_audio_test_play") fn play() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_audio_test_queued") fn queued() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+}
+
+priv fn heard_at(heard: u64, from: u64, count: u64) -> Vec<i16> needs { std.Unsafe } { [host.at<i16>(heard + 16).read_at(from * 2 + i) for i in 0..count * 2] }
+
+test "outputs alone play one after the other, with one, two and six channels" {
+    provide { host.C, std.Unsafe, Machine } { provide { host.Call } {
+        let (heard, from) = (host.allocate(0x10_0000)?, host.allocate(0x1000)?)
+        let line = new_line(Output { data: heard, play: Machine.play().raw(), queued: Machine.queued().raw(), gaps: 0 }, 0)?
+        for (i, v) in [(0u64, 1000i16), (1, -2000), (2, 100), (3, 7000), (4, 32767), (5, -32768), (6, 32767)] { host.at<i16>(from).write_at(i, v) }
+        assert add(line, 0, 0, 1, 1.0, from, 2) == 2 && add(line, 0, 0, 2, 0.5, from, 2) == 4
+        assert add(line, 0, 4, 6, 1.0, from, 1) == 5 && add(line, 0, 5, 2, 100.0, from + 8, 1) == 6
+        assert heard_at(heard, 0, 6) == [1000, 1000, -2000, -2000, 500, -1000, 50, 3500, 24240, -25099, 32767, -32768]
+        assert waiting(line, 0) == 6 && played(line, 0) == 0
+        host.at<u64>(heard).write_at(1, 2)
+        assert played(line, 0) == 4
+    } }
+}
+
+test "a renderer holds the line back, and is mixed with what plays meanwhile" {
+    provide { host.C, std.Unsafe, Machine } { provide { host.Call } {
+        let (heard, from, frame) = (host.allocate(0x10_0000)?, host.allocate(0x1_0000)?, host.allocate(0x1000)?)
+        let line = new_line(Output { data: heard, play: Machine.play().raw(), queued: Machine.queued().raw(), gaps: 0 }, 0)?
+        for i in 0..2000u64 { host.at<i16>(from).write_at(i, 100) }
+        for i in 0..480u64 { host.at<i32>(frame).write_at(i, 32700) }
+        start_place(line, 2)
+        // 1000 frames wait for the renderer.
+        assert add(line, 0, 0, 2, 1.0, from, 1000) == 1000 && waiting(line, 0) == 0
+        add_rendered(line, 0, 2, frame, 240, 1.0, 1.0)
+        assert waiting(line, 0) == 240 && ahead_of(line, 0, 2) == 240
+        assert heard_at(heard, 0, 1) == [32767, 32767] && heard_at(heard, 239, 1) == [32767, 32767]
+        // It fades over one frame, down to nothing at its end.
+        add_rendered(line, 0, 2, frame, 240, 1.0, 0.0)
+        assert heard_at(heard, 479, 1) == [100, 100] && heard_at(heard, 359, 1) == [16450, 16450]
+        // Without the renderer the rest goes out at once, and nothing is heard twice.
+        end_place(line, 0, 2)
+        assert waiting(line, 0) == 1000 && heard_at(heard, 999, 2) == [100, 100, 0, 0]
+        for _ in 0..80u64 { let _ = add(line, 0, 0, 2, 0.0, from, 1000) }
+        assert heard_at(heard, 40_000, 1) == [0, 0]
+    } }
+}
+
+test "two renderers go forward together" {
+    provide { host.C, std.Unsafe, Machine } { provide { host.Call } {
+        let (heard, frame) = (host.allocate(0x10_0000)?, host.allocate(0x1000)?)
+        let line = new_line(Output { data: heard, play: Machine.play().raw(), queued: Machine.queued().raw(), gaps: 0 }, 0)?
+        for i in 0..480u64 { host.at<i32>(frame).write_at(i, 7) }
+        start_place(line, 0)
+        start_place(line, 1)
+        add_rendered(line, 0, 0, frame, 240, 1.0, 1.0)
+        assert waiting(line, 0) == 0 && ahead_of(line, 0, 0) == 240
+        add_rendered(line, 0, 1, frame, 240, 1.0, 1.0)
+        assert waiting(line, 0) == 240 && heard_at(heard, 100, 1) == [14, 14]
+    } }
+}
+
+// The result
+
+priv const TEST_SIZE: u64 = 0x8000
+priv const TEST_LIST: u64 = 0x1040
+priv const TEST_MIX: u64 = 0x4000
+
+/// Memory with a list of three commands, the last one the sink in `form`, and channels in which each
+/// number is 1000 times the channel's plus its place.
+priv fn make_list(form: u64) -> Known needs { host.C, std.Unsafe } fails { host.Error } {
+    let memory = image.align_up(host.allocate(TEST_SIZE + 0x4000)?, 0x4000)
+    let k = Known { from: memory, to: memory + TEST_SIZE, rate: 48000, samples: 240, channels: 2 }
+    let f = FORMS[form]
+    let at = memory + TEST_LIST
+    let place = at + LIST_HEADER
+    for (id, size) in [(1u8, 0xE0u32), (23, 0x40), (19, f.sink_bytes)] {
+        if f.magic { host.at<u32>(place).write(COMMAND_MAGIC) }
+        host.at<u16>(place + f.size).write(size.to_u16())
+        host.at<u8>(place + f.on).write(1)
+        host.at<u8>(place + f.id).write(id)
+        if id == 19 {
+            let _ = host.C.copy_in(place + f.name, std.bytes.of_str("MainAudioOut"))
+            host.at<u32>(place + f.inputs).write(2)
+            host.at<u16>(place + f.inputs + 4).write_at(0, 5)
+            host.at<u16>(place + f.inputs + 4).write_at(1, 3)
+        }
+        place += size.to_u64()
+    }
+    host.at<[u32; 8]>(at).write([(place - at).to_u32(), 3, ((memory + TEST_MIX) & 0xFFFF_FFFF).to_u32(), ((memory + TEST_MIX) >> 32).to_u32(), 8, 240, 48000, 0])
+    for channel in 0..8u64 { for n in 0..240u64 { host.at<i32>(memory + TEST_MIX).write_at(channel * 240 + n, (channel * 1000 + n).to_i32()) } }
+    k
+}
+
+test "the renderer's result is found by its form" {
+    provide { host.C, std.Unsafe } {
+        for form in 0..FORMS.len() {
+            let k = make_list(form)?
+            assert find_list(k) == .Some(k.from + TEST_LIST)
+            let found = read_list(k.from + TEST_LIST, k) ?? { fail host.bad("not read") }
+            assert found == Found { form, commands: 3, sink: .Some(Sink { mix: k.from + TEST_MIX, count: 2, channels: [5, 3, 0, 0, 0, 0] }) }
+            let out = host.allocate(0x1000)?
+            take_channels(found.sink ?? { fail host.bad("no sink") }, 240, out)
+            assert [host.at<i32>(out).read_at(i) for i in [0u64, 1, 2, 479]] == [5000, 3000, 5001, 3239]
+            assert describe_list(k.from + TEST_LIST, k) == "1 of 224 bytes, 23 of 64 bytes, 19 of ${FORMS[form].sink_bytes} bytes"
+        }
+    }
+}
+
+test "a list that disagrees with anything we know is refused" {
+    provide { host.C, std.Unsafe } {
+        // Which 32-bit word of the list changes, and to what: the header, the commands, the sink.
+        let sink = (LIST_HEADER + 0xE0 + 0x40) / 4
+        for (word, value) in [
+            (0u64, 0x1000u32), (0, 0x20), (0, 0xFFFF_FFFF), (1, 0), (1, 2), (1, 4), (1, 0xFFFF_FFFF), (2, 0), (2, 0xFFFF_FFFF), (3, 0xFFFF_FFFF), (4, 1), (4, 500)
+            (5, 160), (6, 44100), (8, 0xCAFE_BABF), (9, 0), (9, 0xFFFF_0101), (9, 0x00E2_0101), (sink + 1, 0)
+        ] {
+            let k = make_list(0)?
+            host.at<u32>(k.from + TEST_LIST).write_at(word, value)
+            assert read_list(k.from + TEST_LIST, k) is .None && find_list(k) is .None
+        }
+        // Still a list, but nothing we would play: off, without a name, too many channels, and one that isn't there.
+        for (word, value) in [(sink + 1, 0x0148_1300u32), (sink + 8, 0), (sink + 8, 0x0101_0101), (sink + 0x4C, 0), (sink + 0x4C, 7), (sink + 0x4D, 0x0003_0008), (sink + 0x4D, 0xFFFF_0001)] {
+            let k = make_list(0)?
+            host.at<u32>(k.from + TEST_LIST).write_at(word, value)
+            let found = read_list(k.from + TEST_LIST, k) ?? { fail host.bad("word $word isn't read") }
+            assert found.sink is .None
+        }
+        // Outside of the memory, and two lists.
+        let k = make_list(0)?
+        assert read_list(k.to - 8, k) is .None && read_list(k.from - 8, k) is .None && read_list(k.from + TEST_LIST + 4, k) is .None
+        let _ = host.C.copy(k.from + 0x2000, k.from + TEST_LIST, 0x1000)
+        assert find_list(k) is .None
+    }
+}
+
+test "six channels become two with the system's shares" {
+    provide { host.C, std.Unsafe } {
+        let (mix, out) = (host.allocate(0x1000)?, host.allocate(0x1000)?)
+        for (n, v) in [(0u64, 10000i32), (1, 20000), (2, 1000), (3, 4000), (4, -3000), (5, 0x7FFF_FFFF)] { host.at<i32>(mix).write_at(n, v) }
+        take_channels(Sink { mix, count: 6, channels: [0, 1, 2, 3, 4, 5] }, 1, out)
+        assert host.at<i32>(out).read() == 9589 && host.at<i32>(out).read_at(1) == 1_518_294_222
+        take_channels(Sink { mix, count: 1, channels: [1, 0, 0, 0, 0, 0] }, 1, out)
+        assert host.at<i32>(out).read() == 20000 && host.at<i32>(out).read_at(1) == 20000
+    }
+}
+
+test "a tone at 32 kHz is the same tone at 48 kHz, across frames" {
+    provide { host.C, std.Unsafe } {
+        let (weights, low, out) = (host.allocate(0x1000)?, host.allocate(0x1000)?, host.allocate(0x1000)?)
+        write_weights(weights)
+        let turn = 2.0 * std.f64.PI * 1000.0
+        let worst = 0.0f64
+        for frame in 0..5u64 {
+            for n in 0..160u64 {
+                let v = (std.f64.sin(turn * (frame * 160 + n).to_f64() / 32000.0) * 20000.0).to_i32()
+                for side in 0..2u64 { host.at<i32>(low + BEFORE_BYTES).write_at(n * 2 + side, v) }
+            }
+            resample(weights, low, 160, out)
+            if frame == 0 { continue }
+            for n in 0..240u64 {
+                // It comes 8 samples of the lower rate late.
+                let time = (frame * 240 + n).to_f64() / 48000.0 - 8.0 / 32000.0
+                let off = host.at<i32>(out).read_at(n * 2 + 1).to_f64() - std.f64.sin(turn * time) * 20000.0
+                worst = std.num.max(worst, std.num.max(off, -off))
+            }
+        }
+        assert worst < 20.0
+    }
+}
+
+// What the program passes
+
+priv fn parameter(words: [u32], revision: u32) -> [u32; 16] {
+    let p: [u32; 16] = [0; 16]
+    for i in 0..words.len() { p[i] = words[i] }
+    p[13] = 0x56_4552 | (0x30 + revision) << 24
+    p
+}
+
+test "a parameter is only believed if all of it is known" {
+    let p = parameter([48000, 240, 24, 4, 96, 1, 16, 0, 0, 0, 0, 0, 0], 8)
+    assert problem_with(p) is .None && revision_of(p) == .Some(8)
+    // SDK 8 has one more word before the revision.
+    let older = p
+    older[14] = p[13]
+    older[13] = 0
+    assert problem_with(older) is .None && revision_of(older) == .Some(8)
+    for (word, value) in [(0u64, 44100u32), (1, 160), (2, 0xFFFF_FFFF), (10, 0x1_0001), (11, 2), (12, 0x5645_5239), (13, 0), (13, 0x3056_4552)] {
+        let bad = p
+        bad[word] = value
+        assert problem_with(bad) is .Some(_)
+    }
+    // Only a byte of this word means something.
+    let dirty = p
+    dirty[8] = 0xFFFF_FF01
+    assert problem_with(dirty) is .None && on_main(p)[PROCESSOR_WORD] == 1 && on_main(p)[STARTER_WORD] == 1 && on_main(p)[13] == p[13]
+}
+
+test "the system's memory for a renderer, as nxnative's function works it out" {
+    for (words, sizes) in [
+        ([48000u32, 240, 24, 4, 96, 1, 16, 0, 0, 0, 0], [446464u64, 446464, 503808, 507904, 512000, 512000, 512000, 512000])
+        ([32000, 160, 24, 3, 24, 1, 0, 0, 0, 0, 0], [282624, 282624, 253952, 258048, 258048, 258048, 258048, 258048])
+        ([48000, 240, 64, 24, 192, 2, 48, 3, 1, 8, 40], [2367488, 2379776, 3035136, 3043328, 3055616, 3051520, 3055616, 3072000])
+    ] {
+        let revisions: [u32; 8] = [1, 4, 5, 8, 9, 12, 14, 15]
+        for i in 0..8u64 { assert system_size(parameter(words, revisions[i])) == .Some(sizes[i]) }
+        assert system_size(parameter(words, 16)) is .None
+    }
+}
+
+test "a renderer's numbers, for the report" {
+    assert numbers_line(0, Numbers { due: 1, late: 2, frames: 1000, work: 1_230_000_000, longest: 4_560_000, gaps: 1, ahead: 720 })
+        == "sound: renderer 0 made 1000 frames of 5 ms in 1.2 ms each, longest 4.5, 2 late, 1 gaps, 15 ms ahead"
+}

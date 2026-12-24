@@ -1,0 +1,186 @@
+/// The one line of sound to the machine. Everything that plays adds its frames at a place of its own in
+/// it, so sounds at the same time are mixed. A renderer makes its frames just before they are due. So
+/// while one runs, nothing goes to the machine that a renderer could still add to.
+///
+/// The caller holds the line's lock, except where it says otherwise.
+namespace switch.audio
+
+pub const RATE: u64 = 48_000
+
+/// What this machine has for sound: addresses of C functions that take `data` first, or 0. Without
+/// `play`, time passes as if sound played.
+@repr(C) @derive(Copy)
+pub struct Output {
+    pub data: u64
+    /// `(data, samples, frames)`. A frame is two signed 16-bit samples, at 48 kHz.
+    pub play: u64
+    /// `(data, _, _) -> frames` that were taken and not played yet.
+    pub queued: u64
+    /// `(data, _, _) -> how often` the machine ran out of frames.
+    pub gaps: u64
+}
+
+/// The most that can wait here, a power of two.
+pub const LINE_FRAMES: u64 = 32768
+/// Frames that go to the machine at a time.
+priv const PIECE: u64 = 1024
+const MAX_RENDERERS: u64 = 4
+
+@repr(C) @derive(Copy)
+priv struct Line {
+    output: Output
+    lock: u64
+    /// Frames ever handed to the machine, and the end of what was added.
+    sent: u64
+    end: u64
+    /// Without a machine that plays: when the last frame would have been played.
+    silent_until: u64
+    /// Where the next frame of each renderer goes, and whether it runs.
+    places: [u64; 4]
+    running: [u32; 4]
+}
+
+/// After the `Line`: a piece for the machine, then what waits, as two numbers of 32 bits a frame.
+priv const LINE_PIECE: u64 = 0x1000
+priv const LINE_WAITING: u64 = 0x2000
+priv const LINE_BYTES: u64 = LINE_WAITING + LINE_FRAMES * 8
+
+/// The address of a new line. `lock` is the address of a mutex.
+pub fn new_line(output: Output, lock: u64) -> u64 needs { host.C, std.Unsafe } fails { host.Error } {
+    let line = host.allocate(LINE_BYTES)?
+    host.at<Line>(line).write(Line { output, lock, sent: 0, end: 0, silent_until: 0, places: [0; 4], running: [0; 4] })
+    line
+}
+
+fn locked<T>(line: u64, f: () -> T) -> T needs { host.C, std.Unsafe } {
+    let lock = host.at<Line>(line).read().lock
+    let _ = host.C.mutex_lock(lock)
+    let out = f()
+    let _ = host.C.mutex_unlock(lock)
+    out
+}
+
+/// Frames that were handed over and not played yet.
+pub fn waiting(line: u64, clock: u64) -> u64 needs { host.Native } {
+    let l = host.at<Line>(line).read()
+    if l.output.play != 0 { return host.Call.call(l.output.queued, l.output.data, 0, 0) }
+    let now = host.clock_time(clock)
+    if l.silent_until <= now { 0 } else { (l.silent_until - now) * RATE / 1_000_000_000 }
+}
+
+/// Frames ever played.
+pub fn played(line: u64, clock: u64) -> u64 needs { host.Native } {
+    // In this order: what is played in between must not count twice.
+    let left = waiting(line, clock)
+    std.u64.saturating_sub(host.at<Line>(line).read().sent, left)
+}
+
+/// Where frames that follow those up to `after` can start.
+pub fn place_after(line: u64, after: u64) -> u64 needs { std.Unsafe } { std.num.max(after, host.at<Line>(line).read().sent) }
+
+/// Adds frames of a program's own, with one, two or six channels of 16 bits, and answers where they end.
+/// No more than `LINE_FRAMES` may wait.
+pub fn add(line: u64, clock: u64, after: u64, channels: u32, volume: f32, samples: u64, count: u64) -> u64 needs { host.Native } {
+    let start = place_after(line, after)
+    for k in 0..count {
+        let (left, right) = two_channels(channels, samples + k * channels.to_u64() * 2)
+        add_frame(line, start + k, to_number(left * volume), to_number(right * volume))
+    }
+    grow(line, start + count)
+    send(line, clock)
+    start + count
+}
+
+priv const SHARE: f32 = 0.7071
+
+/// Front left and right, centre, bass, back left and right. The centre and the back get their usual
+/// share, half the power of the front.
+priv fn two_channels(channels: u32, at: u64) -> (f32, f32) needs { std.Unsafe } {
+    let p = host.at<i16>(at)
+    let left = p.read().to_f32()
+    if channels == 1 { return (left, left) }
+    let right = p.read_at(1).to_f32()
+    if channels != 6 { return (left, right) }
+    let middle = p.read_at(2).to_f32() * SHARE
+    (left + middle + p.read_at(4).to_f32() * SHARE, right + middle + p.read_at(5).to_f32() * SHARE)
+}
+
+/// Far more than a sample can be, and little enough that sums fit.
+priv const LOUDEST: f32 = 8_388_607.0
+
+fn to_number(v: f32) -> i32 { std.num.max(std.num.min(v, LOUDEST), -LOUDEST).to_i32() }
+
+priv fn add_frame(line: u64, place: u64, left: i32, right: i32) needs { std.Unsafe } {
+    let p = host.at<i32>(line + LINE_WAITING + place % LINE_FRAMES * 8)
+    p.write(std.i32.saturating_add(p.read(), left))
+    p.write_at(1, std.i32.saturating_add(p.read_at(1), right))
+}
+
+priv fn grow(line: u64, end: u64) needs { std.Unsafe } {
+    let l = host.at<Line>(line).read()
+    host.at<Line>(line).write(Line { end: std.num.max(l.end, end), ..l })
+}
+
+// Renderers
+
+fn start_place(line: u64, i: u64) needs { std.Unsafe } {
+    let l = host.at<Line>(line).read()
+    l.places[i] = l.sent
+    l.running[i] = 1
+    host.at<Line>(line).write(l)
+}
+
+fn end_place(line: u64, clock: u64, i: u64) needs { host.Native } {
+    let l = host.at<Line>(line).read()
+    l.running[i] = 0
+    host.at<Line>(line).write(l)
+    send(line, clock)
+}
+
+/// How many frames renderer `i` is ahead of what is heard.
+fn ahead_of(line: u64, clock: u64, i: u64) -> u64 needs { host.Native } {
+    let done = played(line, clock)
+    std.u64.saturating_sub(host.at<Line>(line).read().places[i], done)
+}
+
+/// Adds the next frames of renderer `i`: pairs of numbers at `from`, while the volume goes evenly from
+/// `before` to `after`.
+fn add_rendered(line: u64, clock: u64, i: u64, from: u64, count: u64, before: f32, after: f32) needs { host.Native } {
+    let start = host.at<Line>(line).read().places[i]
+    let p = host.at<i32>(from)
+    let step = (after - before) / std.num.max(count, 1).to_f32()
+    for k in 0..count {
+        let volume = before + step * (k + 1).to_f32()
+        add_frame(line, start + k, to_number(p.read_at(k * 2).to_f32() * volume), to_number(p.read_at(k * 2 + 1).to_f32() * volume))
+    }
+    let l = host.at<Line>(line).read()
+    l.places[i] = start + count
+    host.at<Line>(line).write(l)
+    grow(line, start + count)
+    send(line, clock)
+}
+
+/// Hands over everything that nobody can add to any more.
+priv fn send(line: u64, clock: u64) needs { host.Native } {
+    let l = host.at<Line>(line).read()
+    let until = l.end
+    for i in 0..MAX_RENDERERS { if l.running[i] != 0 { until = std.num.min(until, l.places[i]) } }
+    while l.sent < until {
+        let n = std.num.min(std.num.min(until - l.sent, PIECE), LINE_FRAMES - l.sent % LINE_FRAMES)
+        let from = line + LINE_WAITING + l.sent % LINE_FRAMES * 8
+        if l.output.play != 0 {
+            let (p, out) = (host.at<i32>(from), host.at<i16>(line + LINE_PIECE))
+            for k in 0..n * 2 { out.write_at(k, std.num.max(std.num.min(p.read_at(k), 32767), -32768).to_i16()) }
+            let _ = host.Call.call(l.output.play, l.output.data, line + LINE_PIECE, n)
+        } else { l.silent_until = std.num.max(l.silent_until, host.clock_time(clock)) + n * 1_000_000_000 / RATE }
+        let _ = host.C.set(from, 0, n * 8)
+        l.sent += n
+    }
+    host.at<Line>(line).write(l)
+}
+
+/// How often the machine ran out of frames, if it counts that.
+fn gaps(line: u64) -> Option<u64> needs { host.Native } {
+    let o = host.at<Line>(line).read().output
+    if o.gaps == 0 { .None } else { .Some(host.Call.call(o.gaps, o.data, 0, 0)) }
+}

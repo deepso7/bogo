@@ -7,6 +7,8 @@ pub shareable extern service Entry {
     @c_symbol("bogo_sdk_call") fn call() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("bogo_sdk_signals") fn signals() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_sdk_keep_saves") fn keep_saves() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_audio_call") fn audio_call() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("bogo_audio_render") fn audio_render() -> std.ffi.CFn<fn(u64, u64, u64)>
 }
 
 /// What this machine has for sound and vibration: addresses of C functions that take `data` first, or
@@ -18,11 +20,13 @@ pub struct Devices {
     pub play: u64
     /// `(data, _, _) -> frames` that were taken and not played yet.
     pub queued: u64
+    /// `(data, _, _) -> how often` the machine ran out of frames.
+    pub gaps: u64
     /// `(data, low, high)`: how strongly to shake, from 0 to 1000, until the next call.
     pub vibrate: u64
 }
 
-pub const NO_DEVICES: Devices = Devices { data: 0, play: 0, queued: 0, vibrate: 0 }
+pub const NO_DEVICES: Devices = Devices { data: 0, play: 0, queued: 0, gaps: 0, vibrate: 0 }
 
 pub struct Options {
     /// The program's files, and its saves. Empty for none. They are opened when the program asks.
@@ -50,11 +54,14 @@ struct Fixed {
     settle_lock: u64
     /// Wakes the thread that puts commits on the disk; see saves.blood.
     committed: u64
-    /// Guards the `Sound`.
+    /// Guards the `Sound` and the line.
     sound_lock: u64
     state: u64
     files: u64
     sound: u64
+    /// Where all sound comes together, and the renderer; see switch.audio.
+    line: u64
+    audio: switch.audio.Audio
     /// Wakes the thread that signals events for other threads; see signals.blood.
     bell: u64
     polls: u64
@@ -92,9 +99,10 @@ pub fn new_sdk(o: Options) -> System needs { host.C, std.Unsafe } fails { host.E
     let bell = locks + 0x200
     let _ = host.C.sem_init(bell, 0, 0)
     let _ = host.C.sem_init(bell + 64, 0, 0)
+    let line = switch.audio.new_line(switch.audio.Output { data: o.devices.data, play: o.devices.play, queued: o.devices.queued, gaps: o.devices.gaps }, locks + 192)?
     let s = Fixed {
         lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, settle_lock: locks + 256, bell, committed: bell + 64
-        state: page + 0x1000, files: host.allocate(std.mem.size_of<Files>())?, sound: host.allocate(SOUND_BYTES)?
+        state: page + 0x1000, files: host.allocate(std.mem.size_of<Files>())?, sound: host.allocate(std.mem.size_of<Sound>())?, line, audio: switch.audio.new_audio(line, bell)?
         polls: host.allocate(host.MAX_THREADS * std.mem.size_of<Poll>())?
         page: image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE), told: page + image.HOST_PAGE
         rom: store_text(o.rom)?, save: store_text(o.save)?, language: store_text(o.language)?, devices: o.devices
@@ -119,6 +127,7 @@ pub fn connect(s: System, p: host.Program) needs { host.C, std.Unsafe, Entry } f
         host: p.host, create_event: p.exports.lookup(CREATE_EVENT) ?? 0, writing_end: p.exports.lookup(WRITING_END) ?? 0
         ..fixed_at(s.address)
     })
+    switch.audio.connect(fixed_at(s.address).audio, p)
     start_threads(s)?
 }
 
@@ -150,8 +159,8 @@ priv const AREA_STAND_INS: u64 = 5
 priv const AREA_ONLINE: u64 = 6
 
 /// What the program can call.
-pub fn functions(s: System) -> Vec<host.Function> needs { Entry } {
-    let out: Vec<host.Function> = []
+pub fn functions(s: System) -> Vec<host.Function> needs { std.Unsafe, Entry } {
+    let out: Vec<host.Function> = switch.audio.functions(fixed_at(s.address).audio, Entry.audio_call().raw(), Entry.audio_render().raw())
     add_names(mut out, s, AREA_APPLET, [c.0.clone() for c in APPLET_CALLS])
     add_names(mut out, s, AREA_FILES, [c.0.clone() for c in FILE_CALLS])
     add_names(mut out, s, AREA_CONTROLLERS, [c.0.clone() for c in CONTROLLER_CALLS])

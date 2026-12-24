@@ -1,0 +1,50 @@
+/// From 32 kHz to 48 kHz. The renderer's own step for this exists only on the Switch's other processor.
+///
+/// Three samples for two, each from the 16 around it, with a sinc in a Blackman window. The method and
+/// its numbers are from nxnative (`up_3_2` in dm/host/hle_audren.c), see NOTICE.
+namespace switch.audio
+
+priv const TAPS: u64 = 16
+/// Of half the lower rate.
+priv const CUTOFF: f64 = 0.9
+
+/// The weights for each of the three places between two samples.
+const WEIGHTS_BYTES: u64 = 3 * TAPS * 4
+
+fn write_weights(to: u64) needs { std.Unsafe } {
+    for phase in 0..3u64 {
+        let weights: Vec<f64> = []
+        let sum = 0.0
+        for k in 0..TAPS {
+            let x = phase.to_f64() / 3.0 + (TAPS / 2 - 1).to_f64() - k.to_f64()
+            let turn = std.f64.PI
+            let sinc = if x == 0.0 { CUTOFF } else { std.f64.sin(turn * CUTOFF * x) / (turn * x) }
+            let t = (x + (TAPS / 2).to_f64()) / TAPS.to_f64()
+            let w = sinc * (0.42 - 0.5 * std.f64.cos(2.0 * turn * t) + 0.08 * std.f64.cos(4.0 * turn * t))
+            weights.push(w)
+            sum += w
+        }
+        for k in 0..TAPS { host.at<f32>(to).write_at(phase * TAPS + k, (weights[k] / sum).to_f32()) }
+    }
+}
+
+/// Room for the samples before the first new one.
+const BEFORE_BYTES: u64 = (TAPS - 1) * 8
+
+/// `count` new frames, an even number, lie at `from + BEFORE_BYTES`. Writes half as many again to `to`,
+/// and keeps the last ones for the next time.
+fn resample(weights: u64, from: u64, count: u64, to: u64) needs { host.C, std.Unsafe } {
+    let (w, p, out) = (host.at<f32>(weights), host.at<i32>(from), host.at<i32>(to))
+    for n in 0..count / 2 * 3 {
+        let (first, phase) = (n * 2 / 3, n * 2 % 3)
+        let (left, right) = (0.0f32, 0.0f32)
+        for k in 0..TAPS {
+            let weight = w.read_at(phase * TAPS + k)
+            left += weight * p.read_at((first + k) * 2).to_f32()
+            right += weight * p.read_at((first + k) * 2 + 1).to_f32()
+        }
+        out.write_at(n * 2, to_number(left))
+        out.write_at(n * 2 + 1, to_number(right))
+    }
+    let _ = host.C.copy(from, from + count * 8, BEFORE_BYTES)
+}

@@ -1,0 +1,328 @@
+/// The records of the package, how a program's call gets to the function that answers it, and what those
+/// functions share. See README.md.
+namespace switch.audio
+
+/// The functions of one program, by the address of their records.
+@repr(C) @derive(Copy)
+pub struct Audio { address: u64 }
+
+/// What doesn't change once the program runs.
+@repr(C) @derive(Copy)
+struct Fixed {
+    line: u64
+    /// Posted when `tell` has something to do.
+    bell: u64
+    /// Guards the `Table`. Nobody holds it while the program's code runs.
+    lock: u64
+    table: u64
+    /// One byte for each function, and for each thing that is said only once.
+    told: u64
+    // From `connect`.
+    host: u64
+    /// Where the program can call `render`.
+    render: u64
+    /// Where the program's SDK has each of `THEIRS`, or 0.
+    theirs: [u64; 24]
+    /// Where it has `UPSAMPLER`, or 0.
+    upsampler: u64
+}
+
+/// Prepares the records. `bell` is the address of a semaphore.
+pub fn new_audio(line: u64, bell: u64) -> Audio needs { host.C, std.Unsafe } fails { host.Error } {
+    // The low bits of the address say which function was called; see `functions`.
+    let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
+    let _ = host.C.mutex_init(page + 0x800, 0)
+    let table = host.allocate(std.mem.size_of<Table>())?
+    host.at<Fixed>(page).write(Fixed { line, bell, lock: page + 0x800, table, told: page + 0x900, host: 0, render: 0, theirs: [0; 24], upsampler: 0 })
+    host.at<Table>(table).write(NEW_TABLE)
+    Audio { address: page }
+}
+
+/// Finds what the program's SDK can do, once it is loaded. Call it before the program runs.
+pub fn connect(a: Audio, p: host.Program) needs { host.C, std.Unsafe } {
+    let f = host.at<Fixed>(a.address).read()
+    for i in 0..THEIRS.len() { f.theirs[i] = p.exports.lookup(THEIRS[i]) ?? 0 }
+    f.upsampler = p.exports.lookup(UPSAMPLER) ?? 0
+    f.host = p.host
+    f.render = host.address_of(host.at<host.Host>(p.host).read(), RENDER)
+    host.at<Fixed>(a.address).write(f)
+}
+
+priv const RENDER: str = "bogo_audio_render"
+priv const UPSAMPLER: str = "_ZN2nn5audio6server16UpsamplerManager8AllocateEv"
+priv const USER_ID: str = "_ZN2nn6applet23GetAppletResourceUserIdEv"
+
+/// What we call in the program's SDK, by its place in `Fixed.theirs`. Those up to `RENDERER_NEEDS` are
+/// what a renderer can't do without, those from `OPUS_FIRST` on what a decoder can't.
+priv const THEIRS: [str; 24] = [
+    "_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE"
+    "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm"
+    "_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE"
+    "_ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKNS0_19AudioRendererConfigE"
+    "_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE"
+    "_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE"
+    "_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE"
+    "_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi"
+    "_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE"
+    "_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE"
+    "_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE"
+    "_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi"
+    "_ZN2nn2os9LockMutexEPNS0_9MutexTypeE"
+    "_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE"
+    "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"
+    "_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"
+    "_ZN2nn5codec28GetOpusDecoderWorkBufferSizeEii"
+    "_ZN2nn5codec21InitializeOpusDecoderEPNS0_15OpusDecoderTypeEiiPvm"
+    "_ZN2nn5codec19FinalizeOpusDecoderEPNS0_15OpusDecoderTypeE"
+    "_ZN2nn5codec16ResetOpusDecoderEPNS0_15OpusDecoderTypeE"
+    "_ZN2nn5codec21DecodeOpusInterleavedEPNS0_15OpusDecoderTypeEPmPiPsmPKvm"
+    "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm"
+    "_ZN2nn5audio21GetAudioRendererStateENS0_19AudioRendererHandleE"
+    USER_ID
+]
+const WORK_SIZE: u64 = 0
+const OPEN: u64 = 1
+const EXECUTE: u64 = 2
+const UPDATE: u64 = 3
+const START: u64 = 4
+const STOP: u64 = 5
+const CLOSE: u64 = 6
+const CREATE_THREAD: u64 = 7
+const START_THREAD: u64 = 8
+const WAIT_THREAD: u64 = 9
+const DESTROY_THREAD: u64 = 10
+const NEW_MUTEX: u64 = 11
+const LOCK: u64 = 12
+const UNLOCK: u64 = 13
+const CREATE_EVENT: u64 = 14
+const WRITING_END: u64 = 15
+const RENDERER_NEEDS: u64 = 16
+const OPUS_FIRST: u64 = 16
+const OPUS_SIZE: u64 = 16
+const OPUS_START: u64 = 17
+const OPUS_END: u64 = 18
+const OPUS_RESET: u64 = 19
+const OPUS_DECODE: u64 = 20
+const OPUS_LAST: u64 = 20
+/// Only for a program that renders some of its sound itself.
+const OPEN_WITH_EVENT: u64 = 21
+const STATE: u64 = 22
+/// Not every SDK has it, or asks.
+const GET_USER_ID: u64 = 23
+
+/// What is missing of `THEIRS` from `from` up to and without `to`, for a message, or "".
+fn missing(f: Fixed, from: u64, to: u64) -> str { std.text.join([host.readable_name(THEIRS[i]) for i in from..to if f.theirs[i] == 0], ", ") }
+
+// Which function is which. A `match` answers each, so a name without an answer doesn't compile.
+
+@derive(Copy)
+enum AudioCall {
+    WorkSize, OpenWithEvent, Open, Close, Start, Stop, Update, State
+    Upsampler, UserId, ListDevices, ActiveDevice, ActiveChannels, SetVolume, Volume, Notification, NotificationIn, NotificationOld
+    OpusSize, OpusStart, OpusEnd, OpusReset, OpusDecode, OpusRate, OpusChannels
+}
+
+/// The name, what it is, and whether only calls from other modules come here: those that we pass on.
+priv const CALLS: [(str, AudioCall, bool); 32] = [
+    ("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE", .WorkSize, true)
+    ("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm", .OpenWithEvent, true)
+    ("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm", .Open, true)
+    ("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", .Close, true)
+    ("_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE", .Start, true)
+    ("_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE", .Stop, true)
+    ("_ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKNS0_19AudioRendererConfigE", .Update, true)
+    ("_ZN2nn5audio21GetAudioRendererStateENS0_19AudioRendererHandleE", .State, true)
+    (UPSAMPLER, .Upsampler, false)
+    (USER_ID, .UserId, false)
+    ("_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi", .ListDevices, false)
+    ("_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi", .ListDevices, false)
+    ("_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE", .ActiveDevice, false)
+    ("_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE", .ActiveDevice, false)
+    ("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", .ActiveChannels, false)
+    ("_ZN2nn5audio21GetActiveChannelCountEv", .ActiveChannels, false)
+    ("_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", .SetVolume, false)
+    ("_ZN2nn5audio26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameE", .Volume, false)
+    ("_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", .Notification, false)
+    ("_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE", .Notification, false)
+    ("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", .NotificationIn, false)
+    ("_ZN2nn5audio36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEventE", .NotificationOld, false)
+    ("_ZN2nn5codec36GetHardwareOpusDecoderWorkBufferSizeEii", .OpusSize, false)
+    ("_ZN2nn5codec36GetHardwareOpusDecoderWorkBufferSizeEiii", .OpusSize, false)
+    ("_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEiiPvm", .OpusStart, false)
+    ("_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEiiPvmi", .OpusStart, false)
+    ("_ZN2nn5codec27FinalizeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeE", .OpusEnd, false)
+    ("_ZN2nn5codec24ResetHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeE", .OpusReset, false)
+    ("_ZN2nn5codec33DecodeOpusInterleavedWithHardwareEPNS0_23HardwareOpusDecoderTypeEPmPiPsmPKvm", .OpusDecode, false)
+    ("_ZN2nn5codec32GetHardwareOpusDecoderSampleRateEPKNS0_23HardwareOpusDecoderTypeE", .OpusRate, false)
+    ("_ZN2nn5codec34GetHardwareOpusDecoderChannelCountEPKNS0_23HardwareOpusDecoderTypeE", .OpusChannels, false)
+    // Not called by name: the program's SDK starts a thread there.
+    ("bogo_audio_render", .State, false)
+]
+
+/// What the program can call. `call` and `render` are the addresses of `bogo_audio_call` and
+/// `bogo_audio_render`.
+pub fn functions(a: Audio, call: u64, render: u64) -> Vec<host.Function> {
+    let out: Vec<host.Function> = []
+    for n in 0..CALLS.len() {
+        let c = CALLS[n]
+        let is_thread = c.0 == RENDER
+        out.push(host.Function {
+            name: c.0.clone(), address: if is_thread { render } else { call }, data: a.address + n
+            redirects: c.2, overrides: !c.2 && !is_thread, by_address: is_thread
+        })
+    }
+    out
+}
+
+/// A call by the program. `x` is the address of its registers.
+@derive(Copy)
+struct Call { f: Fixed, guest: u64, host: host.Host, x: u64, function: u64 }
+
+priv fn call_at(ctx: u64, guest: u64, data: u64) -> Call needs { std.Unsafe } {
+    let address = host.align_down(data, image.HOST_PAGE)
+    Call { f: host.at<Fixed>(address).read(), guest, host: host.host_of(guest), x: ctx, function: data - address }
+}
+
+/// `data` is the address of the `Fixed`, plus the function's place in `CALLS`.
+@c_fn("bogo_audio_call")
+priv fn call(ctx: u64, guest: u64, data: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let c = call_at(ctx, guest, data)
+        let answer = match CALLS[c.function].1 {
+            .WorkSize => c.work_size()
+            .OpenWithEvent => c.open(c.arg(1), c.arg(2), c.arg(3), c.arg(4))
+            .Open => c.open(0, c.arg(1), c.arg(2), c.arg(3))
+            .Close => c.close()
+            .Start => c.set_started(true)
+            .Stop => c.set_started(false)
+            .Update => c.update()
+            .State => c.state()
+            // The main processor has none, and the SDK then leaves this step out.
+            .Upsampler => 0
+            // A service would give the program one. The SDK ends the program if a renderer has none.
+            .UserId => 1
+            .ListDevices => c.list_devices()
+            .ActiveDevice => c.active_device()
+            .ActiveChannels => 2
+            .SetVolume => c.set_volume()
+            .Volume => c.volume()
+            .Notification => c.notification(0)
+            .NotificationIn => c.notification(1)
+            .NotificationOld => c.notification(2)
+            .OpusSize => c.opus_size()
+            .OpusStart => c.opus_start()
+            .OpusEnd => c.opus_end()
+            .OpusReset => c.opus_reset()
+            .OpusDecode => c.opus_decode()
+            .OpusRate => c.opus_number({ d => d.rate })
+            .OpusChannels => c.opus_number({ d => d.channels })
+        }
+        host.at<u64>(ctx).write(answer)
+    } }
+}
+
+@c_fn("bogo_audio_render")
+priv fn render_thread(ctx: u64, guest: u64, data: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let c = call_at(ctx, guest, data)
+        c.run_renderer(c.arg(0))
+        host.at<u64>(ctx).write(0)
+    } }
+}
+
+/// Everything that changes, but what a renderer has of its own.
+@repr(C) @derive(Copy)
+struct Table {
+    renderers: [Renderer; 4]
+    decoders: [Decoder; 64]
+    /// Memory for the SDK's own records of the decoders, or 0.
+    decoder_memory: u64
+    /// Of each of `DEVICES`.
+    volumes: [f32; 3]
+    acquired: [u32; 3]
+}
+
+priv const NEW_TABLE: Table = Table { renderers: [NO_RENDERER; 4], decoders: [NO_DECODER; 64], decoder_memory: 0, volumes: [1.0; 3], acquired: [0; 3] }
+
+/// Only for a short while: no call to the program inside.
+fn Call.with_table<T>(c: Call, f: |mut Table| -> T) -> T needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(c.f.lock)
+    let t = host.at<Table>(c.f.table).read()
+    let out = f(mut t)
+    host.at<Table>(c.f.table).write(t)
+    let _ = host.C.mutex_unlock(c.f.lock)
+    out
+}
+
+// What the functions share
+
+const SUCCESS: u64 = 0
+/// The kernel's, for want of a better one: a real service would have crashed the program.
+const BAD_POINTER: u64 = 0xE601
+/// Module 153, sound: no such device, or no room for another one.
+const NOT_FOUND: u64 = 1 << 9 | 153
+const ALREADY: u64 = 2 << 9 | 153
+
+fn Call.arg(c: Call, n: u64) -> u64 needs { std.Unsafe } { host.at<u64>(c.x).read_at(n) }
+fn Call.arg32(c: Call, n: u64) -> u32 needs { std.Unsafe } { (c.arg(n) & 0xFFFF_FFFF).to_u32() }
+/// The first number with a fraction that the program passed.
+fn Call.fraction(c: Call) -> std.ffi.MutPtr<f32> needs { std.Unsafe } { host.at<f32>(c.x + image.CTX_Q.to_u64()) }
+
+fn Call.say(c: Call, text: str) needs { host.Native } { host.say(c.host, "audio: $text") }
+
+/// Said the first time only.
+@derive(Copy)
+enum Once { BadPointer, NoResult, NoSink, BadFrame, OwnRenderer, Upsampler, NoOpus, NoEvent, Undersized }
+
+fn Call.once(c: Call, what: Once, text: str) needs { host.Native } {
+    let n: u64 = match what { .BadPointer => 0, .NoResult => 1, .NoSink => 2, .BadFrame => 3, .OwnRenderer => 4, .Upsampler => 5, .NoOpus => 6, .NoEvent => 7, .Undersized => 8 }
+    let told = host.at<u8>(c.f.told + n)
+    if told.read() != 0 { return }
+    told.write(1)
+    c.say(text)
+}
+
+fn Call.bad_pointer(c: Call) -> u64 needs { host.Native } {
+    c.once(.BadPointer, "a pointer the program passed to ${host.readable_name(CALLS[c.function].0)} can't be used")
+    BAD_POINTER
+}
+
+/// What is at `at`, if the program itself can read it.
+fn Call.get<T: std.Copy>(c: Call, at: u64) -> Option<T> needs { host.Native } {
+    if at % std.mem.align_of<T>() != 0 || !host.can_read(c.guest, at, std.mem.size_of<T>()) { return .None }
+    .Some(host.at<T>(at).read())
+}
+
+/// Answers whether the program itself could write there.
+fn Call.put<T: std.Copy>(c: Call, at: u64, move value: T) -> bool needs { host.Native } {
+    if at % std.mem.align_of<T>() != 0 || !host.can_write(c.guest, at, std.mem.size_of<T>()) { return false }
+    host.at<T>(at).write(move value)
+    true
+}
+
+/// Calls function `which` of `THEIRS`, which must be there. Doesn't return if the program ends the
+/// thread, so the caller must hold no lock of the host's.
+fn Call.theirs(c: Call, which: u64, arguments: [u64]) -> u64 needs { host.Native } {
+    host.call_guest(c.guest, host.at<image.Context>(c.x).read(), c.f.theirs[which], arguments)
+}
+
+/// The least an event object can take.
+priv const EVENT_BYTES: u64 = 0x28
+
+/// Makes `object`, in the program's memory, an event with a kernel event behind it, and answers the
+/// handle that signals it, or 0. Afterwards the object is the program's alone: it may lie on a stack.
+fn Call.make_event(c: Call, object: u64) -> u32 needs { host.Native } {
+    if c.f.theirs[CREATE_EVENT] == 0 || c.f.theirs[WRITING_END] == 0 {
+        c.once(.NoEvent, "the program has no SDK that can make an event")
+        return 0
+    }
+    if object % 8 != 0 || !host.can_write(c.guest, object, EVENT_BYTES) {
+        let _ = c.bad_pointer()
+        return 0
+    }
+    if c.theirs(CREATE_EVENT, [object, 1, 1]) & 0xFFFF_FFFF != SUCCESS {
+        c.once(.NoEvent, "the program's SDK can't make an event")
+        return 0
+    }
+    (c.theirs(WRITING_END, [object]) & 0xFFFF_FFFF).to_u32()
+}

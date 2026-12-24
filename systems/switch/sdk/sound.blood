@@ -1,15 +1,11 @@
 /// Sound: `nn::audio`'s outputs. A program fills a few buffers, hands them over one after the other,
 /// and fills each again once it was played. The samples are copied when a buffer is handed over, and
-/// the buffer counts as played when the machine has taken its last frame.
+/// the buffer counts as played when the machine has taken its last frame. switch.audio mixes them.
 namespace switch.sdk
 
 priv const MAX_OUTPUTS: u64 = 4
 priv const MAX_BUFFERS: u64 = 32
-priv const RATE: u64 = 48_000
-priv const FRAME_BYTES: u64 = 4
-/// Frames mixed at a time, in the memory after the `Sound`.
-priv const MIX_FRAMES: u64 = 1024
-const SOUND_BYTES: u64 = std.mem.size_of<Sound>() + MIX_FRAMES * FRAME_BYTES
+priv const RATE: u64 = switch.audio.RATE
 
 /// One output. `object` is the program's own record of it, or 0 when the place is free.
 @repr(C) @derive(Copy)
@@ -25,17 +21,16 @@ priv struct Output {
     appended: u64
     played: u64
     returned: u64
-    /// The program's buffers, and how many frames there were in all up to the end of each.
+    /// How many frames there were in all.
+    frames: u64
+    /// The program's buffers, how many frames each has, and where it ends in the line.
     buffers: [u64; 32]
+    counts: [u64; 32]
     ends: [u64; 32]
 }
 
 @repr(C) @derive(Copy)
 struct Sound {
-    /// Frames ever handed to the machine, by any output.
-    frames: u64
-    /// Without a machine that plays: when the last of them would have been played.
-    silent_until: u64
     outputs: [Output; 4]
 }
 
@@ -54,9 +49,9 @@ priv const STARTED: u32 = 0
 priv const STOPPED: u32 = 1
 
 @derive(Copy)
-enum SoundCall { DefaultParameter, Open, OpenSilently, OpenNamed, Start, Stop, Close, State, Append, Released, CountBuffers, Contains, SetBuffer, BufferSamples, BufferSize, Rate, Channels, Format, SetVolume, List }
+enum SoundCall { DefaultParameter, Open, OpenSilently, OpenNamed, Start, Stop, Close, State, Append, Released, CountBuffers, Contains, SetBuffer, BufferSamples, BufferSize, Rate, Channels, Format, SetVolume, CountPlayed, List }
 
-const SOUND_CALLS: [(str, SoundCall); 20] = [
+const SOUND_CALLS: [(str, SoundCall); 21] = [
     ("_ZN2nn5audio27InitializeAudioOutParameterEPNS0_17AudioOutParameterE", .DefaultParameter)
     ("_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventERKNS0_17AudioOutParameterE", .Open)
     ("_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE", .OpenSilently)
@@ -72,6 +67,7 @@ const SOUND_CALLS: [(str, SoundCall); 20] = [
     ("_ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE", .BufferSize)
     ("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", .Rate), ("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", .Channels)
     ("_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE", .Format), ("_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf", .SetVolume)
+    ("_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", .CountPlayed)
     ("_ZN2nn5audio13ListAudioOutsEPNS0_12AudioOutInfoEi", .List)
 ]
 
@@ -107,6 +103,10 @@ fn Call.sound(c: Call, what: SoundCall) -> u64 needs { host.Native } {
             c.with_output(0) { _, o => Output { volume: if volume >= 0.0 && volume <= 128.0 { volume } else { 1.0 }, ..o } }
             SUCCESS
         }
+        .CountPlayed => {
+            let done = c.locked_sound({ _ => switch.audio.played(c.s.line, c.host.clock) })
+            c.output_number({ o => frames_played(o, done) })
+        }
         .List => 0
     }
 }
@@ -114,6 +114,14 @@ fn Call.sound(c: Call, what: SoundCall) -> u64 needs { host.Native } {
 priv fn holds(o: Output, buffer: u64) -> bool {
     for n in o.returned..o.appended { if o.buffers[n % MAX_BUFFERS] == buffer { return true } }
     false
+}
+
+/// `done` is how much of the line was played.
+fn frames_played(o: Output, done: u64) -> u64 {
+    // Each buffer by itself: there may be silence between two, if the second came late.
+    let left: u64 = 0
+    for n in o.played..o.appended { left += std.num.min(o.counts[n % MAX_BUFFERS], std.u64.saturating_sub(o.ends[n % MAX_BUFFERS], done)) }
+    std.u64.saturating_sub(o.frames, left)
 }
 
 priv fn Call.locked_sound<T>(c: Call, f: |mut Sound| -> T) -> T needs { host.C, std.Unsafe } { with_sound(c.s, f) }
@@ -156,7 +164,7 @@ priv fn Call.open_output(c: Call, event: u64, parameter: u64) -> u64 needs { hos
     let opened = c.locked_sound { r =>
         for i in 0..MAX_OUTPUTS {
             if r.outputs[i].object != 0 && r.outputs[i].object != object { continue }
-            r.outputs[i] = Output { object, event: handle, channels, started: 0, volume: 1.0, appended: 0, played: 0, returned: 0, buffers: [0; 32], ends: [0; 32] }
+            r.outputs[i] = Output { object, event: handle, channels, started: 0, volume: 1.0, appended: 0, played: 0, returned: 0, frames: 0, buffers: [0; 32], counts: [0; 32], ends: [0; 32] }
             return true
         }
         false
@@ -193,10 +201,14 @@ priv fn Call.append(c: Call) -> bool needs { host.Native } {
         let o = r.outputs[i]
         if o.appended - o.returned == MAX_BUFFERS { return false }
         let count = b.size / (o.channels.to_u64() * 2)
-        if !play(c.s, c.host.clock, mut r, o, b.samples, count) { return false }
+        let (line, clock) = (c.s.line, c.host.clock)
+        let after = if o.appended == 0 { 0 } else { o.ends[(o.appended - 1) % MAX_BUFFERS] }
+        if std.u64.saturating_sub(switch.audio.place_after(line, after) + count, switch.audio.played(line, clock)) > MOST_WAITING { return false }
         o.buffers[o.appended % MAX_BUFFERS] = at
-        o.ends[o.appended % MAX_BUFFERS] = r.frames
+        o.counts[o.appended % MAX_BUFFERS] = count
+        o.ends[o.appended % MAX_BUFFERS] = switch.audio.add(line, clock, after, o.channels, o.volume, b.samples, count)
         o.appended += 1
+        o.frames += count
         r.outputs[i] = o
         true
     }
@@ -211,63 +223,9 @@ priv const MAX_BYTES: u64 = 0x10_0000
 /// The most frames that may wait. Less than what the app has room for.
 const MOST_WAITING: u64 = 24_000
 
-/// Hands `count` frames of an output to the machine, all or none.
-priv fn play(s: Fixed, clock: u64, mut r: Sound, o: Output, samples: u64, count: u64) -> bool needs { host.Native } {
-    let waiting = frames_waiting(s, clock, r)
-    if waiting + count > MOST_WAITING { return false }
-    r.frames += count
-    if s.devices.play == 0 {
-        r.silent_until = std.num.max(r.silent_until, host.clock_time(clock)) + count * 1_000_000_000 / RATE
-        return true
-    }
-    if o.channels == 2 && o.volume == 1.0 {
-        let _ = host.Call.call(s.devices.play, s.devices.data, samples, count)
-        return true
-    }
-    let mixed = s.sound + std.mem.size_of<Sound>()
-    let done: u64 = 0
-    while done < count {
-        let n = std.num.min(count - done, MIX_FRAMES)
-        mix(o.channels, o.volume, samples + done * o.channels.to_u64() * 2, n, mixed)
-        let _ = host.Call.call(s.devices.play, s.devices.data, mixed, n)
-        done += n
-    }
-    true
-}
-
-/// Writes two channels to `to` from one, two or six: front left and right, centre, bass, back left and
-/// right.
-fn mix(channels: u32, volume: f32, from: u64, count: u64, to: u64) needs { std.Unsafe } {
-    let (p, out) = (host.at<i16>(from), host.at<i16>(to))
-    for k in 0..count {
-        let at = k * channels.to_u64()
-        let left = p.read_at(at).to_f32()
-        let right = if channels == 1 { left } else { p.read_at(at + 1).to_f32() }
-        if channels == 6 {
-            // The usual share of the centre and the back, half the power of the front.
-            let middle = p.read_at(at + 2).to_f32() * SHARE
-            left += middle + p.read_at(at + 4).to_f32() * SHARE
-            right += middle + p.read_at(at + 5).to_f32() * SHARE
-        }
-        out.write_at(k * 2, to_sample(left * volume))
-        out.write_at(k * 2 + 1, to_sample(right * volume))
-    }
-}
-
-priv const SHARE: f32 = 0.7071
-
-fn to_sample(v: f32) -> i16 { std.num.max(std.num.min(v, 32767.0), -32768.0).to_i32().to_i16() }
-
-/// Frames that were handed over and not played yet.
-priv fn frames_waiting(s: Fixed, clock: u64, r: Sound) -> u64 needs { host.Native } {
-    if s.devices.play != 0 { return host.Call.call(s.devices.queued, s.devices.data, 0, 0) }
-    let now = host.clock_time(clock)
-    if r.silent_until <= now { 0 } else { (r.silent_until - now) * RATE / 1_000_000_000 }
-}
-
 /// Counts what was played, and answers the events of outputs that have more to fill again.
 priv fn count_played(s: Fixed, clock: u64, mut r: Sound) -> Vec<u32> needs { host.Native } {
-    let done = std.u64.saturating_sub(r.frames, frames_waiting(s, clock, r))
+    let done = switch.audio.played(s.line, clock)
     let news: Vec<u32> = []
     for i in 0..MAX_OUTPUTS {
         let o = r.outputs[i]

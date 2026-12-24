@@ -223,7 +223,7 @@ fn Emitter.write_float(mut e: Emitter, r: u32, v: spirv.Id) {
     e.write(r, bits)
 }
 
-priv fn Emitter.flag(mut e: Emitter, p: u32) -> spirv.Id {
+fn Emitter.flag(mut e: Emitter, p: u32) -> spirv.Id {
     if e.predicates[p] is .Some(id) { return id }
     let t = e.m.bool_type()
     let no = e.m.bool(false)
@@ -243,6 +243,12 @@ fn Emitter.predicate(mut e: Emitter, p: Predicate) -> spirv.Id {
 fn Emitter.condition(mut e: Emitter, on: Condition) -> spirv.Id {
     match on {
         .When(p) => e.predicate(p)
+        .Codes { when, guard } => {
+            let told = e.code_test(when)
+            if guard.always() { return told }
+            let also = e.predicate(guard)
+            e.truth(.LogicalAnd, [told, also])
+        }
         .Equals { register, value } => {
             let a = e.read(register)
             let b = e.n(value)
@@ -256,6 +262,14 @@ fn Emitter.condition(mut e: Emitter, on: Condition) -> spirv.Id {
             e.truth(.IEqual, [a, b])
         }
     }
+}
+
+/// Whether the condition codes say what a `When` field asks for, one that `knows_code`.
+fn Emitter.code_test(mut e: Emitter, when: u32) -> spirv.Id {
+    if when == ALWAYS { return e.m.bool(true) }
+    let from = e.zero_flag()
+    let zero = e.truth(.Load, [from])
+    if when == 2 || when == 10 { zero } else { e.truth(.LogicalNot, [zero]) }
 }
 
 /// Holds the block that a jump out of several loops goes to.
@@ -345,7 +359,7 @@ fn Emitter.bank_word(mut e: Emitter, bank: u32, row: spirv.Id, part: spirv.Id) -
 }
 
 /// Applies absolute value, then negation.
-priv fn Emitter.signs(mut e: Emitter, bits: spirv.Id, absolute: bool, negative: bool) -> spirv.Id {
+fn Emitter.signs(mut e: Emitter, bits: spirv.Id, absolute: bool, negative: bool) -> spirv.Id {
     let v = e.float(.Bitcast, [bits])
     if absolute { v = e.fmath(.FAbs, [v]) }
     if negative { v = e.float(.FNegate, [v]) }
@@ -398,6 +412,7 @@ fn Emitter.set_register(mut e: Emitter, i: Instruction, v: spirv.Id) fails { Err
     let c = e.predicate_c(i)
     let all = e.join(i.get(.Logic), v, c)?
     let out = e.choose(all, if i.has(.BoolFloat) { 0x3F80_0000 } else { 0xFFFF_FFFF }, 0)
+    e.tell(i, out)
     e.write(i.get(.Dst), out)
 }
 
@@ -418,6 +433,7 @@ fn Emitter.block(mut e: Emitter, g: Graph, number: u32) {
     for h in mut e.held { h = .Unknown }
     if e.origins.len() > 0 { e.known = e.origins[number].clone() }
     for i in g.blocks[number].code {
+        e.known.ask_for(i)
         if (try e.instruction(i)) is .Err(problem) { e.problems.push(problem) }
         if e.origins.len() > 0 { e.known.step(i) }
     }
@@ -471,6 +487,17 @@ fn Emitter.instruction(mut e: Emitter, i: Instruction) fails { Error } {
         .Lop => { e.lop(i) }
         .Lop3 => { e.lop3(i) }
         .Pset | .Psetp => { e.pset(i)? }
+        .Csetp => {
+            let when = i.get(.When)
+            if !knows_code(when) { fail e.refuse(strange_code(when)) }
+            let v = e.code_test(when)
+            e.set_predicates(i, v)?
+        }
+        .R2p => { e.r2p(i)? }
+        .P2r => { e.p2r(i)? }
+        .Hadd2 => { e.hadd2(i) }
+        .Hset2 | .Hsetp2 => { e.compare_halves(i)? }
+        .Vmnmx => { e.vmnmx(i)? }
         .Ald => { e.ald(i)? }
         .Ast => { e.ast(i)? }
         .Ipa => { e.ipa(i)? }
@@ -486,6 +513,7 @@ fn Emitter.instruction(mut e: Emitter, i: Instruction) fails { Error } {
         .S2r => { e.s2r(i)? }
         .Pixld => { e.pixld(i)? }
         .Shfl => { e.shfl(i)? }
+        .Vote => { e.vote(i)? }
         .Fswzadd => { e.fswzadd(i)? }
         .Bar => { e.barrier()? }
         .Membar => { e.membar(i) }

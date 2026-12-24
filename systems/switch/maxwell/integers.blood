@@ -30,6 +30,9 @@ priv fn Emitter.sum(mut e: Emitter, i: Instruction, terms: [(spirv.Id, bool)]) {
     e.write(i.get(.Dst), v)
 }
 
+/// Sets the condition codes if the instruction does.
+fn Emitter.tell(mut e: Emitter, i: Instruction, v: spirv.Id) { if i.has(.CarryOut) { e.write_flags(i, v, []) } }
+
 /// Keeps how often a sum wrapped around, and whether it's zero. After `CarryIn` that's whether all words
 /// so far are.
 priv fn Emitter.write_flags(mut e: Emitter, i: Instruction, v: spirv.Id, wraps: [spirv.Id]) {
@@ -140,14 +143,19 @@ fn Emitter.iadd3(mut e: Emitter, i: Instruction) fails { Error } {
         return
     }
     if i.has(.CarryIn) || i.has(.CarryOut) { fail e.refuse("IADD3 with a shift and a carry isn't supported") }
-    // Nothing tells whether the sum's 33rd bit comes back here. Halves don't have one.
-    let small = i.has(.PartA) && i.has(.PartB) && !i.has(.NegA) && !i.has(.NegB)
-    if shift != 2 && !small { fail e.refuse("IADD3.RS of whole words isn't supported") }
+    // What the 33rd bit of a difference would be, nothing tells.
+    if shift != 2 && (i.has(.NegA) || i.has(.NegB)) { fail e.refuse("IADD3.RS of a negated number isn't supported") }
     let x = e.negate(a, i.has(.NegA))
     let y = e.negate(b, i.has(.NegB))
     let both = e.uint(.IAdd, [x, y])
     let sixteen = e.n(16)
     let moved = e.uint(if shift == 2 { .ShiftLeftLogical } else { .ShiftRightLogical }, [both, sixteen])
+    if shift != 2 && !(i.has(.PartA) && i.has(.PartB)) {
+        // The sum's 33rd bit isn't lost: compilers build the high word of a product on that.
+        let wrapped = e.truth(.ULessThan, [both, x])
+        let top = e.choose(wrapped, 0x1_0000, 0)
+        moved = e.uint(.BitwiseOr, [moved, top])
+    }
     e.sum(i, [(moved, false), (c, i.has(.NegC))])
 }
 
@@ -553,10 +561,31 @@ fn Emitter.i2f(mut e: Emitter, i: Instruction) fails { Error } {
     let signed = i.has(.SignedB)
     if !signed && i.has(.NegB) { fail e.refuse("I2F of a negated unsigned number isn't supported") }
     let from = e.converted(i)?
+    if i.has(.Round) {
+        if i.get(.Round) != 3 { fail e.refuse("I2F that rounds up or down isn't supported") }
+        from = e.shorter(from, signed)
+    }
     let v = e.float(if signed { .ConvertSToF } else { .ConvertUToF }, [from])
     // The most negative number has no positive twin, so its absolute value comes out negative.
     if signed && i.has(.AbsB) && !i.has(.NegB) { v = e.fmath(.FAbs, [v]) }
     e.write_float(i.get(.Dst), v)
+}
+
+/// Drops the bits of a number that a float has no room for.
+priv fn Emitter.shorter(mut e: Emitter, v: spirv.Id, signed: bool) -> spirv.Id {
+    let zero = e.n(0)
+    let below = if signed { e.truth(.SLessThan, [v, zero]) } else { e.m.bool(false) }
+    let minus = e.negate(v, true)
+    let size = e.uint(.Select, [below, minus, v])
+    // The highest bit is all ones for 0, so this has to be a signed maximum.
+    let top = e.umath(.FindUMsb, [size])
+    let last = e.n(23)
+    let above = e.uint(.ISub, [top, last])
+    let count = e.umath(.SMax, [above, zero])
+    let down = e.uint(.ShiftRightLogical, [size, count])
+    let kept = e.uint(.ShiftLeftLogical, [down, count])
+    let back = e.negate(kept, true)
+    e.uint(.Select, [below, back, kept])
 }
 
 /// With `Saturate`, numbers that the other signedness can't hold become the nearest that it can.
@@ -574,5 +603,6 @@ fn Emitter.i2i(mut e: Emitter, i: Instruction) fails { Error } {
             v = e.umath(.UMin, [v, most])
         }
     }
+    e.tell(i, v)
     e.write(i.get(.Dst), v)
 }

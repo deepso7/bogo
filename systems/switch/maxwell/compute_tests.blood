@@ -181,3 +181,108 @@ test "two pointers meeting in one register are refused" {
     ])
     assert (try translate(bare(code), options())) is .Err(e) && e.problems.len() == 1 && e.problems[0].at == place(7)
 }
+
+test "a jump through a table with a branch between the load and the jump" {
+    let brx = 11u64
+    let guard = [set(.Guard, 0)]
+    // `early` jumps past the load instead of past something else.
+    for early in [false, true] {
+        let code = start()
+        let way = jump(.Bra, if early { 7 } else { 9 }, 11, guard)
+        let compare = encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 2), set(.PredC, PT)])
+        code.append_copy([
+            compare
+            encode(.Imnmx, .Int, [set(.Dst, 4), set(.A, 0), set(.Imm, 2), set(.PredC, PT)])
+            encode(.Shl, .Int, [set(.Dst, 4), set(.A, 4), set(.Imm, 2)])
+            if early { way } else { ldc(5, 3, 8, 4) }, if early { ldc(5, 3, 8, 4) } else { mov_imm(7, 1) }
+            if early { mov_imm(7, 1) } else { way }, mov_imm(7, 2)
+            encode(.Brx, .Register, [set(.A, 5)])
+            mov_imm(6, 100), jump(.Bra, 13, 17, []), mov_imm(6, 200), jump(.Bra, 15, 17, []), mov_imm(6, 300)
+            alu(.Iadd, 6, 6, 7, []), store(6, 2, 0), exit()
+        ])
+        let table: Vec<u32> = [0, 0]
+        for to in [14u64, 12, 16] { table.push(place(to) - place(brx) - 8) }
+        let o = options()
+        o.constants = [Constants { bank: 3, words: table }]
+        if early {
+            assert (try convert(bare(code), o, .Structured)) is .Err(e) && e.problems[0].at == place(brx)
+            continue
+        }
+        provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [202, 101, 302, 302])? } }
+    }
+}
+
+test "branches on condition codes, with and without a predicate" {
+    let two = encode(.I2i, .Register, [set(.Dst, RZ), set(.B, 5), set(.Size, 2), set(.SizeDst, 2), set(.CarryOut)])
+    let code = start()
+    code.append_copy([
+        encode(.Lop, .Int, [set(.Dst, 5), set(.A, 0), set(.Imm, 1), set(.P, PT)]), two
+        encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 4), set(.PredC, PT)])
+        mov_imm(6, 7), jump(.Bra, 8, 11, [set(.When, 13)]), mov_imm(6, 8), jump(.Bra, 10, 12, [])
+        jump(.Bra, 11, 13, [set(.When, 5), set(.Guard, 0)])
+        // Threads 0 to 2 store.
+        store(6, 2, 0), exit()
+    ])
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, options(), [], [8, 7, 8, 0])? } }
+}
+
+test "a constant buffer read from a place counted backwards" {
+    let code = start()
+    // 64 KB added first, and then 32 KB less.
+    code.append_copy([
+        encode(.Iadd, .Int, [set(.Dst, 4), set(.A, 1), set(.Imm, 0x1_0000)]), ldc(5, 3, 0x8010, 4), store(5, 2, 0), exit()
+    ])
+    let far: Vec<u32> = [0 for _ in 0..0x2010]
+    for k in 0..4u64 { far[0x2004 + k] = 70 + k.to_u32() }
+    let o = options()
+    o.constants = [Constants { bank: 3, words: far }]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [70, 71, 72, 73])? } }
+}
+
+test "pointers under a guard, and put aside in shared and private memory" {
+    let on = [set(.Guard, 0)]
+    let code = start()
+    code.append_copy([
+        encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 2), set(.Compare, 1), set(.PredC, PT)])
+        encode(.Iadd, .Bank, [set(.Dst, 8), set(.A, 1), set(.Bank, 2), set(.BankWord, 4), set(.CarryOut), on[0]])
+        encode(.Iadd, .Bank, [set(.Dst, 9), set(.A, RZ), set(.Bank, 2), set(.BankWord, 5), set(.CarryIn), on[0]])
+        mov_imm(5, 9), move_word(.StoreGlobal, 5, 8, 0, 4, [set(.Wide), on[0]])
+        // The low word goes through shared memory, a place for each thread, and the high one through private memory.
+        move_word(.StoreShared, 2, 1, 0, 4, []), move_word(.StoreLocal, 3, 1, 4, 4, []), mov_imm(2, 0), mov_imm(3, 0)
+        move_word(.LoadShared, 10, 1, 0, 4, []), move_word(.LoadLocal, 11, 1, 4, 4, []), store(0, 10, 0x10), exit()
+    ])
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, options(), [], [9, 9, 0, 0, 0, 1, 2, 3])? } }
+    // The other way around, nobody knows what the register holds. The guard's predicate may have changed, too.
+    let wrong = code.clone()
+    wrong[8] = move_word(.StoreGlobal, 5, 8, 0, 4, [set(.Wide), on[0], set(.GuardNot)])
+    assert (try translate(bare(wrong), options())) is .Err(e) && [p.at for p in e.problems] == [place(8)]
+    let changed = code.clone()
+    changed[7] = encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 4), set(.PredC, PT)])
+    assert (try translate(bare(changed), options())) is .Err(e) && [p.at for p in e.problems] == [place(8)]
+    let overwritten = code.clone()
+    overwritten[11] = move_word(.StoreShared, 5, 1, 0, 4, [])
+    assert (try translate(bare(overwritten), options())) is .Err(e) && [p.at for p in e.problems] == [place(15)]
+}
+
+test "threads count each other" {
+    // Of the threads with an even number, the one with the highest lane adds for all, as compilers do it.
+    let even = encode(.Lop, .Int, [set(.Dst, 5), set(.A, 0), set(.Imm, 1), set(.Test, 2), set(.P, 0)])
+    let code = start()
+    code.append_copy([
+        even, encode(.S2r, .Register, [set(.Dst, 6), set(.System, 0)])
+        encode(.Vote, .Register, [set(.Dst, 7), set(.PredC, PT), set(.P, PT), set(.Guard, 0)])
+        encode(.Flo, .Register, [set(.Dst, 8), set(.B, 7)]), encode(.Popc, .Register, [set(.Dst, 9), set(.B, 7)])
+        encode(.Isetp, .Register, [set(.P, 1), set(.Q, PT), set(.A, 6), set(.B, 8), set(.Compare, 2), set(.PredC, 0)])
+        ldc(10, 2, 0x10), ldc(11, 2, 0x14)
+        encode(.Red, .Register, [set(.Dst, 9), set(.A, 10), set(.Offset, 0x10), set(.Size, 0), set(.Kind, 0), set(.Wide), set(.Guard, 1)])
+        // Whether all are even, any is, and all agree.
+        encode(.Vote, .Register, [set(.Dst, RZ), set(.PredC, 0), set(.P, 2)])
+        encode(.Vote, .Register, [set(.Dst, RZ), set(.PredC, 0), set(.P, 3), set(.Kind, 1)])
+        encode(.Vote, .Register, [set(.Dst, RZ), set(.PredC, 0), set(.P, 4), set(.Kind, 2)])
+        encode(.P2r, .Int, [set(.Dst, 12), set(.A, RZ), set(.Imm, 0x1C)]), store(12, 2, 0), exit()
+    ])
+    provide { std.Unsafe, C } { provide { Call } {
+        // Lavapipe's subgroups are smaller than 32 and may cut the workgroup in two, but then pairs stay together.
+        check_memory(code, options(), [], [8, 8, 8, 8, 2])?
+    } }
+}

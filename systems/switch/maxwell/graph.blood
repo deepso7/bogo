@@ -11,6 +11,8 @@ pub enum End {
 @derive(Copy, Eq, Show)
 pub enum Condition {
     When { predicate: Predicate }
+    /// What the condition codes must say, as in a `When` field, and a predicate besides.
+    Codes { when: u32, guard: Predicate }
     /// One case of a jump through a table: whether the register holds this entry.
     Equals { register: u32, value: u32 }
     /// Whether the loop that just ended was left to go to this block. Only the structurer makes these.
@@ -65,6 +67,7 @@ pub fn Graph.read(code: [u8], constants: [Constants], mut problems: Vec<Error>) 
         let place = b.todo[blocks.len()].clone()
         blocks.push(b.block(move place)?)
     }
+    for at in b.tables.keys() { if b.tables.lookup(at) is .Some(t) { b.check_table(blocks, at, t, mut problems) } }
     Graph { blocks }
 }
 
@@ -88,22 +91,41 @@ priv fn Builder.walk(mut b: Builder, constants: [Constants], mut problems: Vec<E
                 let _ = b.leaders.insert(to)
                 todo.push(to)
             }
+            if i.find(.When) is .Some(when) && !knows_code(when) { problems.push(Error { at, why: strange_code(when) }) }
             let leaves = i.op is .Bra | .Brx | .Sync | .Brk | .Cont | .Ret | .Exit
-            if leaves && i.guard().always() { break }
+            if leaves && i.always() { break }
             at = after(at)
         }
     }
-    b.check_tables(mut problems)
 }
 
-/// A jump from elsewhere into the code that computes an index could bring any index.
-priv fn Builder.check_tables(b: Builder, mut problems: Vec<Error>) {
-    for at in b.tables.keys() {
-        let from = if b.tables.lookup(at) is .Some(t) { t.from } else { at }
-        let next = after(from)
-        while next <= at {
-            if b.leaders.contains(next) { problems.push(lost(at)) }
-            next = after(next)
+/// Checks that whichever way a table jump is reached, its register holds an entry of the table: that the
+/// three instructions that make it ran in order, and nothing wrote over their results.
+priv fn Builder.check_table(b: Builder, blocks: [Block], at: u32, table: JumpTable, mut problems: Vec<Error>) {
+    // Of the three results, how many are there at the start of each block, at least.
+    let start: Vec<Option<u32>> = [.None for _ in 0..blocks.len()]
+    start[0] = .Some(0)
+    let todo: Vec<u32> = [0]
+    while (try todo.pop()).ok() is .Some(n) {
+        let done = start[n] ?? 0
+        for i in blocks[n].code {
+            if i.at == table.made[0].0 { done = 1 } else if done < 3 && i.at == table.made[done].0 { done += 1 } else {
+                // An older result may be gone: only the last one matters for what follows.
+                if done > 0 && i.sets(table.made[done - 1].1) { done = 0 }
+            }
+        }
+        for to in successors(blocks[n].end) {
+            let least = std.num.min(start[to] ?? 3, done)
+            if start[to] == .Some(least) { continue }
+            start[to] = .Some(least)
+            todo.push(to)
+        }
+    }
+    for n in 0..blocks.len() {
+        let place = b.todo[n]
+        if place.at == at && place.entry == .Some(0) && start[n] is .Some(done) && done < 3 {
+            problems.push(lost(at))
+            return
         }
     }
 }
@@ -131,6 +153,12 @@ priv fn Builder.targets(mut b: Builder, i: Instruction, constants: [Constants], 
         _ => []
     }
 }
+
+/// Whether the test only needs to know if the last result was 0. Those for smaller and larger also need
+/// the sign and overflow, which we don't keep.
+fn knows_code(when: u32) -> bool { when == ALWAYS || when == 2 || when == 5 || when == 10 || when == 13 }
+
+fn strange_code(when: u32) -> str { "condition code test $when isn't supported" }
 
 /// The block for `place`, queued if it's new.
 fn Builder.number(mut b: Builder, move place: Place) -> u32 fails { Error } {
@@ -184,11 +212,11 @@ priv fn Builder.case_block(mut b: Builder, place: Place, k: u32) -> Block fails 
 /// How the block ends at `i`, an instruction that may leave it.
 priv fn Builder.leave(mut b: Builder, i: Instruction, pending: Vec<Pending>, next: u32) -> End fails { Error } {
     let to = b.number(b.destination(i, pending, next)?)?
-    if i.op is .Exit && b.todo[to].at == NOWHERE && i.guard().always() { return .Exit }
+    if i.op is .Exit && b.todo[to].at == NOWHERE && i.always() { return .Exit }
     // Calls have no guard.
-    if i.guard().always() { return .Jump(to) }
+    if i.always() { return .Jump(to) }
     let no = b.number(Place { at: next, pending: pending.clone(), entry: .None })?
-    .Branch { on: .When(i.guard()), yes: to, no }
+    .Branch { on: if (i.find(.When) ?? ALWAYS) == ALWAYS { .When(i.guard()) } else { .Codes { when: i.get(.When), guard: i.guard() } }, yes: to, no }
 }
 
 /// What the instruction that jumps to a pending target says opened it.

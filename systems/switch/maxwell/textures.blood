@@ -253,6 +253,7 @@ fn Emitter.find_views(mut e: Emitter, g: Graph) {
     for k in 0..g.blocks.len() {
         e.known = e.origins[k].clone()
         for i in g.blocks[k].code {
+            e.known.ask_for(i)
             if i.op is .Tex | .Texs | .Tld | .Tlds | .Tld4 | .Tld4s | .Txd && (try e.lookup(i)) is .Ok(l) {
                 e.views.push((l.handle, l.view))
             }
@@ -376,13 +377,15 @@ fn Emitter.texture(mut e: Emitter, i: Instruction) fails { Error } {
 
 priv fn Emitter.sample(mut e: Emitter, l: Lookup) -> (spirv.Id, Number) fails { Error } {
     let slopes = l.slopes.len() > 0
-    let automatic = !slopes && (l.level is .Automatic | .Bias(_))
-    if automatic && e.header.stage != .Fragment { fail e.refuse("only a fragment shader can choose the level of detail by itself") }
+    // Only pixels have neighbours to compare with. Elsewhere the largest level is taken, whatever the bias.
+    let chooses = !slopes && (l.level is .Automatic | .Bias(_))
+    let automatic = chooses && e.header.stage is .Fragment
     let (texture, _, number) = e.sampler(l.handle, l.view, l.reference is .Some(_))
     let at = e.float_place(l)
     let extra = spirv.Extra {}
     if slopes { extra.gradient = .Some(e.gradient(l)) } else {
         match l.level {
+            _ if chooses && !automatic => { extra.level = .Some(e.m.f32(0.0)) }
             .Automatic => {}
             .Zero => { extra.level = .Some(e.m.f32(0.0)) }
             .Bias(r) => { extra.bias = .Some(e.float_register(r)) }
@@ -462,18 +465,21 @@ priv fn Emitter.gather(mut e: Emitter, l: Lookup, component: u32) -> (spirv.Id, 
 }
 
 /// The view and value of the texture or image that a query is about, and whether it's an image. The
-/// instruction doesn't say what it is, but other uses do.
-priv fn Emitter.queried(mut e: Emitter, h: Handle) -> (spirv.View, spirv.Id, bool) fails { Error } {
+/// instruction doesn't say what it is, but other uses do. Without any, a texture whose width and height
+/// are asked for must have them, and being looked at as one plane doesn't change them.
+priv fn Emitter.queried(mut e: Emitter, i: Instruction, h: Handle) -> (spirv.View, spirv.Id, bool) fails { Error } {
     let view: Option<spirv.View> = if e.fact(h) is .Some(f) { f.view } else { .None }
     if view is .None { for v in e.views { if v.0 == h { view = .Some(v.1) } } }
+    let as_image = e.image_uses.any({ u => u.0 == h })
+    if view is .None && !as_image && i.get(.Kind) == 1 && i.get(.Mask) & 6 == 2 { view = .Some(spirv.View { shape: .Plane }) }
     if view is .Some(v) {
         let (texture, kind, _) = e.sampler(h, v, false)
         return (v, if v.shape is .Buffer { texture } else { e.m.op(.Image, kind, [texture]) }, false)
     }
     let use_: Option<Instruction> = .None
     for u in e.image_uses { if u.0 == h { use_ = .Some(u.1.clone()) } }
-    if use_ is .Some(i) {
-        let k = e.image_variable(i, h)?
+    if use_ is .Some(used) {
+        let k = e.image_variable(used, h)?
         return (e.images[k].0.view, e.image_value(k), true)
     }
     fail e.refuse("a size query of a texture that nothing else says the shape of")
@@ -485,7 +491,7 @@ fn Emitter.txq(mut e: Emitter, i: Instruction) fails { Error } {
     let a = Cursor { at: i.get(.A) }
     let handle = e.handle(i, a.at)?
     if handle.is_loaded() { let _ = e.next(mut a)? }
-    let (view, image, stored) = e.queried(handle)?
+    let (view, image, stored) = e.queried(i, handle)?
     // Only these have levels.
     let plain = stored || view.shape is .Buffer || view.multisampled
     e.m.capability(.ImageQuery)

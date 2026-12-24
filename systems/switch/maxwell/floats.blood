@@ -3,8 +3,8 @@
 /// Vulkan sets the handling of denormals for a whole shader and Maxwell for each instruction (`Ftz`),
 /// so a shader that mixes both differs from the hardware: all of it flushes. On a device that offers
 /// no control, or for a shader that never flushes on one that can't keep denormals, the driver
-/// decides. Rounding is always to the nearest; the other modes are refused, because Vulkan has them
-/// for whole shaders only.
+/// decides. Rounding is to the nearest, because Vulkan has the other modes for whole shaders only. Where
+/// compilers rely on another, to divide whole numbers, the result is corrected by hand.
 namespace maxwell
 
 /// Asks the device for the float behaviour that the shader has, as far as it can be asked for.
@@ -53,7 +53,9 @@ priv fn Emitter.zero_wins(mut e: Emitter, a: spirv.Id, b: spirv.Id) -> spirv.Id 
 fn Emitter.fmul(mut e: Emitter, i: Instruction) fails { Error } {
     let a = e.float_a(i)
     let b = e.float_b(i)
+    if i.get(.Round) == 1 || i.get(.Round) == 2 { fail e.refuse("FMUL that rounds up or down isn't supported") }
     let v = e.float(.FMul, [a, b])
+    if i.get(.Round) == 3 { v = e.toward_zero(a, b, v) }
     let scale: f32 = match i.get(.Scale) {
         0 => 1.0
         1 => 0.5
@@ -75,6 +77,46 @@ fn Emitter.fmul(mut e: Emitter, i: Instruction) fails { Error } {
     }
     let limited = e.saturate(i, v)
     e.write_float(i.get(.Dst), limited)
+}
+
+/// The product `v` of `a` and `b` as if it had been rounded toward 0. The bits of all three as whole
+/// numbers tell whether it's too large; it can only be off by one.
+priv fn Emitter.toward_zero(mut e: Emitter, a: spirv.Id, b: spirv.Id, v: spirv.Id) -> spirv.Id {
+    let low = e.n(0x7F_FFFF)
+    let hidden = e.n(0x80_0000)
+    let places = e.n(23)
+    let mask = e.n(0xFF)
+    let parts: Vec<(spirv.Id, spirv.Id)> = []
+    for x in [a, b, v] {
+        let bits = e.uint(.Bitcast, [x])
+        let digits = e.uint(.BitwiseAnd, [bits, low])
+        let moved = e.uint(.ShiftRightLogical, [bits, places])
+        parts.push((e.uint(.BitwiseOr, [digits, hidden]), e.uint(.BitwiseAnd, [moved, mask])))
+    }
+    // The low words are enough, because the difference is small.
+    let exact = e.uint(.IMul, [parts[0].0, parts[1].0])
+    let sum = e.uint(.IAdd, [parts[0].1, parts[1].1])
+    let bias = e.n(23 + 127)
+    let up = e.uint(.IAdd, [parts[2].1, bias])
+    let by = e.uint(.ISub, [up, sum])
+    let few = e.n(31)
+    let safe = e.uint(.BitwiseAnd, [by, few])
+    let rounded = e.uint(.ShiftLeftLogical, [parts[2].0, safe])
+    let zero = e.n(0)
+    let one = e.n(1)
+    let all = e.n(254)
+    let infinite = e.n(255)
+    let over = e.truth(.SLessThan, [e.uint(.ISub, [exact, rounded]), zero])
+    let some = e.truth(.INotEqual, [parts[2].1, zero])
+    let large = e.truth(.LogicalAnd, [over, some])
+    let wrong = e.truth(.LogicalOr, [large, e.truth(.IEqual, [parts[2].1, infinite])])
+    for k in 0..2 {
+        let ordinary = e.truth(.ULessThan, [e.uint(.ISub, [parts[k].1, one]), all])
+        wrong = e.truth(.LogicalAnd, [wrong, ordinary])
+    }
+    let bits = e.uint(.Bitcast, [v])
+    let less = e.uint(.ISub, [bits, one])
+    e.float(.Bitcast, [e.uint(.Select, [wrong, less, bits])])
 }
 
 fn Emitter.ffma(mut e: Emitter, i: Instruction) {
@@ -129,7 +171,7 @@ fn Emitter.hold(mut e: Emitter, r: u32, what: Held) {
     if r != RZ && e.guard is .None { e.held[r] = what }
 }
 
-priv fn Emitter.compare_floats(mut e: Emitter, how: u32, a: spirv.Id, b: spirv.Id) -> spirv.Id {
+fn Emitter.compare_floats(mut e: Emitter, how: u32, a: spirv.Id, b: spirv.Id) -> spirv.Id {
     let code: spirv.Op = match how {
         0 => { return e.m.bool(false) }
         1 => .FOrdLessThan
@@ -187,7 +229,7 @@ fn Emitter.round(mut e: Emitter, how: u32, v: spirv.Id) -> spirv.Id {
 }
 
 /// A 16-bit float in the low or high half of `v`, made 32-bit.
-priv fn Emitter.widen(mut e: Emitter, v: spirv.Id, high: bool) -> spirv.Id {
+fn Emitter.widen(mut e: Emitter, v: spirv.Id, high: bool) -> spirv.Id {
     let f = e.m.f32_type()
     let pair = e.m.vector_type(f, 2)
     let both = e.m.math(.UnpackHalf2x16, pair, [v])

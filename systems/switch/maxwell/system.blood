@@ -13,6 +13,12 @@ priv fn Emitter.position(mut e: Emitter, b: spirv.BuiltIn, part: u32) -> spirv.I
 fn Emitter.s2r(mut e: Emitter, i: Instruction) fails { Error } {
     let which = i.get(.System)
     let v = match which {
+        0x00 => e.lane()
+        0x12 => {
+            // The sign of a derivative along Y, a float. It depends on where the program says rows start.
+            e.doubts.push(Error { at: e.at, why: "reads which way Y goes, and is told downwards" })
+            e.n(0x3F80_0000)
+        }
         0x13 => {
             if e.header.stage != .Fragment { fail e.refuse("a helper thread outside a fragment shader") }
             e.m.capability(.DemoteToHelperInvocation)
@@ -57,6 +63,60 @@ fn Emitter.pixld(mut e: Emitter, i: Instruction) fails { Error } {
         _ => { fail e.refuse("only PIXLD.COVMASK and PIXLD.MY_INDEX are supported") }
     }
     e.write(i.get(.Dst), v)
+}
+
+// Maxwell runs threads in groups of 32, and shaders rely on that. A device's subgroups may be larger, so
+// each part of 32 threads in one counts as a group. Vertex shaders may have no subgroups at all; there
+// every thread is a group of its own, which is just as true for the shader.
+
+/// The thread's number in its group.
+priv fn Emitter.lane(mut e: Emitter) -> spirv.Id {
+    if e.header.stage is .Vertex { return e.n(0) }
+    let thread = e.thread()
+    let last = e.n(31)
+    e.uint(.BitwiseAnd, [thread, last])
+}
+
+/// The thread's number in its subgroup.
+priv fn Emitter.thread(mut e: Emitter) -> spirv.Id {
+    let word = e.m.u32_type()
+    e.m.capability(.GroupNonUniform)
+    let id = e.builtin(.SubgroupLocalInvocationId, word)
+    e.uint(.Load, [id])
+}
+
+/// The threads of the group that have `on`, as bits.
+priv fn Emitter.ballot(mut e: Emitter, on: spirv.Id) -> spirv.Id {
+    if e.header.stage is .Vertex { return e.choose(on, 1, 0) }
+    let thread = e.thread()
+    e.m.capability(.GroupNonUniformBallot)
+    let word = e.m.u32_type()
+    let four = e.m.vector_type(word, 4)
+    let subgroup = e.n(3)
+    let all = e.m.op(.GroupNonUniformBallot, four, [subgroup, on])
+    let five = e.n(5)
+    let part = e.uint(.ShiftRightLogical, [thread, five])
+    e.uint(.VectorExtractDynamic, [all, part])
+}
+
+/// Asks all threads of the group for a predicate. Those that the guard turns off have no vote.
+fn Emitter.vote(mut e: Emitter, i: Instruction) fails { Error } {
+    let mine = e.predicate_c(i)
+    let there = e.guard ?? e.m.bool(true)
+    let yes = e.ballot(e.truth(.LogicalAnd, [mine, there]))
+    if i.get(.P) != PT {
+        let zero = e.n(0)
+        let none = e.truth(.IEqual, [yes, zero])
+        let all = e.truth(.IEqual, [yes, e.ballot(there)])
+        let v = match i.get(.Kind) {
+            0 => all
+            1 => e.truth(.LogicalNot, [none])
+            2 => e.truth(.LogicalOr, [all, none])
+            _ => { fail e.refuse("unknown kind of VOTE") }
+        }
+        e.write_predicate(i.get(.P), v)
+    }
+    e.write(i.get(.Dst), yes)
 }
 
 // The four threads of a quad are its pixels: 0 and 1 above, 2 and 3 below.
@@ -121,10 +181,7 @@ priv fn Emitter.signed_sum(mut e: Emitter, a: spirv.Id, b: spirv.Id, minus: (boo
 
 /// Picks the signs by the thread's number.
 priv fn Emitter.lane_sum(mut e: Emitter, a: spirv.Id, b: spirv.Id, ways: [(bool, bool)]) -> spirv.Id {
-    let word = e.m.u32_type()
-    e.m.capability(.GroupNonUniform)
-    let id = e.builtin(.SubgroupLocalInvocationId, word)
-    let thread = e.uint(.Load, [id])
+    let thread = e.thread()
     let three = e.n(3)
     let lane = e.uint(.BitwiseAnd, [thread, three])
     let first = [w.0 for w in ways]

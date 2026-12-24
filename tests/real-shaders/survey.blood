@@ -1,0 +1,77 @@
+/// Translates every shader in a folder and writes the results next to a table for other tools.
+namespace shader_survey
+
+/// Where a shader's header is, or the instructions of a compute shader. A compute shader without NVN's
+/// own start has them right away.
+priv const HEADER: u64 = 0x30
+priv const COMPUTE_START: u64 = 0x100
+priv const COMPUTE_MAGIC: u32 = 0x1234_5679
+
+priv fn code_start(code: [u8], stage: str) -> u64 {
+    if stage != "cs" { return HEADER }
+    if code.len() >= 4 && std.bytes.load_u32_le(code, 0) == COMPUTE_MAGIC { COMPUTE_START } else { 0 }
+}
+
+/// In the control section that comes with a shader: where its constants start, a compute shader's group
+/// size, how much memory a group shares, and how much each thread has.
+priv const CONSTANTS: u64 = 0x700
+priv const GROUP: u64 = 0x748
+priv const SHARED: u64 = 0x754
+priv const SCRATCH: u64 = 0x758
+
+/// The options that a shader's own files say.
+priv fn options(control: [u8], code: [u8], stage: str) -> maxwell.Options {
+    let o = maxwell.Options { constants: [maxwell.Constants { bank: 1, words: words(code, std.bytes.load_u32_le(control, CONSTANTS).to_u64()) }] }
+    if stage != "cs" { return o }
+    let size: [u32; 3] = [std.bytes.load_u32_le(control, GROUP), std.bytes.load_u32_le(control, GROUP + 4), std.bytes.load_u32_le(control, GROUP + 8)]
+    maxwell.Options { compute: .Some(maxwell.Compute { size, shared_bytes: std.bytes.load_u32_le(control, SHARED), scratch_bytes: std.bytes.load_u32_le(control, SCRATCH) }), ..o }
+}
+
+priv fn words(code: [u8], from: u64) -> Vec<u32> {
+    if from == 0 || from >= code.len() { return [] }
+    [std.bytes.load_u32_le(code, from + k * 4) for k in 0..(code.len() - from) / 4]
+}
+
+/// One line: name, stage, microseconds, words of SPIR-V or 0, and what is wrong or doubtful.
+priv fn survey(folder: str, name: str, stage: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let code = std.sys.Fs.read("$folder/$name.bin")?
+    let o = options(std.sys.Fs.read("$folder/$name.ctl")?, code, stage)
+    let start = std.sys.Clock.now()
+    let result = try maxwell.translate(code[code_start(code, stage)..], o)
+    let us = (std.sys.Clock.now() - start) / 1000
+    match result {
+        .Ok(s) => {
+            let out = std.bytes.Bytes.new()
+            for w in s.words { out.push_u32_le(w) }
+            std.sys.Fs.write("$folder/$name.spv", out.into_vec())?
+            "$name\t$stage\t$us\t${s.words.len()}\t${listed(s.doubts)}\n"
+        }
+        .Err(maxwell.Refused { problems }) => "$name\t$stage\t$us\t0\t${listed(problems)}\n"
+    }
+}
+
+priv fn listed(all: [maxwell.Error]) -> str { std.text.join([ "${e.at}: ${e.why}" for e in all], " | ") }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: survey FOLDER LIST, where LIST has a line `NAME STAGE` for NAME.bin and NAME.ctl")
+        return 2
+    }
+    try {
+        for l in std.text.lines(std.sys.Fs.read_text(args[1])?) {
+            let parts = l.split(" ")
+            if parts.len() == 2 { std.sys.Stdio.write_out(survey(args[0], parts[0], parts[1])?)? }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot read or write $path")
+            1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("${args[1]} isn't text")
+            1
+        }
+    }
+}

@@ -80,16 +80,23 @@ priv const LIST_OPEN: u32 = 1
 priv const LIST_SENT: u32 = 2
 
 /// Something for the render thread. `list` is the index of a list to run, `NO_LIST` to show `picture`,
-/// or one of the other two for `range`.
+/// or one of the others for `range`.
 @repr(C) @derive(Copy)
 struct Job { list: u64, fence: u64, picture: gfx.Slice, upside_down: u64, range: Range }
 
 const NO_LIST: u64 = 0xFFFF_FFFF_FFFF_FFFF
 const NEW_MEMORY: u64 = 0xFFFF_FFFF_FFFF_FFFE
 const OLD_MEMORY: u64 = 0xFFFF_FFFF_FFFF_FFFD
+/// Another promise about who writes in `range`.
+const CHANGED_MEMORY: u64 = 0xFFFF_FFFF_FFFF_FFFC
 
 @repr(C) @derive(Copy)
-pub struct Range { pub at: u64, pub bytes: u64 }
+pub struct Range {
+    pub at: u64
+    pub bytes: u64
+    /// Not 0 if the program promises not to write there itself.
+    pub quiet: u64 = 0
+}
 
 fn graphics_at(g: u64) -> Graphics needs { std.Unsafe } { host.at<Graphics>(g).read() }
 
@@ -308,6 +315,7 @@ fn add_range(g: Graphics, guest: u64, r: Range) -> bool needs { host.Native } {
         host.at<Range>(g.ranges).write_at(count, r)
         host.at<Shared>(g.shared).write(Shared { range_count: count.to_u32() + 1, ..host.at<Shared>(g.shared).read() })
         for p in lent { let _ = add_job(g, NEW_MEMORY, NO_PICTURE, false, p) }
+        if concerns_quiet(g, r) { let _ = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
     } else { for p in lent { host.give_back(guest, p.at, p.bytes) } }
     let _ = host.C.mutex_unlock(g.lock)
     good
@@ -320,13 +328,14 @@ fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
     let ranges = host.at<Range>(g.ranges)
     let count = host.at<Shared>(g.shared).read().range_count.to_u64()
     let k: u64 = 0
-    while k < count && (ranges.read_at(k).at != r.at || ranges.read_at(k).bytes != r.bytes) { k += 1 }
+    while k < count && (ranges.read_at(k).at != r.at || ranges.read_at(k).bytes != r.bytes || ranges.read_at(k).quiet != r.quiet) { k += 1 }
     if k < count {
         ranges.write_at(k, ranges.read_at(count - 1))
         host.at<Shared>(g.shared).write(Shared { range_count: count.to_u32() - 1, ..host.at<Shared>(g.shared).read() })
         let parts = uncovered(g, r)
         let last: u64 = 0
         for p in parts { last = add_job(g, OLD_MEMORY, NO_PICTURE, false, p) }
+        if concerns_quiet(g, r) { last = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
         let _ = wait_until(g, .None, { s => s.done >= last })
         for p in parts { host.give_back(guest, p.at, p.bytes) }
     }
@@ -334,10 +343,14 @@ fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
 }
 
 /// The parts of a range that are in none of `ranges`. The caller holds the lock.
-priv fn uncovered(g: Graphics, r: Range) -> Vec<Range> needs { std.Unsafe } {
+priv fn uncovered(g: Graphics, r: Range) -> Vec<Range> needs { std.Unsafe } { without(g, r, true) }
+
+/// The parts that are in none, or in none that the program may write itself.
+priv fn without(g: Graphics, r: Range, any: bool) -> Vec<Range> needs { std.Unsafe } {
     let left = [r]
     for i in 0..host.at<Shared>(g.shared).read().range_count.to_u64() {
         let other = host.at<Range>(g.ranges).read_at(i)
+        if !any && other.quiet != 0 { continue }
         if !left.any({ p => p.overlaps(other) }) { continue }
         let next: Vec<Range> = []
         for p in left {
@@ -354,6 +367,30 @@ priv fn uncovered(g: Graphics, r: Range) -> Vec<Range> needs { std.Unsafe } {
 }
 
 priv fn Range.overlaps(a: Range, b: Range) -> bool { a.at < b.at + b.bytes && b.at < a.at + a.bytes }
+
+/// Whether a range, or one that shares memory with it, is quiet. The caller holds the lock.
+priv fn concerns_quiet(g: Graphics, r: Range) -> bool needs { std.Unsafe } {
+    if r.quiet != 0 { return true }
+    for i in 0..host.at<Shared>(g.shared).read().range_count.to_u64() {
+        let other = host.at<Range>(g.ranges).read_at(i)
+        if other.quiet != 0 && other.overlaps(r) { return true }
+    }
+    false
+}
+
+/// The parts of a range that the program gave and doesn't write, going by all ranges that have them.
+fn quiet_parts(g: Graphics, r: Range) -> Vec<Range> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let out: Vec<Range> = []
+    for i in 0..host.at<Shared>(g.shared).read().range_count.to_u64() {
+        let q = host.at<Range>(g.ranges).read_at(i)
+        if q.quiet == 0 || !q.overlaps(r) { continue }
+        let at = std.num.max(q.at, r.at)
+        out.append_copy(without(g, Range { at, bytes: std.num.min(q.at + q.bytes, r.at + r.bytes) - at }, false))
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    out
+}
 
 /// Every range there is now.
 fn all_ranges(g: Graphics) -> Vec<Range> needs { host.C, std.Unsafe } {

@@ -154,6 +154,8 @@ Every named undefined symbol gets an import stub in the generated code. The load
 
 A host override also replaces the function inside the module that exports it. The loader writes a branch at the function's first instruction, to a stub after the module's generated code. Packs don't change for this, so they stay valid when the app is updated. If the same code has other names that aren't replaced by the same function, it stays as it is and the log says so.
 
+A host function can also redirect only the calls from other modules. The function itself stays as it is, so the module that exports it still calls it, and the host can too.
+
 A program can ask for some host functions by name, as Vulkan allows. The loader gives those a stub each, and the program gets its address.
 
 ## Starting

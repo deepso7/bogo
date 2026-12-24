@@ -28,7 +28,7 @@
 
 ## In time
 
-The thread stays 15 ms ahead of what is heard. Each time a frame comes too late, it is half as many more, up to 200 ms. The clock sets the pace, one frame every 5 ms, and a tenth more or less keeps the distance. So a device that takes much at once doesn't make frames come several at once, and other sound that waits already doesn't hold them up. Frames that the thread missed because it woke late follow at once. If the machine takes nothing for a tenth of a second, frames are dropped until it does.
+The thread stays 15 ms ahead of what is heard. Each time a frame comes too late, it is half as many more, up to 200 ms. The clock sets the pace, one frame every 5 ms, and a tenth more or less keeps the distance. So a device that takes much at once doesn't make frames come several at once, and other sound that waits already doesn't hold them up. Frames that the thread missed because it woke late follow at once. If the machine takes nothing for a tenth of a second, frames are dropped until it does. They go by the clock then too: only a new lead, or what the thread missed, is ever made at once, and never more than 200 ms of it.
 
 Starting, stopping and closing fade over one frame. The app fades too when it pauses or runs out.
 

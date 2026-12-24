@@ -101,6 +101,77 @@ test "the clock sets the pace, and other sound that waits only slows it a little
     assert MOST_THERE + FRAME <= LINE_FRAMES
 }
 
+/// A renderer's thread and a machine, with a clock of their own.
+@derive(Copy)
+priv struct Scene { t: Timing, now: u64, there: u64, done: u64, silent: bool, taken_at: u64 }
+
+/// Lets `ns` pass, and answers how many frames were made. Making one takes 0.1 ms. Every `every` ns the
+/// machine takes up to `piece` frames of sound. `forgets` is one that never says that anything waits.
+priv fn Scene.run(mut s: Scene, ns: u64, piece: u64, every: u64, forgets: bool) -> u64 {
+    let (end, made) = (s.now + ns, 0u64)
+    while s.now < end {
+        if s.now < s.t.due {
+            s.now += 100_000
+        } else {
+            s.t.begin(s.now, s.there, s.done)
+            // One more goes out while it fades.
+            let dropped = s.t.full && s.silent
+            let empty = s.there == 0
+            if !dropped { s.there += FRAME }
+            if empty && !dropped && !s.t.full { s.t.ran_out(s.now) }
+            s.silent = s.t.full
+            made += 1
+            s.now += 100_000
+        }
+        let takes = if forgets { s.there } else if piece != 0 && s.now >= s.taken_at + every { std.num.min(piece, s.there) } else { 0 }
+        if takes != 0 || s.now >= s.taken_at + every { s.taken_at = s.now }
+        s.there -= takes
+        s.done += takes
+    }
+    made
+}
+
+priv fn new_scene() -> Scene { Scene { t: new_timing(1_000_000_000), now: 1_000_000_000, there: 0, done: 0, silent: true, taken_at: 1_000_000_000 } }
+
+/// About 200 frames a second, but for one lead that may be built.
+priv fn is_steady(made: u64, seconds: u64) -> bool { made >= seconds * 198 && made <= seconds * 202 + 45 }
+
+test "frames go by the clock whatever the machine does, and the lead comes back" {
+    let second: u64 = 1_000_000_000
+    let s = new_scene()
+    // A device that takes 10 ms at once.
+    assert is_steady(s.run(5 * second, 480, 10_000_000, false), 5)
+    assert s.t.late <= 2 && !s.t.filling && s.there >= FRAME
+    // The sound runs out, and the machine stalls before the lead is there again.
+    let ahead = s.t.ahead
+    s.t.ran_out(s.now)
+    s.there = FRAME
+    s.t.moved = s.now - 2 * STALLED_NS
+    s.t.heard = s.done
+    assert s.t.filling && s.t.ahead > ahead
+    let made = s.run(3 * second, 0, second, false)
+    assert s.t.full && s.t.filling && s.there < s.t.ahead
+    assert is_steady(made, 3)
+    // It goes on: the lead is back within a fifth of a second, and nothing is late from then on.
+    let late = s.t.late
+    let _ = s.run(second / 5, 480, 10_000_000, false)
+    assert !s.t.full && !s.t.filling && s.there + 480 + FRAME > s.t.ahead
+    assert is_steady(s.run(3 * second, 480, 10_000_000, false), 3) && s.t.late == late
+}
+
+test "a machine that never plays, or never says that anything waits, gets frames by the clock" {
+    let second: u64 = 1_000_000_000
+    // The app is paused or has no device: its queue keeps what it gets.
+    let paused = new_scene()
+    assert is_steady(paused.run(3 * second, 0, second, false), 3) && paused.t.full && paused.t.late == 0
+    let _ = paused.run(second / 5, 480, 10_000_000, false)
+    assert !paused.t.full && !paused.t.filling
+    // While the lead can't be built, it goes a tenth faster.
+    let forgets = new_scene()
+    let made = forgets.run(3 * second, 0, second, true)
+    assert made >= 600 && made <= 3 * 223 + 45 && forgets.t.late <= 1
+}
+
 test "two renderers go forward together" {
     provide { host.C, std.Unsafe, Machine } { provide { host.Call } {
         let (heard, frame) = (host.allocate(0x10_0000)?, host.allocate(0x1000)?)

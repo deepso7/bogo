@@ -411,6 +411,68 @@ fn due_after(due: u64, now: u64, there: u64, ahead: u64) -> u64 {
 priv const STALLED_NS: u64 = 100_000_000
 const MOST_THERE: u64 = 28_000
 
+/// When a renderer's frames are due. Frames follow each other at once only while some are overdue, and never
+/// more than `MOST_AHEAD` are: whatever the machine does, the clock sets the pace after that.
+@derive(Copy)
+struct Timing {
+    /// By the program's clock.
+    due: u64
+    /// How many frames of sound to be ahead.
+    ahead: u64
+    /// Since the last line about it.
+    late: u32
+    /// The lead is being built. Until it is there, no frame counts as late.
+    filling: bool
+    /// The machine takes nothing, or too much waits: frames are dropped.
+    full: bool
+    /// What the machine had played when that last changed, and when it was.
+    heard: u64
+    moved: u64
+}
+
+fn new_timing(now: u64) -> Timing {
+    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now }
+    t.fill(now)
+    t
+}
+
+/// Makes a whole lead overdue.
+priv fn Timing.fill(mut t: Timing, now: u64) {
+    t.filling = true
+    t.due = std.u64.saturating_sub(now, t.ahead / FRAME * FRAME_NS)
+}
+
+/// A frame is made now, with the thread `there` frames ahead and `done` played. Decides what becomes of it
+/// and when the next one is due.
+fn Timing.begin(mut t: Timing, now: u64, there: u64, done: u64) {
+    if done != t.heard || there == 0 {
+        t.heard = done
+        t.moved = now
+    }
+    let was_full = t.full
+    t.full = now - t.moved > STALLED_NS || there > MOST_THERE
+    if t.full {
+        // Nothing is gained by making up for frames that are dropped.
+        if !was_full { t.due = now }
+        t.due = due_after(t.due, now, t.ahead, t.ahead)
+        return
+    }
+    if was_full { t.fill(now) }
+    if t.filling && there + FRAME > t.ahead {
+        t.filling = false
+        t.due = now
+    }
+    t.due = due_after(t.due, now, there, t.ahead)
+}
+
+/// The sound had run out before the frame came.
+fn Timing.ran_out(mut t: Timing, now: u64) {
+    if t.filling { return }
+    t.late += 1
+    t.ahead = std.num.min(t.ahead + t.ahead / 2, MOST_AHEAD)
+    t.fill(now)
+}
+
 /// As important as Android's own threads for sound.
 priv const NICE: i32 = -16
 
@@ -429,32 +491,24 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
     host.set_own_nice(NICE)
     let (line, clock) = (c.f.line, c.host.clock)
     let to = r.own + OWN_FRAME
-    let (ahead, late, count) = (FEWEST_AHEAD, 0u32, 0u64)
+    let count = 0u64
     let volume = 0.0f32
-    // Once it was as far ahead as it should be. Until then it doesn't wait.
-    let flowing = false
     let gaps_before = gaps(line) ?? 0
-    let (heard, moved, due) = (0u64, host.clock_time(clock), 0u64)
+    let timing = new_timing(host.clock_time(clock))
     while true {
         let closing = host.Call.load(c.host.routines.load, r.own + OWN_CLOSING) != 0
         let now = host.clock_time(clock)
-        if !closing && now < due {
-            host.sleep_on(clock, due - now)
+        if !closing && now < timing.due {
+            host.sleep_on(clock, timing.due - now)
             continue
         }
         let (there, done) = locked(line, { => (ahead_of(line, clock, i), played(line, clock)) })
-        if done != heard || there == 0 {
-            heard = done
-            moved = now
-        }
-        let full = now - moved > STALLED_NS || there > MOST_THERE
-        flowing = flowing || there + FRAME > ahead
-        due = if flowing { due_after(due, now, there, ahead) } else { now }
+        timing.begin(now, there, done)
 
         c.hold(r)
         let s = shared_of(r).read()
         // The last frame before silence fades, and the first one after it rises.
-        let next = if s.started != 0 && s.fading == 0 && !closing && !full { c.device_volume() } else { 0.0 }
+        let next = if s.started != 0 && s.fading == 0 && !closing && !timing.full { c.device_volume() } else { 0.0 }
         let works = s.started != 0 || (s.fading != 0 && volume > 0.0)
         if works { c.render(r, to) }
         shared_of(r).write(Shared { fading: 0, ..shared_of(r).read() })
@@ -464,23 +518,19 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
 
         let is_silent = volume == 0.0 && next == 0.0
         let was_late = locked(line) { =>
-            if full && is_silent { return false }
+            if timing.full && is_silent { return false }
             let empty = ahead_of(line, clock, i) == 0
             add_rendered(line, clock, i, to, FRAME, volume, next)
             empty
         }
         volume = next
-        if was_late && flowing && !is_silent && !closing {
-            late += 1
-            ahead = std.num.min(ahead + ahead / 2, MOST_AHEAD)
-            flowing = false
-        }
+        if was_late && !is_silent && !closing { timing.ran_out(host.clock_time(clock)) }
         if works { count += 1 }
         if count == LONG_ENOUGH || closing {
-            let gaps_now = gaps(line) ?? gaps_before + late.to_u64()
-            c.pass_numbers(r, late, std.u64.saturating_sub(gaps_now, gaps_before), ahead)
+            let gaps_now = gaps(line) ?? gaps_before + timing.late.to_u64()
+            c.pass_numbers(r, timing.late, std.u64.saturating_sub(gaps_now, gaps_before), timing.ahead)
             gaps_before = gaps_now
-            late = 0
+            timing.late = 0
             count = 0
         }
         if closing { break }

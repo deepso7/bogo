@@ -48,7 +48,7 @@ priv enum Reaches {
     Anywhere
 }
 
-/// What the verifier found out about every function with a jump through `x18`.
+/// What the verifier found out about every function with a jump through `x18` or an exclusive sequence.
 priv struct JumpFacts {
     ways: Map<u64, Reaches>
     /// For each target, the registers that may still be read there, one bit each.
@@ -83,6 +83,9 @@ priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) 
     let jumps: Vec<u64> = [s.at for s in r.sites if s.kind == .X18 && is_jump(word_at(m.bytes, s.at))]
     let traps: Vec<u64> = [s.at for s in r.sites if s.kind == .Exclusive && a64.decode(word_at(m.bytes, s.at)).op != .LoadExclusive]
     if jumps.is_empty() && traps.is_empty() { return JumpFacts { ways: Map.new(), live: Map.new() } }
+    let places = all_exclusives(m.bytes, code)
+    for t in traps { places.push(t) }
+    let places = sorted(places)
     let s = Study {
         f: find_flow(m, Text { code: code.clone(), branches: index_branches(m.bytes, code, m.text.to) }), area: no_region(), sets: [], states: Map.new(), changes: Map.new(),
         leaders: Set.new(), targets: Set.new(), late: false, reached: Set.new(), work: [], ways: Map.new(), stored: Set.new(),
@@ -91,16 +94,50 @@ priv fn study_jumps(m: image.Module, code: Vec<image.Span>, r: image.Rewritten) 
     loop {
         let out = JumpFacts { ways: Map.new(), live: Map.new() }
         let tables: Set<u64> = Set.new()
-        for at in jumps { if !out.ways.contains(at) { let _ = study_around(mut s, m, at, mut out, mut tables) } }
-        // The traps in functions whose every jump is known.
+        // The places in functions whose every jump is known.
         let sure: Set<u64> = Set.new()
-        for at in traps { if !sure.contains(at) && study_around(mut s, m, at, mut out, mut tables) { for t in traps { if holds(s.area, t) { let _ = sure.insert(t) } } } }
+        for at in jumps { if !out.ways.contains(at) && study_around(mut s, m, at, mut out, mut tables) { mark_places(s.area, places, mut sure) } }
+        // A table next to any exclusive can lead to a trap elsewhere, also when nothing in its own function
+        // is a trap.
+        let studied: Set<u64> = Set.new()
+        for at in places {
+            if sure.contains(at) || !studied.insert(stretch(s.f, at).from) { continue }
+            s.area = no_region()
+            // Without a jump there is no table to find, and nothing that isn't known.
+            let plain = grow(s.f, m.bytes, mut s.area, at) && s.area.jumps.is_empty()
+            if plain || study_around(mut s, m, at, mut out, mut tables) { mark_places(s.area, places, mut sure) }
+        }
         let led: Vec<u64> = [t for t in tables.items_view() if is_filler(s.f, m.bytes, t)]
         if led.is_empty() {
             check_traps(m, r, s.f, traps, sure, tables)?
             return out
         }
         for t in led { let _ = s.f.led.insert(t) }
+    }
+}
+
+/// Every load-exclusive and store-exclusive of the module, in order, whether or not it was copied.
+priv fn all_exclusives(bytes: [u8], code: [image.Span]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in code {
+        let at = s.from
+        while at < s.to {
+            let w = word_at(bytes, at)
+            if (w & 0x3F00_0000) == 0x0800_0000 && a64.decode(w).op is .LoadExclusive | .StoreExclusive { out.push(at) }
+            at += 4
+        }
+    }
+    out
+}
+
+/// Adds the `places` that lie in a region to `sure`.
+priv fn mark_places(r: Region, places: [u64], mut sure: Set<u64>) {
+    for p in r.spans {
+        let k = std.slice.partition_point(places, { x => x < p.from })
+        while k < places.len() && places[k] < p.to {
+            let _ = sure.insert(places[k])
+            k += 1
+        }
     }
 }
 

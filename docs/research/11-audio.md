@@ -1,8 +1,8 @@
 # The audio renderer: what it needs, and how we'll meet it
 
-Written 2026-12-24, before Animal Crossing ran in bogo. Nothing here was run in bogo.
+Written 2026-12-24, before Animal Crossing ran in bogo. C has since been built, in `systems/switch/audio`, whose README says how it works now. It was run with a stand-in for the `sdk`, not with a game.
 
-**[N]** is stated by nxnative (MIT, commit `90b7cef`) in `dm/host/hle_audren.c`, `docs/reference/audio.md` or the game's README. **[L]** is read in libnx (ISC, `7644c9b`), **[S]** on switchbrew. **[M]** is measured or read here, in Hades' `sdk` 9.3.0 or in bogo. **[P]** was read in Animal Crossing's `sdk` while the user was still copying the game's files, so it has to be read again. **[G]** is a guess.
+**[N]** is stated by nxnative (MIT, commit `90b7cef`) in `dm/host/hle_audren.c`, `docs/reference/audio.md` or the game's README. **[L]** is read in libnx (ISC, `7644c9b`), **[S]** on switchbrew. **[M]** is measured or read here, in Hades' `sdk` 9.3.0, in Animal Crossing's 20.5.4 or in bogo. **[G]** is a guess.
 
 ## The problem
 
@@ -14,7 +14,7 @@ Animal Crossing imports 176 functions of `nn::audio` that bogo doesn't answer: v
 
 We set out to compare two ways, A and B. nxnative uses neither.
 
-**The `sdk` in the game contains the server too, and a version of the signal processing for the main processor.** `AudioRendererParameter` has a field for the device (`+0x2c`, 1 is the main processor) and one for the mode (`+0x30`, 1 is by hand). With both set, `OpenAudioRenderer` makes the server inside the program and asks no service, and each call of `ExecuteAudioRendererRendering` computes one frame. [N, P]
+**The `sdk` in the game contains the server too, and a version of the signal processing for the main processor.** `AudioRendererParameter` has a field for the device (`+0x2c`, 1 is the main processor) and one for the mode (`+0x30`, 1 is by hand). With both set, `OpenAudioRenderer` makes the server inside the program and asks no service, and each call of `ExecuteAudioRendererRendering` computes one frame. [N, M]
 
 - nxnative has run games with SDK 3 to 22 this way. One of them is Animal Crossing 3.0.3, SDK 20.5.4, with sound up to the arrival on the island. [N]
 - Hades' `sdk` 9.3.0 has the same server and command processor. [M] It doesn't use them.
@@ -45,26 +45,37 @@ A with a mixer of our own is for programs that lack this code. That is homebrew 
 
 **Changes our mind:** a game whose `sdk` lacks the server, or a phone on which a frame costs too much.
 
+**When a mixer is needed.** A program whose `sdk` lacks the renderer for the main processor, or whose lists have a form that bogo doesn't know, and homebrew with `audren:u`. The first two run in silence, and the log says what is missing.
+
 ## How it fits what we have
+
+What was planned. Some of it became simpler, see below.
 
 1. **Calling what we replace.** The host's `overrides` overwrites the function's first instruction, so the original can't be called any more. [M, `pkg/host/replace.blood`] We need a second kind that only redirects calls between modules, which is a change to `bind.blood` alone. The `sdk`'s own open with an event calls the one without through the same kind of link in some versions [N], so our function must notice a call that comes from inside itself.
 2. **The thread** has to be the program's own kind, because the `sdk`'s locks ask for the current thread. We let the `sdk` make it, with a function of ours that the host gives an address (`by_address`). It then pauses with the program like any other. [M: both exist]
 3. **Pace.** It renders whenever the output has room, so the device's clock sets the pace and nothing drifts. The bell of `signals.blood` already says when sound was played. Without a device the program's clock does it.
 4. **Updates and frames may not overlap.** nxnative takes the server's own lock, whose place moves between versions. We can put a lock of the program's own kind around both public calls instead, and need no place. The game then waits for at most one frame's work.
 5. **One frame between two updates.** Otherwise an effect that is new never gets prepared, and the limiter reads address 0. nxnative renders one extra frame and queues it. [N] So must we.
-6. **The result** is in the mix buffers that the device sink names; its command does nothing on the main processor. [N, P] In SDK 20 its handler has a name of its own and might be replaced. [P] Older ones, Hades' among them, have it inside `Process` [M], so there the list has to be walked, as nxnative does.
+6. **The result** is in the mix buffers that the device sink names; its command does nothing on the main processor. [N, M] In SDK 20 its handler has a name of its own and might be replaced. [M] Older ones, Hades' among them, have it inside `Process` [M], so there the list has to be walked, as nxnative does.
 7. **The event** the game passes in may live on its stack, so the renderer gets one of its own and the game's is bound to the same kernel event. [N]
 8. **The work buffer.** The renderer on the main processor needs more than the system's. nxnative tells the game the system's size and brings its own memory. [N] Its formula can be ported, with its notice.
 9. **Answered by name:** the device's names, channels and volume, the notification that it changed, and `GetAudioOutPlayedSampleCount`.
 10. **32 kHz** needs a step to 48 kHz of ours: the `sdk` makes its own only for the other processor. [N]
 
-`nn::codec`'s hardware Opus decoder, eight functions, is a service as well. The `sdk` has a decoder in software with the same steps, to which nxnative passes the calls on. [N] Nobody has been given this part yet.
+`nn::codec`'s hardware Opus decoder, eight functions, is a service as well. The `sdk` has a decoder in software with the same steps, to which nxnative passes the calls on. [N] `systems/switch/audio` does the same.
+
+## What building it changed
+
+- **The user id.** With both fields set, the `sdk` asks for the applet's user id and ends the program if it is 0, in 20.5.4 [M] as nxnative says [N]. bogo answers 1, and checks the answer before it opens a renderer.
+- **The result (6)** is found by searching our memory for a list whose every number agrees, not at an offset. The header's size includes its own 32 bytes in both versions. [M]
+- **The event (7)** is never shown to the `sdk`'s renderer. The program's own `CreateSystemEvent` makes it, and bogo signals its handle.
+- **The lock and the thread's stack** are in the memory that the program set aside, because the kernel can't map memory of ours a second time as a stack.
+- **Both kinds of sound.** Animal Crossing uses the renderer and `AudioOut`, so both go through one line that mixes them.
 
 ## Not known yet
 
-- Whether the facts marked [P] hold for the complete copy.
 - What a frame costs on the phone with this game's voices and effects.
-- Whether all of this works in bogo.
+- Whether it works with a game. SDKs other than 9.3 and 20.5 were not looked at.
 
 ## Sources
 

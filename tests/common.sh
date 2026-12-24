@@ -446,7 +446,8 @@ test_controller() {
     heard=$(echo "$output" | sed -n 's/^\(pressed\|message\) 0*/\1 /p' | tr '\n' ' ')
     expected="pressed 1 pressed 4 pressed 8192 pressed 512 message 15 message 16 pressed 2048 "
     [ "$heard" = "$expected" ] && echo "app: the controller's buttons and the way back arrived" || fail "app: controller" "expected $expected
-heard    $heard"
+heard    $heard
+$(echo "$output" | tail -n 6)"
 }
 
 # For the benchmark, whose numbers mean little when the code is translated.

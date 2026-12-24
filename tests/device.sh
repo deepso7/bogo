@@ -27,9 +27,7 @@ is_awake() { on_device 'dumpsys power' | grep -q 'mWakefulness=Awake'; }
 is_locked() { on_device 'dumpsys window' | grep -Eq 'mDreamingLockscreen=true|isKeyguardShowing=true|mKeyguardShowing=true'; }
 
 wake() {
-    slept=
     if ! is_awake; then
-        slept=yes
         on_device 'input keyevent KEYCODE_WAKEUP'
         sleep 2
     fi
@@ -47,7 +45,6 @@ tidy() {
     set +e
     on_device "am force-stop $app; rm -rf $device $app_files/packs $app_files/rom" >/dev/null 2>&1
     [ -n "$finished" ] || echo "stopped early: the last message above says why" >&2
-    [ -z "${slept:-}" ] || on_device 'input keyevent KEYCODE_SLEEP'
     exit "$code"
 }
 

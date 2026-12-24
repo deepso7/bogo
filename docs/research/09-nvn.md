@@ -148,7 +148,7 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
 4. **Games read objects back.** One copies its samplers through the getters. A getter that is missing doesn't fail there: the program goes on with whatever its stack had, and makes samplers from that. So a missing function that should write something is worse than one that draws nothing.
 5. **Virtual pools come first.** Textures and buffers are made in them, and even recorded, before a page is mapped. A list must be read with the pages of the moment it's submitted.
 6. **Games hash objects.** Equal samplers must have equal bytes from byte 8 on, so every byte is written.
-5. **`GetCommandMemoryUsed` sizes heaps.** Limits, from the driver or, for the texture, from what nxnative found to be enough:
+7. **`GetCommandMemoryUsed` sizes heaps.** Limits, from the driver or, for the texture, from what nxnative found to be enough:
 
    | Call | Bytes at most |
    |---|---:|
@@ -158,10 +158,10 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
    | One vertex buffer | 24 |
    | One texture | 24, with the handle 16 bytes in: one game changes it there |
 
-6. **Booleans define only their low 8 bits.**
-7. **A sync that was never used counts as finished,** and a finished one stays finished.
-8. **`nvnDeviceGetInteger` must answer the console's numbers,** the version included: some games refuse to start.
-9. **The crop may be set on the display layer** instead of the window. Link's Awakening in handheld mode draws 1280x720 into 1080p textures that way.
+8. **Booleans define only their low 8 bits.**
+9. **A sync that was never used counts as finished,** and a finished one stays finished.
+10. **`nvnDeviceGetInteger` must answer the console's numbers,** the version included: some games refuse to start.
+11. **The crop may be set on the display layer** instead of the window. Link's Awakening in handheld mode draws 1280x720 into 1080p textures that way.
 
 ## What can be tested without a game
 

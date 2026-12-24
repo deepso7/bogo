@@ -150,6 +150,8 @@ test "nothing may point into the middle of a copied sequence" {
     let m = module(words)
     m.relocs = [image.Reloc { at: 0x8000, kind: .Relative, symbol: 0, addend: 8 }]
     assert outcome(m) == "Reason.ExclusiveEnteredMidway at 8"
+    // adrp x3, 0; add x3, x3, #4
+    assert outcome(module([LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, RET, 0x9000_0003, 0x9100_1063, RET])) == "Reason.ExclusiveEnteredMidway at 4"
     // adr x1, .-12, right after the sequence
     assert outcome(module([LDAXR_X18_X0, ADD_X18, STLXR_W2_X18_X0, CBNZ_W2_BACK_3, 0x10FF_FFA1, RET])) == "Reason.ExclusiveEnteredMidway at 4"
 }
@@ -403,6 +405,52 @@ test "a nop that something could lead to is not filler" {
     assert outcome(module(moved)) == "Reason.JumpTargetUnknown at 56"
 }
 
+test "a nop on a page whose address is taken is not filler" {
+    // adrp x3 with no `add` in sight can give the address of anything on the page.
+    assert with_word(filled(), 3, 0x9000_0003).starts_with("a jump ")
+    // Two `add`s share an `adrp`: the first names a word at 0, the second the `nop` at 24. In the second case
+    // the two are on different sides of a branch. In the last, x3 doesn't outlive the first.
+    let ends: [([u32], bool); 4] = [
+        ([0x9000_0003, 0x9100_0069, 0x9100_606A, RET], false),
+        ([0x9000_0003, 0x5400_0040, 0x9100_0063, 0x9100_606A, RET], false),
+        ([0x9000_0003, 0x9100_0069, RET], false),
+        ([0x9000_0003, 0x9100_0063, RET], true),
+    ]
+    for (more, fine) in ends {
+        let words = filled()
+        for w in more { words.push(w) }
+        let m = module(words)
+        assert (more.len(), outcome(m).ends_with(" sites")) == (more.len(), fine)
+        // The same stubs, in a module that has the words to begin with.
+        let quiet = filled()
+        for _ in more { quiet.push(RET) }
+        let r = rewrite.rewrite(module(quiet), options(.Android))?
+        for k in 0..more.len() { put(mut r.bytes, filled().len() * 4 + k * 4, more[k]) }
+        assert (more.len(), damage(m, r) == "accepted") == (more.len(), fine)
+    }
+}
+
+test "a switch through any register can lead to a nop" {
+    // adr x15, table; cmp w1, #1; b.hi 3f; adr x9, 0f; ldrb w10, [x15, w1, uxtw]; add x9, x9, x10, lsl #2;
+    // br x9; the table; 0: mov x9, #0; b 1f; nop; nop; 2: stxr w9, x18, [x0]; cbz w9, 3f;
+    // 1: ldaxr x8, [x0]; cbz x8, 2b; clrex; 3: ret
+    let words: Vec<u32> = [
+        0x1000_00EF, 0x7100_043F, 0x5400_01E8, 0x1000_00A9, 0x3861_49EA, 0x8B0A_0929, 0xD61F_0120, 0x0000_0909,
+        0xD280_0009, 0x1400_0005, NOP, NOP, 0xC809_7C12, 0x3400_0089, 0xC85F_FC08, 0xB4FF_FFA8, 0xD503_3F5F, RET,
+    ]
+    let m = module(words)
+    m.symbols = [symbol("f", 0, true)]
+    assert outcome(m) == "2 sites"
+    // Its first case is the first `nop`, or it isn't known where it leads: add x9, x9, x1.
+    for (n, w) in [(7u64, 0x0000_0902u32), (5, 0x8B01_0129)] {
+        let other = words.clone()
+        other[n] = w
+        let m = module(other)
+        m.symbols = [symbol("f", 0, true)]
+        assert outcome(m) == "Reason.UnpairedStoreExclusive at 48"
+    }
+}
+
 test "an index made of parts is refused when a part can be more than the stub knows" {
     let misses = "a jump stub misses a target"
     // and x8, x4, #6 gives indices up to 7; without the mask on the other part, any.
@@ -420,6 +468,36 @@ test "an index made of parts is refused when a part can be more than the stub kn
         other[n] = w
         assert outcome(module(other)).starts_with("Reason.JumpTargetUnknown")
     }
+}
+
+test "a bound on half of a register is not one on the whole" {
+    // cmp w4, #3; b.hi out; lsr w14, w4, #1. With lsr x14, x4, #1 the high half of x4 counts.
+    let half = crowded_switch([0x1000_03CF, 0xD280_0005, 0x7100_0C9F, 0x5400_0348, 0x5301_7C8E, 0x1000_0092, 0x386E_69E6, 0x8B06_0A52, BR_X18], [0x9100_04A5, RET])
+    assert outcome(module(half)).ends_with(" sites")
+    assert with_word(half, 4, 0xD341_FC8E).starts_with("a jump ")
+}
+
+test "an atomic operation on 64 bits is not a load of 32" {
+    // ldr w14, [x1]; cmp w14, #3; b.hi out. ldaddal x4, x14, [x1] loads 64 bits.
+    let loads = crowded_switch([0x1000_03CF, 0xD280_0005, 0xB940_002E, 0x7100_0DDF, 0x5400_0328, 0x1000_0092, 0x386E_69E6, 0x8B06_0A52, BR_X18], [0x9100_04A5, RET])
+    assert outcome(module(loads)).ends_with(" sites")
+    assert with_word(loads, 2, 0xF8E4_002E).starts_with("a jump ")
+}
+
+test "the largest low half of a set needn't belong to its largest number" {
+    // mov w14, w4; mov x6, #1; cbz x0, 1f; mov x6, #0x100000001; 1: cmp w14, w6; b.hi out. With mov x6, #5
+    // the larger number has the smaller low half.
+    let sets = crowded_switch([0x1000_042F, 0xD280_0005, 0x2A04_03EE, 0xD280_0026, 0xB400_0040, 0xB200_03E6, 0x6B06_01DF, 0x5400_0328, 0x1000_0092, 0x386E_69E6, 0x8B06_0A52, BR_X18], [0x9100_04A5, RET])
+    assert outcome(module(sets)).ends_with(" sites")
+    assert with_word(sets, 3, 0xD280_00A6).starts_with("a jump ")
+}
+
+test "a field from the high half is not a mask" {
+    // and x14, x4, #0xffffffff00000001; and x14, x14, #1; the switch with w14. ubfx x14, x14, #32, #2 has two
+    // bits of the high half, which the first mask leaves alone.
+    let words = crowded_switch([0x1000_03CF, 0xD280_0005, 0x9260_808E, 0x9240_01CE, NOP, 0x1000_0092, 0x386E_49E6, 0x8B06_0A52, BR_X18], [0x9100_04A5, RET])
+    assert outcome(module(words)).ends_with(" sites")
+    assert with_word(words, 3, 0xD360_85CE) == "a jump stub misses a target"
 }
 
 test "a store-exclusive behind filler belongs to the loop it is in" {

@@ -88,18 +88,16 @@ priv fn note_label(mut labels: Vec<Label>, mut pages: Vec<u64>, m: image.Module,
         .Adrp(d) => {
             let page = wrapping_add(at / 4096 * 4096, d.to_u64())
             if page >= m.text.to || page + 4096 <= m.text.from { return }
-            // The matching `add` is close by. If it isn't found, the whole page counts.
+            // The matching `add` is close by, and often there is only one because it replaces the page in
+            // the register. If the page can be used in any other way, all of it counts.
             let reg = a64.field(w, 0)
             for k in 1..9u64 {
                 let next = at + k * 4
                 if next >= end { break }
                 let v = word_at(m.bytes, next)
-                if (v & 0xFFC0_03E0) == a64.add_i(0, reg, 0) {
-                    labels.push(Label { from: next, to: page + ((v >> 10) & 0xFFF).to_u64() })
-                    return
-                }
                 let i = a64.decode(v)
-                if i.names(reg) || !falls_through(i.op) { break }
+                if (v & 0xFFC0_03E0) == a64.add_i(0, reg, 0) { labels.push(Label { from: next, to: page + ((v >> 10) & 0xFFF).to_u64() }) } else if (i.reads() >> reg) & 1 == 1 || !(i.op is .Plain | .Adr(_) | .Adrp(_) | .LoadLiteral(_) | .Mrs(_) | .Msr(_)) { break }
+                if (i.writes() >> reg) & 1 == 1 { return }
             }
             pages.push(page)
         }
@@ -128,7 +126,7 @@ priv fn is_filler(f: Flow, bytes: [u8], at: u64) -> bool {
     if to - from >= std.num.min(to & (~to + 1), MAX_ALIGNMENT) { return false }
     let n = from
     while n < to {
-        if is_named(f, bytes, n) || is_start(f, n) || (try f.pointed.binary_search(n)).is_ok() || (try handlers.binary_search(n)).is_ok() { return false }
+        if is_named(f, bytes, n) || on_named_page(f, n) || is_start(f, n) || (try f.pointed.binary_search(n)).is_ok() || (try handlers.binary_search(n)).is_ok() { return false }
         n += 4
     }
     true
@@ -143,6 +141,9 @@ priv fn is_named(f: Flow, bytes: [u8], at: u64) -> bool {
     }
     is_label(f, at)
 }
+
+/// Whether an address is made from the page `at` lies on, without showing which.
+priv fn on_named_page(f: Flow, at: u64) -> bool { (try f.pages.binary_search(at / 4096 * 4096)).is_ok() }
 
 priv fn is_label(f: Flow, at: u64) -> bool {
     let k = std.slice.partition_point(f.labels, { l => l.to < at })

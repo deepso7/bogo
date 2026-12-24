@@ -336,11 +336,15 @@ priv fn is_few(now: State, r: u32, sp: bool) -> bool {
     }
 }
 
-/// The numbers a register operand can be, when there are few.
+/// The numbers a register operand can be, in order, when there are few.
 priv fn numbers(s: Study, now: State, r: u32, wide: bool, sp: bool) -> Option<Vec<u64>> {
     if r == 31 && !sp { return .Some([0]) }
     match now.regs[r] {
-        .Among(n) => .Some(if wide { s.sets[n].clone() } else { [x & LOW32 for x in s.sets[n]] })
+        .Among(n) => {
+            if wide { return .Some(s.sets[n].clone()) }
+            let halves: Vec<u64> = [x & LOW32 for x in s.sets[n]]
+            .Some(sorted(halves))
+        }
         .Any { id, mask, most, low, .. } => {
             let last = if wide { most } else { low }
             let bits = if id == 0 { MAX64 } else { mask }
@@ -378,7 +382,9 @@ priv fn step(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) {
         }
     }
     if flags is .With { reg, id, mask, wide, last } {
-        now.flags = .With { reg: if i.writes() >> reg & 1 == 1 { 31 } else { reg }, id, mask, wide, last }
+        // On a later turn of a loop the result takes over the number of the value that was compared.
+        let old = id > at * 32 && id <= at * 32 + 32
+        now.flags = .With { reg: if i.writes() >> reg & 1 == 1 { 31 } else { reg }, id: if old { 0 } else { id }, mask, wide, last }
     } else if !a64.keeps_flags(w) { now.flags = .Nothing }
 }
 
@@ -421,7 +427,7 @@ priv fn one_result(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) -
         if table_of(s, bytes, at, w, now) is .None {
             let most = low_bits(((w >> 10) & 63) - ((w >> 16) & 63) + 1)
             // Nor is there more than the shift leaves of what came in.
-            if now.regs[a64.field(w, 5)] is .Any { low, .. } { most = std.num.min(most, low >> ((w >> 16) & 63)) }
+            if now.regs[a64.field(w, 5)] is .Any { most: all, low, .. } { most = std.num.min(most, (if w >> 31 == 1 { all } else { low }) >> ((w >> 16) & 63)) }
             return .Some(.Any { id: fresh(mut now, at, d), mask: MAX64, most, low: std.num.min(most, LOW32), pointer: false })
         }
     }
@@ -429,7 +435,8 @@ priv fn one_result(mut s: Study, bytes: [u8], at: u64, w: u32, mut now: State) -
     if i.memory != .None {
         if (w & 0x3E00_0000) != 0x3800_0000 || (w >> 22) & 3 == 0 { return .None }
         let bits: u32 = 8u32 << (w >> 30)
-        let most = if (w >> 22) & 3 == 1 { low_bits(bits) } else if (w >> 22) & 3 == 3 { LOW32 } else { MAX64 }
+        // In an atomic operation the two bits don't say which extension it is, so 64 bits are always whole.
+        let most = if (w >> 22) & 3 == 1 { low_bits(bits) } else if (w >> 22) & 3 == 3 && bits < 64 { LOW32 } else { MAX64 }
         return .Some(.Any { id: fresh(mut now, at, d), mask: MAX64, most, low: std.num.min(most, LOW32), pointer: bits == 64 })
     }
     .None
@@ -455,7 +462,7 @@ priv fn copied(mut now: State, at: u64, w: u32) -> Option<Value> {
     }
     let wide = w >> 31 == 1
     let move_whole = (w & 0x7FE0_FFE0) == 0x2A00_03E0
-    let (from, keeps): (u32, u64) = if move_whole { (m, if wide { MAX64 } else { LOW32 }) } else if (w & 0x7F80_0000) == 0x1200_0000 { (n, a64.logical_mask(w)) } else if (w & 0x7F9F_0000) == 0x5300_0000 || (w & 0xFFFF_0000) == 0xD340_0000 { (n, low_bits(((w >> 10) & 63) + 1)) } else { return .None }
+    let (from, keeps): (u32, u64) = if move_whole { (m, if wide { MAX64 } else { LOW32 }) } else if (w & 0x7F80_0000) == 0x1200_0000 { (n, a64.logical_mask(w)) } else if (w & 0x7FBF_0000) == 0x5300_0000 { (n, low_bits(((w >> 10) & 63) + 1)) } else { return .None }
     if from == 31 { return .None }
     let .Any { id, mask, most, low, pointer } = now.regs[from] else { return if move_whole && wide { .Some(now.regs[from]) } else { .None } }
     // A value that gets copied needs a number for the copy to share.

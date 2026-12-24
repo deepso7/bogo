@@ -15,6 +15,9 @@ priv enum Term {
     And { a: u32, mask: u64 }
     Shl { a: u32, by: u32 }
     Lsr { a: u32, by: u32 }
+    /// Some number with no bit set outside this mask. Two of them needn't be equal.
+    Bits(u64)
+    Or { a: u32, b: u32 }
     /// The low `bits` bits, sign-extended to 64.
     Sext { a: u32, bits: u32 }
     /// `size` bytes of memory, zero-extended.
@@ -39,8 +42,8 @@ priv fn new_terms() -> Terms {
 priv fn intern(mut ts: Terms, t: Term) -> u32 {
     if ts.numbers.lookup(t) is .Some(n) { return n }
     let parts: u32 = 1 + match t {
-        .Opaque(_) | .Const(_) | .Reg(_) => 0
-        .Add { a, b } => ts.parts[a] + ts.parts[b]
+        .Opaque(_) | .Const(_) | .Reg(_) | .Bits(_) => 0
+        .Add { a, b } | .Or { a, b } => ts.parts[a] + ts.parts[b]
         .Index { last: a } | .And { a, .. } | .Shl { a, .. } | .Lsr { a, .. } | .Sext { a, .. } | .Load { addr: a, .. } => ts.parts[a]
     }
     if parts > MAX_PARTS { return UNKNOWN }
@@ -74,6 +77,28 @@ priv const NOTHING: u32 = 0xFFFF_FFFF
 priv fn split(ts: Terms, n: u32) -> (u32, u64) {
     if ts.all[n] is .Const(c) { return (NOTHING, c) }
     if ts.all[n] is .Add { a, b } && ts.all[b] is .Const(c) { (a, c) } else { (n, 0) }
+}
+
+/// An index can be put together from small parts of different values. Which value a part comes from
+/// doesn't matter then, only which bits it can have.
+priv fn united(mut ts: Terms, a: u32, b: u32) -> u32 {
+    let (x, y) = (only_bits(mut ts, a), only_bits(mut ts, b))
+    match (ts.all[x], ts.all[y]) {
+        (.Const(c), .Const(d)) => constant(mut ts, c | d)
+        (.Const(0), _) => y
+        (_, .Const(0)) => x
+        (.Bits(m), .Bits(n)) => intern(mut ts, .Bits(m | n))
+        _ => intern(mut ts, .Or { a: std.num.min(x, y), b: std.num.max(x, y) })
+    }
+}
+
+priv fn only_bits(mut ts: Terms, n: u32) -> u32 {
+    let (inner, up): (u32, u32) = if ts.all[n] is .Shl { a, by } { (a, by) } else { (n, 0) }
+    let mask: u64 = match ts.all[inner] {
+        .And { mask, .. } | .Bits(mask) => mask
+        _ => return n
+    }
+    if mask < SMALL_INDEX >> up { intern(mut ts, .Bits(mask << up)) } else { n }
 }
 
 priv fn masked(mut ts: Terms, a: u32, mask: u64) -> u32 {
@@ -110,6 +135,9 @@ priv fn load_from(mut ts: Terms, addr: u32, size: u32) -> u32 { intern(mut ts, .
 
 priv fn low_bits(n: u32) -> u64 { if n >= 64 { MAX64 } else { (1u64 << n) - 1 } }
 
+/// `v` with every lower bit set.
+priv fn all_ones(v: u64) -> u64 { if v == 0 { 0 } else { MAX64 >> v.leading_zeros() } }
+
 /// The largest value the expression can have.
 priv fn limit_of(ts: Terms, n: u32) -> u64 {
     match ts.all[n] {
@@ -117,6 +145,11 @@ priv fn limit_of(ts: Terms, n: u32) -> u64 {
         .Const(x) => x
         .Reg(_) | .Sext { .. } => MAX64
         .Index { last } => limit_of(ts, last)
+        .Bits(mask) => mask
+        .Or { a, b } => {
+            // Every bit up to the highest that either can have.
+            all_ones(std.num.max(limit_of(ts, a), limit_of(ts, b)))
+        }
         .Add { a, b } => {
             let (x, y) = (limit_of(ts, a), limit_of(ts, b))
             if x > MAX64 - y { MAX64 } else { x + y }
@@ -135,8 +168,8 @@ priv fn limit_of(ts: Terms, n: u32) -> u64 {
 priv fn find_part(ts: Terms, n: u32, want: Term -> bool) -> Option<u32> {
     if want(ts.all[n]) { return .Some(n) }
     match ts.all[n] {
-        .Opaque(_) | .Const(_) | .Reg(_) => .None
-        .Add { a, b } => {
+        .Opaque(_) | .Const(_) | .Reg(_) | .Bits(_) => .None
+        .Add { a, b } | .Or { a, b } => {
             let first = find_part(ts, a, want)
             if first is .Some(_) { first } else { find_part(ts, b, want) }
         }
@@ -152,13 +185,34 @@ priv fn has_load(ts: Terms, n: u32) -> bool { has_kind(ts, n) { t => t is .Load 
 priv fn has_part(ts: Terms, n: u32, part: u32) -> bool { has_kind(ts, n) { t => t == ts.all[part] } }
 priv fn loads_through_load(ts: Terms, n: u32) -> bool { has_kind(ts, n) { t => t is .Load { addr, .. } && has_load(ts, addr) } }
 
-/// The value when every index is `i`. None if it depends on a register or on memory that can change.
+/// How many separate choices the expression leaves open. An index is one however often it appears.
+priv fn choices(ts: Terms, n: u32) -> u64 {
+    let count = count_bits(ts, n)
+    if has_index(ts, n) { count + 1 } else { count }
+}
+
+priv fn count_bits(ts: Terms, n: u32) -> u64 {
+    match ts.all[n] {
+        .Bits(_) => 1
+        .Opaque(_) | .Const(_) | .Reg(_) => 0
+        .Add { a, b } | .Or { a, b } => count_bits(ts, a) + count_bits(ts, b)
+        .Index { last: a } | .And { a, .. } | .Shl { a, .. } | .Lsr { a, .. } | .Sext { a, .. } | .Load { addr: a, .. } => count_bits(ts, a)
+    }
+}
+
+/// The value when the one choice in it is `i`. None if it depends on a register or on memory that can change.
 @overflow(wrap)
 priv fn evaluate(ts: Terms, f: Flow, bytes: [u8], n: u32, i: u64, mut read: Vec<Literal>) -> Option<u64> {
     let v: u64 = match ts.all[n] {
         .Opaque(_) | .Reg(_) => return .None
         .Const(x) => x
         .Index { .. } => i
+        .Bits(mask) => i & mask
+        .Or { a, b } => {
+            let .Some(x) = evaluate(ts, f, bytes, a, i, mut read) else { return .None }
+            let .Some(y) = evaluate(ts, f, bytes, b, i, mut read) else { return .None }
+            x | y
+        }
         .Add { a, b } => {
             let .Some(x) = evaluate(ts, f, bytes, a, i, mut read) else { return .None }
             let .Some(y) = evaluate(ts, f, bytes, b, i, mut read) else { return .None }
@@ -186,7 +240,12 @@ priv fn evaluate(ts: Terms, f: Flow, bytes: [u8], n: u32, i: u64, mut read: Vec<
 priv fn swap(mut ts: Terms, n: u32, pairs: [(u32, u32)]) -> u32 {
     for (from, to) in pairs { if from == n { return to } }
     match ts.all[n] {
-        .Opaque(_) | .Const(_) | .Reg(_) => n
+        .Opaque(_) | .Const(_) | .Reg(_) | .Bits(_) => n
+        .Or { a, b } => {
+            let x = swap(mut ts, a, pairs)
+            let y = swap(mut ts, b, pairs)
+            united(mut ts, x, y)
+        }
         .Index { last } => {
             let x = swap(mut ts, last, pairs)
             intern(mut ts, .Index { last: x })
@@ -222,7 +281,7 @@ priv fn swap(mut ts: Terms, n: u32, pairs: [(u32, u32)]) -> u32 {
 /// A part of a loaded address that is small whatever the registers hold, as after `and w8, w8, #7`.
 priv fn small_index(ts: Terms, n: u32, in_address: bool) -> Option<u32> {
     let t = ts.all[n]
-    if t is .Const(_) | .Reg(_) | .Opaque(_) | .Index { .. } { return .None }
+    if t is .Const(_) | .Reg(_) | .Opaque(_) | .Index { .. } || (limit_of(ts, n) < SMALL_INDEX && count_bits(ts, n) > 0) { return .None }
     // A scaled index only takes every other value, or fewer, so it is the unscaled one that counts.
     if in_address && !(t is .Shl { .. }) && limit_of(ts, n) < SMALL_INDEX { return .Some(n) }
     match t {
@@ -344,13 +403,21 @@ priv fn computed(mut ts: Terms, w: u32, at: u64) -> Option<u32> {
             let a = operand(mut ts, n, wide, true)
             let b = extended(mut ts, m, (w >> 13) & 7, (w >> 10) & 7)
             sum(mut ts, a, b)
-        } else if (w & 0x1F80_0000) == 0x1200_0000 && (kind == 0 || kind == 3 || (kind == 1 && n == 31)) {
+        } else if (w & 0x1F80_0000) == 0x1200_0000 && kind != 2 {
             let mask = a64.logical_mask(w)
             let a = operand(mut ts, n, wide, false)
-            if kind == 1 { constant(mut ts, mask) } else { masked(mut ts, a, mask) }
+            if kind == 1 {
+                let c = constant(mut ts, mask)
+                united(mut ts, a, c)
+            } else { masked(mut ts, a, mask) }
         } else if (w & 0x7FE0_03E0) == 0x2A00_03E0 {
             let a = operand(mut ts, m, wide, false)
             shifted_left(mut ts, a, (w >> 10) & 63)
+        } else if (w & 0x7FE0_0000) == 0x2A00_0000 {
+            let a = operand(mut ts, n, wide, false)
+            let b = operand(mut ts, m, wide, false)
+            let shifted = shifted_left(mut ts, b, (w >> 10) & 63)
+            united(mut ts, a, shifted)
         } else if (w & 0x1F80_0000) == 0x1280_0000 {
             let by = ((w >> 21) & 3) * 16
             let imm = ((w >> 5) & 0xFFFF).to_u64() << by
@@ -362,12 +429,25 @@ priv fn computed(mut ts: Terms, w: u32, at: u64) -> Option<u32> {
             } else { constant(mut ts, if kind == 0 { ~imm } else { imm }) }
         } else if (w & 0x1F80_0000) == 0x1300_0000 && kind & 1 == 0 {
             bit_field(mut ts, w, wide)
+        } else if (w & 0x7F80_0000) == 0x3300_0000 {
+            // `bfm`: a field goes into a register whose other bits stay.
+            let (width, up) = field_place(w)
+            let old = operand(mut ts, a64.field(w, 0), wide, false)
+            let kept = masked(mut ts, old, ~(low_bits(width) << up))
+            let field = bit_field(mut ts, w & 0xDFFF_FFFF | 0x4000_0000, wide)
+            united(mut ts, kept, field)
         } else { return .None }
     }
     .Some(if wide { v } else { masked(mut ts, v, LOW32) })
 }
 
 priv fn negate(v: u64) -> u64 { wrapping_add(~v, 1) }
+
+/// How wide the field is that a `bfm`, `ubfm` or `sbfm` moves, and how far up it goes.
+priv fn field_place(w: u32) -> (u32, u32) {
+    let (from, last) = ((w >> 16) & 63, (w >> 10) & 63)
+    if last >= from { (last - from + 1, 0) } else { (last + 1, (if w >> 31 == 1 { 64u32 } else { 32 }) - from) }
+}
 
 /// `ubfm` and `sbfm`, which are also every shift and extension by a constant.
 priv fn bit_field(mut ts: Terms, w: u32, wide: bool) -> u32 {

@@ -21,6 +21,8 @@ priv struct Flow {
     constant: Vec<image.Span>
     /// The 8-byte cells that relocations change.
     patched: Set<u64>
+    /// Where exception handlers begin, in order, if that is known.
+    handlers: Option<Vec<u64>>
 }
 
 /// Largest piece of code analysed around one jump, in bytes.
@@ -52,7 +54,7 @@ priv fn find_flow(m: image.Module, move text: Text) -> Flow {
             at += 4
         }
     }
-    let f = Flow { text: move text, end: m.text.to, starts: in_code(text.code, starts), pointed: [], labels, pages: sorted(pages), constant: [m.text, m.ro], patched }
+    let f = Flow { text: move text, end: m.text.to, starts: in_code(text.code, starts), pointed: [], labels, pages: sorted(pages), constant: [m.text, m.ro], patched, handlers: m.handlers.clone() }
     f.pointed = [p for p in in_code(f.text.code, pointed) if !is_start(f, p)]
     f.labels.sort_by { a, b => a.to.cmp(b.to) }
     f
@@ -103,6 +105,48 @@ priv fn note_label(mut labels: Vec<Label>, mut pages: Vec<u64>, m: image.Module,
         }
         _ => {}
     }
+}
+
+/// Most bytes that compilers align a loop to.
+priv const MAX_ALIGNMENT: u64 = 64
+
+/// Whether the word at `at` is one of the `nop`s that a compiler puts after a jump, so that the code
+/// after them starts at an aligned address. They never run: control can't fall into them, nothing in
+/// the module has the address of one, and no exception handler begins there. Without knowing the
+/// handlers the answer is no, since an empty one would look the same. Whoever finds a jump table has
+/// to check that it doesn't lead here.
+priv fn is_filler(f: Flow, bytes: [u8], at: u64) -> bool {
+    let .Some(handlers) = f.handlers else { return false }
+    if word_at(bytes, at) != a64.NOP { return false }
+    let from = at
+    while from >= 4 && at - from < MAX_ALIGNMENT && is_code(f.text.code, from - 4) && word_at(bytes, from - 4) == a64.NOP { from -= 4 }
+    let to = at + 4
+    while to - from < MAX_ALIGNMENT && is_code(f.text.code, to) && word_at(bytes, to) == a64.NOP { to += 4 }
+    if from < 4 || !is_code(f.text.code, from - 4) || !is_code(f.text.code, to) { return false }
+    if !(a64.decode(word_at(bytes, from - 4)).op is .Jump(_) | .JumpRegister | .Return | .Trap) { return false }
+    // No more of them than the alignment calls for.
+    if to - from >= std.num.min(to & (~to + 1), MAX_ALIGNMENT) { return false }
+    let n = from
+    while n < to {
+        if is_named(f, bytes, n) || is_start(f, n) || (try f.pointed.binary_search(n)).is_ok() || (try handlers.binary_search(n)).is_ok() { return false }
+        n += 4
+    }
+    true
+}
+
+/// Whether a direct branch leads to `at`, or an instruction makes its address.
+priv fn is_named(f: Flow, bytes: [u8], at: u64) -> bool {
+    let page = at / 4096
+    for k in f.text.branches.first[page]..f.text.branches.first[page + 1] {
+        let from = f.text.branches.from[k].to_u64()
+        if branch_target(word_at(bytes, from), from) == .Some(at) { return true }
+    }
+    is_label(f, at)
+}
+
+priv fn is_label(f: Flow, at: u64) -> bool {
+    let k = std.slice.partition_point(f.labels, { l => l.to < at })
+    k < f.labels.len() && f.labels[k].to == at
 }
 
 priv fn is_start(f: Flow, at: u64) -> bool { (try f.starts.binary_search(at)).is_ok() }

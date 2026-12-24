@@ -21,7 +21,7 @@ fn module(words: [u32]) -> image.Module {
     let none = image.Span { from: end, to: end }
     image.Module {
         name: "t", build_id: [], bytes: b.into_vec(), text: image.Span { from: 0, to: end }, ro: none, data: none, bss: none,
-        text_data: [], functions: [], dynamic: .None, relocs: [], symbols: [],
+        text_data: [], functions: [], handlers: .Some([]), dynamic: .None, relocs: [], symbols: [],
     }
 }
 
@@ -319,6 +319,127 @@ test "a loop's stub is refused when the loop doesn't bound the index as the stub
     words[1] = 0x5280_00A8
     words[28] = 0x5280_0008
     assert with_word(words, 3, 0x7100_119F).starts_with("a jump ")
+}
+
+/// `head` ends with a jump into `CROWDED`, whose cases go on at `tail`. Then comes the table, followed by
+/// places that a wrong index leads to.
+fn crowded_switch(head: [u32], tail: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = [w for w in head]
+    for w in CROWDED[..19] { out.push(w) }
+    for w in tail { out.push(w) }
+    for w in [CROWDED_TABLE[0], 0x1615_1413] { out.push(w) }
+    for _ in 0..240 { out.push(RET) }
+    out
+}
+
+/// A loop behind `nop`s that align it. Its table is found before the loop begins.
+fn filled() -> Vec<u32> {
+    // mov x5, #0; adr x15, table; sub w14, w0, #1; mov x3, #0; b 6f; nop, three times; 8: cmp w14, #3; b.hi 6f;
+    // the switch; add x5, x5, #1; 6: subs x2, x2, #1; b.ne 8b; ret
+    crowded_switch([0xD280_0005, 0x1000_048F, 0x5100_040E, 0xD280_0003, 0x1400_001E, NOP, NOP, NOP, 0x7100_0DDF, 0x5400_0328, 0x1000_0092, 0x386E_69E6, 0x8B06_0A52, BR_X18], [0x9100_04A5, 0xF100_0442, 0x54FF_FCA1, RET])
+}
+
+/// An index made of two parts, neither of which is compared with anything.
+fn parts() -> Vec<u32> {
+    // adr x15, table; mov x5, #0; lsr w14, w0, #5; and w14, w14, #2; cbz x2, 1f; and x8, x4, #1; b 2f; 1: mov w8, wzr;
+    // 2: orr w14, w14, w8; the switch; add x5, x5, #1; ret
+    crowded_switch([0x1000_044F, 0xD280_0005, 0x5305_7C0E, 0x121F_01CE, 0xB400_0062, 0x9240_0088, 0x1400_0002, 0x2A1F_03E8, 0x2A08_01CE, 0x1000_0092, 0x386E_69E6, 0x8B06_0A52, BR_X18], [0x9100_04A5, RET])
+}
+
+/// The same with a `bfi`.
+fn insert() -> Vec<u32> {
+    // adr x15, table; mov x5, #0; and w14, w4, #1; lsr w6, w0, #5; bfi w14, w6, #1, #1; the switch; add x5, x5, #1; ret
+    crowded_switch([0x1000_03CF, 0xD280_0005, 0x1200_008E, 0x5305_7C06, 0x331F_00CE, 0x1000_0092, 0x386E_69E6, 0x8B06_0A52, BR_X18], [0x9100_04A5, RET])
+}
+
+test "filler, and an index made of parts, are followed" {
+    for words in [filled(), parts(), insert()] {
+        let m = module(words)
+        let r = rewrite.rewrite(m, options(.Android))?
+        assert damage(m, r) == "accepted"
+        for s in r.sites { if words[s.at / 4] == BR_X18 { assert first_of(m, r, s.at) == 0xA93F_47F0 } }
+        for i in (r.sites[0].stub - r.code_off) / 4..r.code.len() / 4 {
+            let bad = rewrite.rewrite(m, options(.Android))?
+            put(mut bad.code, i * 4, NOP)
+            assert (i, damage(m, bad) != "accepted") == (i, true)
+        }
+    }
+}
+
+/// Whether `rewrite` refuses the jump in a module, and `verify` the stubs of `filled()` for that module.
+fn both_refuse(m: image.Module) -> bool {
+    let r = rewrite.rewrite(module(filled()), options(.Android)) catch { _ => return false }
+    outcome(m) == "Reason.JumpTargetUnknown at 52" && damage(m, r).starts_with("a jump ")
+}
+
+test "a nop that something could lead to is not filler" {
+    let m = module(filled())
+    assert outcome(m).ends_with(" sites")
+    // Nobody knows where handlers begin, or one begins at a `nop`.
+    m.handlers = .None
+    assert both_refuse(m)
+    for at in [20u64, 24, 28] {
+        m.handlers = .Some([at])
+        assert both_refuse(m)
+    }
+    m.handlers = .Some([12, 200])
+    assert outcome(m).ends_with(" sites")
+    // A symbol or a relocation gives the address of one.
+    m.symbols = [image.Symbol { name: "s", value: 24, size: 0, defined: true, weak: false, is_function: false }]
+    assert both_refuse(m)
+    m.symbols = []
+    m.relocs = [image.Reloc { at: 4096, kind: .Relative, symbol: 0, addend: 28 }]
+    assert both_refuse(m)
+    // The first is another instruction, mov x9, x9.
+    assert with_word(filled(), 5, 0xAA09_03E9).starts_with("a jump ")
+    // A call stands before it and can come back, with other values. After b.ne they are the same ones.
+    assert with_word(filled(), 4, 0x9400_001E).starts_with("a jump ")
+    assert with_word(filled(), 4, 0x5400_03C1) == "accepted"
+    // mov x3, #0 becomes adr x3, of the second.
+    assert with_word(filled(), 3, 0x1000_0063).starts_with("a jump ")
+    // One word further on, the same code is not aligned.
+    let moved: Vec<u32> = [RET]
+    for w in filled() { moved.push(w) }
+    assert outcome(module(moved)) == "Reason.JumpTargetUnknown at 56"
+}
+
+test "an index made of parts is refused when a part can be more than the stub knows" {
+    let misses = "a jump stub misses a target"
+    // and x8, x4, #6 gives indices up to 7; without the mask on the other part, any.
+    assert with_word(parts(), 5, 0x927F_0488) == misses
+    assert with_word(parts(), 3, NOP).starts_with("a jump ")
+    // An `add` of the two isn't followed.
+    assert with_word(parts(), 8, 0x0B08_01CE).starts_with("a jump ")
+    // bfi w14, w6, #1, #2 inserts one bit more, mov w14, w6 all of them, and without a mask the rest stays.
+    assert with_word(insert(), 4, 0x331F_04CE) == misses
+    assert with_word(insert(), 4, 0x2A06_03EE).starts_with("a jump ")
+    assert with_word(insert(), 2, NOP).starts_with("a jump ")
+    // `rewrite` refuses the same ones.
+    for (words, n, w) in [(parts(), 3u64, NOP), (parts(), 8, 0x0B08_01CEu32), (insert(), 4, 0x2A06_03EE), (insert(), 2, NOP)] {
+        let other = words.clone()
+        other[n] = w
+        assert outcome(module(other)).starts_with("Reason.JumpTargetUnknown")
+    }
+}
+
+test "a store-exclusive behind filler belongs to the loop it is in" {
+    // mov x9, #0; b 1f; nop; nop; 2: stxr w9, x18, [x0]; cbz w9, 3f; 1: ldaxr x8, [x0]; cbz x8, 2b; clrex; 3: ret
+    let words: Vec<u32> = [0xD280_0009, 0x1400_0005, NOP, NOP, 0xC809_7C12, 0x3400_0089, 0xC85F_FC08, 0xB4FF_FFA8, 0xD503_3F5F, RET]
+    let m = module(words)
+    assert outcome(m) == "2 sites"
+    // With a handler at a `nop`, with other code there, or without knowing the handlers, nothing shows that
+    // the store follows a load.
+    m.handlers = .Some([8])
+    assert outcome(m) == "Reason.UnpairedStoreExclusive at 16"
+    m.handlers = .None
+    assert outcome(m) == "Reason.UnpairedStoreExclusive at 16"
+    let other = words.clone()
+    other[2] = 0xAA09_03E9
+    assert outcome(module(other)) == "Reason.UnpairedStoreExclusive at 16"
+    // A `cbz x8` further up that leads to the last `nop`.
+    let led = words.clone()
+    led[0] = 0xB400_0068
+    assert outcome(module(led)) == "Reason.UnpairedStoreExclusive at 16"
 }
 
 test "a table counts only if it can't change and its size is checked" {

@@ -2,7 +2,7 @@
 /// held, which can make the store fail forever, so a sequence with a site in it is copied whole.
 ///
 /// Sequences are found backwards from each store-exclusive, over every direct branch in the text.
-/// If all paths back reach a load-exclusive, the words on them are the whole sequence, and no
+/// Alignment `nop`s that never run are left out. If all paths back reach a load-exclusive, the words on them are the whole sequence, and no
 /// direct branch elsewhere lands inside it.
 namespace rewrite
 
@@ -22,11 +22,11 @@ priv struct Branches { first: Vec<u32>, from: Vec<u32> }
 priv struct Text { code: Vec<image.Span>, branches: Branches }
 
 /// The sequences that must be copied, in order.
-priv fn exclusive_copies(m: image.Module, t: Text, scan: Scan, mut refused: Vec<Refusal>) -> Vec<Window> fails { Fault } {
+priv fn exclusive_copies(m: image.Module, f: Flow, scan: Scan, mut refused: Vec<Refusal>) -> Vec<Window> fails { Fault } {
     if scan.store_exclusives.is_empty() { return [] }
     let windows: Vec<Window> = []
     let owner: Map<u64, u64> = Map.new()
-    for s in scan.store_exclusives { try { join(mut windows, mut owner, trace_back(m.bytes, t, s)?) } catch { e => note(mut refused, e)? } }
+    for s in scan.store_exclusives { try { join(mut windows, mut owner, trace_back(m.bytes, f, s)?) } catch { e => note(mut refused, e)? } }
 
     let out: Vec<Window> = []
     for w in windows {
@@ -108,14 +108,14 @@ priv fn before(bytes: [u8], t: Text, at: u64) -> Vec<u64> {
 }
 
 /// The sequence that ends with the store-exclusive at `store`.
-priv fn trace_back(bytes: [u8], t: Text, store: u64) -> Window fails { Fault } {
+priv fn trace_back(bytes: [u8], f: Flow, store: u64) -> Window fails { Fault } {
     let out = Window { nodes: [store], open: false }
     let i: u64 = 0
     while i < out.nodes.len() {
         let n = out.nodes[i]
         i += 1
         if a64.decode(word_at(bytes, n)).op == .LoadExclusive { continue }
-        let sources = before(bytes, t, n)
+        let sources = [p for p in before(bytes, f.text, n) if !is_filler(f, bytes, p)]
         if sources.is_empty() || out.nodes.len() > REACH { fail Fault.Refused { at: store, reason: .UnpairedStoreExclusive } }
         for p in sources {
             if out.nodes.contains(p) { continue }
@@ -123,7 +123,7 @@ priv fn trace_back(bytes: [u8], t: Text, store: u64) -> Window fails { Fault } {
                 // These end any reservation, as does the exception return after a system call.
                 .ClearExclusive | .StoreExclusive | .Svc(_) => out.open = true
                 .Call(_) | .CallRegister => {
-                    refuse_reserved_call(bytes, t, p, store)?
+                    refuse_reserved_call(bytes, f.text, p, store)?
                     out.open = true
                 }
                 _ => out.nodes.push(p)

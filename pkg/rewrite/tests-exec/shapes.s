@@ -414,3 +414,50 @@ function s_loop_fails_check_first   // the first turn's index is a constant that
     mov x0, x1
     ret
     .size s_loop_fails_check_first, . - s_loop_fails_check_first
+
+function s_loop_behind_filler       // the loop is aligned, so nops that never run stand before it
+    crowd
+    sub w14, w0, #1
+    b 6f
+    .p2align 4
+8:  cmp w14, #3
+    b.hi 6f
+    crowded_cases x14
+5:  sub w14, w14, #1
+6:  add x5, x5, #1
+    cmp x5, #20
+    b.ne 8b
+    mov x0, x1
+    ret
+    crowded_table
+    .size s_loop_behind_filler, . - s_loop_behind_filler
+
+function s_index_of_two_parts       // nothing compares the index: each part is small by itself
+    crowd
+    mov w8, wzr
+8:  lsr w14, w0, #1
+    and w14, w14, #2
+    orr w14, w14, w8
+    crowded_cases x14
+5:  and x8, x5, #1
+    add x5, x5, #1
+    cmp x5, #20
+    b.ne 8b
+    mov x0, x1
+    ret
+    crowded_table
+    .size s_index_of_two_parts, . - s_index_of_two_parts
+
+function s_index_with_field         // the same, with bfi
+    crowd
+8:  and w14, w5, #1
+    lsr w6, w0, #1
+    bfi w14, w6, #1, #1
+    crowded_cases x14
+5:  add x5, x5, #1
+    cmp x5, #20
+    b.ne 8b
+    mov x0, x1
+    ret
+    crowded_table
+    .size s_index_with_field, . - s_index_with_field

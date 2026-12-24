@@ -2,13 +2,13 @@
 namespace maxwell
 
 /// Where the tests keep a pointer, its high word, and an image's handle.
-priv const POINTER: Word = Word { bank: 2, byte: 0x10 }
+const POINTER: Word = Word { bank: 2, byte: 0x10 }
 priv const HANDLE: u32 = 0x40
 /// 16 bytes into what gets bound, and close enough to 4 GB that adding to it carries.
-priv const ADDRESS: u32 = 0xFFFF_FF10
+const ADDRESS: u32 = 0xFFFF_FF10
 
 /// A program without a header.
-priv fn bare(code: [u64]) -> Vec<u8> { assemble([], code)[HEADER_BYTES.to_u64()..].to_vec() }
+fn bare(code: [u64]) -> Vec<u8> { assemble([], code)[HEADER_BYTES.to_u64()..].to_vec() }
 
 priv fn options() -> Options {
     Options { compute: .Some(Compute { size: [4, 1, 1], shared_bytes: 32, scratch_bytes: 32 }) }
@@ -37,7 +37,7 @@ priv fn check_memory(code: [u64], options: Options, memory: [u32], want: [u32], 
     }
 }
 
-priv fn ldc(dst: u32, bank: u32, byte: u32, index: u32 = RZ) -> u64 {
+fn ldc(dst: u32, bank: u32, byte: u32, index: u32 = RZ) -> u64 {
     encode(.Ldc, .Register, [set(.Dst, dst), set(.A, index), set(.Bank, bank), set(.BankByte, byte), set(.Size, 4)])
 }
 
@@ -49,7 +49,7 @@ priv fn point(dst: u32, index: u32) -> [u64; 2] {
     ]
 }
 
-priv fn move_word(op: Op, data: u32, a: u32, offset: u32, size: u32, more: [Fill]) -> u64 {
+fn move_word(op: Op, data: u32, a: u32, offset: u32, size: u32, more: [Fill]) -> u64 {
     let all: Vec<Fill> = [set(.Dst, data), set(.A, a), set(.Offset, offset), set(.Size, size)]
     for m in more { all.push(m) }
     encode(op, .Register, all)
@@ -66,7 +66,7 @@ priv fn start() -> Vec<u64> {
     ]
 }
 
-priv fn exit() -> u64 { encode(.Exit, .Register, []) }
+fn exit() -> u64 { encode(.Exit, .Register, []) }
 
 priv fn plus(dst: u32, a: u32, v: u32) -> u64 { encode(.Iadd, .Int, [set(.Dst, dst), set(.A, a), set(.Imm, v)]) }
 
@@ -180,4 +180,304 @@ test "two pointers meeting in one register are refused" {
         other[0], other[1], store(0, 2, 0), exit()
     ])
     assert (try translate(bare(code), options())) is .Err(e) && e.problems.len() == 1 && e.problems[0].at == place(7)
+}
+
+test "a jump through a table with a branch between the load and the jump" {
+    let brx = 11u64
+    let guard = [set(.Guard, 0)]
+    // `early` jumps past the load instead of past something else.
+    for early in [false, true] {
+        let code = start()
+        let way = jump(.Bra, if early { 7 } else { 9 }, 11, guard)
+        let compare = encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 2), set(.PredC, PT)])
+        code.append_copy([
+            compare
+            encode(.Imnmx, .Int, [set(.Dst, 4), set(.A, 0), set(.Imm, 2), set(.PredC, PT)])
+            encode(.Shl, .Int, [set(.Dst, 4), set(.A, 4), set(.Imm, 2)])
+            if early { way } else { ldc(5, 3, 8, 4) }, if early { ldc(5, 3, 8, 4) } else { mov_imm(7, 1) }
+            if early { mov_imm(7, 1) } else { way }, mov_imm(7, 2)
+            encode(.Brx, .Register, [set(.A, 5)])
+            mov_imm(6, 100), jump(.Bra, 13, 17, []), mov_imm(6, 200), jump(.Bra, 15, 17, []), mov_imm(6, 300)
+            alu(.Iadd, 6, 6, 7, []), store(6, 2, 0), exit()
+        ])
+        let table: Vec<u32> = [0, 0]
+        for to in [14u64, 12, 16] { table.push(place(to) - place(brx) - 8) }
+        let o = options()
+        o.constants = [Constants { bank: 3, words: table }]
+        if early {
+            assert (try convert(bare(code), o, .Structured)) is .Err(e) && e.problems[0].at == place(brx)
+            continue
+        }
+        provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [202, 101, 302, 302])? } }
+    }
+}
+
+test "branches on condition codes, with and without a predicate" {
+    let two = encode(.I2i, .Register, [set(.Dst, RZ), set(.B, 5), set(.Size, 2), set(.SizeDst, 2), set(.CarryOut)])
+    let code = start()
+    code.append_copy([
+        encode(.Lop, .Int, [set(.Dst, 5), set(.A, 0), set(.Imm, 1), set(.P, PT)]), two
+        encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 4), set(.PredC, PT)])
+        mov_imm(6, 7), jump(.Bra, 8, 11, [set(.When, 13)]), mov_imm(6, 8), jump(.Bra, 10, 12, [])
+        jump(.Bra, 11, 13, [set(.When, 5), set(.Guard, 0)])
+        // Threads 0 to 2 store.
+        store(6, 2, 0), exit()
+    ])
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, options(), [], [8, 7, 8, 0])? } }
+}
+
+test "a constant buffer read from a place counted backwards" {
+    let code = start()
+    // 64 KB added first, and then 32 KB less.
+    code.append_copy([
+        encode(.Iadd, .Int, [set(.Dst, 4), set(.A, 1), set(.Imm, 0x1_0000)]), ldc(5, 3, 0x8010, 4), store(5, 2, 0), exit()
+    ])
+    let far: Vec<u32> = [0 for _ in 0..0x2010]
+    for k in 0..4u64 { far[0x2004 + k] = 70 + k.to_u32() }
+    let o = options()
+    o.constants = [Constants { bank: 3, words: far }]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [70, 71, 72, 73])? } }
+}
+
+test "pointers under a guard, and put aside in shared and private memory" {
+    let on = [set(.Guard, 0)]
+    let code = start()
+    code.append_copy([
+        encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 2), set(.Compare, 1), set(.PredC, PT)])
+        encode(.Iadd, .Bank, [set(.Dst, 8), set(.A, 1), set(.Bank, 2), set(.BankWord, 4), set(.CarryOut), on[0]])
+        encode(.Iadd, .Bank, [set(.Dst, 9), set(.A, RZ), set(.Bank, 2), set(.BankWord, 5), set(.CarryIn), on[0]])
+        mov_imm(5, 9), move_word(.StoreGlobal, 5, 8, 0, 4, [set(.Wide), on[0]])
+        // The low word goes through shared memory, a place for each thread, and the high one through private memory.
+        move_word(.StoreShared, 2, 1, 0, 4, []), move_word(.StoreLocal, 3, 1, 4, 4, []), mov_imm(2, 0), mov_imm(3, 0)
+        move_word(.LoadShared, 10, 1, 0, 4, []), move_word(.LoadLocal, 11, 1, 4, 4, []), store(0, 10, 0x10), exit()
+    ])
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, options(), [], [9, 9, 0, 0, 0, 1, 2, 3])? } }
+    // The other way around, nobody knows what the register holds. The guard's predicate may have changed, too.
+    let wrong = code.clone()
+    wrong[8] = move_word(.StoreGlobal, 5, 8, 0, 4, [set(.Wide), on[0], set(.GuardNot)])
+    assert (try translate(bare(wrong), options())) is .Err(e) && [p.at for p in e.problems] == [place(8)]
+    let changed = code.clone()
+    changed[7] = encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 4), set(.PredC, PT)])
+    assert (try translate(bare(changed), options())) is .Err(e) && [p.at for p in e.problems] == [place(8)]
+    let overwritten = code.clone()
+    overwritten[11] = move_word(.StoreShared, 5, 1, 0, 4, [])
+    assert (try translate(bare(overwritten), options())) is .Err(e) && [p.at for p in e.problems] == [place(15)]
+}
+
+test "threads count each other" {
+    // Of the threads with an even number, the one with the highest lane adds for all, as compilers do it.
+    let even = encode(.Lop, .Int, [set(.Dst, 5), set(.A, 0), set(.Imm, 1), set(.Test, 2), set(.P, 0)])
+    let code = start()
+    code.append_copy([
+        even, encode(.S2r, .Register, [set(.Dst, 6), set(.System, 0)])
+        encode(.Vote, .Register, [set(.Dst, 7), set(.PredC, PT), set(.P, PT), set(.Guard, 0)])
+        encode(.Flo, .Register, [set(.Dst, 8), set(.B, 7)]), encode(.Popc, .Register, [set(.Dst, 9), set(.B, 7)])
+        encode(.Isetp, .Register, [set(.P, 1), set(.Q, PT), set(.A, 6), set(.B, 8), set(.Compare, 2), set(.PredC, 0)])
+        ldc(10, 2, 0x10), ldc(11, 2, 0x14)
+        encode(.Red, .Register, [set(.Dst, 9), set(.A, 10), set(.Offset, 0x10), set(.Size, 0), set(.Kind, 0), set(.Wide), set(.Guard, 1)])
+        // Whether all are even, any is, and all agree.
+        encode(.Vote, .Register, [set(.Dst, RZ), set(.PredC, 0), set(.P, 2)])
+        encode(.Vote, .Register, [set(.Dst, RZ), set(.PredC, 0), set(.P, 3), set(.Kind, 1)])
+        encode(.Vote, .Register, [set(.Dst, RZ), set(.PredC, 0), set(.P, 4), set(.Kind, 2)])
+        encode(.P2r, .Int, [set(.Dst, 12), set(.A, RZ), set(.Imm, 0x1C)]), store(12, 2, 0), exit()
+    ])
+    provide { std.Unsafe, C } { provide { Call } {
+        // Lavapipe's subgroups are smaller than 32 and may cut the workgroup in two, but then pairs stay together.
+        check_memory(code, options(), [], [8, 8, 8, 8, 2])?
+    } }
+}
+
+test "a jump through a table is refused if a loop writes over what its load reads" {
+    let brx = 8u64
+    let code = start()
+    code.append_copy([
+        encode(.Imnmx, .Int, [set(.Dst, 4), set(.A, 0), set(.Imm, 2), set(.PredC, PT)])
+        encode(.Shl, .Int, [set(.Dst, 9), set(.A, 4), set(.Imm, 2)]), ldc(5, 3, 8, 9), mov_imm(9, 0x100)
+        encode(.Brx, .Register, [set(.A, 5)])
+        // The first case goes back to the load.
+        mov_imm(6, 1), jump(.Bra, 10, 6, []), exit()
+    ])
+    let table: Vec<u32> = [0, 0]
+    for to in [9u64, 11, 11] { table.push(place(to) - place(brx) - 8) }
+    let o = options()
+    o.constants = [Constants { bank: 3, words: table }]
+    assert (try translate(bare(code), o)) is .Err(e) && [p.at for p in e.problems] == [place(brx)]
+    // Another register may change.
+    code[7] = mov_imm(10, 0x100)
+    assert (try translate(bare(code), o)) is .Ok(_)
+}
+
+/// Puts a pointer aside in shared memory, `address` making r8 the place, and stores through it afterwards.
+priv fn put_aside(address: [u64]) -> Vec<u64> {
+    let code = start()
+    for w in address { code.push(w) }
+    code.append_copy([
+        move_word(.StoreShared, 2, 8, 0, 4, []), move_word(.StoreShared, 3, 8, 4, 4, []), mov_imm(2, 0), mov_imm(3, 0)
+        move_word(.LoadShared, 10, 8, 0, 4, []), move_word(.LoadShared, 11, 8, 4, 4, []), store(0, 10, 0x10), exit()
+    ])
+    code
+}
+
+test "a pointer put aside in shared memory is known only if each thread has its own place" {
+    // Eight bytes for each thread, as 16-bit products make them.
+    let own = [encode(.Xmad, .Half, [set(.Dst, 8), set(.A, 0), set(.Half, 8), set(.C, RZ)])]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(put_aside(own), options(), [], [0, 0, 0, 0, 0, 1, 2, 3])? } }
+    let four = [encode(.Shl, .Int, [set(.Dst, 8), set(.A, 0), set(.Imm, 2)])]
+    let two = [encode(.Lop, .Int, [set(.Dst, 8), set(.A, 0), set(.Imm, 2), set(.P, PT)])]
+    // One place for all, places that overlap, and one that nobody knows.
+    for address in [[mov_imm(8, 0)], four, two] { assert (try translate(bare(put_aside(address)), options())) is .Err(e) && e.problems.len() == 1 }
+    // Places past the end of the memory are all the same one.
+    let little = Options { compute: .Some(Compute { size: [4, 1, 1], shared_bytes: 24 }) }
+    assert (try translate(bare(put_aside(own)), little)) is .Err(_)
+    // Another access may be to any place.
+    let more = put_aside(own)
+    more[7] = move_word(.StoreShared, 5, 6, 0, 4, [])
+    assert (try translate(bare(more), options())) is .Err(_)
+}
+
+test "condition codes in a register only go back where they came from" {
+    let on = encode(.I2i, .Register, [set(.Dst, RZ), set(.B, 0), set(.Size, 2), set(.SizeDst, 2), set(.CarryOut)])
+    let keep = encode(.P2r, .Int, [set(.Dst, 8), set(.A, RZ), set(.Imm, 15), set(.Codes)])
+    let back = encode(.R2p, .Int, [set(.A, 8), set(.Imm, 15), set(.Codes)])
+    let equal = encode(.Csetp, .Register, [set(.P, 0), set(.Q, PT), set(.When, 2), set(.PredC, PT)])
+    let code = start()
+    code.append_copy([on, keep, on, back, equal, exit()])
+    assert (try translate(bare(code), options())) is .Ok(_)
+    let skip = jump(.Bra, 5, 7, [set(.Guard, 0)])
+    // The program looks at them, makes them up, takes the wrong byte, or only sometimes put them there.
+    for wrong in [
+        [on, keep, store(8, 2, 0), back], [on, mov_imm(8, 5), mov_imm(9, 0), back], [on, keep, plus(9, 8, 1), back], [on, skip, keep, back]
+        [on, keep, on, encode(.R2p, .Int, [set(.A, 8), set(.Imm, 15), set(.Codes), set(.Byte, 1)])]
+    ] {
+        let code = start()
+        for w in wrong { code.push(w) }
+        code.append_copy([equal, exit()])
+        assert (try translate(bare(code), options())) is .Err(_)
+    }
+}
+
+/// Whether a shader is accepted that puts condition codes in register `at`, and then does `more`.
+priv fn takes_codes(at: u32, more: [u64], header: Vec<u32>) -> bool {
+    let code: Vec<u64> = [
+        mov_imm(at, 5), encode(.I2i, .Register, [set(.Dst, RZ), set(.B, at), set(.Size, 2), set(.SizeDst, 2), set(.CarryOut)])
+        encode(.P2r, .Int, [set(.Dst, at), set(.A, RZ), set(.Imm, 15), set(.Codes)])
+    ]
+    code.append_copy(more.to_vec())
+    code.push(exit())
+    if header.is_empty() { (try translate(bare(code), options())) is .Ok(_) } else { (try translate(assemble(header, code), Options {})) is .Ok(_) }
+}
+
+/// Something that looks at a register.
+priv fn look_at(r: u32) -> u64 { move_word(.StoreShared, r, RZ, 0, 4, []) }
+
+test "codes in a register are gone only once something surely writes there" {
+    // TEXS with three results leaves the last register it could write alone; with four it doesn't.
+    let short = [set(.Dst, 4), set(.DstHigh, 7), set(.A, 0), set(.B, 1), set(.Handle, 8), set(.Target, 1)]
+    let three = encode(.Texs, .Register, short)
+    let four: Vec<Fill> = short.to_vec()
+    four.push(set(.Mask, 4))
+    assert !takes_codes(8, [three, look_at(8)], []) && takes_codes(7, [three, look_at(7)], []) && takes_codes(8, [encode(.Texs, .Register, four), look_at(8)], [])
+    // A 32-bit atomic writes one register, where a 64-bit one would write two.
+    let atom = encode(.AtomShared, .Register, [set(.Dst, 7), set(.A, RZ), set(.B, 0)])
+    assert !takes_codes(8, [atom, look_at(8)], []) && takes_codes(7, [atom, look_at(7)], [])
+    // RZ keeps nothing.
+    assert takes_codes(RZ, [look_at(RZ)], [])
+}
+
+test "loads may write over codes, and stores may not take them" {
+    let image = [set(.Dst, 8), set(.A, 0), set(.C, 9), set(.Shape, 3), set(.Mask, 1)]
+    let loads = [
+        encode(.Suld, .Register, image), encode(.Tex, .Register, [set(.Dst, 8), set(.A, 0), set(.B, 1), set(.Handle, 8), set(.Shape, 1), set(.Mask, 1), set(.Level, 1)])
+        move_word(.LoadShared, 8, RZ, 0, 4, []), encode(.AtomShared, .Register, [set(.Dst, 8), set(.A, RZ), set(.B, 0)])
+    ]
+    for load in loads { assert takes_codes(8, [ldc(9, 2, HANDLE), load, look_at(8)], []) }
+    for store in [encode(.Sust, .Register, image), look_at(8)] { assert !takes_codes(8, [ldc(9, 2, HANDLE), store], []) }
+}
+
+test "a register counts as a fragment shader's result only if the header says so" {
+    // One colour in r0 to r3, then the sample mask in r4 and depth in r5, if there are any. The rest is free.
+    for (last, fourth, fifth) in [(0u32, true, true), (1, false, true), (2, true, false), (3, false, false)] {
+        let header = fragment_header(0)
+        header[19] = last
+        assert !takes_codes(3, [], header) && takes_codes(4, [], header) == fourth && takes_codes(5, [], header) == fifth && takes_codes(6, [], header)
+    }
+}
+
+test "a jump through a table needs its entry in a register" {
+    // As above, but with RZ, which nothing can write.
+    let code = start()
+    code.append_copy([
+        encode(.Imnmx, .Int, [set(.Dst, 4), set(.A, 0), set(.Imm, 2), set(.PredC, PT)]), encode(.Shl, .Int, [set(.Dst, 9), set(.A, 4), set(.Imm, 2)])
+        ldc(RZ, 3, 8, 9), encode(.Brx, .Register, [set(.A, RZ)]), exit(), exit()
+    ])
+    let o = options()
+    o.constants = [Constants { bank: 3, words: [0, 0, 0, 8, 8] }]
+    assert (try translate(bare(code), o)) is .Err(e) && e.problems.len() == 1
+}
+
+/// `P2R.CC` or `R2P.CC` with r8, under a guard.
+priv fn trip(op: Op, more: [Fill]) -> u64 {
+    let all: Vec<Fill> = [if op is .P2r { set(.Dst, 8) } else { set(.A, 8) }, set(.Imm, 15), set(.Codes)]
+    if op is .P2r { all.push(set(.A, RZ)) }
+    for m in more { all.push(m) }
+    encode(op, .Int, all)
+}
+
+test "codes put aside under a guard come back under the same one" {
+    let on = [set(.Guard, 0)]
+    let off = [set(.Guard, 0), set(.GuardNot)]
+    let (keep, back) = (trip(.P2r, on), trip(.R2p, on))
+    let change = encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 0), set(.Imm, 1), set(.Compare, 4), set(.PredC, PT)])
+    let other = encode(.Mov, .Word, [set(.Dst, 8), set(.Word, 1), off[0], off[1]])
+    let same = encode(.Mov, .Word, [set(.Dst, 8), set(.Word, 1), on[0]])
+    let good: Vec<Vec<u64>> = [
+        [keep, back], [keep, other, back], [keep, other, back, same, look_at(8)], [trip(.P2r, off), trip(.R2p, off)]
+        [keep, trip(.P2r, off), trip(.R2p, [])], [trip(.P2r, []), back]
+    ]
+    let bad: Vec<Vec<u64>> = [
+        [keep, change, back], [keep, trip(.R2p, off)], [keep, trip(.R2p, [])], [keep, same, back], [keep, trip(.R2p, [set(.Guard, 1)])], [keep, look_at(8)]
+    ]
+    for (list, fine) in [(good, true), (bad, false)] { for code in list {
+        let all = start()
+        for w in code { all.push(w) }
+        all.push(exit())
+        assert (try translate(bare(all), options())) is .Ok(_) == fine
+    } }
+}
+
+test "codes may lie next to registers that are read" {
+    // An address in shared or private memory is one register, the lane of SHFL is a number, and RZ is
+    // always zeros.
+    let atom = encode(.AtomShared, .Register, [set(.Dst, 9), set(.A, 7), set(.B, 7)])
+    for more in [move_word(.StoreShared, 0, 7, 0, 4, []), move_word(.LoadLocal, 0, 7, 0, 4, []), atom, encode(.R2p, .Int, [set(.A, RZ), set(.Imm, 15), set(.Codes)])] {
+        assert takes_codes(8, [more, trip(.R2p, [])], [])
+    }
+    let lane = encode(.Shfl, .Register, [set(.Dst, 4), set(.A, 5), set(.B, 1), set(.Count, 0x1C03), set(.Kind, 3)])
+    assert takes_codes(1, [lane, encode(.R2p, .Int, [set(.A, 1), set(.Imm, 15), set(.Codes)]), mov_imm(1, 0)], fragment_header(0))
+}
+
+test "where ways meet, what holds under a guard doesn't hold without it" {
+    // r9 is a handle plus something, but the handle itself if P0. Both ways end with that guard.
+    let on = set(.Guard, 0)
+    let handle = encode(.Ldc, .Register, [set(.Dst, 9), set(.A, RZ), set(.Bank, 2), set(.BankByte, HANDLE), set(.Size, 4), on])
+    let image = [set(.Dst, 8), set(.A, 0), set(.C, 9), set(.Shape, 3), set(.Mask, 1)]
+    let under: Vec<Fill> = image.to_vec()
+    under.push(on)
+    let code: Vec<u64> = [
+        ldc(0, 2, 0), ldc(9, 2, HANDLE), encode(.Iadd, .Register, [set(.Dst, 9), set(.A, 9), set(.B, 0)]), handle
+        jump(.Bra, 4, 6, [set(.Guard, 1)]), encode(.Mov, .Word, [set(.Dst, 20), set(.Word, 1), on])
+        encode(.Suld, .Register, under), exit()
+    ]
+    assert (try translate(bare(code), options())) is .Ok(_)
+    code[6] = encode(.Suld, .Register, image)
+    assert (try translate(bare(code), options())) is .Err(e) && [p.at for p in e.problems] == [place(6)]
+}
+
+test "threads share memory if nobody knows how many there are" {
+    let code = put_aside([mov_imm(8, 0)])
+    for size in [[0u32, 1, 1], [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF]] {
+        assert (try translate(bare(code), Options { compute: .Some(Compute { size, shared_bytes: 32 }) })) is .Err(_)
+    }
+    // Alone, a thread has everything for itself.
+    assert (try translate(bare(code), Options { compute: .Some(Compute { size: [1, 1, 1], shared_bytes: 32 }) })) is .Ok(_)
 }

@@ -283,12 +283,12 @@ const CONTROL_SIZE: u64 = 0x704
 
 /// A shader's machine code with its header, and its constants.
 @derive(Copy)
-priv struct Shader { code: switch.graphics.Range, constants: Constants, launch: switch.graphics.Launch }
+priv struct Shader { code: switch.graphics.Code, constants: Constants, launch: switch.graphics.Launch }
 
 /// `nvnProgramSetShaders(program, count, { code, control } *)`. The offsets in the control section
 /// are from dm/gfx/tools/shader_split.py and dmsh_build.py of nxnative; see NOTICE.
 fn Call.set_shaders(c: Call) -> u64 needs { Native } {
-    let none = Shader { launch: switch.graphics.Launch { size: [0; 3], shared_bytes: 0 },  code: switch.graphics.Range { at: 0, bytes: 0 }, constants: NO_CONSTANTS }
+    let none = Shader { launch: switch.graphics.Launch { size: [0; 3], shared_bytes: 0, scratch_bytes: 0 }, code: switch.graphics.Code { range: switch.graphics.Range { at: 0, bytes: 0 } }, constants: NO_CONSTANTS }
     let (vertex, fragment, compute) = (none, none, none)
     let count = c.int(1).to_u64()
     for k in 0..std.num.min(count, 6) {
@@ -307,7 +307,7 @@ fn Call.set_shaders(c: Call) -> u64 needs { Native } {
         }
     }
     let p = host.at<Program>(c.arg(0)).read()
-    if compute.code.bytes != 0 {
+    if compute.code.range.bytes != 0 {
         let .Some(n) = switch.graphics.new_compute(c.graphics(), compute.code, compute.launch) else {
             c.warn(NOTE_PROGRAM, "a compute program more than fit")
             return 0
@@ -316,7 +316,7 @@ fn Call.set_shaders(c: Call) -> u64 needs { Native } {
         return 1
     }
     let signed_depth = host.at<Device>(p.device).read().zero_depth == 0
-    let number: Option<u32> = if vertex.code.bytes == 0 { .None } else { switch.graphics.new_program(c.graphics(), vertex.code, fragment.code, signed_depth) }
+    let number: Option<u32> = if vertex.code.range.bytes == 0 { .None } else { switch.graphics.new_program(c.graphics(), vertex.code, fragment.code, signed_depth) }
     let .Some(n) = number else {
         c.warn(NOTE_PROGRAM, "a program without a vertex shader, or one more than fit")
         return 0
@@ -329,25 +329,43 @@ const VERTEX_KIND: u32 = 1
 const FRAGMENT_KIND: u32 = 5
 /// Not in any header, as compute shaders have none.
 const COMPUTE_KIND: u32 = 100
-/// What the code of a compute shader starts with. Others have one less.
+/// What the code of a shader starts with. A compute shader may do without any start, and then its
+/// instructions come first.
+const GRAPHICS_MAGIC: u32 = 0x1234_5678
 const COMPUTE_MAGIC: u32 = 0x1234_5679
-/// In the control section of a compute shader: the size of a group, and how many bytes it shares.
+/// Where a compute shader with a start has its instructions, if there are only zeros between. Otherwise
+/// they come right after the start, as a graphics shader's header does. nxnative found the first in all
+/// shaders of one game and describes the second; the start itself doesn't tell them apart.
+const COMPUTE_START: u64 = 0x100
+/// In the control section of a compute shader, and 0 in others: the size of a group, how many bytes it
+/// shares, and how many each thread has.
 const CONTROL_GROUP: u64 = 0x748
+
+priv fn compute_start(code: u64, size: u64) -> u64 needs { std.Unsafe } {
+    if size <= COMPUTE_START { return CODE_START }
+    for at in CODE_START / 4..COMPUTE_START / 4 { if host.at<u32>(code).read_at(at) != 0 { return CODE_START } }
+    COMPUTE_START
+}
 
 /// The kind of a shader, from its own header, and where its parts are.
 priv fn read_shader(d: ShaderData) -> Option<(u32, Shader)> needs { std.Unsafe } {
     if d.code == 0 || d.control == 0 || host.at<u32>(d.control).read() != CONTROL_MAGIC { return .None }
     let size = host.at<u32>(d.control + CONTROL_SIZE).read().to_u64()
     let constants = host.at<u32>(d.control + CONTROL_CONSTANTS).read().to_u64()
-    if size <= CODE_START + 0x50 || constants > size { return .None }
-    // Without constants, the offset is 0 or the end.
-    let end = if constants > CODE_START { constants } else { size }
-    let is_compute = host.at<u32>(d.code).read() == COMPUTE_MAGIC
-    let kind = if is_compute { COMPUTE_KIND } else { host.at<u32>(d.code + CODE_START).read() >> 10 & 15 }
+    if size < 0x20 || constants > size { return .None }
     let g = host.at<u32>(d.control + CONTROL_GROUP)
+    let magic = host.at<u32>(d.code).read()
+    let is_compute = magic == COMPUTE_MAGIC || magic != GRAPHICS_MAGIC && g.read() != 0
+    let start = if magic == COMPUTE_MAGIC { compute_start(d.code, size) } else if is_compute { 0 } else { CODE_START }
+    if !is_compute && size <= CODE_START + 0x50 || size <= start { return .None }
+    // Without constants, the offset is 0 or the end.
+    let end = if constants > start { constants } else { size }
+    let kind = if is_compute { COMPUTE_KIND } else { host.at<u32>(d.code + CODE_START).read() >> 10 & 15 }
+    let launch = if is_compute { switch.graphics.Launch { size: [g.read(), g.read_at(1), g.read_at(2)], shared_bytes: g.read_at(3), scratch_bytes: g.read_at(4) } } else {
+        switch.graphics.Launch { size: [0; 3], shared_bytes: 0, scratch_bytes: 0 }
+    }
     .Some((kind, Shader {
-        code: switch.graphics.Range { at: d.code + CODE_START, bytes: end - CODE_START }
-        constants: Constants { at: d.code + end, bytes: size - end }
-        launch: switch.graphics.Launch { size: if is_compute { [g.read(), g.read_at(1), g.read_at(2)] } else { [0; 3] }, shared_bytes: if is_compute { g.read_at(3) } else { 0 } }
+        code: switch.graphics.Code { range: switch.graphics.Range { at: d.code + start, bytes: size - start }, constants: if end < size { end - start } else { 0 } }
+        constants: Constants { at: d.code + end, bytes: size - end }, launch
     }))
 }

@@ -3,7 +3,7 @@ namespace switch.graphics
 
 /// Raise this when the same shader starts to translate differently, or old results stay in use. The
 /// test "a new translator needs a new version" says when.
-priv const VERSION: u32 = 3
+priv const VERSION: u32 = 5
 
 /// A program as it gave it to us: the machine code of its shaders, with their headers. Without a
 /// fragment shader only depth is drawn. A compute shader is alone, in the place of the vertex shader,
@@ -14,6 +14,17 @@ struct Source {
     /// Clip space's depth goes from -1 to 1 instead of 0 to 1.
     signed_depth: bool = false
     compute: Option<Launch> = .None
+    /// Where each has its constants, or 0. The machine code calls them constant buffer 1.
+    vertex_constants: u64 = 0
+    fragment_constants: u64 = 0
+}
+
+priv const OWN_CONSTANTS: u32 = 1
+
+/// A shader's own constants, for what depends on them: where a `switch` jumps.
+priv fn own_constants(code: [u8], at: u64) -> Vec<maxwell.Constants> {
+    if at == 0 || at >= code.len() { return [] }
+    [maxwell.Constants { bank: OWN_CONSTANTS, words: [std.bytes.load_u32_le(code, at + k * 4) for k in 0..(code.len() - at) / 4] }]
 }
 
 /// What a compute shader's machine code doesn't say about it.
@@ -21,8 +32,9 @@ struct Source {
 pub struct Launch {
     /// How many threads a workgroup has along each axis.
     pub size: [u32; 3]
-    /// Memory that a workgroup shares.
+    /// Memory that a workgroup shares, and that each thread has.
     pub shared_bytes: u32
+    pub scratch_bytes: u32
 }
 
 /// Something that changes the translation and isn't in the shaders: that a vertex attribute, colour
@@ -70,9 +82,10 @@ fn translate(s: Source, facts: [Fact], floats: u32) -> Ready fails { Refused } {
 /// Adds what is wrong to `problems`, and what may be to `doubts`.
 priv fn translate_one(s: Source, stage: gfx.Stage, facts: [Fact], floats: u32, mut problems: Vec<str>, mut doubts: Vec<str>) -> Option<gfx.Shader> {
     let name = match stage { .Vertex => "vertex shader", .Fragment => "fragment shader", .Compute => "compute shader" }
-    let compute: Option<maxwell.Compute> = if s.compute is .Some(l) { .Some(maxwell.Compute { size: l.size, shared_bytes: l.shared_bytes }) } else { .None }
-    let o = maxwell.Options { signed_depth: s.signed_depth, compute, ..options(stage, facts, floats) }
-    let s = try { maxwell.translate(if stage == .Fragment { s.fragment } else { s.vertex }, o)? } catch {
+    let compute: Option<maxwell.Compute> = if s.compute is .Some(l) { .Some(maxwell.Compute { size: l.size, shared_bytes: l.shared_bytes, scratch_bytes: l.scratch_bytes }) } else { .None }
+    let (code, at) = if stage == .Fragment { (s.fragment.clone(), s.fragment_constants) } else { (s.vertex.clone(), s.vertex_constants) }
+    let o = maxwell.Options { signed_depth: s.signed_depth, compute, constants: own_constants(code, at), ..options(stage, facts, floats) }
+    let s = try { maxwell.translate(code, o)? } catch {
         maxwell.Refused { problems: found } => {
             for p in found { problems.push(line(name, p)) }
             return .None
@@ -324,8 +337,8 @@ priv fn one_of<T: std.Copy>(all: [T], n: u32) -> Option<T> { if n.to_u64() < all
 /// Names a translation by everything it depends on.
 priv fn cache_name(s: Source, facts: [Fact], floats: u32) -> str {
     let all = std.bytes.Bytes.new()
-    for n in [VERSION, floats | (if s.signed_depth { 0x8000_0000 } else { 0 }), s.vertex.len().to_u32(), facts.len().to_u32(), one_bit(s.compute.is_some())] { all.push_u32_le(n) }
-    if s.compute is .Some(l) { for n in [l.size[0], l.size[1], l.size[2], l.shared_bytes] { all.push_u32_le(n) } }
+    for n in [VERSION, floats | (if s.signed_depth { 0x8000_0000 } else { 0 }), s.vertex.len().to_u32(), facts.len().to_u32(), one_bit(s.compute.is_some()), s.vertex_constants.to_u32(), s.fragment_constants.to_u32()] { all.push_u32_le(n) }
+    if s.compute is .Some(l) { for n in [l.size[0], l.size[1], l.size[2], l.shared_bytes, l.scratch_bytes] { all.push_u32_le(n) } }
     for f in facts { for n in [place_in(ABOUTS, f.about), f.index, place_in(NUMBERS, f.number), one_bit(f.buffer)] { all.push_u32_le(n) } }
     all.push_bytes(s.vertex)
     all.push_bytes(s.fragment)

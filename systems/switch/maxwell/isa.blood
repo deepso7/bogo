@@ -3,13 +3,10 @@
 /// A row lists every field of an instruction. All other bits must equal `code`, so an encoding we
 /// don't know in full never passes for one we do.
 ///
-/// Every row was compared bit by bit with envydis, a separate disassembler, and field by field with
-/// the decoder of the Ryujinx emulator. About 130 of the 188 rows were also met in what Mesa's two
-/// compilers write. These weren't:
-/// - All forms of `Fcmp`, `Iadd3` (whose carry and halves only Ryujinx has), `Lea`, `Lop3`, `ShfLeft`, `ShfRight`, `Pset`, `Cal`, `Pret`, `Ret`,
-///   `Brx` and `Depbar`.
-/// - `Bank` or `BankThird` of some others, and `Int` or `Float` of `Mov`, `Rro` and most conversions.
-/// - `Suld` and `Sust` with the handle in the instruction, and the short `S2r`.
+/// Most rows were compared bit by bit with envydis, a separate disassembler, and field by field with the
+/// decoder of the Ryujinx emulator. The instructions on 16-bit floats, `Vmnmx`, `R2p`, `P2r` and `Csetp`
+/// only with Ryujinx's. Mesa's two compilers and the shaders of a large game write most of them too;
+/// `tests/real-shaders` translates shaders you have.
 namespace maxwell
 
 @derive(Copy, Eq, Hash, Show)
@@ -19,8 +16,12 @@ pub enum Op {
     Iadd, Iadd3, Imul, Imad, Iscadd, Lea, LeaHigh, Imnmx, Iset, Isetp, Icmp, Xmad, Shl, Shr, ShfLeft, ShfRight
     Lop, Lop3, Bfe, Bfi, Flo, Popc, Prmt
     F2f, F2i, I2f, I2i
-    Pset, Psetp
-    S2r, Pixld, Shfl, Fswzadd, Bar, Membar
+    /// Two 16-bit floats at a time.
+    Hadd2, Hset2, Hsetp2
+    /// The smaller or larger of two numbers, and then something with a third.
+    Vmnmx
+    Pset, Psetp, Csetp, R2p, P2r
+    S2r, Pixld, Shfl, Vote, Fswzadd, Bar, Membar
     Ald, Ast, Ipa, Ldc, LoadGlobal, StoreGlobal, LoadShared, StoreShared, LoadLocal, StoreLocal
     /// Atomic operations. `Red` is one that doesn't return the old value.
     Atom, AtomSwap, Red, AtomShared, AtomSharedSwap
@@ -35,7 +36,7 @@ pub enum Op {
 /// Where the second source comes from. In `BankThird` form the third source is the constant buffer
 /// and the second is the register that is normally third.
 @derive(Copy, Eq, Show)
-pub enum Source { Register, Bank, Float, Int, Word, Half, Small, BankThird }
+pub enum Source { Register, Bank, Float, Int, Word, Half, Small, BankThird, Halves }
 
 @derive(Copy, Eq, Show)
 pub enum Field {
@@ -44,6 +45,8 @@ pub enum Field {
     /// The low 19 bits and the sign of a 20-bit immediate.
     Imm, ImmSign
     Word, Half
+    /// The top bits of two 16-bit floats. The sign of the second is `ImmSign`.
+    LowHalf, HighHalf
     /// A constant buffer and a word offset in it.
     Bank, BankWord
     /// A byte offset for `Ldc`.
@@ -65,8 +68,18 @@ pub enum Field {
     PartA, PartB, PartC
     /// Go on from the condition codes of the word below, and set them.
     CarryIn, CarryOut
+    /// Which condition codes a jump or `Csetp` asks for.
+    When
+    /// Move the condition codes instead of the predicates.
+    Codes
     /// Take the high word of a two-word result.
     HighWord
+    /// Which 16-bit floats a source gives, and what becomes of the two results.
+    HalvesA, HalvesB, HalvesDst
+    /// Whether both comparisons must hold.
+    Both
+    /// Take the larger number, not the smaller.
+    Larger
     Reverse
     Size, SizeDst, Byte
     Attribute, Count, Where
@@ -135,6 +148,7 @@ priv fn source_slots(source: Source) -> Vec<Slot> {
         .Word => [bits(.Word, 20, 32)]
         .Half => [bits(.Half, 20, 16)]
         .Small => [bits(.Half, 20, 6)]
+        .Halves => [bits(.LowHalf, 20, 10), bits(.HighHalf, 30, 9), bit(.ImmSign, 56)]
     }
 }
 
@@ -156,6 +170,13 @@ priv fn Table.alu(mut t: Table, op: Op, tops: [u64; 3], number: Source, slots: [
     t.row(op, .Register, tops[0], all, low)
     t.row(op, .Bank, tops[1], all, low)
     t.row(op, number, tops[2], all, low)
+}
+
+priv fn Table.wide_row(mut t: Table, op: Op, source: Source, top: u64, slots: [Slot], more: [Slot]) {
+    let all: Vec<Slot> = []
+    add(mut all, slots)
+    add(mut all, more)
+    t.row(op, source, top, all)
 }
 
 /// An instruction with no second source in the usual place.
@@ -187,7 +208,9 @@ priv fn Table.floats(mut t: Table) {
     t.row(.Fadd, .Word, 0x0800, [
         g, gn, dst, a, bit(.NegB, 53), bit(.AbsA, 54), bit(.Ftz, 55), bit(.NegA, 56), bit(.AbsB, 57)
     ])
-    t.alu(.Fmul, [0x5C68, 0x4C68, 0x3868], .Float, [dst, a, ftz, bit(.ZeroWins, 45), sat], [bit(.NegB, 48), bits(.Scale, 41, 3)])
+    t.alu(.Fmul, [0x5C68, 0x4C68, 0x3868], .Float, [dst, a, ftz, bit(.ZeroWins, 45), sat], [
+        bit(.NegB, 48), bits(.Scale, 41, 3), bits(.Round, 39, 2)
+    ])
     t.row(.Fmul, .Word, 0x1E00, [g, gn, dst, a, bit(.Ftz, 53), bit(.ZeroWins, 54), bit(.Saturate, 55)])
 
     let fma = [bit(.NegB, 48), bit(.NegC, 49), sat, bit(.Ftz, 53), bit(.ZeroWins, 54)]
@@ -206,7 +229,7 @@ priv fn Table.floats(mut t: Table) {
     let logic = bits(.Logic, 45, 2)
     let compare = bits(.Compare, 48, 4)
     t.alu(.Fset, [0x5800, 0x4800, 0x3000], .Float, [dst, a, compare, logic, PRED_C[0], PRED_C[1]], [
-        bit(.NegA, 43), bit(.AbsB, 44), bit(.BoolFloat, 52), bit(.NegB, 53), bit(.AbsA, 54), bit(.Ftz, 55)
+        bit(.NegA, 43), bit(.AbsB, 44), bit(.CarryOut, 47), bit(.BoolFloat, 52), bit(.NegB, 53), bit(.AbsA, 54), bit(.Ftz, 55)
     ])
     t.alu(.Fsetp, [0x5BB0, 0x4BB0, 0x36B0], .Float, [bits(.P, 3, 3), bits(.Q, 0, 3), a, compare, logic, PRED_C[0], PRED_C[1]], [
         bit(.NegB, 6), bit(.AbsA, 7), bit(.NegA, 43), bit(.AbsB, 44), bit(.Ftz, 47)
@@ -266,7 +289,7 @@ fn Table.integers(mut t: Table) {
 
     let compare = bits(.Compare, 49, 3)
     let logic = bits(.Logic, 45, 2)
-    t.alu(.Iset, [0x5B50, 0x4B50, 0x3650], .Int, [dst, a, signed, compare, logic, bit(.CarryIn, 43), bit(.BoolFloat, 44)], PRED_C)
+    t.alu(.Iset, [0x5B50, 0x4B50, 0x3650], .Int, [dst, a, signed, compare, logic, bit(.CarryIn, 43), bit(.BoolFloat, 44), sets], PRED_C)
     t.alu(.Isetp, [0x5B60, 0x4B60, 0x3660], .Int, [bits(.P, 3, 3), bits(.Q, 0, 3), a, signed, compare, logic, bit(.CarryIn, 43)], PRED_C)
     t.alu(.Icmp, [0x5B40, 0x4B40, 0x3640], .Int, [dst, a, c, signed], [compare])
     t.row(.Icmp, .BankThird, 0x5340, [g, gn, dst, a, c, signed, compare])
@@ -297,6 +320,10 @@ fn Table.logic(mut t: Table) {
     let to_predicates: Vec<Slot> = [bits(.P, 3, 3), bits(.Q, 0, 3)]
     add(mut to_predicates, preds)
     t.plain(.Psetp, 0x5090, to_predicates)
+    t.plain(.Csetp, 0x50A0, [g, gn, bits(.P, 3, 3), bits(.Q, 0, 3), bits(.When, 8, 5), PRED_C[0], PRED_C[1], bits(.Logic, 45, 2)])
+    let which = [bit(.Codes, 40), bits(.Byte, 41, 2)]
+    t.alu(.R2p, [0x5CF0, 0x4CF0, 0x38F0], .Int, [a], which)
+    t.alu(.P2r, [0x5CE8, 0x4CE8, 0x38E8], .Int, [dst, a], which)
 }
 
 /// 16-bit multiply and add. The compiler builds 32-bit products out of three of these.
@@ -332,21 +359,53 @@ priv fn Table.conversions(mut t: Table) {
         dst, size_dst, size, ftz, round, bit(.HighB, 41), bit(.Whole, 42), bit(.Saturate, 50)
     ], NEG_ABS_B)
     t.alu(.F2i, [0x5CB0, 0x4CB0, 0x38B0], .Float, [dst, size_dst, ftz, round, bit(.SignedDst, 12)], NEG_ABS_B, from_f32)
-    t.alu(.I2f, [0x5CB8, 0x4CB8, 0x38B8], .Int, [dst, size, byte, bit(.SignedB, 13)], NEG_ABS_B, to_32)
+    t.alu(.I2f, [0x5CB8, 0x4CB8, 0x38B8], .Int, [dst, size, byte, round, bit(.SignedB, 13)], NEG_ABS_B, to_32)
     t.alu(.I2i, [0x5CE0, 0x4CE0, 0x38E0], .Int, [
-        dst, size_dst, size, byte, bit(.SignedDst, 12), bit(.SignedB, 13), bit(.Saturate, 50)
+        dst, size_dst, size, byte, bit(.SignedDst, 12), bit(.SignedB, 13), bit(.CarryOut, 47), bit(.Saturate, 50)
     ], NEG_ABS_B)
+}
+
+/// Instructions on two 16-bit floats in one register, and one of the video instructions.
+priv fn Table.halves(mut t: Table) {
+    let shared = [GUARD[0], GUARD[1], bits(.A, 8, 8), bit(.NegA, 43), bit(.AbsA, 44), bits(.HalvesA, 47, 2)]
+    let dst = bits(.Dst, 0, 8)
+    let register = [bits(.HalvesB, 28, 2), bit(.AbsB, 30), bit(.NegB, 31)]
+    let negates = bit(.NegB, 56)
+    let absolute = bit(.AbsB, 54)
+    let add_: Vec<Slot> = [dst, bit(.Ftz, 39), bits(.HalvesDst, 49, 2)]
+    let set_: Vec<Slot> = [dst, PRED_C[0], PRED_C[1], bits(.Logic, 45, 2)]
+    let setp: Vec<Slot> = [bits(.P, 3, 3), bits(.Q, 0, 3), bit(.Ftz, 6), PRED_C[0], PRED_C[1], bits(.Logic, 45, 2)]
+    add(mut add_, shared)
+    add(mut set_, shared)
+    add(mut setp, shared)
+    let early = bits(.Compare, 35, 4)
+    let late = bits(.Compare, 49, 4)
+    t.wide_row(.Hadd2, .Register, 0x5D10, add_, [register[0], register[1], register[2], bit(.Saturate, 32)])
+    t.wide_row(.Hadd2, .Bank, 0x7A80, add_, [negates, absolute, bit(.Saturate, 52)])
+    t.wide_row(.Hadd2, .Halves, 0x7A00, add_, [bit(.Saturate, 52)])
+    t.wide_row(.Hset2, .Register, 0x5D18, set_, [register[0], register[1], register[2], early, bit(.BoolFloat, 49), bit(.Ftz, 50)])
+    t.wide_row(.Hset2, .Bank, 0x7C80, set_, [negates, late, bit(.BoolFloat, 53), bit(.Ftz, 54)])
+    t.wide_row(.Hset2, .Halves, 0x7C00, set_, [late, bit(.BoolFloat, 53), bit(.Ftz, 54)])
+    t.wide_row(.Hsetp2, .Register, 0x5D20, setp, [register[0], register[1], register[2], early, bit(.Both, 49)])
+    t.wide_row(.Hsetp2, .Bank, 0x7E80, setp, [negates, absolute, late, bit(.Both, 53)])
+    t.wide_row(.Hsetp2, .Halves, 0x7E00, setp, [late, bit(.Both, 53)])
+
+    // Bit 50 says that the second source is a register.
+    t.row(.Vmnmx, .Register, 0x3A04, [
+        GUARD[0], GUARD[1], dst, bits(.A, 8, 8), bits(.C, 39, 8), bits(.PartB, 28, 3), bits(.PartA, 36, 3)
+        bit(.SignedA, 48), bit(.SignedB, 49), bits(.Kind, 51, 3), bit(.SignedDst, 54), bit(.Saturate, 55), bit(.Larger, 56)
+    ])
 }
 
 fn Table.jumps(mut t: Table) {
     let g = GUARD[0]
     let gn = GUARD[1]
     let jump = bits(.Jump, 20, 24)
-    // The condition code test. We only take "always": Mesa writes nothing else, and Ryujinx doesn't
-    // look at it, with nobody missing it.
+    // The condition code test. Where it isn't a field we only take "always".
     let always: u64 = 0xF
-    t.plain(.Bra, 0xE240, [g, gn, jump], always)
-    t.plain(.Exit, 0xE300, [g, gn], always)
+    let when = bits(.When, 0, 5)
+    t.plain(.Bra, 0xE240, [g, gn, jump, when])
+    t.plain(.Exit, 0xE300, [g, gn, when])
     t.plain(.Kil, 0xE330, [g, gn], always)
     t.plain(.Brk, 0xE340, [g, gn], always)
     t.plain(.Cont, 0xE350, [g, gn], always)
@@ -373,6 +432,7 @@ pub fn table() -> Vec<Row> {
     t.logic()
     t.products()
     t.conversions()
+    t.halves()
     t.attributes()
     t.buffers()
     t.textures()

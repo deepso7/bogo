@@ -1,0 +1,176 @@
+/// Instructions on parts of registers: two 16-bit floats at a time, and the video instructions.
+namespace maxwell
+
+/// Two 16-bit floats with 0 for those that are denormal, as `Ftz` asks. This can't wait until they are
+/// 32-bit, because then they are ordinary numbers.
+priv fn Emitter.flush_halves(mut e: Emitter, v: spirv.Id) -> spirv.Id {
+    let zero = e.n(0)
+    let out = v
+    for at in [0u32, 16] {
+        let exponent = e.uint(.BitwiseAnd, [v, e.n(0x7C00 << at)])
+        let kept = e.uint(.BitwiseAnd, [out, e.n(~(0x3FF << at))])
+        out = e.uint(.Select, [e.truth(.IEqual, [exponent, zero]), kept, out])
+    }
+    out
+}
+
+/// A source's two floats, with their signs changed.
+priv fn Emitter.two_floats(mut e: Emitter, from: spirv.Id, which: u32, flush: bool, absolute: bool, negative: bool) -> [spirv.Id; 2] {
+    let bits = if flush && which != 1 { e.flush_halves(from) } else { from }
+    // Both halves, the whole register twice, the low half twice, or the high half twice.
+    let parts = if which == 1 { [bits, bits] } else {
+        let low = e.widen(bits, which == 3)
+        let high = if which == 0 { e.widen(bits, true) } else { low }
+        [e.uint(.Bitcast, [low]), e.uint(.Bitcast, [high])]
+    }
+    [e.signs(parts[0], absolute, negative), e.signs(parts[1], absolute, negative)]
+}
+
+priv fn Emitter.two_sources(mut e: Emitter, i: Instruction) -> ([spirv.Id; 2], [spirv.Id; 2]) {
+    let a = e.read(i.get(.A))
+    let b = e.value(i.b())
+    let whole = i.source is .Bank
+    (
+        e.two_floats(a, i.get(.HalvesA), i.has(.Ftz), i.has(.AbsA), i.has(.NegA)),
+        e.two_floats(b, if whole { 1 } else { i.get(.HalvesB) }, i.has(.Ftz), i.has(.AbsB), i.has(.NegB))
+    )
+}
+
+fn Emitter.hadd2(mut e: Emitter, i: Instruction) {
+    let (a, b) = e.two_sources(i)
+    let sums: Vec<spirv.Id> = []
+    for k in 0..2 {
+        let sum = e.float(.FAdd, [a[k], b[k]])
+        sums.push(e.saturate(i, sum))
+    }
+    let to = i.get(.HalvesDst)
+    if to == 1 {
+        e.write_float(i.get(.Dst), sums[0])
+        return
+    }
+    let shorts = [e.shorten(sums[0]), e.shorten(sums[1])]
+    let v = e.uint(.BitwiseOr, [shorts[0], e.uint(.ShiftLeftLogical, [shorts[1], e.n(16)])])
+    if i.has(.Ftz) { v = e.flush_halves(v) }
+    if to > 1 {
+        // One half of the destination stays as it is.
+        let old = e.read(i.get(.Dst))
+        let low = e.n(0xFFFF)
+        let high = e.n(0xFFFF_0000)
+        let x = e.uint(.BitwiseAnd, [if to == 2 { v } else { old }, low])
+        let y = e.uint(.BitwiseAnd, [if to == 2 { old } else { v }, high])
+        v = e.uint(.BitwiseOr, [x, y])
+    }
+    e.write(i.get(.Dst), v)
+}
+
+fn Emitter.compare_halves(mut e: Emitter, i: Instruction) fails { Error } {
+    let (a, b) = e.two_sources(i)
+    let how = i.get(.Compare)
+    let first = e.compare_floats(how, a[0], b[0])
+    let second = e.compare_floats(how, a[1], b[1])
+    // Mesa and Ryujinx agree that this comes before the third predicate.
+    if i.has(.Both) {
+        first = e.truth(.LogicalAnd, [first, second])
+        second = e.truth(.LogicalNot, [first])
+    }
+    let c = e.predicate_c(i)
+    first = e.join(i.get(.Logic), first, c)?
+    second = e.join(i.get(.Logic), second, c)?
+    if i.op is .Hsetp2 {
+        e.write_predicate(i.get(.P), first)
+        e.write_predicate(i.get(.Q), second)
+        return
+    }
+    let one: u32 = if i.has(.BoolFloat) { 0x3C00 } else { 0xFFFF }
+    let low = e.choose(first, one, 0)
+    let high = e.choose(second, one << 16, 0)
+    let v = e.uint(.BitwiseOr, [low, high])
+    e.write(i.get(.Dst), v)
+}
+
+/// The smaller or larger of two whole numbers, then perhaps the same with a third, or its sum.
+fn Emitter.vmnmx(mut e: Emitter, i: Instruction) fails { Error } {
+    let signed = i.has(.SignedA)
+    if signed != i.has(.SignedB) || i.get(.PartA) != 6 || i.get(.PartB) != 6 || i.has(.Saturate) {
+        fail e.refuse("VMNMX of anything but two whole registers of one kind isn't supported")
+    }
+    let a = e.read(i.get(.A))
+    let b = e.read(i.get(.B))
+    let c = e.read(i.get(.C))
+    let v = e.limit(i.has(.Larger), signed, a, b)
+    let out = match i.get(.Kind) {
+        4 => e.uint(.IAdd, [v, c])
+        5 => e.limit(false, i.has(.SignedDst), v, c)
+        6 => e.limit(true, i.has(.SignedDst), v, c)
+        _ => { fail e.refuse("VMNMX that puts its result into part of a register isn't supported") }
+    }
+    e.write(i.get(.Dst), out)
+}
+
+priv fn Emitter.limit(mut e: Emitter, larger: bool, signed: bool, a: spirv.Id, b: spirv.Id) -> spirv.Id {
+    e.umath(if larger { if signed { .SMax } else { .UMax } } else if signed { .SMin } else { .UMin }, [a, b])
+}
+
+// Predicates and condition codes as bits of a register.
+
+/// In a register the condition codes are ours: whether the last result was 0, and then how often a sum
+/// wrapped around. So they only survive a trip there and back as a whole; `check_codes` refuses the rest.
+priv const ZERO_BIT: u32 = 1
+priv const CARRY_AT: u32 = 2
+priv const ALL_CODES: u32 = 15
+
+priv fn Emitter.mask(mut e: Emitter, i: Instruction) -> u32 fails { Error } {
+    let .Constant(mask) = i.b() else { fail e.refuse("a mask of predicates that isn't constant isn't supported") }
+    if i.has(.Codes) && mask & 0xFF != ALL_CODES { fail e.refuse("some condition codes without the others aren't supported") }
+    mask & 0xFF
+}
+
+/// Sets predicates from the bits of a byte.
+fn Emitter.r2p(mut e: Emitter, i: Instruction) fails { Error } {
+    let mask = e.mask(i)?
+    let v = e.read(i.get(.A))
+    let first = i.get(.Byte) * 8
+    let zero = e.n(0)
+    if i.has(.Codes) {
+        let bit_ = e.n(ZERO_BIT << first)
+        let on = e.truth(.INotEqual, [e.uint(.BitwiseAnd, [v, bit_]), zero])
+        let flag = e.zero_flag()
+        e.write_flag(flag, on)
+        let down = e.uint(.ShiftRightLogical, [v, e.n(first + CARRY_AT)])
+        let count = e.uint(.BitwiseAnd, [down, e.n(3)])
+        let carry = e.carry_count()
+        e.set_word(carry, count)
+        return
+    }
+    for p in 0..PT {
+        if (mask >> p) & 1 == 0 { continue }
+        let bit_ = e.n(1 << (first + p))
+        let on = e.truth(.INotEqual, [e.uint(.BitwiseAnd, [v, bit_]), zero])
+        e.write_predicate(p, on)
+    }
+}
+
+/// Puts predicates into the bits of a byte.
+fn Emitter.p2r(mut e: Emitter, i: Instruction) fails { Error } {
+    let mask = e.mask(i)?
+    let first = i.get(.Byte) * 8
+    let others = e.read(i.get(.A))
+    let v = e.uint(.BitwiseAnd, [others, e.n(~(mask << first))])
+    if i.has(.Codes) {
+        let flag = e.zero_flag()
+        let zero = e.truth(.Load, [flag])
+        v = e.uint(.BitwiseOr, [v, e.choose(zero, ZERO_BIT << first, 0)])
+        let carry = e.carry_count()
+        let count = e.uint(.Load, [carry])
+        v = e.uint(.BitwiseOr, [v, e.uint(.ShiftLeftLogical, [count, e.n(first + CARRY_AT)])])
+        e.write(i.get(.Dst), v)
+        return
+    }
+    // The last bit stands for no predicate, and becomes 0.
+    for p in 0..PT {
+        if (mask >> p) & 1 == 0 { continue }
+        let on = e.predicate(Predicate { index: p, inverted: false })
+        v = e.uint(.BitwiseOr, [v, e.choose(on, 1 << (first + p), 0)])
+    }
+    e.write(i.get(.Dst), v)
+}

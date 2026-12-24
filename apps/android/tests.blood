@@ -106,22 +106,56 @@ test "the audio ring keeps the order, wraps, and counts gaps once" {
         assert put_frames(sound, samples, RING_FRAMES, PLAY_FRAMES) == PLAY_FRAMES
         assert put_frames(sound, samples, RING_FRAMES, RING_FRAMES) == RING_FRAMES - PLAY_FRAMES && put_frames(sound, samples, 1, RING_FRAMES) == 0
         fill(sound, out, RING_FRAMES)
-        fill(sound, out, 10)
+        fill(sound, out, 300)
         fill(sound, out, 10)
         assert underruns(sound) == 1 && host.at<u32>(out).read_at(9) == 0
         assert put_frames(sound, samples, 5, RING_FRAMES) == 5
-        fill(sound, out, 10)
-        assert underruns(sound) == 2 && host.at<u32>(out).read_at(4) != 0 && host.at<u32>(out).read_at(5) == 0
+        fill(sound, out, 300)
+        assert underruns(sound) == 2 && host.at<u32>(out).read_at(4) != 0 && host.at<u32>(out).read_at(299) == 0
         // A pause is silent, keeps what is queued and isn't a gap.
         assert put_frames(sound, samples, 20, RING_FRAMES) == 20
         fill(sound, out, 5)
         host.Call.store(r.store, sound + SOUND_MUTED, 1)
-        fill(sound, out, 10)
-        assert host.at<u32>(out).read() == 0 && queued_frames(sound) == 15 && underruns(sound) == 2
+        fill(sound, out, 300)
+        assert host.at<u32>(out).read_at(299) == 0 && queued_frames(sound) == 15 && underruns(sound) == 2
         host.Call.store(r.store, sound + SOUND_MUTED, 0)
         fill(sound, out, 15)
         assert queued_frames(sound) == 0 && underruns(sound) == 2
     } } 
+}
+
+test "a sound that is cut off fades, and rises when it goes on" {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+        let sound = host.allocate(SOUND_SIZE)?
+        let r = host.routines_of(host.new_clock()?)
+        let (samples, out) = (host.allocate(0x4000)?, host.allocate(0x4000)?)
+        host.at<Sound>(sound).write(Sound { routines: r, ..NO_SOUND })
+        for i in 0..2000u64 { host.at<i16>(samples).write_at(i, if i % 2 == 0 { 24000 } else { -24000 }) }
+        assert put_frames(sound, samples, 1000, RING_FRAMES) == 1000
+        // Whatever happens, no step from one sample to the next is larger than a fade's.
+        let before: i32 = 24000
+        let heard: Vec<i32> = []
+        for (muted, count) in [(0u32, 96u64), (1, 96), (1, 50), (0, 96), (1, 7), (0, 400), (1, 400), (0, 455), (0, 96), (0, 300)] {
+            host.Call.store(r.store, sound + SOUND_MUTED, muted)
+            fill(sound, out, count)
+            for i in 0..count {
+                let (left, right) = (host.at<i16>(out).read_at(i * 2).to_i32(), host.at<i16>(out).read_at(i * 2 + 1).to_i32())
+                assert std.num.max(left - before, before - left) <= 101 && left == -right
+                before = left
+                heard.push(left)
+            }
+        }
+        // All of it before the first cut, all of it again after the second, and silence in the end.
+        assert heard[95] == 24000 && heard[96] == 24000 && heard[97] < 24000 && heard[744] == 24000 && heard[1144] == 0 && heard[heard.len() - 1] == 0
+        // One that ended by itself doesn't change how the next one begins.
+        host.at<u32>(samples).write(0)
+        host.at<u32>(samples).write_at(1, 0x5000_5000)
+        assert put_frames(sound, samples, 1, RING_FRAMES) == 1
+        fill(sound, out, 500)
+        assert put_frames(sound, samples + 4, 1, RING_FRAMES) == 1
+        fill(sound, out, 1)
+        assert host.at<u32>(out).read() == 0x5000_5000
+    } }
 }
 
 test "processors, memory and extensions as text" {

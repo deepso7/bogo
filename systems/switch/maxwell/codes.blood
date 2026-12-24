@@ -4,32 +4,69 @@
 /// right if nothing else looks at them, and if nothing else is taken for them. This finds out.
 namespace maxwell
 
+/// The registers that something reads and writes, a bit each.
+@derive(Copy)
+struct Uses { reads: [u64; 4] = [0; 4], writes: [u64; 4] = [0; 4] }
+
+priv fn holds(set: [u64; 4], r: u32) -> bool { (set[(r / 64).to_u64()] >> (r % 64)) & 1 == 1 }
+
+/// Notes that what is being written reads or writes a register, for `check_codes`. The emitter is what
+/// knows, so no list of what each instruction reads has to agree with it. It takes handles, pointers and
+/// constant offsets from `known` without reading them, but only where their origin is known, and then
+/// they aren't codes.
+fn Emitter.note(mut e: Emitter, r: u32, writes: bool) {
+    let .Some(at) = e.noting else { return }
+    let u = e.uses.lookup(at) ?? Uses {}
+    let bit_ = 1u64 << (r % 64)
+    if writes { u.writes[(r / 64).to_u64()] |= bit_ } else { u.reads[(r / 64).to_u64()] |= bit_ }
+    e.uses.insert(at, u)
+}
+
+/// Whether a shader puts condition codes in registers or takes them from there.
+fn keeps_codes(g: Graph) -> bool { g.blocks.any({ b => b.code.any({ i => i.has(.Codes) }) }) }
+
 /// What a register may hold at one point, as bits: codes from its byte 0 to 3, or anything else.
 priv const OTHER: u32 = 16
 
-/// By register, for those that ever hold codes.
-priv struct Kept { registers: Vec<u32>, may: Vec<u32> }
+/// That for either value of a predicate, or the same twice for `PT`.
+@derive(Copy, Eq)
+priv struct Content { predicate: u32, yes: u32, no: u32 }
 
-fn check_codes(g: Graph, h: Header, mut problems: Vec<Error>) {
+priv fn always(may: u32) -> Content { Content { predicate: PT, yes: may, no: may } }
+
+priv fn Content.under(c: Content, guard: Predicate) -> u32 {
+    if guard.index != c.predicate { c.yes | c.no } else if guard.inverted { c.no } else { c.yes }
+}
+
+/// What holds for both.
+priv fn Content.or(c: Content, d: Content) -> Content {
+    let p = if c.yes == c.no { d.predicate } else { c.predicate }
+    if d.yes != d.no && d.predicate != p { return always(c.yes | c.no | d.yes | d.no) }
+    let (yes, no) = (c.yes | d.yes, c.no | d.no)
+    if yes == no { always(yes) } else { Content { predicate: p, yes, no } }
+}
+
+/// By register, for those that ever hold codes.
+priv struct Kept { registers: Vec<u32>, may: Vec<Content> }
+
+/// `uses` is what the emitter noted for each instruction by its place, and for the shader's end at
+/// `NOWHERE`.
+fn check_codes(g: Graph, uses: Map<u32, Uses>, mut problems: Vec<Error>) {
     let registers: Vec<u32> = []
-    let used = false
     for b in g.blocks { for i in b.code {
-        if !i.has(.Codes) { continue }
-        used = true
-        if i.op is .P2r && i.get(.Dst) != RZ && !registers.contains(i.get(.Dst)) { registers.push(i.get(.Dst)) }
+        if i.op is .P2r && i.has(.Codes) && i.get(.Dst) != RZ && !registers.contains(i.get(.Dst)) { registers.push(i.get(.Dst)) }
     } }
-    if !used { return }
-    let starts: Vec<Option<Vec<u32>>> = [.None for _ in 0..g.blocks.len()]
-    starts[0] = .Some([OTHER for _ in registers])
+    let starts: Vec<Option<Vec<Content>>> = [.None for _ in 0..g.blocks.len()]
+    starts[0] = .Some([always(OTHER) for _ in registers])
     let todo: Vec<u32> = [0]
     while (try todo.pop()).ok() is .Some(b) {
         let .Some(may) = starts[b] else { continue }
         let now = Kept { registers: registers.clone(), may: may.clone() }
-        for i in g.blocks[b].code { now.step(i) }
+        for i in g.blocks[b].code { now.step(i, uses.lookup(i.at) ?? Uses {}) }
         for to in successors(g.blocks[b].end) {
             let new = now.may.clone()
             if starts[to] is .Some(old) {
-                for k in 0..old.len() { new[k] |= old[k] }
+                for k in 0..old.len() { new[k] = old[k].or(new[k]) }
                 if new == old { continue }
             }
             starts[to] = .Some(new)
@@ -41,65 +78,44 @@ fn check_codes(g: Graph, h: Header, mut problems: Vec<Error>) {
         let now = Kept { registers: registers.clone(), may: may.clone() }
         let last: u32 = 0
         for i in g.blocks[b].code {
-            if now.misuses(i) { problems.push(astray(i.at)) }
-            now.step(i)
+            let u = uses.lookup(i.at) ?? Uses {}
+            if now.misuses(i, u) { problems.push(astray(i.at)) }
+            now.step(i, u)
             last = i.at
         }
-        // A fragment shader leaves its colours and depth in the first registers.
-        if g.blocks[b].end is .Exit {
-            for k in 0..registers.len() { if h.has_result(registers[k]) && now.may[k] != OTHER { problems.push(astray(last)) } }
-        }
+        if g.blocks[b].end is .Exit && now.shows(uses.lookup(NOWHERE) ?? Uses {}, Predicate { index: PT, inverted: false }) { problems.push(astray(last)) }
     }
 }
 
 priv fn astray(at: u32) -> Error { Error { at, why: "condition codes in a register are only supported if they go back where they came from" } }
 
-priv fn Kept.misuses(s: Kept, i: Instruction) -> bool {
-    let back = i.op is .R2p && i.has(.Codes)
-    let found = false
-    for k in 0..s.registers.len() {
-        if back && i.get(.A) == s.registers[k] {
-            found = true
-            if s.may[k] != 1 << i.get(.Byte) { return true }
-        } else if s.may[k] != OTHER && i.may_read(s.registers[k]) { return true }
-    }
-    back && !found
+/// Whether something with this guard reads codes.
+priv fn Kept.shows(s: Kept, u: Uses, guard: Predicate) -> bool {
+    for k in 0..s.registers.len() { if holds(u.reads, s.registers[k]) && s.may[k].under(guard) != OTHER { return true } }
+    false
 }
 
-priv fn Kept.step(mut s: Kept, i: Instruction) {
-    let puts = i.op is .P2r && i.has(.Codes)
-    for k in 0..s.registers.len() {
-        if !i.sets(s.registers[k]) { continue }
-        let new = if puts { 1u32 << i.get(.Byte) } else { OTHER }
-        // What was there is gone only if the instruction surely writes over it.
-        s.may[k] = if i.guard().always() && i.fills(s.registers[k]) { new } else { s.may[k] | new }
-    }
+priv fn Kept.misuses(s: Kept, i: Instruction, u: Uses) -> bool {
+    if !(i.op is .R2p && i.has(.Codes)) { return s.shows(u, i.guard()) }
+    // Zeros mean the same to us as to the hardware.
+    if i.get(.A) == RZ { return false }
+    for k in 0..s.registers.len() { if s.registers[k] == i.get(.A) { return s.may[k].under(i.guard()) != 1 << i.get(.Byte) } }
+    true
 }
 
-/// Whether an instruction may read a register. Texture instructions, which take different numbers of
-/// them, count as if they took the most.
-fn Instruction.may_read(i: Instruction, r: u32) -> bool {
-    // How many registers the first two sources take, and the destination, where stores have what they
-    // store. The third source is always a single one.
-    let (first, second, stored): (u32, u32, u32) = match i.op {
-        .Texs | .Tlds | .Tld4s => (2, 2, 0)
-        // The layer and three coordinates, or with TXD the handle, two, the layer or an offset. Then the
-        // handle, level, two offsets and a reference, or four slopes.
-        .Tex | .Tld | .Tld4 | .Txd | .Txq | .Tmml => (4, 5, 0)
-        .Suld => (3, 1, 0)
-        .Sust => (3, 1, 4)
-        .Suatom | .SuatomSwap => (3, 2, 0)
-        .Ast => (1, 1, i.get(.Count) + 1)
-        .StoreGlobal | .StoreShared | .StoreLocal => (2, 1, size_words(i.get(.Size)))
-        .LoadGlobal | .Atom | .AtomSwap | .AtomShared | .AtomSharedSwap => (2, 2, 0)
-        .Red => (2, 1, 1)
-        // These may keep half of their destination, or have the third source there.
-        .Hadd2 if i.get(.HalvesDst) > 1 => (1, 1, 1)
-        .Ffma if i.source is .Word => (1, 1, 1)
-        _ => (1, 1, 0)
+priv fn Kept.step(mut s: Kept, i: Instruction, u: Uses) {
+    let new = if i.op is .P2r && i.has(.Codes) { 1u32 << i.get(.Byte) } else { OTHER }
+    let guard = i.guard()
+    for k in 0..s.registers.len() {
+        let c = s.may[k]
+        if holds(u.writes, s.registers[k]) {
+            if guard.always() { c = always(new) } else {
+                if c.predicate != guard.index { c = Content { predicate: guard.index, yes: c.yes | c.no, no: c.yes | c.no } }
+                if guard.inverted { c.no = new } else { c.yes = new }
+                if c.yes == c.no { c = always(new) }
+            }
+        }
+        if c.predicate != PT && i.may_set(c.predicate) { c = always(c.yes | c.no) }
+        s.may[k] = c
     }
-    for (f, count) in [(Field.A, first), (.B, second), (.C, 1u32)] {
-        if i.find(f) is .Some(from) && r >= from && r < from + count { return true }
-    }
-    r >= i.get(.Dst) && r < i.get(.Dst) + stored
 }

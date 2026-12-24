@@ -1,0 +1,78 @@
+/// Compares what the tables say about instructions with what the emitter does for them.
+namespace maxwell
+
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 24
+}
+
+/// A value for a field that has a chance to be accepted.
+priv fn likely(f: Field, width: u32, mut seed: u64) -> u64 {
+    let v = next(mut seed)
+    match f {
+        .Guard => if v % 2 == 0 { PT.to_u64() } else { v % 7 }
+        .Wide => 1
+        // Attributes and constant places are in words, and one pattern of lanes makes a quad.
+        .Attribute => 0x80 + v % 32 * 4
+        .BankByte => v % 64 * 4
+        .Count if width == 13 => 0x1C03
+        .Lanes => [0x99u64, 0xA5, 0x00, 0xFF][v % 4]
+        .Mask => [1u64, 3, 15, 2][v % 4]
+        .System => [0u64, 0x21, 0x22, 0x23, 0x12, 0x1D][v % 6]
+        // Whole registers for VMNMX.
+        .PartA | .PartB if width == 3 => 6
+        .Imm => 15
+        .When => ALWAYS.to_u64()
+        _ => if v % 3 == 0 { 0 } else { next(mut seed) }
+    }
+}
+
+priv fn is_a_jump(op: Op) -> bool { op is .Exit | .Bra | .Brx | .Ssy | .Sync | .Pbk | .Brk | .Pcnt | .Cont | .Cal | .Pret | .Ret }
+
+/// The emitter for a shader with just this instruction, once it has written it, or none if it refuses.
+/// `load` is there for its constant buffer.
+priv fn alone(i: Instruction, load: Instruction, stage: u64, loaded: bool) -> Option<Emitter> {
+    let words: Vec<u32> = if stage == 1 { fragment_header(0xFFFF_FFFF) } else { [VERTEX_HEADER] }
+    let header = if stage == 2 { Header.compute(64) } else { Header.read(assemble(words, [])) catch { _ => return .None } }
+    let compute: Option<Compute> = if stage == 2 { .Some(Compute { size: [4, 1, 1], shared_bytes: 64 }) } else { .None }
+    let e = Emitter.new(move header, Graph { blocks: [Block { code: [load.clone(), i.clone()], end: .Exit }] }, Options { compute })
+    // Every register is part of a pointer and a handle, or a constant.
+    for r in 0..RZ { e.known.known.insert(r, if loaded { .Load(Word { bank: 2, byte: r * 4 }) } else { .Constant(0) }) }
+    e.known.ask_for(i)
+    e.noting = .Some(i.at)
+    if (try e.instruction(i)) is .Err(_) { return .None }
+    .Some(e)
+}
+
+test "every instruction writes the registers that `writes` says" {
+    let d = Decoder.new()
+    let load = d.decode(bare([ldc(0, 2, 0, 1)]), FIRST)?
+    let (seen, accepted): (Set<Op>, Set<Op>) = (Set.new(), Set.new())
+    let seed: u64 = 1
+    for row in table() {
+        if is_a_jump(row.op) { continue }
+        let _ = seen.insert(row.op)
+        for n in 0..90u64 {
+            let word = row.code
+            for s in row.slots { word = (word & ~s.mask()) | ((likely(s.field, s.width, mut seed) << s.at) & s.mask()) }
+            let code = std.bytes.Bytes.new()
+            code.push_u64_le(0)
+            code.push_u64_le(word)
+            let i = d.decode(code, FIRST)?
+            let .Some(e) = alone(i, load, n % 3, n % 2 == 0) else { continue }
+            let _ = accepted.insert(i.op)
+            let u = e.uses.lookup(i.at) ?? Uses {}
+            // A 64-bit atomic, which we refuse, writes a second register, and TEXS and TLDS with three
+            // results leave the last one alone.
+            let fewer = i.op is .Atom | .AtomSwap | .AtomShared | .AtomSharedSwap || (i.op is .Texs | .Tlds && i.high_pair().is_some())
+            for r in 0..RZ {
+                let (reads, writes) = (holds(u.reads, r), holds(u.writes, r))
+                // Nothing gets at a register without a note.
+                assert (i.op, r, e.registers[r].is_some()) == (i.op, r, reads || writes)
+                if writes || !fewer { assert (i.op, r, i.sets(r)) == (i.op, r, writes) }
+            }
+        }
+    }
+    let never = [op for op in seen.items_view() if !accepted.contains(op)]
+    assert never == []
+}

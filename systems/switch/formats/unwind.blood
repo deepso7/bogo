@@ -60,8 +60,9 @@ priv fn described_function(b: [u8], record: u64) -> image.Span fails { Error } {
 
 /// The parent record says how addresses are written. Only the form compilers use for
 /// position-independent AArch64 code is accepted. Answers how the address of a function's handler
-/// table is written, or `DW_OMIT` when no function under this parent has one.
-priv fn handler_encoding(b: [u8], parent: u64) -> u8 fails { Error } {
+/// table is written, `DW_OMIT` when no function under this parent has one, or None when what follows
+/// the way addresses are written can't be read. Only handlers need that.
+priv fn handler_encoding(b: [u8], parent: u64) -> Option<u8> fails { Error } {
     let length = u32_at(b, .Image, parent)?
     if u32_at(b, .Image, parent + 4)? != 0 || length >= 0xFFFF_FFF0 || !fits(b, parent, length + 4) {
         fail in_image(parent, "an unwind record's parent isn't valid")
@@ -81,20 +82,26 @@ priv fn handler_encoding(b: [u8], parent: u64) -> u8 fails { Error } {
     let tables = DW_OMIT
     let known = false
     for i in letters + 1..end {
-        match record[i] {
-            'R' => {
-                let encoding = byte_at(record, mut at)?
-                if encoding != DW_PCREL_SDATA4 { fail in_image(at - 1, "unwind address encoding ${hex(encoding.to_u64())} isn't supported") }
-                known = true
-            }
-            'L' => tables = byte_at(record, mut at)?
-            'P' => skip_personality(record, mut at)?
-            'S' | 'B' | 'G' => {}
-            _ => fail in_image(i, "an unwind record uses an unknown extension")
-        }
+        if known {
+            if (try read_extension(record, i, mut at, mut tables)).is_err() { return .None }
+        } else if record[i] == 'R' {
+            let encoding = byte_at(record, mut at)?
+            if encoding != DW_PCREL_SDATA4 { fail in_image(at - 1, "unwind address encoding ${hex(encoding.to_u64())} isn't supported") }
+            known = true
+        } else { read_extension(record, i, mut at, mut tables)? }
     }
     if !known { fail in_image(parent, "an unwind record doesn't say how addresses are encoded") }
-    tables
+    .Some(tables)
+}
+
+/// Reads what the letter at `i` stands for, other than `R`.
+priv fn read_extension(record: [u8], i: u64, mut at: u64, mut tables: u8) fails { Error } {
+    match record[i] {
+        'L' => tables = byte_at(record, mut at)?
+        'P' => skip_personality(record, mut at)?
+        'S' | 'B' | 'G' => {}
+        _ => fail in_image(i, "an unwind record uses an unknown extension")
+    }
 }
 
 /// Where the handlers of every function in the index begin. `read_functions` has accepted the index.
@@ -108,7 +115,8 @@ priv fn all_handlers(b: [u8], index: u64) -> Vec<u64> fails { Error } {
     for i in 0..u32_at(b, .Image, index + 8)? {
         let entry = index + 12 + i * 8
         let record = target(index, u32_at(b, .Image, entry + 4)?, entry + 4)?
-        let encoding = handler_encoding(b, record + 4 - u32_at(b, .Image, record + 4)?)?
+        let parent = record + 4 - u32_at(b, .Image, record + 4)?
+        let encoding = handler_encoding(b, parent)? ?? fail in_image(parent, "an unwind record's extensions can't be read")
         if encoding == DW_OMIT { continue }
         let function = target(record + 8, u32_at(b, .Image, record + 8)?, record + 8)?
         let at = record + 16

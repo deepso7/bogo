@@ -39,7 +39,7 @@ pub fn new_graphics(o: Options) -> System needs { host.C, std.Unsafe } fails { h
     host.at<Option<gfx.Screen>>(page + 0x600).write(o.screen)
     host.at<Graphics>(page).write(Graphics {
         lock: page + 0x400, work: conditions, progress: conditions + host.CONDITION_SIZE, shared: page + 0x800
-        lists: page + 0xC00, jobs: host.allocate(MAX_JOBS * std.mem.size_of<Job>())?, ranges: page + 0x1000
+        lists: page + 0xC00, jobs: host.allocate(MAX_JOBS * std.mem.size_of<Job>())?, ranges: host.allocate(MAX_RANGES * std.mem.size_of<Range>())?
         programs: host.allocate(MAX_PROGRAMS * std.mem.size_of<Program>())?, commands: host.allocate(MAX_LISTS * LIST_BYTES)?
         host: host.allocate(std.mem.size_of<host.Host>())?, cache: page + 0x2000, screen: page + 0x600, validate: if o.validate { 1 } else { 0 }
     })
@@ -174,8 +174,7 @@ priv fn memory(mut ctx: image.Context, guest: u64, address: u64) {
     provide { host.C, std.Unsafe, Entry } { provide { host.Call } {
         let r = Range { at: ctx.x[0], bytes: ctx.x[1] }
         ctx.x[0] = FAILED
-        if !is_started(guest, address) || !host.lend(guest, r.at, r.bytes) { return }
-        if add_range(graphics_at(address), r) { ctx.x[0] = 0 }
+        if is_started(guest, address) && add_range(graphics_at(address), guest, r) { ctx.x[0] = 0 }
     } }
 }
 
@@ -248,12 +247,15 @@ priv fn wait(mut ctx: image.Context, guest: u64, address: u64) {
 /// Starts the threads the first time. False if there is no GPU.
 pub fn is_ready(s: System, h: host.Host) -> bool needs { host.C, std.Unsafe, Entry } { start(graphics_at(s.address), s.address, h) }
 
-/// Lets the GPU use memory of the program's from now on. Fine to say again for the same memory.
+/// Lets the GPU use memory of the program's, in whole pages, until `leave_memory`. Ranges may share
+/// memory, and the same one can come twice. False if the program can't write to all of it.
 pub fn use_memory(s: System, guest: u64, r: Range) -> bool needs { host.Native, Entry } {
-    let g = graphics_at(s.address)
-    if !is_ready(s, host.host_of(guest)) { return false }
-    holds_range(g, r) || host.lend(guest, r.at, r.bytes) && add_range(g, r)
+    is_ready(s, host.host_of(guest)) && add_range(graphics_at(s.address), guest, r)
 }
+
+/// Ends one `use_memory` with the same range, and waits until the GPU is done with the memory. The
+/// program may then do with it what it wants. Nothing happens for a range that nobody gave.
+pub fn leave_memory(s: System, guest: u64, r: Range) needs { host.Native } { remove_range(graphics_at(s.address), guest, r) }
 
 /// `.None` if the shaders are too large or there is no room for more.
 pub fn new_program(s: System, vertex: Code, fragment: Code, signed_depth: bool) -> Option<u32> needs { host.C, std.Unsafe } {

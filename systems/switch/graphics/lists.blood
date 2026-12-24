@@ -65,7 +65,7 @@ struct Shared {
 priv const MAX_LISTS: u64 = 32
 priv const LIST_BYTES: u64 = 0x40_0000
 priv const MAX_JOBS: u64 = 64
-priv const MAX_RANGES: u64 = 256
+priv const MAX_RANGES: u64 = 4096
 
 @repr(C) @derive(Copy)
 priv struct List {
@@ -79,12 +79,14 @@ priv const LIST_FREE: u32 = 0
 priv const LIST_OPEN: u32 = 1
 priv const LIST_SENT: u32 = 2
 
-/// Something for the render thread. `list` is the index of a list to run, or `NO_LIST` to show
-/// `picture`.
+/// Something for the render thread. `list` is the index of a list to run, `NO_LIST` to show `picture`,
+/// or one of the other two for `range`.
 @repr(C) @derive(Copy)
-struct Job { list: u64, fence: u64, picture: gfx.Slice, upside_down: u64 }
+struct Job { list: u64, fence: u64, picture: gfx.Slice, upside_down: u64, range: Range }
 
-priv const NO_LIST: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const NO_LIST: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const NEW_MEMORY: u64 = 0xFFFF_FFFF_FFFF_FFFE
+const OLD_MEMORY: u64 = 0xFFFF_FFFF_FFFF_FFFD
 
 @repr(C) @derive(Copy)
 pub struct Range { pub at: u64, pub bytes: u64 }
@@ -210,11 +212,11 @@ fn free_list(g: Graphics, i: u64) needs { host.C, std.Unsafe } {
 priv fn job_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Job> needs { std.Unsafe } { host.at<Job>(g.jobs + n % MAX_JOBS * std.mem.size_of<Job>()) }
 
 /// Adds a job once there is room, and answers its fence. The caller holds the lock.
-priv fn add_job(g: Graphics, list: u64, picture: gfx.Slice, upside_down: bool) -> u64 needs { host.C, std.Unsafe } {
+priv fn add_job(g: Graphics, list: u64, picture: gfx.Slice = NO_PICTURE, upside_down: bool = false, range: Range = NOWHERE) -> u64 needs { host.C, std.Unsafe } {
     let _ = wait_until(g, .None, { s => s.jobs_added - s.jobs_taken < MAX_JOBS })
     let s = host.at<Shared>(g.shared).read()
     let fence = s.fence + 1
-    job_place(g, s.jobs_added).write(Job { list, fence, picture, upside_down: if upside_down { 1 } else { 0 } })
+    job_place(g, s.jobs_added).write(Job { list, fence, picture, upside_down: if upside_down { 1 } else { 0 }, range })
     host.at<Shared>(g.shared).write(Shared { jobs_added: s.jobs_added + 1, fence, ..s })
     let _ = host.C.cond_signal(g.work)
     fence
@@ -226,12 +228,13 @@ fn send_list(g: Graphics, handle: u64) -> Option<u64> needs { host.C, std.Unsafe
     let out: Option<u64> = .None
     if open_list(g, handle) is .Some(i) {
         list_place(g, i).write(List { state: LIST_SENT, ..list_place(g, i).read() })
-        out = .Some(add_job(g, i, NO_PICTURE, false))
+        out = .Some(add_job(g, i))
     }
     let _ = host.C.mutex_unlock(g.lock)
     out
 }
 
+priv const NOWHERE: Range = Range { at: 0, bytes: 0 }
 priv const NO_PICTURE: gfx.Slice = gfx.Slice { texture: gfx.Texture { at: 0, format: .Rgba8, width: 0, height: 0, layout: .Tiled(0) } }
 
 /// Shows a picture after everything sent so far, and answers its fence. Returns when the frame before
@@ -257,7 +260,7 @@ fn wait_fence(g: Graphics, fence: u64, until: Option<u64>) -> Option<bool> needs
 }
 
 fn reached(g: Graphics, fence: u64) needs { host.C, std.Unsafe } {
-    let _ = change(g, { s => Shared { done: fence, ..s } })
+    let _ = change(g, { s => Shared { done: std.num.max(s.done, fence), ..s } })
     let _ = host.C.cond_broadcast(g.progress)
 }
 
@@ -285,29 +288,77 @@ priv const POLL_NS: u64 = 500_000
 
 // Guest memory
 
-/// Records memory the GPU may use. False if it overlaps an earlier range or there are too many.
-fn add_range(g: Graphics, r: Range) -> bool needs { host.C, std.Unsafe } {
+//
+// `ranges` has every range the program gave, and two may share memory. The render thread and the
+// system only hear of memory that nobody gave before, and of memory that nobody needs any more.
+
+/// Lets the GPU use memory in every list sent from now on, until `remove_range` for the same range.
+/// `guest` lends it. False if the system refuses, or if there are too many ranges.
+fn add_range(g: Graphics, guest: u64, r: Range) -> bool needs { host.Native } {
     let _ = host.C.mutex_lock(g.lock)
-    let s = host.at<Shared>(g.shared).read()
-    let ranges = host.at<Range>(g.ranges)
-    let good = s.range_count.to_u64() < MAX_RANGES
-    for i in 0..s.range_count.to_u64() {
-        let other = ranges.read_at(i)
-        if r.at < other.at + other.bytes && other.at < r.at + r.bytes { good = false }
+    let count = host.at<Shared>(g.shared).read().range_count.to_u64()
+    let lent: Vec<Range> = []
+    let good = count < MAX_RANGES
+    if good {
+        for p in uncovered(g, r) {
+            if good && host.lend(guest, p.at, p.bytes) { lent.push(p) } else { good = false }
+        }
     }
     if good {
-        ranges.write_at(s.range_count.to_u64(), r)
-        host.at<Shared>(g.shared).write(Shared { range_count: s.range_count + 1, ..s })
-    }
+        host.at<Range>(g.ranges).write_at(count, r)
+        host.at<Shared>(g.shared).write(Shared { range_count: count.to_u32() + 1, ..host.at<Shared>(g.shared).read() })
+        for p in lent { let _ = add_job(g, NEW_MEMORY, NO_PICTURE, false, p) }
+    } else { for p in lent { host.give_back(guest, p.at, p.bytes) } }
     let _ = host.C.mutex_unlock(g.lock)
     good
 }
 
-/// Whether the GPU may already use all of `r`.
-fn holds_range(g: Graphics, r: Range) -> bool needs { host.C, std.Unsafe } {
-    for i in 0..shared_of(g).range_count.to_u64() {
-        let other = host.at<Range>(g.ranges).read_at(i)
-        if r.at >= other.at && r.at - other.at <= other.bytes && r.bytes <= other.bytes - (r.at - other.at) { return true }
+/// Takes back a range that `add_range` got. Returns when the GPU is done with it and the program's
+/// memory has all of its results.
+fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
+    let _ = host.C.mutex_lock(g.lock)
+    let ranges = host.at<Range>(g.ranges)
+    let count = host.at<Shared>(g.shared).read().range_count.to_u64()
+    let k: u64 = 0
+    while k < count && (ranges.read_at(k).at != r.at || ranges.read_at(k).bytes != r.bytes) { k += 1 }
+    if k < count {
+        ranges.write_at(k, ranges.read_at(count - 1))
+        host.at<Shared>(g.shared).write(Shared { range_count: count.to_u32() - 1, ..host.at<Shared>(g.shared).read() })
+        let parts = uncovered(g, r)
+        let last: u64 = 0
+        for p in parts { last = add_job(g, OLD_MEMORY, NO_PICTURE, false, p) }
+        let _ = wait_until(g, .None, { s => s.done >= last })
+        for p in parts { host.give_back(guest, p.at, p.bytes) }
     }
-    false
+    let _ = host.C.mutex_unlock(g.lock)
+}
+
+/// The parts of a range that are in none of `ranges`. The caller holds the lock.
+priv fn uncovered(g: Graphics, r: Range) -> Vec<Range> needs { std.Unsafe } {
+    let left = [r]
+    for i in 0..host.at<Shared>(g.shared).read().range_count.to_u64() {
+        let other = host.at<Range>(g.ranges).read_at(i)
+        if !left.any({ p => p.overlaps(other) }) { continue }
+        let next: Vec<Range> = []
+        for p in left {
+            if !p.overlaps(other) {
+                next.push(p)
+                continue
+            }
+            if p.at < other.at { next.push(Range { at: p.at, bytes: other.at - p.at }) }
+            if other.at + other.bytes < p.at + p.bytes { next.push(Range { at: other.at + other.bytes, bytes: p.at + p.bytes - other.at - other.bytes }) }
+        }
+        left = next
+    }
+    left
+}
+
+priv fn Range.overlaps(a: Range, b: Range) -> bool { a.at < b.at + b.bytes && b.at < a.at + a.bytes }
+
+/// Every range there is now.
+fn all_ranges(g: Graphics) -> Vec<Range> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let all: Vec<Range> = [host.at<Range>(g.ranges).read_at(k) for k in 0..host.at<Shared>(g.shared).read().range_count.to_u64()]
+    let _ = host.C.mutex_unlock(g.lock)
+    all
 }

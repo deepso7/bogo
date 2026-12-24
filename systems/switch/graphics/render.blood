@@ -22,7 +22,6 @@ struct Renderer {
     /// The GPU, or nothing while it can't be used. A list, because changes to what a pattern takes out
     /// of an `Option` are lost.
     gpu: Vec<gfx.Gpu>
-    ranges: u32
     /// The numbers pkg/gfx gave, or none for a program that can't be used.
     variants: Map<Variant, Option<u32>>
     /// Programs translated without facts, or none if that was refused, and whether they are compute
@@ -53,7 +52,7 @@ priv const MAX_FAILURES: u64 = 16
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], ranges: 0, variants: Map.new(), plain: Map.new(), draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
+        g, gpu: [], variants: Map.new(), plain: Map.new(), draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
         waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new()
     }
 }
@@ -97,6 +96,11 @@ fn Renderer.open(mut r: Renderer) needs { Drawing } {
 // Jobs
 
 fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
+    if j.list == NEW_MEMORY || j.list == OLD_MEMORY {
+        if j.list == NEW_MEMORY { r.add_memory(j.range) } else { r.remove_memory(j.range) }
+        r.waiting.push(j.fence)
+        return
+    }
     let commands: Vec<gfx.Command> = []
     if j.list == NO_LIST { r.show(j.picture, j.upside_down != 0, mut commands) } else {
         commands = r.resolve(read_list(r.g, j.list))
@@ -109,7 +113,6 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
 
 /// Runs what it can of a list. A command that fails is left out and said, and the others still run.
 priv fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
-    r.add_ranges()
     let rest = commands.clone()
     for tries in 0..=MAX_FAILURES {
         if r.gpu.is_empty() { return }
@@ -123,30 +126,22 @@ priv fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Dra
         r.warn(e.problem)
         let .Some(k) = e.command else { return }
         // A list that doesn't pass the check hasn't run at all. Any other ran up to the failure.
-        if (try gfx.check(rest, r.spans())).is_ok() { rest = rest[k + 1..].to_vec() } else { let _ = try rest.remove(k) }
+        if (try gfx.check(rest, r.gpu[0].known_memory())).is_ok() { rest = rest[k + 1..].to_vec() } else { let _ = try rest.remove(k) }
         if tries + 1 == MAX_FAILURES { rest = [commands[commands.len() - 1].clone()] }
     }
 }
 
-priv fn Renderer.spans(r: Renderer) -> Vec<gfx.Span> needs { std.Unsafe } {
-    let all: Vec<gfx.Span> = []
-    for i in 0..r.ranges.to_u64() {
-        let m = host.at<Range>(r.g.ranges).read_at(i)
-        all.push(gfx.Span { at: m.at, bytes: m.bytes })
-    }
-    all
+/// The guest's memory is where the guest says: it runs in this process.
+priv fn Renderer.add_memory(mut r: Renderer, m: Range) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    if (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at: m.at, bytes: m.bytes }, host: m.at })).is_err() { r.warn("the GPU can't use the memory at ${host.hex(m.at)}") }
 }
 
-/// The guest's memory is where the guest says: it runs in this process.
-priv fn Renderer.add_ranges(mut r: Renderer) needs { Drawing } {
-    let count = shared_of(r.g).range_count
-    while r.ranges < count {
-        let m = host.at<Range>(r.g.ranges).read_at(r.ranges.to_u64())
-        r.ranges += 1
-        if !r.gpu.is_empty() && (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at: m.at, bytes: m.bytes }, host: m.at })).is_err() {
-            r.warn("the GPU can't use the memory at ${host.hex(m.at)}")
-        }
-    }
+priv fn Renderer.remove_memory(mut r: Renderer, m: Range) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    try { r.gpu[0].remove_memory(gfx.Span { at: m.at, bytes: m.bytes })? } catch { gfx.Error { problem, .. } => { r.warn(problem) } }
+    // The program will get the memory back, so what is left of it here must go.
+    if r.gpu[0].is_lost() { r.recover() }
 }
 
 fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
@@ -385,12 +380,12 @@ fn Renderer.recover(mut r: Renderer) needs { Drawing } {
         old.close()
     }
     r.waiting.retain({ _f => false })
-    r.ranges = 0
     r.variants.clear()
     r.draws = Chosen { program: r.draws.program }
     r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {
         r.open()
+        for m in all_ranges(r.g) { r.add_memory(m) }
         r.submit([s.1.clone() for s in r.state])
     }
     reached(r.g, shared_of(r.g).fence)

@@ -37,6 +37,8 @@ All answer -1 for arguments that make no sense, and always if there is no GPU. A
 
 Uniform slot N is `cN` in the shader. Texture slot N is the handle in word N of `c15`; only the slot counts, the handle isn't read.
 
+`use_memory` and `leave_memory` are for packages that put a library on this one. Ranges may share memory; it's lent once, and given back with the last of them. Both are jobs in the order of the lists, and `leave_memory` waits until the GPU is done and the program's memory has the results.
+
 Packages such as `switch.nvn` don't use those structs. They get a `Writer` from `new_list`, which takes the types of `pkg/gfx` and writes to the list without a lock. `needs` says which buffers, textures and images a program's shaders use, and `origin_of` where each shader finds its address or handle.
 
 A mistake that only shows when a list runs, such as a texture outside the GPU's memory, is logged once. That command is left out and the rest of the list runs.
@@ -57,7 +59,7 @@ A refused shader is logged with every problem and its offset, and its draws are 
 
 ## Not connected yet
 
-The C functions have no compute shaders, storage buffers, images, stencil or samples; a `Writer` has. Nothing gives memory back yet.
+The C functions have no compute shaders, storage buffers, images, stencil or samples; a `Writer` has.
 
 ## Tests
 

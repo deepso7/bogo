@@ -96,7 +96,7 @@ fn rig() -> Rig needs { Rigged } fails { host.Error } {
     let s = new_nvn(graphics)?
     let h = host.new_host(host.Options { functions: [] })?
     let known = host.at<host.Host>(h).read()
-    host.at<host.Host>(h).write(host.Host { system: host.System { lend: TestSystem.lend().raw(), ..known.system }, ..known })
+    host.at<host.Host>(h).write(host.Host { system: host.System { lend: TestSystem.lend().raw(), give_back: TestSystem.lend().raw(), ..known.system }, ..known })
     let guest = host.allocate(image.HOST_PAGE)?
     host.at<u64>(guest).write(h)
     let memory = host.allocate(MEMORY)?
@@ -626,6 +626,41 @@ test "what isn't supported is refused, and said" {
         // A pool that would get its memory later.
         r.call("nvnMemoryPoolBuilderSetFlags", [r.object(3), 0x220])
         assert r.call("nvnMemoryPoolInitialize", [r.pool, r.object(3)]) == 0 && r.said(NOTE_POOL)
+    } }
+}
+
+test "a new pool can lie over a finished one, and over one that is still there" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let queue = r.make_queue()
+        let area = image.align_up(host.allocate(0x2_0000)?, 0x1_0000)
+        let (builder, pool, over) = (r.object(3), r.object(20), r.object(21))
+        for round in 0..3u32 {
+            // The second starts inside the first, then the other way round, and then they are the same.
+            let (first, second): (u64, u64) = match round { 0 => (0, 0x4000), 1 => (0x4000, 0), _ => (0, 0) }
+            r.call("nvnMemoryPoolBuilderSetFlags", [builder, 0x22])
+            for (p, at) in [(pool, first), (over, second)] {
+                r.call("nvnMemoryPoolBuilderSetStorage", [builder, area + at, 0xC000])
+                assert r.call("nvnMemoryPoolInitialize", [p, builder]) == 1
+            }
+            r.call("nvnMemoryPoolFinalize", [pool])
+            // The other pool still works where both were, and its end puts the result in place.
+            let at = r.object(16)
+            let target = Rig { pool: over, ..r }.make_texture(7, 0x4000 - std.num.min(second, 0x4000), SIDE, RGBA8)
+            r.submit(queue, r.record() {
+                host.at<u64>(at).write(target)
+                r.call("nvnCommandBufferSetRenderTargets", [r.buffer, 1, at, 0, 0, 0])
+                r.call("nvnCommandBufferSetScissor", [r.buffer, 0, 0, SIDE, SIDE])
+                host.at<[f32; 4]>(at).write([round.to_f32() / 2.0, 1.0, 0.0, 1.0])
+                let _ = r.call("nvnCommandBufferClearColor", [r.buffer, 0, at, 15])
+            })
+            r.call("nvnMemoryPoolFinalize", [over])
+            let want: u32 = match round { 0 => 0xFF00_FF00, 1 => 0xFF00_FF80, _ => 0xFF00_FFFF }
+            for k in 0..SIDE * SIDE { assert host.at<u32>(area + 0x4000).read_at(k) == want }
+            // Nothing happens the second time.
+            r.call("nvnMemoryPoolFinalize", [over])
+        }
+        assert r.notes().is_empty()
     } }
 }
 

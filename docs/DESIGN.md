@@ -165,7 +165,7 @@ A program can ask for some host functions by name, as Vulkan allows. The loader 
 A program records flat structs into command lists from any of its threads. One render thread owns the GPU: it decodes the lists, submits them and shows pictures. Another thread translates shaders as soon as the program hands them over. `systems/switch/graphics/README.md` has the functions.
 
 - The program's numbers get a meaning in one function, `decode`. A bad number is answered when the command is recorded; a bad range is logged when the list runs, and only that command is left out.
-- The GPU reads the program's memory after the call that used it has returned. So that memory is lent: no system call can unmap or protect it afterwards.
+- The GPU reads the program's memory after the call that used it has returned. So that memory is lent: no system call can unmap or protect it until the program gives up its last pool there. Giving one up waits for the GPU, whose results are then in the memory.
 - A translated shader is cached under a hash of its code, everything else that changes the result, and a version number that a test guards.
 
 ## Milestones

@@ -35,8 +35,9 @@ pub struct Abilities {
     pub keeps_special: bool = false
 }
 
-/// Something shaders can need that this GPU lacks, by its number as a SPIR-V capability.
-struct Lack { capability: u32, what: str }
+/// Something shaders can need that this GPU lacks, by its number as a SPIR-V capability, and the stages
+/// that lack it, as Vulkan's bits.
+struct Lack { capability: u32, what: str, stages: u32 = vk.SHADER_STAGE_ALL }
 
 struct Device {
     f: vk.Functions
@@ -299,19 +300,26 @@ priv fn Device.ask_floats(mut d: Device) needs { Native } {
     d.can.keeps_special = got.shader_signed_zero_inf_nan_preserve_float32 == 1
 }
 
-/// What fragment and compute shaders can do in subgroups. Vertex shaders don't use them.
 priv fn Device.ask_subgroups(mut d: Device) needs { Native } {
     let groups = d.scratch.put(vk.PhysicalDeviceSubgroupProperties {})
     let at = d.scratch.put(vk.PhysicalDeviceProperties2 { p_next: groups })
     d.f.get_physical_device_properties2(d.physical, at)
     let got: vk.PhysicalDeviceSubgroupProperties = load(groups)
-    let stages = vk.SHADER_STAGE_FRAGMENT_BIT | vk.SHADER_STAGE_COMPUTE_BIT
-    let can = if got.supported_stages & stages == stages { got.supported_operations } else { 0 }
+    for l in subgroup_lacks(got.supported_stages, got.supported_operations) { d.lacks.push(l.clone()) }
+}
+
+/// What shaders can't do in subgroups, if a GPU has `operations` in `stages` and nothing in others.
+fn subgroup_lacks(stages: u32, operations: u32) -> Vec<Lack> {
+    let out: Vec<Lack> = []
     for l in [
         (vk.SUBGROUP_FEATURE_BASIC_BIT, 61u32, "know their thread's place in a group")
         (vk.SUBGROUP_FEATURE_BALLOT_BIT, 64u32, "ask what other threads found")
         (vk.SUBGROUP_FEATURE_QUAD_BIT, 68u32, "read from the pixels next to theirs")
-    ] { if can & l.0 == 0 { d.lacks.push(Lack { capability: l.1, what: l.2.clone() }) } }
+    ] {
+        let without = if operations & l.0 == 0 { vk.SHADER_STAGE_ALL } else { vk.SHADER_STAGE_ALL & ~stages }
+        if without != 0 { out.push(Lack { capability: l.1, what: l.2.clone(), stages: without }) }
+    }
+    out
 }
 
 /// Whether optimally tiled images of a format can do all of `features`.

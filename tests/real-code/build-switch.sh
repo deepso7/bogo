@@ -26,10 +26,11 @@ homebrew() {
     make -C nx-hbmenu -j "$jobs" nx > /c/logs/nx-hbmenu 2>&1
     make -C Checkpoint -j "$jobs" switch > /c/logs/Checkpoint 2>&1
     make -C JKSV -j "$jobs" > /c/logs/JKSV 2>&1
-    (cd scummvm && ./configure --host=switch --enable-release && make -j "$jobs" scummvm.elf) > /c/logs/scummvm 2>&1
+    [[ " ${SKIP:-} " == *" scummvm "* ]] ||
+        (cd scummvm && ./configure --host=switch --enable-release && make -j "$jobs" scummvm.elf) > /c/logs/scummvm 2>&1
     # The examples share most of their code, so the many small ones say little that is new.
     find . -name "*.elf" -not -path "*/scummvm/*" | while read -r f; do keep homebrew "$(basename "$f" .elf)" "$f"; done
-    keep homebrew scummvm scummvm/scummvm.elf
+    [[ " ${SKIP:-} " == *" scummvm "* ]] || keep homebrew scummvm scummvm/scummvm.elf
 }
 
 link="aarch64-none-elf-g++ -specs=$DEVKITPRO/libnx/switch.specs -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -L$PORTLIBS/lib -L$DEVKITPRO/libnx/lib"

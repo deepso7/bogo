@@ -1,14 +1,15 @@
 # The rewriter on real programs
 
-Measured 2026-12-23 with `tests/real-code/run.sh`, which fetches pinned sources, builds them in a container and repeats everything below. No commercial game was used.
+Measured 2026-12-23 with `tests/real-code/run.sh`, which fetches pinned sources, builds them in a container and repeats everything about open source programs below. One commercial game, the user's own copy of Hades, was measured on 2026-12-24; nothing of its content is here.
 
 ## Verdict
 
 - **Every program was accepted: 85 console programs, 210 MB of code, as NRO and as NSO.** `verify` passes on all of them, and so do 36 Linux programs compiled normally.
-- **No ordinary compiler output jumps through x18.** Neither devkitPro's GCC 15, Debian's GCC 12 nor clang 19 did it once. The hardest part of the rewriter, following such jumps, is only used by code we made to need it.
+- **All six modules of Hades are accepted too**, after two gaps in `verify` were closed. The rewrite itself was right before.
+- **A real game does jump through x18: 26 times in Hades.** Our open source programs never do, whether built with devkitPro's GCC 15, Debian's GCC 12 or clang 19. So following such jumps, the hardest part of the rewriter, is needed.
 - **One real defect, since fixed: a data word in every libnx program was patched as if it were code.** The cause was in `systems/switch/formats`, described below.
 - **Time and memory are no concern.** ScummVM, 87 MB of code, is rewritten in 0.4 s and verified in 0.9 s.
-- **Not shown:** that a game compiled with Nintendo's SDK behaves the same, or anything about memory ordering and caches. Nothing here ran on arm64 hardware.
+- **Not shown here:** that a game compiled with Nintendo's SDK behaves the same throughout, or anything about memory ordering and caches. None of these measurements ran on arm64 hardware. Hades, rewritten, does reach its title screen on the KONKR.
 
 ## Results
 
@@ -47,7 +48,35 @@ The groups under `libraries` are devkitPro's prebuilt libraries linked whole, so
 
 `check.py` compares the result with what llvm-objdump makes of the same bytes: every instruction that needs a stub has one, no other word changed, and the generated code uses neither x18 nor an unknown instruction. nx-hbmenu, Checkpoint, JKSV, ScummVM and the FFmpeg group: 28.8 million words, none wrong.
 
-`data-in-text.py` uses the compiler's own marks to find data that was treated as code. In every console program it finds one word, the defect below, and in the Linux programs none.
+`data-in-text.py` uses the compiler's own marks to find data that was treated as code. In every console program it found one word, the defect below, since fixed, and in the Linux programs none.
+
+### Measured again after the change for Hades
+
+On 2026-12-24 `measure` and `check` ran again with the changed `verify`, on everything except ScummVM, which is too large to build beside other work. All 84 console programs are accepted, as NRO and as NSO, and so are the 36 Linux programs compiled normally. Of the 11 in `clang-O2-jumps`, the same 2 are refused as before. Site counts are as in the table, less the one false `X18` site described below. The slowest, the FFmpeg group, takes 0.21 s to rewrite and 0.29 s to verify on a busy machine.
+
+`check.py` on nx-hbmenu, Checkpoint, JKSV and the FFmpeg group: 6.9 million words, none wrong, and `data-in-text.py` no longer finds any data treated as code. The programs were not run again under qemu, because `rewrite` itself didn't change.
+
+## Hades
+
+The base version, build 34817. Units as above; `survey measure` runs every step in one process, so its memory covers them all.
+
+| Module | Text | x18 | Jumps through x18 | Other sites | Code KB | Rewrite ms | Verify ms | Memory MB |
+|---|---|---|---|---|---|---|---|---|
+| main | 6.6 | 5,159 | 7 | 122 | 171 | 46 | 75 | 27 |
+| sdk | 5.5 | 11,176 | 5 | 167 | 311 | 35 | 73 | 54 |
+| subsdk0 | 0.4 | 234 | 0 | 0 | 13 | 1 | 3 | 7 |
+| subsdk1 | 16.7 | 10,763 | 12 | 0 | 312 | 112 | 302 | 77 |
+| rtld | 0.006 | 0 | 0 | 4 | 1.5 | <1 | <1 | 2 |
+| EOSSDK-Switch-Shipping.nro | 11.5 | 11,838 | 2 | 10 | 344 | 364 | 161 | 50 |
+
+`check.py` finds nothing wrong in any of them: 10.2 million words, 39,473 sites.
+
+`verify` first rejected 3 of the 7 jumps in `main`, in two functions. All three are ordinary: a `switch` inside a loop, with a table of bytes and a check of the index before it. `rewrite` had found the right targets, but `verify` couldn't show it. Two general causes, both fixed:
+
+- **A bound was lost in a long loop.** When a value keeps changing from turn to turn, `verify` gives up on following it exactly, or it would never finish. It gave up the upper bound entirely, and with it that the upper half of the register is zero. Now it falls back to "fits in 32 bits" first.
+- **A way that can't be taken was followed.** Where the only index known so far fails the check, control never reaches the table. `verify` went there anyway, with an index it knew nothing about, and read a jump to any of 256 places. Now it leaves that way out until a value arrives that can take it.
+
+Nothing is skipped, and neither change knows about Hades. Both shapes are in `tests-exec/shapes.s` and `rewrite_tests.blood`, written by us, together with near misses that must still be refused: a check that lets one index too many through, no check, the wrong side of it, and a check of only half the register that is used.
 
 ## Running it
 

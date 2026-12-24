@@ -8,7 +8,7 @@ jobs=$((${JOBS:-2} < 2 ? 1 : 2))
 
 # program NAME LANGUAGE "FLAGS" FILES...
 program() {
-    [[ " ${ONLY:-$1} " == *" $1 "* ]] || return
+    [[ " ${ONLY:-$1} " == *" $1 "* && " ${SKIP:-} " != *" $1 "* ]] || return
     name=$1 language=$2 flags=$3
     shift 3
     [ -e "$out/$name" ] && return

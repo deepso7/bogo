@@ -9,8 +9,9 @@
 #   check     compare a sample with what llvm-objdump makes of it
 #   run       run the Linux programs, original and rewritten, under qemu
 #
-# Without steps, all of them. Needs blood, docker, clang, python3, llvm-objdump, llvm-objcopy and
-# qemu-aarch64; $LLVM_OBJDUMP, $LLVM_OBJCOPY and $QEMU name the last three if they are not on PATH.
+# Without steps, all of them. $SKIP names programs to leave out of the build, such as scummvm, by far
+# the largest. Needs blood, docker, clang, python3, llvm-objdump, llvm-objcopy and qemu-aarch64;
+# $LLVM_OBJDUMP, $LLVM_OBJCOPY and $QEMU name the last three if they are not on PATH.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -31,7 +32,7 @@ build_survey() {
 build() {
     docker build -q -t bogo-corpus - < "$here/Dockerfile" > /dev/null
     cp "$here"/build-*.sh "$here/runner.c" "$root/pkg/rewrite/tests-exec/start.s" "$corpus/"
-    "$here/in-container.sh" "$corpus" "bash build-switch.sh; bash build-linux.sh"
+    "$here/in-container.sh" "$corpus" "export SKIP='${SKIP:-}'; bash build-switch.sh; bash build-linux.sh"
     "$here/in-container.sh" "$corpus" "clang --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector -mno-outline-atomics -nostdlib -static -fuse-ld=lld -o runner start.s runner.c"
 }
 

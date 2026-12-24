@@ -487,13 +487,14 @@ priv fn Gpu.put_resources_in_order(mut g: Gpu, found: [Found], reads: [Access]) 
 priv fn Gpu.bind_vertices(mut g: Gpu, commands: u64, indexed: bool) needs { Native, Tiling } fails { Error } {
     let handles: Vec<u64> = []
     let offsets: Vec<u64> = []
-    for k in 0..g.state.streams.len() {
+    // One more than the layout has, for attributes that are missing from it.
+    for k in 0..std.num.min(g.state.streams.len() + 1, MAX_STREAMS.to_u64()) {
         let bound: Option<Span> = if g.state.uses_stream(k) { g.state.vertices[k] } else { .None }
         let (handle, at) = if bound is .Some(span) { g.place_of(g.buffer(span)?, span) } else { (g.zeros()?, 0u64) }
         handles.push(handle)
         offsets.push(at)
     }
-    if handles.len() > 0 { g.d.f.cmd_bind_vertex_buffers(commands, 0, handles.len().to_u32(), g.d.scratch.list(handles), g.d.scratch.list(offsets)) }
+    g.d.f.cmd_bind_vertex_buffers(commands, 0, handles.len().to_u32(), g.d.scratch.list(handles), g.d.scratch.list(offsets))
     if indexed {
         let span = g.state.indices ?? NOWHERE
         let (handle, at) = g.place_of(g.buffer(span)?, span)
@@ -629,6 +630,25 @@ priv fn Device.wrap(d: Device, w: Wrap) -> u32 {
     }
 }
 
+/// Attributes the shader reads that the layout doesn't have are 0, 0, 0, 1. They come from a stream of
+/// zeros, as a format without a part gives that part's default.
+priv fn Gpu.whole_layout(g: Gpu, program: u32) -> (Vec<Attribute>, Vec<Stream>) {
+    let attributes = g.state.attributes.clone()
+    let streams = g.state.streams.clone()
+    for i in g.programs[program].shaders[0].shader.inputs {
+        let found = false
+        for a in g.state.attributes { found = found || a.location == i.location }
+        if found { continue }
+        // There is always one: 16 attributes at most, and one of them is missing.
+        let free: u64 = 0
+        while g.state.uses_stream(free) { free += 1 }
+        if free < streams.len() { streams[free] = Stream { stride: 0 } } else { streams.push(Stream { stride: 0 }) }
+        let format: Format = match i.number { .Float => .R32Float, .Int => .R32Sint, .Uint => .R32Uint }
+        attributes.push(Attribute { location: i.location, buffer: free.to_u32(), format })
+    }
+    (attributes, streams)
+}
+
 priv fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) -> PipelineKey needs { Native } {
     let s = g.state.depth_state
     // These are set while drawing, so they mustn't make a new pipeline.
@@ -636,8 +656,9 @@ priv fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) ->
     s.back = Stencil { reference: 0, read_mask: 0, write_mask: 0, ..s.back }
     // Games leave this on all the time. A GPU that can't do it in lists draws them as if it was off.
     let restart = asked && (g.d.list_restart || shape is .LineStrip | .TriangleStrip | .TriangleFan)
+    let (attributes, streams) = g.whole_layout(program)
     PipelineKey {
-        program, shape, restart, attributes: g.state.attributes.clone(), streams: g.state.streams.clone()
+        program, shape, restart, attributes, streams
         cull: g.state.raster.cull, front_clockwise: g.state.raster.front_clockwise
         clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, depth: s, blends: g.state.blends.clone()
         colors: [c.texture.format.storage().vk for c in g.state.colors]

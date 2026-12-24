@@ -70,15 +70,18 @@ What was planned. Some of it became simpler, see below.
 - **The result (6)** is found by searching our memory for a list whose every number agrees, not at an offset. The header's size includes its own 32 bytes in both versions. [M]
 - **The event (7)** is never shown to the `sdk`'s renderer. The program's own `CreateSystemEvent` makes it, and bogo signals its handle.
 - **The lock and the thread's stack** are in the memory that the program set aside, because the kernel can't map memory of ours a second time as a stack.
+- **Updates and the event (5, 7).** nxnative took its extra frames out again: they halved the frame rate of films whose player updates without waiting, and the real cause of the crash was a signal from before the update. [N, commit `a898028`, `docs/reference/audio.md`] Both `sdk`s' `AudioRenderSystem::Update` clears the renderer's event under the lock that also guards the frame, only if the update succeeded: at `0x2291f8` in 20.5.4, `0x160b48` in 9.3.0. [M] That is the `sdk`'s own event, so bogo clears the program's itself. Two updates without a frame right after adding a limiter still crash 20.5.4 at `0x256954`. [M]
+- **A stopped renderer** makes no list, moves no voice and signals nothing but its own end: `SendCommandToDsp`, `0x229a44` in 20.5.4 and `0x161058` in 9.3.0. [M]
+- **Pace (3).** The clock sets it, not the room in the output. A device that takes several frames at once had them made at once, and Animal Crossing's voices crackled. [N, the same commit]
 - **Both kinds of sound.** Animal Crossing uses the renderer and `AudioOut`, so both go through one line that mixes them.
 
 ## Not known yet
 
 - What a frame costs on the phone with this game's voices and effects.
-- Whether it works with a game: effects, sub mixes and many voices at once were not tried on a real `sdk`. SDKs other than 9.3 and 20.5 were not looked at.
+- Whether it works with a game: of the effects only the limiter was tried on a real `sdk`, 20.5.4. Sub mixes and many voices at once were not. SDKs other than 9.3 and 20.5 were not looked at.
 
 ## Sources
 
-- https://github.com/seedds/nxnative, commit `90b7cefd1d572ab05859c73930b436c4040cd25c`, MIT
+- https://github.com/seedds/nxnative, commit `90b7cefd1d572ab05859c73930b436c4040cd25c`, MIT. Where it says so, the notes of commit `a8980282b96fa2ba1f7f6b0d98fab1dd86ad3867`
 - https://github.com/switchbrew/libnx, commit `7644c9b`, ISC: `audren.h`, `audren.c`, `audio/driver.c`
 - https://switchbrew.org/wiki/Audio_services, read 2026-12-24

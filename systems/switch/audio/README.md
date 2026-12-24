@@ -13,20 +13,22 @@
 | `devices.blood` | The devices' names and volumes |
 | `opus.blood` | The decoder |
 
-`switch.sdk` uses it: `new_line`, `new_audio`, `functions`, `connect` before the program runs, and `tell` from a thread that may write to the report.
+`switch.sdk` uses it: `new_line`, `new_audio`, `functions`, `connect` before the program runs, and `tell` and `tick` from a thread that may write to the report.
 
 ## A renderer
 
 - **Asking for it.** Two numbers in a copy of the `AudioRendererParameter` make the SDK render inside the program, one frame of 5 ms for each call. It works in memory of ours, because it needs more than the program was told to set aside. Only calls from other modules come to us, so the SDK's own calls and ours still reach the original.
 - **The thread** is one that the SDK makes, because the SDK's locks ask which thread it is. Its record, stack and lock are in the memory that the program set aside. It has the highest priority a program can have, and Android's for sound.
 - **The lock** goes around the program's updates and our frames, which may not overlap.
-- **A frame between two updates.** Without one, the SDK forgets that an effect is new and later reads address 0. An update that comes too soon has a frame rendered first, and the thread plays it later. Up to four are kept; then the update waits, so the program goes no faster than its sound.
+- **Updates** take back the event's signal, as the SDK does with its own event, so that the program then waits for a frame that has what it passed. Without that, two updates could come without a frame in between: the SDK then forgets that an effect is new and later reads address 0. An update never renders a frame itself and never waits for one. A program that adds an effect and updates twice without waiting still crashes.
 - **The result** is found by its form, never by a version: a list of commands that agrees with the rate, the samples and the channels, and whose commands end exactly where its header says. The device's command names the channels. Nothing is written there.
-- **The event** belongs to the program alone. We keep only the handle that signals it.
+- **The event** belongs to the program alone. We keep only the handle that signals it. If there can't be one, opening fails, because the program would wait for it forever.
+- **Stopped,** a renderer computes nothing and its event stays silent, as on a Switch. Its voices go on where they were.
+- **The SDK's memory** is freed when the renderer closes or can't open.
 
 ## In time
 
-The thread stays 15 ms ahead of what is heard. Each time a frame comes too late, it is half as many more, up to 200 ms. If the machine takes nothing for half a second, frames go by the clock and are dropped until it does.
+The thread stays 15 ms ahead of what is heard. Each time a frame comes too late, it is half as many more, up to 200 ms. The clock sets the pace, one frame every 5 ms, and a tenth more or less keeps the distance. So a device that takes much at once doesn't make frames come several at once, and other sound that waits already doesn't hold them up. If the machine takes nothing for a tenth of a second, frames are dropped until it does.
 
 Starting, stopping and closing fade over one frame. The app fades too when it pauses or runs out.
 
@@ -38,7 +40,7 @@ Every five seconds of sound, and when a renderer closes, the report gets a line:
 
 ## When the SDK can't do it
 
-If a function is missing, the parameter isn't one we know, or the SDK refuses, the program gets a renderer that accepts everything, sends its events in time and plays nothing. The log says why. The same goes for a result that can't be found.
+If a function is missing, the parameter isn't one we know, or the SDK refuses, the program gets a renderer that accepts everything, sends its events in time and plays nothing. The log says why. It has no thread: the one that calls `tell` calls `tick` too. The same goes for a result that can't be found.
 
 ## Not there
 

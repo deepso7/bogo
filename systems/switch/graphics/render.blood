@@ -29,6 +29,9 @@ struct Renderer {
     plain: Map<u32, Option<(Ready, bool)>>
     /// How much memory was in use when that was last said.
     told: u64
+    /// Pictures since work was last said, and what had been done by then.
+    pictures: u64
+    last: Counts
     /// For drawing, and for compute shaders.
     draws: Chosen
     dispatches: Chosen
@@ -46,6 +49,11 @@ struct Renderer {
     said: Set<str>
 }
 
+@derive(Copy)
+priv struct Counts { at: u64 = 0, times: gfx.Times = gfx.Times {}, work: gfx.Work = gfx.Work {} }
+
+/// How often there is a line about work.
+priv const WORK_NS: u64 = 5_000_000_000
 /// A change in memory that is worth a line in the report.
 priv const MEMORY_NEWS: u64 = 0x400_0000
 /// After this many frames without new programs, what the driver compiled is worth keeping.
@@ -56,7 +64,7 @@ priv const MAX_FAILURES: u64 = 16
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
+        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
         waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new()
     }
 }
@@ -384,7 +392,32 @@ priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
         r.told = u.total()
         say(r.g, "graphics memory: images ${u.images >> 20} MB, buffers ${u.buffers >> 20}, copies of the program's memory ${u.copies >> 20}, ${u.pipelines} pipelines of ${r.variants.len()} programs")
     }
+    r.say_work(spent)
     host.count_picture(host.at<host.Host>(r.g.host).read(), spent.recording + spent.submission)
+}
+
+/// Says every few seconds what a picture costs this thread, and why.
+priv fn Renderer.say_work(mut r: Renderer, spent: gfx.Times) needs { Drawing } {
+    r.pictures += 1
+    let now = host.monotonic()
+    if r.last.at == 0 { r.last.at = now }
+    if now - r.last.at < WORK_NS { return }
+    let (work, last) = (r.gpu[0].work(), r.last)
+    let n = r.pictures
+    r.last = Counts { at: now, times: spent, work }
+    r.pictures = 0
+    // A new device starts counting again.
+    if work.submissions < last.work.submissions || spent.recording < last.times.recording { return }
+    say(r.g, work_line(n, gfx_since(spent, last.times), work.since(last.work)))
+}
+
+priv fn gfx_since(a: gfx.Times, b: gfx.Times) -> gfx.Times {
+    gfx.Times { recording: a.recording - b.recording, submission: a.submission - b.submission, waiting: a.waiting - b.waiting }
+}
+
+/// The averages of `n` pictures.
+fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
+    "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}"
 }
 
 priv fn Renderer.save_pipelines(mut r: Renderer) needs { Drawing } {

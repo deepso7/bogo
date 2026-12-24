@@ -38,6 +38,7 @@ pub struct Gpu {
     state: State
     window: Window
     times: Times
+    work: Work
 }
 
 /// Where the time of the thread that draws went since `open`, in nanoseconds.
@@ -73,6 +74,38 @@ pub fn Gpu.usage(g: Gpu) -> Usage {
 }
 
 pub fn Gpu.times(g: Gpu) -> Times { g.times }
+
+/// What was done since `open`, to find out where the time goes. Bytes and calls don't depend on how fast
+/// the machine is. Times are in nanoseconds, and part of `Times.recording`.
+@derive(Copy, Eq, Show)
+pub struct Work {
+    pub submissions: u64 = 0
+    pub draws: u64 = 0
+    pub passes: u64 = 0
+    pub refused: u64 = 0
+    /// Guest memory looked at for changes.
+    pub compared: u64 = 0
+    pub comparing: u64 = 0
+    /// What of it went to the GPU as textures and as buffers.
+    pub textures: u64 = 0
+    pub texturing: u64 = 0
+    pub buffers: u64 = 0
+    pub uniforms: u64 = 0
+    pub sets: u64 = 0
+    pub pipelines: u64 = 0
+    pub compiling: u64 = 0
+}
+
+pub fn Gpu.work(g: Gpu) -> Work { g.work }
+
+pub fn Work.since(a: Work, b: Work) -> Work {
+    Work {
+        submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
+        compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
+        buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
+        pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
+    }
+}
 
 /// The clock in nanoseconds.
 fn Gpu.now(mut g: Gpu) -> u64 needs { C, std.Unsafe } {
@@ -162,7 +195,7 @@ pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
         images: [], known: Map.new(), stored: Set.new(), ahead: [], buffers: [], nothing: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
-        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}
+        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}
     }
     for _ in 0..SLOTS {
         let slot = g.d.make_slot()?
@@ -298,7 +331,10 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
         try { g.run(commands[k])? } catch {
             Error { problem: p, .. } => { problem = .Some(Error { command: .Some(k), problem: p.clone() }) }
         }
-        if problem.is_some() { break }
+        if problem.is_some() {
+            g.work.refused += 1
+            break
+        }
     }
     g.end()?
     if move problem is .Some(e) { fail e }
@@ -308,6 +344,7 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
     g.d.scratch.clear()
     if c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } | .ClearColor { .. } | .ClearDepth { .. } && !g.is_on() { return }
     if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) { g.do_clears()? }
+    if c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { g.work.draws += 1 }
     match c {
         .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
         .ClearColor { target, value } => { g.clear_color(target, value)? }
@@ -440,6 +477,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     let next = (g.submission + 1) % SLOTS
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
     g.submission += 1
+    g.work.submissions += 1
     g.slots[next].submission = g.submission
     g.slots[next].stream_at = 0
     g.slots[next].stream_used = 0

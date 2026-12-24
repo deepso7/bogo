@@ -62,7 +62,7 @@ const FIRST_COLORS: ColorState = ColorState { all: COPIES << 8 | ALWAYS << 12 }
 const COPIES: u32 = 3
 const ALWAYS: u32 = 8
 const FIRST_TEXTURE: Texture = Texture {
-    pool: 0, offset: 0, width: 1, height: 1, depth: 1, levels: 1, samples: 1, format: 0, target: TARGET_2D, flags: 0, stencil: 0, swizzle: [2, 3, 4, 5], stride: 0, unused: 0, packaged: 0
+    pool: 0, offset: 0, width: 1, height: 1, depth: 1, levels: 1, samples: 1, format: 0, target: TARGET_2D, flags: 0, stencil: 0, swizzle: [2, 3, 4, 5], stride: 0, unused: 0, packaged: 0, data: 0
 }
 const FIRST_SAMPLER: Sampler = Sampler { unused: 0, shrink: 4, grow: 1, wrap_x: 1, wrap_y: 1, wrap_z: 1, compares: 0, compare: 2, reduction: 0, min_level: -1000.0, max_level: 1000.0, anisotropy: 1.0, bias: 0.0, border: [0.0; 4] }
 const NO_CONSTANTS: Constants = Constants { at: 0, bytes: 0 }
@@ -110,7 +110,13 @@ fn Call.get_integer(c: Call) needs { host.Native } {
 /// `nvnMemoryPoolInitialize(pool, builder)`
 fn Call.make_pool(c: Call) -> u64 needs { Native } {
     let p = host.at<Pool>(c.arg(1)).read()
-    if p.flags & POOL_VIRTUAL != 0 || p.at == 0 {
+    if p.flags & POOL_VIRTUAL != 0 {
+        let at = c.add_virtual(p.bytes)
+        if at == 0 { c.warn(NOTE_POOL, "there is no room for a virtual pool of ${p.bytes} bytes") }
+        host.at<Pool>(c.arg(0)).write(Pool { at, ..p })
+        return if at == 0 { 0 } else { 1 }
+    }
+    if p.at == 0 {
         c.missing(NOTE_POOL, 0) { "a memory pool without memory of its own" }
         return 0
     }
@@ -125,8 +131,8 @@ fn Call.make_pool(c: Call) -> u64 needs { Native } {
 /// `nvnMemoryPoolFinalize(pool)`. The program may use the memory for something else right after.
 fn Call.drop_pool(c: Call) needs { Native } {
     let p = host.at<Pool>(c.arg(0)).read()
-    if p.at == 0 || p.flags & POOL_GPU_NO_ACCESS != 0 { return }
-    switch.graphics.leave_memory(c.graphics(), c.guest, switch.graphics.Range { at: p.at, bytes: p.bytes })
+    if p.at == 0 || p.flags & (POOL_GPU_NO_ACCESS | POOL_VIRTUAL) == POOL_GPU_NO_ACCESS { return }
+    if p.flags & POOL_VIRTUAL != 0 { c.drop_virtual(p.at) } else { switch.graphics.leave_memory(c.graphics(), c.guest, switch.graphics.Range { at: p.at, bytes: p.bytes }) }
     host.at<Pool>(c.arg(0)).write(Pool { at: 0, bytes: 0, flags: 0 })
 }
 
@@ -146,6 +152,19 @@ fn Call.storage_size(c: Call, builder: u64) -> Option<u64> needs { host.Native }
             .None
         }
     }
+}
+
+/// `nvnTextureInitialize(texture, builder)`. What the program has in its own memory for the texture goes
+/// to its storage as it is.
+fn Call.make_texture(c: Call) -> u64 needs { Native } {
+    let .Some(bytes) = c.storage_size(c.arg(1)) else { return 0 }
+    let t = host.at<Texture>(c.arg(1)).read()
+    host.at<Texture>(c.arg(0)).write(Texture { data: 0, ..t })
+    if t.data != 0 {
+        let to = c.real(t.address(), bytes)
+        if t.pool != 0 && to != 0 { let _ = host.C.copy_in(to, host.read_bytes(t.data, bytes)) }
+    }
+    1
 }
 
 /// What a copy goes over. `depth` counts layers for a texture that has them.
@@ -169,12 +188,13 @@ fn Call.stride(c: Call) -> u64 needs { std.Unsafe } {
 fn Call.move_texels(c: Call, writes: bool, row_stride: u64, image_stride: u64) needs { Native } {
     let .Some(s) = c.seen(0) else { return }
     let r = host.at<Region>(c.arg(2)).read()
-    let good = provide { textures.BlockLinear } { try move_rows(s.view_, r, c.arg(3), writes, row_stride, image_stride) }
+    let good = provide { textures.BlockLinear } { try move_rows(c.real_view(s.view_), r, c.arg(3), writes, row_stride, image_stride) }
     if good.is_err() { c.warn(NOTE_COPY, "a program moved texels outside of a texture") }
 }
 
 fn move_rows(v: gfx.View, r: Region, rows_at: u64, writes: bool, row_stride: u64, image_stride: u64) needs { host.C, gfx.Tiling } fails { gfx.Error } {
     let t = v.texture
+    if t.at == 0 { fail gfx.Error { problem: "" } }
     let places = t.places()?
     let l = places.levels[v.first_level]
     let f = t.format.storage()
@@ -205,6 +225,51 @@ fn move_rows(v: gfx.View, r: Region, rows_at: u64, writes: bool, row_stride: u64
             let _ = host.C.copy_in(at, tiled)
         }
     }
+}
+
+/// Writes numbers where arguments 1 and up point, and answers 1.
+fn Call.answer(c: Call, numbers: [u32]) -> u64 needs { std.Unsafe } {
+    for k in 0..numbers.len() { if c.arg(k + 1) != 0 { host.at<u32>(c.arg(k + 1)).write(numbers[k]) } }
+    1
+}
+
+/// The getters of a view. They answer whether the program chose that part.
+fn Call.view_part(c: Call, f: Function) -> u64 needs { std.Unsafe } {
+    let v = host.at<TextureView>(c.arg(0)).read()
+    let (part, numbers): (u8, Vec<u32>) = match f {
+        .TextureViewGetLevels => (HAS_LEVELS, [v.first_level.to_u32(), v.levels.to_u32()])
+        .TextureViewGetLayers => (HAS_LAYERS, [v.first_layer.to_u32(), v.layers.to_u32()])
+        .TextureViewGetFormat => (HAS_FORMAT, [v.format.to_u32()])
+        .TextureViewGetSwizzle => (HAS_SWIZZLE, [n.to_u32() for n in v.swizzle])
+        .TextureViewGetDepthStencilMode => (HAS_STENCIL, [v.stencil.to_u32()])
+        _ => (HAS_TARGET, [v.target.to_u32()])
+    }
+    c.answer(numbers)
+    if v.set & part != 0 { 1 } else { 0 }
+}
+
+/// The getters of a sampler, or of its builder.
+fn Call.sampler_part(c: Call, f: Function) -> u64 needs { std.Unsafe } {
+    let s = host.at<Sampler>(c.arg(0)).read()
+    match f {
+        .SamplerGetMinMagFilter | .SamplerBuilderGetMinMagFilter => c.answer([s.shrink.to_u32(), s.grow.to_u32()])
+        .SamplerGetWrapMode | .SamplerBuilderGetWrapMode => c.answer([s.wrap_x.to_u32(), s.wrap_y.to_u32(), s.wrap_z.to_u32()])
+        .SamplerGetLodClamp | .SamplerBuilderGetLodClamp => c.answer([s.min_level.to_bits(), s.max_level.to_bits()])
+        .SamplerGetCompare | .SamplerBuilderGetCompare => c.answer([s.compares.to_u32(), s.compare.to_u32()])
+        .SamplerGetBorderColor | .SamplerBuilderGetBorderColor => {
+            host.at<[f32; 4]>(c.arg(1)).write(s.border)
+            1
+        }
+        .SamplerGetLodBias | .SamplerBuilderGetLodBias => c.answer_float(s.bias)
+        .SamplerGetMaxAnisotropy | .SamplerBuilderGetMaxAnisotropy => c.answer_float(s.anisotropy)
+        _ => s.reduction.to_u64()
+    }
+}
+
+/// A float is answered in a register of its own.
+priv fn Call.answer_float(c: Call, v: f32) -> u64 needs { std.Unsafe } {
+    host.at<[f32; 4]>(c.x + image.CTX_Q.to_u64()).write([v, 0.0, 0.0, 0.0])
+    0
 }
 
 /// `nvnTexturePoolRegisterTexture(pool, id, texture, view)`, and the same for images.

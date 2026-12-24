@@ -145,7 +145,9 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
 1. **Objects live in the game's memory, at the SDK's size,** which shrank over time: a texture has 0x80 bytes, a texture view 16. What doesn't fit goes elsewhere.
 2. **Games copy small state objects** (blend, depth, vertex layout). They hold values only, never our addresses.
 3. **Games write into objects without calling.** Buffers have their offset at 0x18 and size at 0x20. The byte at 0x10 of a command buffer is the game's.
-4. **Games hash objects.** Equal samplers must have equal bytes from byte 8 on, so every byte is written.
+4. **Games read objects back.** One copies its samplers through the getters. A getter that is missing doesn't fail there: the program goes on with whatever its stack had, and makes samplers from that. So a missing function that should write something is worse than one that draws nothing.
+5. **Virtual pools come first.** Textures and buffers are made in them, and even recorded, before a page is mapped. A list must be read with the pages of the moment it's submitted.
+6. **Games hash objects.** Equal samplers must have equal bytes from byte 8 on, so every byte is written.
 5. **`GetCommandMemoryUsed` sizes heaps.** Limits, from the driver or, for the texture, from what nxnative found to be enough:
 
    | Call | Bytes at most |

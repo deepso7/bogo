@@ -8,6 +8,7 @@ NVN, the Switch's own graphics library, on top of `switch.graphics`. Programs fi
 | `calls.blood` | Every function we have, and what it does with its arguments |
 | `unsupported.blood` | The names of those that do nothing yet |
 | `making.blood` | Devices, pools, textures, samplers and programs |
+| `sparse.blood` | Virtual pools: addresses that get memory later, in pages of other pools |
 | `recording.blood` | Command buffers: records in the program's memory |
 | `submit.blood` | Submitted lists: following what they bind, counters, events, syncs |
 | `drawing.blood` | Draws and dispatches, with the state they need |
@@ -123,7 +124,7 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 ## Not there
 
 - Geometry and tessellation shaders. A program with one is made, but what it would draw is left out.
-- Transform feedback, indirect draws, `DrawTexture`, sparse memory, advanced blending, logic operations and the alpha test.
+- Transform feedback, indirect draws, `DrawTexture`, sparse textures and textures whose pages in a virtual pool are apart, advanced blending, logic operations and the alpha test.
 - Clears of some channels only, scaled or mirrored slices of volumes, shaders that read a stencil, copies between formats of whole numbers and of fractions.
 - Counters other than samples and times. They write zeros.
 - Vertices that stay for more than one instance, 8-bit indices, polygons drawn as lines, more than one viewport.
@@ -145,6 +146,8 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 | Samplers | Shadow comparison, borders, separate handles, and handles in a uniform buffer |
 | Storage and compute | The numbers that 8 threads wrote, from two uniform buffers and the program's constants; an image and a buffer that a later draw reads |
 | Counters and conditions | The number of pixels, times in order, and draws that a condition leaves out |
+| Virtual pools | Textures made before there are pages, pages that change between lists, and requests that don't fit |
+| Getters | What samplers and views were given, and nothing beside it |
 | Events, values, syncs | The numbers in memory after each |
 | Multisampling | Edges through the middle of pixels, averaged from four samples |
 | State | Blend colour, depth offset and range, discarding, strips that start again |

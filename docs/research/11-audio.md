@@ -1,0 +1,73 @@
+# The audio renderer: what it needs, and how we'll meet it
+
+Written 2026-12-24, before Animal Crossing ran in bogo. Nothing here was run in bogo.
+
+**[N]** is stated by nxnative (MIT, commit `90b7cef`) in `dm/host/hle_audren.c`, `docs/reference/audio.md` or the game's README. **[L]** is read in libnx (ISC, `7644c9b`), **[S]** on switchbrew. **[M]** is measured or read here, in Hades' `sdk` 9.3.0 or in bogo. **[P]** was read in Animal Crossing's `sdk` while the user was still copying the game's files, so it has to be read again. **[G]** is a guess.
+
+## The problem
+
+`nn::audio`'s renderer has two halves. The client, in the game's `sdk`, keeps voices, mixes, effects and sinks as records and hands all of them over in one buffer, `RequestUpdate`. The server, in the system, turns them into a list of commands for each 5 ms frame, and a processor of its own runs the list. The game waits for an event that comes with each frame.
+
+Animal Crossing imports 176 functions of `nn::audio` that bogo doesn't answer: voices, sub mixes, splitters, memory pools, aux buffers, delay, two reverbs, biquad filters, device and circular buffer sinks, performance figures. It also imports a light limiter and a resampler that work on the game's own memory. [M, `bogo inspect`]
+
+## A third way
+
+We set out to compare two ways, A and B. nxnative uses neither.
+
+**The `sdk` in the game contains the server too, and a version of the signal processing for the main processor.** `AudioRendererParameter` has a field for the device (`+0x2c`, 1 is the main processor) and one for the mode (`+0x30`, 1 is by hand). With both set, `OpenAudioRenderer` makes the server inside the program and asks no service, and each call of `ExecuteAudioRendererRendering` computes one frame. [N, P]
+
+- nxnative has run games with SDK 3 to 22 this way. One of them is Animal Crossing 3.0.3, SDK 20.5.4, with sound up to the arrival on the island. [N]
+- Hades' `sdk` 9.3.0 has the same server and command processor. [M] It doesn't use them.
+
+## The options
+
+- **A. Answer the service.** The `sdk`'s client runs; we read its update buffers and mix ourselves.
+- **B. Answer `nn::audio` by name.** We keep the records and mix ourselves.
+- **C. Let the `sdk` render.** We change two fields, call for a frame every 5 ms and play what it gives.
+
+| | A, the service | B, by name | C, the `sdk`'s own |
+|---|---|---|---|
+| Work | Every section of the update buffer, command order, and a mixer with all effects | 176 functions and their objects, and the same mixer | Open, close, update, a thread, the output, the device's names |
+| Depends on the SDK | On the revision of the buffer: 18 are known, and they change sections, wave buffers, effects and filters [S] | On names and on the size of each object | On two public fields, and on where a frame's result is |
+| Correct | Voices, mixes and filters can be exact [G]. For the reverbs, delay and limiter no source we may use gives the algorithm, so they would only sound alike | The same | The console's own code for the main processor. nxnative names no audible difference |
+| Played samples, used buffers, errors | Ours to get right | Ours to get right | The server's own |
+| Tested without a game | Yes, with a client of ours | Yes, most easily | The parts around it, with a stand-in for the renderer. The mixing, only with a user's own copy |
+| Cost of a call | One system call for each update | One trip to the host for each function, hundreds each frame [G] | None beyond the update |
+| Cost of a frame | Ours to measure | The same | 0.02 ms on nxnative's machine [N] |
+| Untrusted input | We check every address, size and index | The same | The game's code reads the game's memory. We check the few pointers we use |
+| Programs without this `sdk`, such as homebrew | Yes, with revisions 1 to 6 [L] | No | No |
+
+## Choice: C, for games
+
+It is the least work, follows each game's own SDK, and is the only way to exact reverbs. It is also how bogo treats the rest of the `sdk`: the program brings it, and only what needs a service is replaced.
+
+A with a mixer of our own is for programs that lack this code. That is homebrew which plays through `audren:u`, mostly SDL2 ports, and `08-homebrew.md` says that nearly all of those need the GPU too. B has no advantage left except simple fixtures.
+
+**Changes our mind:** a game whose `sdk` lacks the server, or a phone on which a frame costs too much.
+
+## How it fits what we have
+
+1. **Calling what we replace.** The host's `overrides` overwrites the function's first instruction, so the original can't be called any more. [M, `pkg/host/replace.blood`] We need a second kind that only redirects calls between modules, which is a change to `bind.blood` alone. The `sdk`'s own open with an event calls the one without through the same kind of link in some versions [N], so our function must notice a call that comes from inside itself.
+2. **The thread** has to be the program's own kind, because the `sdk`'s locks ask for the current thread. We let the `sdk` make it, with a function of ours that the host gives an address (`by_address`). It then pauses with the program like any other. [M: both exist]
+3. **Pace.** It renders whenever the output has room, so the device's clock sets the pace and nothing drifts. The bell of `signals.blood` already says when sound was played. Without a device the program's clock does it.
+4. **Updates and frames may not overlap.** nxnative takes the server's own lock, whose place moves between versions. We can put a lock of the program's own kind around both public calls instead, and need no place. The game then waits for at most one frame's work.
+5. **One frame between two updates.** Otherwise an effect that is new never gets prepared, and the limiter reads address 0. nxnative renders one extra frame and queues it. [N] So must we.
+6. **The result** is in the mix buffers that the device sink names; its command does nothing on the main processor. [N, P] In SDK 20 its handler has a name of its own and might be replaced. [P] Older ones, Hades' among them, have it inside `Process` [M], so there the list has to be walked, as nxnative does.
+7. **The event** the game passes in may live on its stack, so the renderer gets one of its own and the game's is bound to the same kernel event. [N]
+8. **The work buffer.** The renderer on the main processor needs more than the system's. nxnative tells the game the system's size and brings its own memory. [N] Its formula can be ported, with its notice.
+9. **Answered by name:** the device's names, channels and volume, the notification that it changed, and `GetAudioOutPlayedSampleCount`.
+10. **32 kHz** needs a step to 48 kHz of ours: the `sdk` makes its own only for the other processor. [N]
+
+`nn::codec`'s hardware Opus decoder, eight functions, is a service as well. The `sdk` has a decoder in software with the same steps, to which nxnative passes the calls on. [N] Nobody has been given this part yet.
+
+## Not known yet
+
+- Whether the facts marked [P] hold for the complete copy.
+- What a frame costs on the phone with this game's voices and effects.
+- Whether all of this works in bogo.
+
+## Sources
+
+- https://github.com/seedds/nxnative, commit `90b7cefd1d572ab05859c73930b436c4040cd25c`, MIT
+- https://github.com/switchbrew/libnx, commit `7644c9b`, ISC: `audren.h`, `audren.c`, `audio/driver.c`
+- https://switchbrew.org/wiki/Audio_services, read 2026-12-24

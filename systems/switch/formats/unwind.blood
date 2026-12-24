@@ -3,10 +3,13 @@
 namespace switch.formats
 
 priv const DW_OMIT: u8 = 0xFF
+priv const DW_ULEB128: u8 = 0x01
 /// A 4-byte unsigned count.
 priv const DW_UDATA4: u8 = 0x03
 /// Signed 4 bytes, from the field itself.
 priv const DW_PCREL_SDATA4: u8 = 0x1B
+/// Signed 8 bytes, from the field itself.
+priv const DW_PCREL_SDATA8: u8 = 0x1C
 /// Signed 4 bytes, from the start of the index.
 priv const DW_DATAREL_SDATA4: u8 = 0x3B
 
@@ -50,14 +53,16 @@ priv fn described_function(b: [u8], record: u64) -> image.Span fails { Error } {
     if length < 12 || length >= 0xFFFF_FFF0 { fail in_image(record, "an unwind record has the unsupported length ${hex(length)}") }
     let back = u32_at(b, .Image, record + 4)?
     if back == 0 || back > record + 4 { fail in_image(record + 4, "an unwind record has no parent") }
-    check_pointer_encoding(b, record + 4 - back)?
+    let _ = handler_encoding(b, record + 4 - back)?
     let from = target(record + 8, u32_at(b, .Image, record + 8)?, record + 8)?
     image.Span { from, to: from + u32_at(b, .Image, record + 12)? }
 }
 
 /// The parent record says how addresses are written. Only the form compilers use for
-/// position-independent AArch64 code is accepted.
-priv fn check_pointer_encoding(b: [u8], parent: u64) fails { Error } {
+/// position-independent AArch64 code is accepted. Answers how the address of a function's handler
+/// table is written, `DW_OMIT` when no function under this parent has one, or None when what follows
+/// the way addresses are written can't be read. Only handlers need that.
+priv fn handler_encoding(b: [u8], parent: u64) -> Option<u8> fails { Error } {
     let length = u32_at(b, .Image, parent)?
     if u32_at(b, .Image, parent + 4)? != 0 || length >= 0xFFFF_FFF0 || !fits(b, parent, length + 4) {
         fail in_image(parent, "an unwind record's parent isn't valid")
@@ -74,20 +79,80 @@ priv fn check_pointer_encoding(b: [u8], parent: u64) fails { Error } {
     skip_leb128(record, mut at)?
     if version == 1 { at += 1 } else { skip_leb128(record, mut at)? }
     skip_leb128(record, mut at)?
+    let tables = DW_OMIT
+    let known = false
     for i in letters + 1..end {
-        match record[i] {
-            'R' => {
-                let encoding = byte_at(record, mut at)?
-                if encoding != DW_PCREL_SDATA4 { fail in_image(at - 1, "unwind address encoding ${hex(encoding.to_u64())} isn't supported") }
-                return
-            }
-            'L' => { let _ = byte_at(record, mut at)? }
-            'P' => skip_personality(record, mut at)?
-            'S' | 'B' | 'G' => {}
-            _ => fail in_image(i, "an unwind record uses an unknown extension")
-        }
+        if known {
+            if (try read_extension(record, i, mut at, mut tables)).is_err() { return .None }
+        } else if record[i] == 'R' {
+            let encoding = byte_at(record, mut at)?
+            if encoding != DW_PCREL_SDATA4 { fail in_image(at - 1, "unwind address encoding ${hex(encoding.to_u64())} isn't supported") }
+            known = true
+        } else { read_extension(record, i, mut at, mut tables)? }
     }
-    fail in_image(parent, "an unwind record doesn't say how addresses are encoded")
+    if !known { fail in_image(parent, "an unwind record doesn't say how addresses are encoded") }
+    .Some(tables)
+}
+
+/// Reads what the letter at `i` stands for, other than `R`.
+priv fn read_extension(record: [u8], i: u64, mut at: u64, mut tables: u8) fails { Error } {
+    match record[i] {
+        'L' => tables = byte_at(record, mut at)?
+        'P' => skip_personality(record, mut at)?
+        'S' | 'B' | 'G' => {}
+        _ => fail in_image(i, "an unwind record uses an unknown extension")
+    }
+}
+
+/// Where the handlers of every function in the index begin. `read_functions` has accepted the index.
+priv fn read_handlers(b: [u8], index: image.Span) -> Option<Vec<u64>> {
+    if index.from == index.to || b[index.from + 2] == DW_OMIT || b[index.from + 3] == DW_OMIT { return .None }
+    try { .Some(all_handlers(b, index.from)?) } catch { Error { .. } => .None }
+}
+
+priv fn all_handlers(b: [u8], index: u64) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for i in 0..u32_at(b, .Image, index + 8)? {
+        let entry = index + 12 + i * 8
+        let record = target(index, u32_at(b, .Image, entry + 4)?, entry + 4)?
+        let parent = record + 4 - u32_at(b, .Image, record + 4)?
+        let encoding = handler_encoding(b, parent)? ?? fail in_image(parent, "an unwind record's extensions can't be read")
+        if encoding == DW_OMIT { continue }
+        let function = target(record + 8, u32_at(b, .Image, record + 8)?, record + 8)?
+        let at = record + 16
+        if read_leb128(b, mut at)? == 0 { continue }
+        if encoding != DW_PCREL_SDATA4 && encoding != DW_PCREL_SDATA8 { fail in_image(at, "a handler table's address uses an encoding that isn't supported") }
+        let offset = u32_at(b, .Image, at)?
+        if encoding == DW_PCREL_SDATA8 && u32_at(b, .Image, at + 4)? != (if offset >> 31 == 1 { 0xFFFF_FFFF } else { 0 }) { fail in_image(at, "a handler table is too far from its function") }
+        if offset != 0 { read_call_sites(b, target(at, offset, at)?, function, mut out)? }
+    }
+    out.sort_u64()
+    out
+}
+
+/// The handler table of the function at `function`: which handler, if any, belongs to each of its calls.
+/// See "Itanium C++ ABI: Exception Handling", "The Language-Specific Data Area".
+priv fn read_call_sites(b: [u8], table: u64, function: u64, mut out: Vec<u64>) fails { Error } {
+    let at = table
+    if byte_at(b, mut at)? != DW_OMIT { fail in_image(table, "a handler table has a base of its own") }
+    if byte_at(b, mut at)? != DW_OMIT { let _ = read_leb128(b, mut at)? }
+    let encoding = byte_at(b, mut at)?
+    if encoding != DW_ULEB128 && encoding != DW_UDATA4 { fail in_image(at - 1, "a handler table uses an encoding that isn't supported") }
+    let size = read_leb128(b, mut at)?
+    if !fits(b, at, size) { fail in_image(at, "a handler table ends too early") }
+    let end = at + size
+    while at < end {
+        let handler: u64 = 0
+        for _ in 0..3 {
+            if encoding == DW_ULEB128 { handler = read_leb128(b, mut at)? } else {
+                handler = u32_at(b, .Image, at)?
+                at += 4
+            }
+        }
+        skip_leb128(b, mut at)?
+        if handler > 0xFFFF_FFFF { fail in_image(at, "a handler is too far from its function") }
+        if handler != 0 { out.push(function + handler) }
+    }
 }
 
 priv fn skip_personality(record: [u8], mut at: u64) fails { Error } {
@@ -103,6 +168,16 @@ priv fn skip_personality(record: [u8], mut at: u64) fails { Error } {
 
 priv fn skip_leb128(record: [u8], mut at: u64) fails { Error } {
     while byte_at(record, mut at)? & 0x80 != 0 {}
+}
+
+priv fn read_leb128(b: [u8], mut at: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    for k in 0..9u32 {
+        let next = byte_at(b, mut at)?
+        v |= (next & 0x7F).to_u64() << (k * 7)
+        if next & 0x80 == 0 { return v }
+    }
+    fail in_image(at, "a number is too long")
 }
 
 priv fn byte_at(b: [u8], mut at: u64) -> u8 fails { Error } {

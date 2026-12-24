@@ -9,7 +9,7 @@ What the Switch's SDK would ask the system's services for: files, saves, control
 | `saves.blood` | Saves that are always whole |
 | `applet.blood` | `nn::oe`: news, focus, operation mode, language |
 | `controllers.blood` | `nn::hid`: the one controller, and vibration |
-| `sound.blood` | `nn::audio`'s outputs |
+| `sound.blood` | `nn::audio`'s outputs. The renderer and Opus are in `systems/switch/audio` |
 | `system.blood` | The user, the network, the time, the screen, the system's windows, and all the stand-ins |
 | `online.blood` | Loading a library of the program's own, and Epic Online Services, the one that bogo answers for |
 | `signals.blood` | The thread that signals the program's events |
@@ -98,7 +98,7 @@ A game that brings Epic Online Services loads it with `nn::ro` and stops if that
 ## Not there
 
 - More than one controller, motion, touch, separate halves.
-- `nn::audio`'s renderer and inputs. Hades mixes its own sound.
+- `nn::audio`'s inputs. Its renderer is in `systems/switch/audio`.
 - Error dialogs, the keyboard, web pages, choosing a user.
 - Loading modules while the program runs.
 - Limits on the size of a save: a program hears of 256 MB.

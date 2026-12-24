@@ -1,0 +1,51 @@
+# switch.audio
+
+`nn::audio`'s renderer and the Switch's Opus decoder. On a Switch both are services with a processor of their own. A program's SDK also has both for the main processor, so the program does the work itself, and bogo asks for it at the right moments and plays the result. `docs/research/11-audio.md` compares this with a mixer of our own.
+
+| File | Job |
+|---|---|
+| `audio.blood` | The records, the table of functions, and how a call finds its answer |
+| `renderer.blood` | Opening, updating and closing a renderer, and the thread that renders |
+| `list.blood` | Finds the finished frame in the SDK's memory |
+| `line.blood` | Mixes everything that plays, in time, and hands it to the machine |
+| `resample.blood` | From 32 kHz to 48 kHz |
+| `size.blood` | What a program's parameter says, and how much memory the system would ask for |
+| `devices.blood` | The devices' names and volumes |
+| `opus.blood` | The decoder |
+
+`switch.sdk` uses it: `new_line`, `new_audio`, `functions`, `connect` before the program runs, and `tell` and `tick` from a thread that may write to the report.
+
+## A renderer
+
+- **Asking for it.** Two numbers in a copy of the `AudioRendererParameter` make the SDK render inside the program, one frame of 5 ms for each call. It works in memory of ours, because it needs more than the program was told to set aside. Only calls from other modules come to us, so the SDK's own calls and ours still reach the original.
+- **The thread** is one that the SDK makes, because the SDK's locks ask which thread it is. Its record, stack and lock are in the memory that the program set aside. It has the highest priority a program can have, and Android's for sound.
+- **The lock** goes around the program's updates and our frames, which may not overlap.
+- **Updates** take back the event's signal, as the SDK does with its own event, so that the program then waits for a frame that has what it passed. Without that, two updates could come without a frame in between: the SDK then forgets that an effect is new and later reads address 0. An update never renders a frame itself and never waits for one. A program that adds an effect and updates twice without waiting still crashes.
+- **The result** is found by its form, never by a version: a list of commands that agrees with the rate, the samples and the channels, and whose commands end exactly where its header says. The device's command names the channels. Nothing is written there.
+- **The event** belongs to the program alone. We keep only the handle that signals it. If there can't be one, opening fails, because the program would wait for it forever.
+- **Stopped,** a renderer computes nothing and its event stays silent, as on a Switch. Its voices go on where they were.
+- **The SDK's memory** is freed when the renderer closes or can't open.
+
+## In time
+
+The thread stays 15 ms ahead of what is heard. Each time a frame comes too late, it is half as many more, up to 200 ms. The clock sets the pace, one frame every 5 ms, and a tenth more or less keeps the distance. So a device that takes much at once doesn't make frames come several at once, and other sound that waits already doesn't hold them up. Frames that the thread missed because it woke late follow at once. If the machine takes nothing for a tenth of a second, frames are dropped until it does. They go by the clock then too: only a new lead, or what the thread missed, is ever made at once, and never more than 200 ms of it.
+
+Starting, stopping and closing fade over one frame. The app fades too when it pauses or runs out.
+
+Every five seconds of sound, and when a renderer closes, the report gets a line:
+
+    sound: renderer 0 made 1000 frames of 5 ms in 0.4 ms each, longest 2.1, 0 late, 0 gaps, 15 ms ahead
+
+"Late" are frames that came after the sound had run out. "Gaps" are the times that the machine had nothing to play, whoever's fault it was.
+
+## When the SDK can't do it
+
+If a function is missing, the parameter isn't one we know, or the SDK refuses, the program gets a renderer that accepts everything, sends its events in time and plays nothing. The log says why. It has no thread: the one that calls `tell` calls `tick` too. The same goes for a result that can't be found.
+
+## Not there
+
+- SDKs older than 8, whose lists have another form. The log says so.
+- A program that renders by itself, or records what others play: passed on to its SDK, and not heard.
+- Opus for several streams at once, `nn::codec`'s C++ classes, and the forms new in SDK 21.
+- Sound for more than two loudspeakers. Six channels become two.
+- Homebrew's `audren:u`, which has no SDK to ask.

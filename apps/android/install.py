@@ -1,5 +1,5 @@
 """Copies a game to the installed app, keeps other programs aside, starts it, and fetches reports. install.sh
-starts this, with ADB and ANDROID_SERIAL set."""
+starts this, with ADB and ANDROID_SERIAL set: first with --make-way, before it replaces the app."""
 import hashlib, json, os, re, subprocess, sys, tarfile, time
 
 ADB, APP, ACTIVITY = os.environ["ADB"], "dev.bogo.app", "dev.bogo.app/android.app.NativeActivity"
@@ -9,6 +9,8 @@ LARGE = 32 << 20
 TRIES = 5
 # Free space that must be left on the device, in bytes.
 SPARE = 256 << 20
+# Seconds that a running game gets to finish its save.
+SAVE_TIME = 10
 
 
 def stop(why):
@@ -239,16 +241,48 @@ def packages(text):
     return set(re.findall(r"([\w.]+)/[\w.$]+", text))
 
 
+def in_front():
+    """The packages of what is on the screen, or was when the device went to sleep."""
+    for _ in range(6):
+        # Between two apps there may be none.
+        if front := packages(shell("dumpsys activity activities | grep -E '[rR]esumedActivity[=:] *ActivityRecord' || true")):
+            return front
+        time.sleep(0.5)
+    return set()
+
+
+def make_way(told_to):
+    """Ends a running game. What it has saved so far reaches the disk first."""
+    if not shell(f"pidof {APP} || true").strip():
+        return
+    if APP in in_front() and not told_to:
+        stop("a game is running in bogo. Save and leave it first, or add --start to end it and lose what isn't saved")
+    print("ending the game that runs in bogo", flush=True)
+    # In the background the game stands still, but a save that it has asked for goes on.
+    shell("input keyevent KEYCODE_HOME")
+    time.sleep(1)
+    saving = f"cd {FILES} 2>/dev/null && ls -d save.part save.new.* save.next save.old 2>/dev/null || true"
+    for _ in range(SAVE_TIME * 5):
+        left = shell(saving).split()
+        if not left:
+            break
+        time.sleep(0.2)
+    # Any other of them holds a whole save, which the next start finds.
+    if "save.part" in left:
+        stop(f"the game is still saving after {SAVE_TIME} seconds. Is the device's storage full?")
+    shell(f"am force-stop {APP}")
+
+
 def reason_to_wait(told_to):
-    """Why nothing may take the device's screen now, or None. Homes, the settings and the app itself may lose it."""
+    """Why nothing may take the device's screen now, or None. Home screens and the settings may lose it."""
     if "Awake" not in shell("dumpsys power | grep mWakefulness="):
         return "the device is asleep. Wake it and open 'bogo'"
     if told_to:
         return None
-    front = packages(shell("dumpsys activity activities | grep -E '[rR]esumedActivity[=:] *ActivityRecord' || true"))
+    front = in_front()
     free = packages(shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME; "
                           "cmd package query-activities --brief -a android.settings.SETTINGS"))
-    others = front - free - {APP}
+    others = front - free
     if front and not others:
         return None
     return f"{', '.join(sorted(others)) or 'something unknown'} is in front. Open 'bogo' when that is done, or add --start"
@@ -291,10 +325,12 @@ try:
     if sys.argv[1] == "--report":
         fetch_report(sys.argv[2] if len(sys.argv) > 2 else "report.txt")
     else:
-        options = sys.argv[2:]
+        options = [o for o in sys.argv[2:] if o != "--make-way"]
         if unknown := set(options) - {"--incomplete", "--start"}:
             stop(f"unknown option {' '.join(sorted(unknown))}")
-        install(sys.argv[1].rstrip("/"), "--incomplete" in options, "--start" in options)
-        start("--start" in options)
+        make_way("--start" in options)
+        if "--make-way" not in sys.argv:
+            install(sys.argv[1].rstrip("/"), "--incomplete" in options, "--start" in options)
+            start("--start" in options)
 except OSError as e:
     stop(e)

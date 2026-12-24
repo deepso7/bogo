@@ -11,6 +11,7 @@ What the Switch's system calls do, on top of `pkg/host`. `start` prepares a load
 | `waiting.blood` | Handles, locks, condition variables and address waits |
 | `memory.blood`, `blocks.blood` | Memory calls, and the map of memory behind them |
 | `yields.blood` | When a yield becomes a short sleep |
+| `clock_loops.blood` | When a read of the clock does, and how a thread that waits is told from one that works |
 | `objects.blood` | Sessions, events and shared memory for the services that answer messages, and transfer memory |
 | `results.blood` | Result codes |
 

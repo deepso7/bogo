@@ -386,6 +386,73 @@ test "yields become sleeps only in a loop that gets nothing done" {
     assert again == 0
 }
 
+/// Runs a loop from `from` on that reads the clock every `step` ns, for `length` ns, and answers how long
+/// it slept. `leave` puts what round n leaves in the registers there, knowing the time that was shown.
+priv fn rest_in_loop(at: u64, from: u64, step: u64, length: u64, leave: |std.ffi.MutPtr<u64>, u64, u64| -> ()) -> u64 needs { host.C, host.Call, std.Unsafe } fails { host.Error } {
+    let ctx = host.allocate(image.CTX_SIZE.to_u64())?
+    let (now, n, slept) = (from, 0u64, 0u64)
+    while now < from + length {
+        let (shown, rest) = after_read(at, ctx, now)
+        assert shown <= now && now - shown <= 60_000
+        now += rest
+        slept += rest
+        leave(host.at<u64>(ctx), n, if rest > 0 { now } else { shown })
+        n += 1
+        now += step
+    }
+    slept
+}
+
+priv const LOOP_FROM: u64 = 7_000_000_000_000
+
+test "a thread that only waits for a time sleeps most of it, whatever it makes of the time" {
+    provide { std.Unsafe, host.C } { provide { host.Call } {
+        let at = host.allocate(CLOCK_LOOP_SIZE)?
+        // The time goes into x9, by a detour into x10, and the time before into x23. Three places take turns.
+        let slept = rest_in_loop(at, LOOP_FROM, 300, 16_000_000) { x, n, shown =>
+            x.write_at(23, x.read_at(9))
+            x.write_at(9, shown / 1000)
+            x.write_at(10, std.u64.wrapping_mul(shown, 0x431B_DE82))
+            x.write_at(30, n % 3)
+        }?
+        assert slept > 14_000_000 && slept < 15_500_000
+        // Another call ends it, and it takes as long again to notice.
+        end_clock_loop(at)
+        assert rest_in_loop(at, LOOP_FROM + 20_000_000, 300, 490_000) { _, _, _ => {} }? == 0
+    } }
+}
+
+test "a thread that works between reads of the clock never sleeps" {
+    provide { std.Unsafe, host.C } { provide { host.Call } {
+        // It counts, it leaves the address of what it worked on, or a sum in a vector register.
+        for register in [20u64, 1, 36 + 40] {
+            assert rest_in_loop(host.allocate(CLOCK_LOOP_SIZE)?, LOOP_FROM, 300, 100_000_000) { x, n, _ => x.write_at(register, n * 64) }? == 0
+        }
+        // Work that leaves no trace, for longer than a wait would take.
+        assert rest_in_loop(host.allocate(CLOCK_LOOP_SIZE)?, LOOP_FROM, 6000, 100_000_000) { _, _, _ => {} }? == 0
+        // One that works every seventh time.
+        assert rest_in_loop(host.allocate(CLOCK_LOOP_SIZE)?, LOOP_FROM, 300, 100_000_000) { x, n, _ => x.write_at(1, n / 7) }? == 0
+    } }
+}
+
+test "a short wait isn't disturbed, and a longer one is at most an eighth longer" {
+    provide { std.Unsafe, host.C } { provide { host.Call } {
+        assert rest_in_loop(host.allocate(CLOCK_LOOP_SIZE)?, LOOP_FROM, 100, 500_000) { _, _, _ => {} }? == 0
+        for length in [600_000u64, 1_000_000, 2_000_000] {
+            let at = host.allocate(CLOCK_LOOP_SIZE)?
+            let ctx = host.allocate(image.CTX_SIZE.to_u64())?
+            let now = LOOP_FROM
+            while now < LOOP_FROM + length {
+                let (_, rest) = after_read(at, ctx, now)
+                now += rest + 100
+            }
+            assert now - LOOP_FROM - length <= length / 8 + 100
+        }
+    } }
+}
+
+test "the size of a clock loop" { assert std.mem.size_of<ClockLoop>() == CLOCK_LOOP_SIZE }
+
 test "important threads get a larger share, within what an app may ask for" {
     assert nice_for(DEFAULT_PRIORITY) == 0 && nice_for(28) == -8 && nice_for(59) == 7
     assert nice_for(0) == -10 && nice_for(LOWEST_PRIORITY) <= 19

@@ -66,6 +66,7 @@ priv fn new_kernel(program: Option<switch.formats.Npdm>, memory_limit: u64, host
     k.fixed = Fixed {
         host: host_at, conditions: host.new_conditions(host.MAX_THREADS)?, step: Entry.step().raw(), resume: Entry.resume().raw()
         yields: host.allocate(host.MAX_THREADS * std.mem.size_of<Yields>())?
+        clock_loops: host.allocate(host.MAX_THREADS * CLOCK_LOOP_SIZE)?
         services: 0, answer: 0, thread_local: stack.to
     }
     k.routines = host.at<host.Host>(host_at).read().routines
@@ -113,7 +114,7 @@ priv fn start_main(mut k: Kernel, p: host.Program, npdm: Option<switch.formats.N
 @c_fn("bogo_kernel_enter")
 priv fn enter(ctx: u64, code: u32, guest: u64) {
     provide { host.C, std.Unsafe } { provide { host.Call, Records } {
-        host.dispatch(ctx, code, guest, { h, number => system_call(h, ctx, guest, number) }, { ns => counter_at(ns) })
+        host.dispatch(ctx, code, guest, { h, number => system_call(h, ctx, guest, number) }, { h => read_counter(h, ctx, guest) }, { h => end_clock_loop(clock_loop_of(h, guest)) })
     } }
 }
 
@@ -121,9 +122,13 @@ priv fn enter(ctx: u64, code: u32, guest: u64) {
 @inline
 priv fn system_call(h: host.Host, ctx: u64, guest: u64, number: u32) needs { host.Native, Records } {
     let x = host.at<u64>(ctx)
+    if number == 0x1E {
+        x.write(read_counter(h, ctx, guest))
+        return
+    }
+    end_clock_loop(clock_loop_of(h, guest))
     match number {
         0x0B => sleep(h, guest, x)
-        0x1E => x.write(counter_at(host.clock_time(h.clock)))
         0x27 => x.write((if host.print_text(h, x.read(), x.read_at(1)) { SUCCESS } else { INVALID_POINTER }).to_u64())
         0x1F | 0x21 => ask_services(h, guest, ctx, number)
         _ => locked_call(h, guest, ctx, number)
@@ -138,6 +143,19 @@ priv fn ask_services(h: host.Host, guest: u64, ctx: u64, number: u32) needs { ho
     } else {
         host.refuse(h, ctx, "system call ${host.hex(number.to_u64())} at ${host.call_place(h, host.at<image.Context>(ctx).read())} isn't implemented")
     }
+}
+
+/// What the counter shows, after a short sleep if the thread only waits for a time to come.
+priv fn read_counter(h: host.Host, ctx: u64, guest: u64) -> u64 needs { host.Native } {
+    let (time, rest) = after_read(clock_loop_of(h, guest), ctx, host.clock_time(h.clock))
+    if rest == 0 { return counter_at(time) }
+    host.sleep_on(h.clock, rest)
+    counter_at(host.clock_time(h.clock))
+}
+
+@inline
+priv fn clock_loop_of(h: host.Host, guest: u64) -> u64 needs { std.Unsafe } {
+    host.at<Fixed>(h.system.data).read().clock_loops + host.thread_of(guest) * CLOCK_LOOP_SIZE
 }
 
 /// The counter runs at 19.2 MHz.

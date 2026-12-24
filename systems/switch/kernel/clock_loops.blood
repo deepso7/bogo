@@ -1,0 +1,114 @@
+/// Threads that wait by reading the clock again and again. On a Switch nothing else needs their core.
+/// Here that keeps a fast core busy for nothing, so such a thread sleeps between its reads.
+///
+/// Timing code, profilers and work that goes on until its time is up read the clock often too, and must
+/// not be slowed down. What tells them apart is that a thread that waits has done nothing between two
+/// reads. To see that, the clock is stopped for it, for a few reads: then each round of its loop leaves
+/// every register exactly as the round before did. Work leaves something else, such as the address or
+/// the number of what it worked on. A thread shows this before each of its sleeps.
+///
+/// One sleep is at most an eighth of how long the loop has gone on, so a wait ends hardly later.
+namespace switch.kernel
+
+/// What a thread's reads of the clock have shown so far.
+@repr(C) @derive(Copy)
+priv struct ClockLoop {
+    /// When the reads began that no other call has come between, or 0.
+    since: u64
+    count: u64
+    /// How long they must go on before the clock stops for the first time, or 0 for `PATIENCE_NS`.
+    patience: u64
+    /// What the stopped clock shows, or 0 while it runs.
+    stopped_at: u64
+    /// 1 if the thread has slept since `since`. Then the clock stops again at the next read.
+    resting: u64
+    /// Reads of the stopped clock, and how many of the last ones found the registers as they had been.
+    reads: u64
+    same: u64
+    /// How many of all these reads didn't.
+    changes: u64
+    /// The registers at the last of these reads, each as one number.
+    seen: [u64; 8]
+}
+
+const CLOCK_LOOP_SIZE: u64 = 128
+priv const SINCE: u64 = 0
+priv const COUNT: u64 = 8
+priv const STOPPED_AT: u64 = 24
+priv const RESTING: u64 = 32
+
+/// Many waits are over sooner. Programs wait like this for every frame, so much more would keep a core busy.
+priv const PATIENCE_NS: u64 = 500_000
+/// After the clock was stopped for a thread that works, the next time is twice as far away.
+priv const LONGEST_PATIENCE_NS: u64 = 4_000_000
+/// A loop that reads the clock less often isn't worth stopping it.
+priv const ROUND_NS: u64 = 5_000
+/// So many reads must find the registers as they were at one of the last 8.
+priv const PROOF: u64 = 8
+/// So many that don't are enough to see that the thread works. A loop's first two rounds don't either.
+priv const MOST_CHANGES: u64 = 16
+priv const LONGEST_STOP_NS: u64 = 200_000
+priv const SHORTEST_REST_NS: u64 = 10_000
+priv const LONGEST_REST_NS: u64 = 250_000
+
+/// The thread made another call, so it isn't in such a loop. `at` is where its `ClockLoop` is.
+@inline
+fn end_clock_loop(at: u64) needs { std.Unsafe } {
+    host.at<u64>(at + SINCE).write(0)
+    host.at<u64>(at + STOPPED_AT).write(0)
+}
+
+/// The thread with the registers at `ctx` reads the clock at `now`. Answers the time to show, and how
+/// long to sleep first; after a sleep the time is whatever it is then.
+fn after_read(at: u64, ctx: u64, now: u64) -> (u64, u64) needs { std.Unsafe } {
+    let place = host.at<ClockLoop>(at)
+    if host.at<u64>(at + STOPPED_AT).read() != 0 { return after_stopped_read(place, ctx, now) }
+    let since = host.at<u64>(at + SINCE).read()
+    if since == 0 {
+        host.at<u64>(at + SINCE).write(std.num.max(now, 1))
+        host.at<u64>(at + COUNT).write(1)
+        host.at<u64>(at + RESTING).write(0)
+        return (now, 0)
+    }
+    let count = host.at<u64>(at + COUNT).read() + 1
+    host.at<u64>(at + COUNT).write(count)
+    let waited = std.u64.saturating_sub(now, since)
+    if waited < PATIENCE_NS { return (now, 0) }
+    let l = place.read()
+    if waited < l.patience { return (now, 0) }
+    if l.resting == 0 && waited / count > ROUND_NS { place.write(ClockLoop { since: now, count: 1, ..l }) } else { place.write(ClockLoop { stopped_at: now, reads: 0, same: 0, changes: 0, seen: [0; 8], ..l }) }
+    (now, 0)
+}
+
+priv fn after_stopped_read(place: std.ffi.MutPtr<ClockLoop>, ctx: u64, now: u64) -> (u64, u64) needs { std.Unsafe } {
+    let l = place.read()
+    let registers = registers_at(ctx)
+    let known = false
+    for i in 0..8u64 { if l.seen[i] == registers { known = true } }
+    let same = if known { l.same + 1 } else { 0 }
+    let changes = if known { l.changes } else { l.changes + 1 }
+    if same >= PROOF {
+        // The clock runs for one read, so that the loop sees the time, and stops again.
+        place.write(ClockLoop { patience: 0, stopped_at: 0, resting: 1, ..l })
+        return (now, std.num.max(std.num.min(std.u64.saturating_sub(now, l.since) / 8, LONGEST_REST_NS), SHORTEST_REST_NS))
+    }
+    if changes >= MOST_CHANGES || std.u64.saturating_sub(now, l.stopped_at) > LONGEST_STOP_NS {
+        let patience = std.num.min(std.num.max(l.patience, PATIENCE_NS) * 2, LONGEST_PATIENCE_NS)
+        place.write(ClockLoop { since: now, count: 1, patience, stopped_at: 0, resting: 0, ..l })
+        return (now, 0)
+    }
+    let seen = l.seen
+    seen[l.reads % 8] = registers
+    place.write(ClockLoop { reads: l.reads + 1, same, changes, seen, ..l })
+    (l.stopped_at, 0)
+}
+
+/// One number for all registers and the place in the program.
+priv fn registers_at(ctx: u64) -> u64 needs { std.Unsafe } {
+    let words = host.at<u64>(ctx)
+    let mark: u64 = 0xCBF2_9CE4_8422_2325
+    // x0 to x30, sp, pc and the flags, then q0 to q31. The two between them are about how floats round.
+    for i in 0..34u64 { mark = std.u64.wrapping_mul(mark ^ words.read_at(i), 0x100_0000_01B3) }
+    for i in 36..100u64 { mark = std.u64.wrapping_mul(mark ^ words.read_at(i), 0x100_0000_01B3) }
+    mark
+}

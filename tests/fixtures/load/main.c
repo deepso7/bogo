@@ -148,12 +148,28 @@ static void share_jobs(void) {
     unlock(&crew_lock, self());
 }
 
-// One frame may be updated while the one before is drawn.
 static void hand_over(void) {
     lock(&crew_lock, self());
     updated++, wake(&turn_key, -1);
-    while (updated > drawn + 1 && !load(&stopping)) wait_on(&turn_key, &crew_lock, self(), 100 * MILLISECOND);
     unlock(&crew_lock, self());
+}
+
+// Waits for the next frame as the game's main loop does: it reads the clock again and again, and calls
+// nothing else. One frame may be updated while the one before is drawn. A host must let this thread
+// sleep, so what counts is how long it was awake: a sleep shows as a long time between two reads.
+static u64 awake, waited;
+static u32 waits;
+
+static void wait_for_turn(void) {
+    static u64 due;
+    u64 now = read_clock(), begin = now;
+    if (!due || now > due + 4 * SECOND / 60) due = now;
+    while ((now < due || __atomic_load_n(&updated, __ATOMIC_ACQUIRE) > __atomic_load_n(&drawn, __ATOMIC_ACQUIRE) + 1) && now - begin < SECOND) {
+        u64 next = read_clock();
+        if (next - now < TICKS_PER_MILLISECOND / 50) awake += next - now;
+        now = next;
+    }
+    due += SECOND / 60, waits++, waited += now - begin;
 }
 
 static int take_over(void) {
@@ -489,6 +505,8 @@ static void use_controller(void) {
     for (u32 i = 0; i < 3; i++) send_shakes(&motor, &still, 1);
 }
 
+static void say_results(void);
+
 static int run(void) {
     static u8 cache[0x4000];
     struct user user;
@@ -507,10 +525,14 @@ static int run(void) {
         // In the middle of each third of the run.
         if (saved < SAVES && (ticks() - started) * 2 * SAVES >= length * (2 * saved + 1) && !save_all(saved++)) return 0;
         hand_over();
+        wait_for_turn();
     }
     store(&stopping, 1);
     for (u32 i = 0; i < THREADS; i++) CHECK(call_wait(&index, &threads[i].handle, 1, 20000 * MILLISECOND) == 0);
     CHECK(!load(&broken) && sdk_calls_failed == 0);
+    say_results();
+    say("us awake of each wait by the clock", as_microseconds(awake / waits), as_microseconds(waited / waits));
+    CHECK(awake < waits * TICKS_PER_MILLISECOND + waited / 20);
     return 1;
 }
 
@@ -556,7 +578,6 @@ EXPORT void nnMain(void) {
     set_self(&first);
     if (!length || !prepare() || !make_scene() || !run()) return;
     free_scene();
-    say_results();
     if (finish()) say("all right", 0, 0);
 }
 

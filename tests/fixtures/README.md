@@ -41,7 +41,7 @@ The host must provide:
 
 | Folder | What it tests |
 |---|---|
-| `threads` | Locks and condition variables under contention, wake order, timeouts, events, cancelling, address waits, host calls and callbacks on 4 KB stacks, ending a thread inside a callback |
+| `threads` | Locks and condition variables under contention, wake order, timeouts, events, cancelling, address waits, host calls and callbacks on 4 KB stacks, ending a thread inside a callback. Loops that read the clock: one that waits must sleep, and jobs with a profiler, work until a deadline and a contested spin lock must not |
 | `memory` | The heap, permissions, attributes, mappings, queries, GetInfo and bad pointers |
 | `functions` | Host functions called from both modules, callbacks between them, and files. Needs `rom` as `rom:/` and an empty `save:/` |
 | `start` | Starting a program made with the SDK, at `nnMain`, a host function in place of one of the program's own, and every function of `switch.sdk` that Hades is known to call, with wrong use too. With 1 it saves until something kills it, with 2 it checks that save, and with 3 it says what the controller does |
@@ -58,7 +58,7 @@ The host must provide:
 
 The shaders of `scene3d` are our own, in `shaders/`. `build-shaders.sh` says how they became the Maxwell code in `shaders.h`.
 
-`load` does as much as a recorded minute of Hades did, for as many seconds as its number says: 825 Vulkan calls a frame, 16 threads, 31 pipelines and 1,450 reads a second, four buffers of sound, and three saves. Then it says how even its frames were and what the slow ones waited for. Add 1000 to have the drawing thread make the pipelines, and 2000 to draw only a corner, for emulators. What the recording doesn't say, such as which thread does what and how large files are, is a guess and marked so in its `main.c`. It gives the GPU far less to do than a game would.
+`load` does as much as a recorded minute of Hades did, for as many seconds as its number says: 825 Vulkan calls a frame, 16 threads, 31 pipelines and 1,450 reads a second, four buffers of sound, and three saves. Then it says how even its frames were and what the slow ones waited for. Add 1000 to have the drawing thread make the pipelines, and 2000 to draw only a corner, for emulators. What the recording doesn't say, such as which thread does what and how large files are, is a guess and marked so in its `main.c`. It gives the GPU far less to do than a game would. The thread that updates waits for each frame by reading the clock without a pause, as the game does; the run fails if the host leaves it awake for more than 1 ms and a twentieth of each wait.
 
 `nvn/nvn.h` declares the functions of NVN that its fixture calls. The shaders are our own, compiled like those of `scene3d`.
 

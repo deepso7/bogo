@@ -286,15 +286,28 @@ test_report() {
     [ "$failures" != "$before" ] || echo "$1: the reports are complete"
 }
 
-# With another app in front, the game in $1 starts only when told to.
+# With another app in front, the game in $1 starts only when told to. One that is being played is left alone.
 test_start_politely() {
     on_device "am start -W -a android.intent.action.OPEN_DOCUMENT_TREE" >/dev/null
-    output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$1" 2>&1)
+    install_again "$1" || true
     case $output in *"result: "*) fail "installing with another app in front" "$output" ;; *"not started: "*"documentsui is in front"*) ;; *) fail "installing with another app in front" "$output" ;; esac
     case $(on_device "dumpsys activity activities | grep topResumedActivity") in *documentsui*) ;; *) fail "installing took the screen from another app" "$output" ;; esac
-    output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$1" --start 2>&1)
+    install_again "$1" --start || true
     case $output in *"result: returned 0"*) echo "app: a game waited while another app was in front" ;; *) fail "installing with --start" "$output" ;; esac
+    open_app scene 0 && sleep 3
+    playing=$(on_device "pidof $app")
+    install_again "$1" || true
+    case $output in *"leave it first"*) ;; *) fail "installing while a game is played" "$output" ;; esac
+    [ -n "$playing" ] && [ "$(on_device "pidof $app")" = "$playing" ] || fail "installing ended a game" "$output"
+    # As if it were in the middle of a save, which takes five seconds more.
+    on_device "mkdir -p $app_files/save.part && { (sleep 5; rmdir $app_files/save.part) >/dev/null 2>&1 & }"
+    asked=$(date +%s)
+    install_again "$1" --start || true
+    case $output in *"ending the game"*"result: returned 0"*) ;; *) fail "installing over a game with --start" "$output" ;; esac
+    [ $(($(date +%s) - asked)) -ge 5 ] && echo "app: a game that was played was left alone, and ended after its save" || fail "installing didn't wait for a save" "$output"
 }
+
+install_again() { output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$@" 2>&1); }
 
 # From two folders to a game that runs in the app, after a copy that was cut off.
 test_install() {
@@ -306,7 +319,8 @@ test_install() {
     "$WORK/bogo" pack "$game/exefs" "$game/romfs" -o "$game/out" >/dev/null
     on_device "rm -rf $app_files/rom $app_files/save* && mkdir -p '$app_files/rom/a folder' && echo left >$app_files/rom/left.txt"
     head -c 1500000 "$game/romfs/a folder/large é.bin" | "$ADB" shell "cat >'$app_files/rom/a folder/large é.bin.part'"
-    output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$game/out" 2>&1) || { fail "installing a game" "$output"; return; }
+    on_device "am force-stop $app"
+    install_again "$game/out" || { fail "installing a game" "$output"; return; }
     case $output in *"going on after 1 MB"*"result: returned 0"*) ;; *) fail "installing a game" "$output" ;; esac
     test_start_politely "$game/out"
     on_device "touch $app_files/pack/from-tests"

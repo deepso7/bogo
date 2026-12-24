@@ -160,6 +160,9 @@ static inline u64 ticks(void) {
     return r[0];
 }
 
+// The same without a system call, as the SDK does it.
+static inline u64 read_clock(void) { u64 t; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t)); return t; }
+
 // The counter runs at 19.2 MHz.
 #define TICKS_PER_MILLISECOND 19200ul
 

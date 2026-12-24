@@ -389,6 +389,105 @@ static void notes_region(void *argument) {
     for (u32 i = 0; i < 32; i++) if (((volatile u64 *)at)[i] != t->number + 1) add_to(&trouble, 1);
 }
 
+// Threads that read the clock often. One that only waits should sleep, and one that works must not.
+
+#define CLOCK_TEST (30 * TICKS_PER_MILLISECOND)
+#define LONG_GAP (TICKS_PER_MILLISECOND / 20)
+struct job { u32 rounds, result; };
+static struct job jobs[64];
+static u32 spin_lock, next_job;
+static u64 times[4], lost, last_read;
+static volatile float due_in;
+
+// The time between two reads that one job can't explain.
+static u64 read_and_note(void) {
+    u64 now = read_clock();
+    if (now - last_read > LONG_GAP) lost += now - last_read;
+    return last_read = now;
+}
+
+__attribute__((noinline)) static void run_job(struct job *j) {
+    u32 x = j->result;
+    for (u32 i = 0; i < j->rounds; i++) x = x * 1664525 + 1013904223;
+    j->result = x;
+}
+
+// The main loop of a game: it adds up time until a frame is due.
+static void waits_by_clock(u64 end) {
+    u32 before = (u32)(read_clock() * 10 / 192 / 1000);
+    due_in = 0;
+    while (read_and_note() < end) {
+        u32 now = (u32)(read_clock() * 10 / 192 / 1000);
+        due_in += (float)(now - before) * 0.001f;
+        before = now;
+    }
+}
+
+// A profiler around jobs from a queue. Everything is in memory.
+static void times_jobs(u64 end) {
+    for (;;) {
+        u64 before = read_and_note();
+        if (before >= end) return;
+        run_job(&jobs[add_to(&next_job, 1) % 64]);
+        times[next_job % 4] += read_clock() - before;
+    }
+}
+
+// Work on the same thing until the time is up.
+static void works_until(u64 end) { while (read_and_note() < end) run_job(&jobs[0]); }
+
+static void locks_and_unlocks(u64 end) {
+    for (;;) {
+        while (swap_if(&spin_lock, 0, 1) != 0) if (read_and_note() >= end) return;
+        run_job(&jobs[1]);
+        store(&spin_lock, 0);
+        if (read_and_note() >= end) return;
+    }
+}
+
+static void also_locks(void *argument) {
+    set_self(argument);
+    u64 end = read_clock() + CLOCK_TEST;
+    while (read_clock() < end) {
+        while (swap_if(&spin_lock, 0, 1) != 0) if (read_clock() >= end) return;
+        run_job(&jobs[2]);
+        store(&spin_lock, 0);
+    }
+}
+
+// Which part of 100 of the time was lost, at the best of a few tries: the machine may be busy.
+static u32 lost_in(void (*loop)(u64 end), int most) {
+    u32 best = most ? 0 : 100;
+    for (u32 i = 0; i < 5; i++) {
+        u64 begin = last_read = read_clock();
+        lost = 0;
+        loop(begin + CLOCK_TEST);
+        u32 part = (u32)(lost * 100 / (read_clock() - begin));
+        if (most ? part > best : part < best) best = part;
+    }
+    return best;
+}
+
+static int clock_loops(void) {
+    for (u32 i = 0; i < 64; i++) jobs[i].rounds = 50 + i * 8;
+    CHECK(lost_in(waits_by_clock, 1) > 60);
+    CHECK(lost_in(times_jobs, 0) < 10);
+    CHECK(lost_in(works_until, 0) < 10);
+    jobs[0].rounds = 1;
+    CHECK(lost_in(works_until, 0) < 10);
+    for (u32 tries = 0;; tries++) {
+        CHECK(tries < 5);
+        CHECK(start(0, also_locks, 0));
+        u64 begin = last_read = read_clock();
+        lost = 0;
+        locks_and_unlocks(begin + CLOCK_TEST);
+        CHECK(join(1));
+        store(&spin_lock, 0);
+        if (lost * 5 < CLOCK_TEST) break;
+    }
+    return 1;
+}
+
 static int thread_local_regions(void) {
     trouble = 0;
     // Twice, so that the second round reuses the first one's memory and must find it clear.
@@ -410,7 +509,7 @@ static int many_threads(void) {
 HIDDEN int fixture_entry(u64 zero, u32 handle) {
     static int (*volatile const tests[])(void) = {
         creation, properties, contention, conditions, wake_order, timeouts, events,
-        cancelling, address_waits, small_stacks, thread_local_regions, many_threads,
+        cancelling, address_waits, small_stacks, thread_local_regions, clock_loops, many_threads,
     };
     main_handle = handle;
     if (zero != 0) return 100;

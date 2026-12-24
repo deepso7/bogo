@@ -8,7 +8,9 @@
 # there already stays, and a large file goes on where it stopped. Another program that is in the app,
 # with its files and saves, is kept aside on the device and comes back when it is installed again.
 # --incomplete starts a game that needs functions nobody provides yet, until it calls one.
-# The game starts only if a home screen, the settings or the app itself is in front, or with --start.
+# The game starts only if a home screen or the settings are in front, or with --start. If a game is running
+# in the app and on the screen, nothing happens at all: leave it first. --start ends it, once its last
+# save is on the disk.
 #
 # APK is an app that is built already; otherwise this builds it, with the tools tests/common.sh names.
 set -eu
@@ -24,6 +26,7 @@ if [ "$1" != --report ]; then
     [ -f "$1/pack/pack.json" ] && [ -d "$1/rom" ] || stop "$1 isn't what 'bogo pack EXEFS ROMFS -o $1' writes: it needs the folders pack and rom"
     mkdir -p "$WORK"
     [ -n "${APK:-}" ] || build_app
+    python3 "$root/apps/android/install.py" "$@" --make-way
     install_app "${APK:-$WORK/bogo.apk}"
 fi
 exec python3 "$root/apps/android/install.py" "$@"

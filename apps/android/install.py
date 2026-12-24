@@ -43,7 +43,8 @@ def local_files(folder):
 
 
 def device_files(folder):
-    lines = shell(f"mkdir -p {quote(folder)} && cd {quote(folder)} && find . -type f -exec stat -c '%s %n' {{}} +").splitlines()
+    # Not `-exec stat {} +`: Android's find gives it more names than fit, if a folder has tens of thousands.
+    lines = shell(f"mkdir -p {quote(folder)} && cd {quote(folder)} && find . -type f -print0 | xargs -0 -r stat -c '%s %n'").splitlines()
     return {path[2:]: int(size) for size, path in (l.split(" ", 1) for l in lines)}
 
 

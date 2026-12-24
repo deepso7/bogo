@@ -2,7 +2,8 @@
 starts this, with ADB and ANDROID_SERIAL set: first with --make-way, before it replaces the app."""
 import hashlib, json, os, re, subprocess, sys, tarfile, time
 
-ADB, APP, ACTIVITY = os.environ["ADB"], "dev.bogo.app", "dev.bogo.app/android.app.NativeActivity"
+ADB, APP = os.environ["ADB"], os.environ.get("APP") or "dev.bogo.app"
+ACTIVITY = f"{APP}/android.app.NativeActivity"
 FILES = f"/sdcard/Android/data/{APP}/files"
 # Larger files are copied on their own, and go on where they stopped.
 LARGE = 32 << 20

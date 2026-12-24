@@ -1,0 +1,154 @@
+/// The renderer's result. It is made of commands, and the last one hands channels of the mix to a
+/// device. On the main processor that command does nothing, so we take the channels ourselves.
+///
+/// Where the list is differs between versions of the SDK, and so may its form. The renderer's memory is
+/// ours, so we look for a list in it, and believe only what agrees with everything we know: the rate, the
+/// length of a frame, the number of channels, and commands that follow each other up to the very end.
+/// Nothing is ever written there.
+///
+/// The forms are from nxnative (dm/host/hle_audren.c), see NOTICE. The first was checked in SDK 9.3.
+namespace switch.audio
+
+/// The renderer's memory, and what the program asked for.
+@repr(C) @derive(Copy)
+struct Known { from: u64, to: u64, rate: u32, samples: u32, channels: u32 }
+
+/// How commands look: where each keeps its size, whether it is on, and which it is; then the one that we
+/// look for.
+priv struct Form { magic: bool, size: u64, on: u64, id: u64, sink_bytes: u32, name: u64, inputs: u64 }
+
+priv const FORMS: [Form; 2] = [
+    // SDK 8 to 20
+    Form { magic: true, size: 6, on: 4, id: 5, sink_bytes: 0x148, name: 0x20, inputs: 0x130 }
+    // SDK 21
+    Form { magic: false, size: 2, on: 0, id: 1, sink_bytes: 0x140, name: 0x18, inputs: 0x128 }
+]
+
+priv const LIST_HEADER: u64 = 0x20
+priv const COMMAND_HEADER: u64 = 8
+priv const COMMAND_MAGIC: u32 = 0xCAFE_BABE
+priv const MOST_COMMANDS: u32 = 0x1_0000
+/// Channels that the renderer adds to the program's own.
+priv const MOST_ADDED: u32 = 64
+priv const NAME_BYTES: u64 = 0x100
+
+/// The channels that go to the device: `count` of them, of `samples` numbers each.
+@derive(Copy, Eq, Show)
+struct Sink { mix: u64, count: u32, channels: [u16; 6] }
+
+@derive(Copy, Eq, Show)
+struct Found { form: u64, sink: Option<Sink>, commands: u32 }
+
+/// Looks through all of the renderer's memory. More than one list, or none, is no answer.
+fn find_list(k: Known) -> Option<u64> needs { std.Unsafe } {
+    let found: Option<u64> = .None
+    let at = image.align_up(k.from, 8)
+    while at + LIST_HEADER <= k.to {
+        // Nearly every place fails this.
+        if host.at<u32>(at + 0x18).read() == k.rate && host.at<u32>(at + 0x14).read() == k.samples && read_list(at, k) is .Some(_) {
+            if found is .Some(_) { return .None }
+            found = .Some(at)
+        }
+        at += 8
+    }
+    found
+}
+
+/// The list at `at`, if that is one.
+fn read_list(at: u64, k: Known) -> Option<Found> needs { std.Unsafe } {
+    if at % 8 != 0 || at < k.from || at > k.to || k.to - at < LIST_HEADER { return .None }
+    let head = host.at<[u32; 8]>(at).read()
+    let (size, count, channels) = (head[0].to_u64(), head[1], head[4])
+    let mix = head[2].to_u64() | head[3].to_u64() << 32
+    if head[5] != k.samples || head[6] != k.rate { return .None }
+    if count == 0 || count > MOST_COMMANDS || size < LIST_HEADER || size > k.to - at { return .None }
+    if channels < k.channels || channels > k.channels + MOST_ADDED { return .None }
+    let bytes = channels.to_u64() * k.samples.to_u64() * 4
+    if mix % 4 != 0 || mix < k.from || mix > k.to || bytes > k.to - mix { return .None }
+    for form in 0..FORMS.len() {
+        if walk(at + LIST_HEADER, at + size, count, FORMS[form], channels) is .Some(found) {
+            let sink: Option<Sink> = if found is .Some(s) { .Some(Sink { mix, ..s }) } else { .None }
+            return .Some(Found { form, sink, commands: count })
+        }
+    }
+    .None
+}
+
+/// `.None` if these aren't `count` commands from `from` up to `to`; otherwise the first that is on and
+/// hands channels to a device.
+priv fn walk(from: u64, to: u64, count: u32, f: Form, channels: u32) -> Option<Option<Sink>> needs { std.Unsafe } {
+    let at = from
+    let sink: Option<Sink> = .None
+    for _ in 0..count {
+        if to - at < COMMAND_HEADER || (f.magic && host.at<u32>(at).read() != COMMAND_MAGIC) { return .None }
+        let size = host.at<u16>(at + f.size).read().to_u64()
+        if size < COMMAND_HEADER || size % 4 != 0 || size > to - at { return .None }
+        if sink is .None && size == f.sink_bytes.to_u64() && host.at<u8>(at + f.on).read() & 1 != 0 { sink = read_sink(at, f, channels) }
+        at += size
+    }
+    if at == to { .Some(sink) } else { .None }
+}
+
+priv fn read_sink(at: u64, f: Form, channels: u32) -> Option<Sink> needs { std.Unsafe } {
+    if !is_name(at + f.name) { return .None }
+    let count = host.at<u32>(at + f.inputs).read()
+    if count == 0 || count > 6 { return .None }
+    let out = Sink { mix: 0, count, channels: [0; 6] }
+    for i in 0..count.to_u64() {
+        let channel = host.at<u16>(at + f.inputs + 4).read_at(i)
+        if channel.to_u32() >= channels { return .None }
+        out.channels[i] = channel
+    }
+    .Some(out)
+}
+
+/// A device has a name, such as "MainAudioOut".
+priv fn is_name(at: u64) -> bool needs { std.Unsafe } {
+    for i in 0..NAME_BYTES {
+        let c = host.at<u8>(at).read_at(i)
+        if c == 0 { return i > 0 }
+        if c < 0x20 || c > 0x7E { return false }
+    }
+    false
+}
+
+/// Which commands there are, by number and size, for a message.
+fn describe_list(at: u64, k: Known) -> str needs { std.Unsafe } {
+    let .Some(found) = read_list(at, k) else { return "nothing" }
+    let f = FORMS[found.form]
+    let seen: Vec<(u8, u16)> = []
+    let place = at + LIST_HEADER
+    for _ in 0..found.commands {
+        let command = (host.at<u8>(place + f.id).read(), host.at<u16>(place + f.size).read())
+        if !seen.contains(command) { seen.push(command) }
+        place += command.1.to_u64()
+    }
+    std.text.join(["${c.0} of ${c.1} bytes" for c in seen], ", ")
+}
+
+/// The system's own shares when six channels become two, in 1/32768: front, centre, bass, back.
+priv const FRONT: i64 = 32768
+priv const CENTRE: i64 = 23167
+priv const BASS: i64 = 8224
+priv const BACK: i64 = 23167
+
+/// Writes the sink's frames to `to`, as pairs of 32-bit numbers.
+fn take_channels(s: Sink, samples: u64, to: u64) needs { std.Unsafe } {
+    let out = host.at<i32>(to)
+    for k in 0..samples {
+        let left = number_at(s, samples, 0, k).to_i64()
+        let right = if s.count > 1 { number_at(s, samples, 1, k).to_i64() } else { left }
+        if s.count == 6 {
+            let middle = number_at(s, samples, 2, k).to_i64() * CENTRE + number_at(s, samples, 3, k).to_i64() * BASS
+            left = (left * FRONT + middle + number_at(s, samples, 4, k).to_i64() * BACK) / FRONT
+            right = (right * FRONT + middle + number_at(s, samples, 5, k).to_i64() * BACK) / FRONT
+        }
+        out.write_at(k * 2, in_range(left))
+        out.write_at(k * 2 + 1, in_range(right))
+    }
+}
+
+/// Number `k` of the sink's channel `n`.
+priv fn number_at(s: Sink, samples: u64, n: u64, k: u64) -> i32 needs { std.Unsafe } { host.at<i32>(s.mix + s.channels[n].to_u64() * samples * 4).read_at(k) }
+
+priv fn in_range(v: i64) -> i32 { std.num.max(std.num.min(v, 0x7FFF_FFFF), -0x7FFF_FFFF).to_i32() }

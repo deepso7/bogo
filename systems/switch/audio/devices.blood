@@ -1,0 +1,67 @@
+/// The devices that sound can go to. Like the rest of the system, sound says that the console is docked:
+/// the television is the one that plays.
+namespace switch.audio
+
+priv const DEVICES: [str; 3] = ["AudioTvOutput", "AudioStereoJackOutput", "AudioBuiltInSpeakerOutput"]
+/// `nn::audio::AudioDeviceName`: text with a zero byte after it.
+priv const NAME_ROOM: u64 = 0x100
+
+fn Call.list_devices(c: Call) -> u64 needs { host.Native } {
+    let count = std.num.min(if c.arg32(1) >> 31 == 0 { c.arg32(1).to_u64() } else { 0 }, DEVICES.len())
+    for i in 0..count { if !c.put_name(c.arg(0) + i * NAME_ROOM, DEVICES[i]) { return 0 } }
+    count
+}
+
+fn Call.active_device(c: Call) -> u64 needs { host.Native } {
+    let _ = c.put_name(c.arg(0), DEVICES[0])
+    c.arg(0)
+}
+
+priv fn Call.put_name(c: Call, at: u64, name: str) -> bool needs { host.Native } {
+    if at >= host.ADDRESS_END || !host.can_write(c.guest, at, NAME_ROOM) {
+        let _ = c.bad_pointer()
+        return false
+    }
+    let _ = host.C.set(at, 0, NAME_ROOM)
+    let _ = host.C.copy_in(at, std.bytes.of_str(name))
+    true
+}
+
+/// Which of `DEVICES` the name at `at` is.
+priv fn Call.device_at(c: Call, at: u64) -> Option<u64> needs { host.Native } {
+    let text = host.guest_text(c.guest, at, NAME_ROOM - 1)?
+    for i in 0..DEVICES.len() { if std.text.from_utf8_lossy(text) == DEVICES[i] { return .Some(i) } }
+    .None
+}
+
+fn Call.set_volume(c: Call) -> u64 needs { host.Native } {
+    let v = c.fraction().read()
+    if c.device_at(c.arg(0)) is .Some(i) { c.with_table({ t => t.volumes[i] = if v >= 0.0 && v <= 128.0 { v } else { 1.0 } }) }
+    SUCCESS
+}
+
+/// The answer goes where fractions go.
+fn Call.volume(c: Call) -> u64 needs { host.Native } {
+    let v = if c.device_at(c.arg(0)) is .Some(i) { c.with_table({ t => t.volumes[i] }) } else { 1.0 }
+    host.at<[u32; 4]>(c.x + image.CTX_Q.to_u64()).write([0; 4])
+    c.fraction().write(v)
+    c.arg(0)
+}
+
+/// How loud the device that plays is.
+fn Call.device_volume(c: Call) -> f32 needs { host.C, std.Unsafe } { c.with_table({ t => t.volumes[0] }) }
+
+/// An event for when the device changes, which it never does. Only one at a time, as in the SDK.
+fn Call.notification(c: Call, which: u64) -> u64 needs { host.Native } {
+    let first = c.with_table { t =>
+        let before = t.acquired[which]
+        t.acquired[which] = 1
+        before == 0
+    }
+    if !first { return ALREADY }
+    // Nobody signals it.
+    let handle: u32 = 0
+    let result = c.make_event(c.arg(0), mut handle)
+    if result != SUCCESS { c.with_table({ t => t.acquired[which] = 0 }) }
+    result
+}

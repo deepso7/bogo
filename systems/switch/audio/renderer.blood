@@ -1,0 +1,598 @@
+/// `nn::audio::AudioRenderer`. On a Switch a service does the work on a processor of its own. But the
+/// program's SDK also has all of it for the main processor, for programs that ask for that. So we ask
+/// for it: two numbers in a copy of what the program passes.
+///
+/// The SDK then renders a frame of 5 ms whenever someone calls it, which a thread of ours does, a little
+/// before the frame is due. What it made is taken out of its memory; see list.blood.
+///
+/// How this can be done, and what goes wrong without each step, is from nxnative
+/// (dm/host/hle_audren.c), see NOTICE.
+namespace switch.audio
+
+/// Nobody changes it while the renderer is open.
+@repr(C) @derive(Copy)
+struct Renderer {
+    /// `FREE`, `TAKEN`, `STAND_IN` or `BUSY`.
+    kind: u32
+    /// The handle that signals the program's event, or 0.
+    event: u32
+    /// What the SDK calls it.
+    handle: [u64; 2]
+    /// The memory the program set aside, where the thread is.
+    program: u64
+    /// Memory of ours for the SDK, until the renderer closes.
+    known: Known
+    /// Memory of ours for the thread, `OWN_BYTES`. The next renderer in this place uses it again.
+    own: u64
+}
+
+const FREE: u32 = 0
+const TAKEN: u32 = 1
+/// It accepts everything and plays nothing, because the SDK can't do it. It has no thread: `tick` signals
+/// its event.
+const STAND_IN: u32 = 2
+/// It is being opened or closed, and no call finds it.
+const BUSY: u32 = 3
+
+const NO_RENDERER: Renderer = Renderer { kind: FREE, event: 0, handle: [0, 0], program: 0, known: Known { from: 0, to: 0, rate: 0, samples: 0, channels: 0 }, own: 0 }
+
+/// What the thread and the program's calls share. The program's own kind of lock guards it, at
+/// `PROGRAM_LOCK`, because the holder calls the SDK: that lock pauses with the program, and a thread
+/// that waits for it lends the holder its importance. A stand-in has no such lock and uses the table's.
+@repr(C) @derive(Copy)
+priv struct Shared {
+    started: u32
+    /// It was stopped, and the sound has yet to fade.
+    fading: u32
+    /// The program has passed something, at least once.
+    updated: u32
+    unused: u32
+    /// Frames ever rendered.
+    rendered: u64
+    /// Where the SDK leaves its result, or 0.
+    list: u64
+    /// Of work, in nanoseconds, since the last line about it.
+    work: u64
+    longest: u64
+    frames: u64
+    /// When a stand-in's event is due.
+    due: u64
+}
+
+/// Where things are in `Renderer.own`.
+priv const OWN_SHARED: u64 = 0
+/// 1 when the thread should end. It is read without a lock.
+priv const OWN_CLOSING: u64 = 0x100
+priv const OWN_PARAMETER: u64 = 0x140
+priv const OWN_HANDLE: u64 = 0x1C0
+/// The `Numbers` for the report, guarded by the line's lock.
+priv const OWN_NUMBERS: u64 = 0x200
+priv const OWN_WEIGHTS: u64 = 0x400
+/// Samples at 32 kHz, with some of the frame before in front.
+priv const OWN_LOW: u64 = 0x1000
+/// The frame on its way out: 240 pairs of numbers.
+priv const OWN_FRAME: u64 = 0x2000
+priv const FRAME: u64 = 240
+priv const FRAME_NS: u64 = 5_000_000
+priv const OWN_BYTES: u64 = 0x3000
+
+/// Where things are in the program's memory.
+priv const PROGRAM_THREAD: u64 = 0
+priv const PROGRAM_LOCK: u64 = 0x800
+priv const PROGRAM_STACK: u64 = 0x1000
+priv const STACK_BYTES: u64 = 0x1_0000
+priv const PROGRAM_BYTES: u64 = PROGRAM_STACK + STACK_BYTES
+
+/// The SDK's memory for one renderer can't be more than this.
+priv const MOST_MEMORY: u64 = 0x1000_0000
+
+// Opening
+
+fn Call.work_size(c: Call) -> u64 needs { host.Native } {
+    let .Some(p) = c.get<[u32; 16]>(c.arg(0)) else { return c.bad_pointer() }
+    if problem_with(p) is .None && p[PROCESSOR_WORD] == 0 {
+        if system_size(p) is .Some(size) { return std.num.max(size, PROGRAM_BYTES) }
+    }
+    if c.f.theirs[WORK_SIZE] == 0 { return PROGRAM_BYTES }
+    // Too much rather than too little.
+    std.num.max(c.size_for(p, c.arg(0)), PROGRAM_BYTES)
+}
+
+/// What the SDK needs for the renderer on the main processor. `at` is a place it can read from.
+priv fn Call.size_for(c: Call, p: [u32; 16], at: u64) -> u64 needs { host.Native } {
+    if p[PROCESSOR_WORD] == 1 { return c.theirs(WORK_SIZE, [at]) }
+    let copy = host.allocate(image.GUEST_PAGE) ?? return 0
+    host.at<[u32; 16]>(copy).write(on_main(p))
+    let size = c.theirs(WORK_SIZE, [copy])
+    let _ = host.C.munmap(copy, image.GUEST_PAGE)
+    size
+}
+
+/// The two numbers that make the SDK do it here, whenever it is called.
+priv fn on_main(p: [u32; 16]) -> [u32; 16] {
+    let out = p
+    out[PROCESSOR_WORD] = 1
+    out[STARTER_WORD] = 1
+    out
+}
+
+fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 needs { host.Native } {
+    let to = c.arg(0)
+    if !c.put<[u64; 2]>(to, [0, 0]) { return c.bad_pointer() }
+    let .Some(p) = c.get<[u32; 16]>(parameter) else { return c.bad_pointer() }
+    let theirs = if event == 0 { OPEN } else { OPEN_WITH_EVENT }
+    if p[PROCESSOR_WORD] == 1 && c.f.theirs[theirs] != 0 {
+        c.once(.OwnRenderer, "the program renders some of its sound itself, which bogo leaves to it and doesn't play")
+        return if event == 0 { c.theirs(OPEN, [to, parameter, work, size]) } else { c.theirs(OPEN_WITH_EVENT, [to, event, parameter, work, size]) }
+    }
+    let .Some(i) = c.take_place() else {
+        c.say("more than $MAX_RENDERERS renderers at once")
+        return NOT_FOUND
+    }
+    let handle: u32 = 0
+    if event != 0 {
+        let result = c.make_event(event, mut handle)
+        if result != SUCCESS {
+            c.set_place(i, NO_RENDERER)
+            return result
+        }
+    }
+    // From here on the program gets a renderer, even if it is one that plays nothing.
+    let r = Renderer { event: handle, program: work, ..c.with_table({ t => t.renderers[i] }) }
+    let why = missing(c.f, 0, RENDERER_NEEDS)
+    let problem = if !why.is_empty() { "this program's SDK has no renderer for the main processor that bogo knows. It lacks $why" }
+        else if problem_with(p) is .Some(it) { "the program's SDK is one that bogo doesn't know: its AudioRendererParameter $it" }
+        else if !c.prepare_program(work, size) { "the program set aside too little memory for its thread" }
+        else { c.open_theirs(p, mut r) }
+    if problem.is_empty() {
+        r.kind = TAKEN
+        c.set_place(i, r)
+        problem = c.start_thread(i, r)
+        if !problem.is_empty() {
+            c.set_place(i, Renderer { kind: BUSY, ..r })
+            let _ = c.theirs(CLOSE, r.handle)
+            c.give_back(mut r)
+        }
+    }
+    if !problem.is_empty() {
+        r.kind = STAND_IN
+        r.handle = [r.own, r.own]
+        c.set_place(i, r)
+        c.say("no sound from the renderer: $problem. The program goes on in silence")
+    } else { c.say("the program's own SDK renders ${p[RATE_WORD]} Hz, ${p[CHANNELS_WORD]} channels, up to ${p[4]} voices and ${p[6]} effects") }
+    let _ = c.put(to, r.handle)
+    SUCCESS
+}
+
+/// The place's own memory stays with it.
+priv fn Call.set_place(c: Call, i: u64, r: Renderer) needs { host.C, std.Unsafe } { c.with_table({ t => t.renderers[i] = Renderer { own: t.renderers[i].own, ..r } }) }
+
+/// A free place, whose memory may be there already.
+priv fn Call.take_place(c: Call) -> Option<u64> needs { host.Native } {
+    c.with_table { t =>
+        for i in 0..MAX_RENDERERS {
+            if t.renderers[i].kind != FREE { continue }
+            let own = if t.renderers[i].own != 0 { t.renderers[i].own } else { host.allocate(OWN_BYTES) ?? return .None }
+            let _ = host.C.set(own, 0, OWN_BYTES)
+            write_weights(own + OWN_WEIGHTS)
+            t.renderers[i].own = own
+            t.renderers[i].kind = BUSY
+            return .Some(i)
+        }
+        .None
+    }
+}
+
+/// Has the SDK open a renderer in memory of ours. Answers what went wrong, or "".
+priv fn Call.open_theirs(c: Call, p: [u32; 16], mut r: Renderer) -> str needs { host.Native } {
+    // At 32 kHz the SDK asks for a step that only the other processor has, and would crash without us.
+    if p[RATE_WORD] != 48000 && !c.has_no_upsampler() { return "bogo can't stop its SDK from asking for an upsampler" }
+    if c.f.theirs[GET_USER_ID] != 0 && c.theirs(GET_USER_ID, []) == 0 { return "bogo can't give its SDK the user id it asks for" }
+    let copy = r.own + OWN_PARAMETER
+    host.at<[u32; 16]>(copy).write(on_main(p))
+    let need = image.align_up(std.num.min(c.theirs(WORK_SIZE, [copy]), MOST_MEMORY), image.HOST_PAGE)
+    if need == 0 || need == MOST_MEMORY { return "its SDK asks for an unlikely amount of memory" }
+    let memory = host.allocate(need) ?? return "there is no memory for it"
+    if !host.share(c.host, memory, need, true) {
+        let _ = host.C.munmap(memory, need)
+        return "the program can't be given memory for it"
+    }
+    r.known = Known { from: memory, to: memory + need, rate: p[RATE_WORD], samples: p[SAMPLES_WORD], channels: p[CHANNELS_WORD] }
+    // Without the event: the SDK would keep the program's object, which may be gone by the next frame.
+    let result = c.theirs(OPEN, [r.own + OWN_HANDLE, copy, memory, need]) & 0xFFFF_FFFF
+    if result != SUCCESS {
+        c.give_back(mut r)
+        return "its SDK refuses to render on the main processor, with ${host.hex(result)}"
+    }
+    r.handle = host.at<[u64; 2]>(r.own + OWN_HANDLE).read()
+    ""
+}
+
+/// Frees the SDK's memory, which can be large. The SDK must have closed the renderer: with it goes
+/// everything that it keeps there, as nothing on the main processor renders by itself.
+priv fn Call.give_back(c: Call, mut r: Renderer) needs { host.Native } {
+    let (from, size) = (r.known.from, r.known.to - r.known.from)
+    r.known = NO_RENDERER.known
+    // Memory that the program may still use must stay.
+    if from != 0 && host.share(c.host, from, size, false) { let _ = host.C.munmap(from, size) }
+}
+
+/// Whether our answer replaced the SDK's: its function begins with a jump, or isn't there by that name.
+priv fn Call.has_no_upsampler(c: Call) -> bool needs { std.Unsafe } { c.f.upsampler != 0 && host.at<u32>(c.f.upsampler).read() >> 26 == 5 }
+
+/// Prepares the lock in the memory that the program set aside, which nobody else uses: on a Switch the
+/// service gets it. Answers whether it can be used.
+priv fn Call.prepare_program(c: Call, work: u64, size: u64) -> bool needs { host.Native } {
+    if c.f.render == 0 || work % image.GUEST_PAGE != 0 || size < PROGRAM_BYTES || !host.can_write(c.guest, work, PROGRAM_BYTES) { return false }
+    let _ = host.C.set(work, 0, PROGRAM_BYTES)
+    let _ = c.theirs(NEW_MUTEX, [work + PROGRAM_LOCK, 0, 0])
+    true
+}
+
+/// The most important one a program can have.
+priv const PRIORITY: u64 = 0
+
+/// Answers what went wrong, or "".
+priv fn Call.start_thread(c: Call, i: u64, r: Renderer) -> str needs { host.Native } {
+    locked(c.f.line, { => start_place(c.f.line, i) })
+    let thread = r.program + PROGRAM_THREAD
+    let result = c.theirs(CREATE_THREAD, [thread, c.f.render, i, r.program + PROGRAM_STACK, STACK_BYTES, PRIORITY]) & 0xFFFF_FFFF
+    if result == SUCCESS {
+        let _ = c.theirs(START_THREAD, [thread])
+        return ""
+    }
+    locked(c.f.line, { => end_place(c.f.line, c.host.clock, i) })
+    "the program's SDK can't make a thread, ${host.hex(result)}"
+}
+
+// The program's calls
+
+/// The renderer of the handle in the first two registers, if it is one of ours.
+priv fn Call.renderer(c: Call) -> Option<(u64, Renderer)> needs { host.Native } {
+    let handle = [c.arg(0), c.arg(1)]
+    c.with_table { t =>
+        for i in 0..MAX_RENDERERS { if is_open(t.renderers[i]) && t.renderers[i].handle == handle { return .Some((i, t.renderers[i])) } }
+        .None
+    }
+}
+
+priv fn is_open(r: Renderer) -> bool { r.kind == TAKEN || r.kind == STAND_IN }
+
+/// Passes a call with a handle on to the SDK as it is.
+priv fn Call.pass(c: Call, which: u64) -> u64 needs { host.Native } {
+    if c.f.theirs[which] == 0 { SUCCESS } else { c.theirs(which, [c.arg(0), c.arg(1), c.arg(2)]) }
+}
+
+priv fn Call.hold(c: Call, r: Renderer) needs { host.Native } { let _ = if r.kind == STAND_IN { host.C.mutex_lock(c.f.lock).to_u64() } else { c.theirs(LOCK, [r.program + PROGRAM_LOCK]) } }
+priv fn Call.release(c: Call, r: Renderer) needs { host.Native } { let _ = if r.kind == STAND_IN { host.C.mutex_unlock(c.f.lock).to_u64() } else { c.theirs(UNLOCK, [r.program + PROGRAM_LOCK]) } }
+
+priv fn shared_of(r: Renderer) -> std.ffi.MutPtr<Shared> needs { std.Unsafe } { host.at<Shared>(r.own + OWN_SHARED) }
+
+/// While it is stopped, a renderer computes nothing and its event stays silent, as on a Switch: the
+/// voices go on where they were.
+fn Call.set_started(c: Call, on: bool) -> u64 needs { host.Native } {
+    let which = if on { START } else { STOP }
+    let .Some(found) = c.renderer() else { return c.pass(which) }
+    let r = found.1
+    c.hold(r)
+    let answer = if r.kind == TAKEN { c.pass(which) } else { SUCCESS }
+    // Stopping answers nothing.
+    let result = if on { answer } else { SUCCESS }
+    if result & 0xFFFF_FFFF == SUCCESS {
+        let s = shared_of(r).read()
+        let stops = !on && s.started != 0
+        shared_of(r).write(Shared { started: if on { 1 } else { 0 }, fading: if stops { 1 } else { s.fading }, due: host.clock_time(c.host.clock), ..s })
+    }
+    c.release(r)
+    // Wakes the thread that calls `tick`.
+    if r.kind == STAND_IN { let _ = host.C.sem_post(c.f.bell) }
+    result
+}
+
+/// `nn::audio::AudioRendererState`: 0 for started.
+fn Call.state(c: Call) -> u64 needs { host.Native } {
+    let .Some(found) = c.renderer() else { return c.pass(STATE) }
+    if shared_of(found.1).read().started != 0 { 0 } else { 1 }
+}
+
+/// The SDK takes back the event's signal with each update, so that the program then waits for a frame
+/// that has what it passed. It does that to an event of its own, and the program waits for ours.
+///
+/// An update never renders and never waits, or a program that makes many for each of its pictures would
+/// be held up. Two without a frame in between make the SDK forget that an effect is new, and it crashes.
+/// A program that waits for its event before each update can't make them.
+fn Call.update(c: Call) -> u64 needs { host.Native } {
+    let .Some(found) = c.renderer() else { return c.pass(UPDATE) }
+    let r = found.1
+    c.hold(r)
+    let result = if r.kind == TAKEN { c.pass(UPDATE) } else { SUCCESS }
+    if result & 0xFFFF_FFFF == SUCCESS {
+        shared_of(r).write(Shared { updated: 1, ..shared_of(r).read() })
+        let _ = host.clear_signal(c.host, r.event)
+    }
+    c.release(r)
+    result
+}
+
+fn Call.close(c: Call) -> u64 needs { host.Native } {
+    let .Some(found) = c.renderer() else { return c.pass(CLOSE) }
+    let (i, r) = found
+    // Only one of two threads that close it goes on.
+    let first = c.with_table { t =>
+        let open = is_open(t.renderers[i])
+        t.renderers[i].kind = BUSY
+        open
+    }
+    if !first { return SUCCESS }
+    if r.kind == TAKEN {
+        host.Call.store(c.host.routines.store, r.own + OWN_CLOSING, 1)
+        // It notices within a frame, and lets the sound fade.
+        let _ = c.theirs(WAIT_THREAD, [r.program + PROGRAM_THREAD])
+        let _ = c.theirs(DESTROY_THREAD, [r.program + PROGRAM_THREAD])
+        // After an update that another thread is in the middle of.
+        c.hold(r)
+        let _ = c.pass(CLOSE)
+        c.release(r)
+        c.give_back(mut r)
+    }
+    c.set_place(i, NO_RENDERER)
+    SUCCESS
+}
+
+// Rendering
+
+/// Has the SDK render a frame, and writes it to `to` as 240 pairs of numbers. The caller holds the
+/// program's lock.
+priv fn Call.render(c: Call, r: Renderer, to: u64) needs { host.Native } {
+    let start = host.monotonic()
+    let result = c.theirs(EXECUTE, r.handle) & 0xFFFF_FFFF
+    let s = shared_of(r).read()
+    s.rendered += 1
+    let _ = host.C.set(to, 0, FRAME * 8)
+    if result != SUCCESS { c.once(.BadFrame, "the program's SDK fails to render, with ${host.hex(result)}") } else {
+        // Nothing much can be in it before the program has said what to play.
+        if s.list == 0 && s.updated != 0 && (s.rendered % 16 == 0 || s.rendered < 16) { s.list = find_list(r.known) ?? 0 }
+        let found: Option<Found> = if s.list == 0 { .None } else { read_list(s.list, r.known) }
+        if found is .Some(it) && it.sink is .Some(sink) { take_frame(r, sink, to) }
+        if s.rendered == LONG_ENOUGH && s.updated != 0 { c.check_result(r, s, found) }
+    }
+    let took = host.monotonic() - start
+    shared_of(r).write(Shared { work: s.work + took, longest: std.num.max(s.longest, took), frames: s.frames + 1, ..s })
+}
+
+/// Five seconds.
+priv const LONG_ENOUGH: u64 = 1000
+
+/// Says so if the sound isn't where we look for it.
+priv fn Call.check_result(c: Call, r: Renderer, s: Shared, found: Option<Found>) needs { host.Native } {
+    let .Some(it) = found else {
+        c.once(.NoResult, "no sound from the renderer: what the program's SDK renders isn't where bogo looks for it. This version of the SDK is one that bogo doesn't know")
+        return
+    }
+    if it.sink is .None { c.once(.NoSink, "the renderer has no device to play on after five seconds. Its commands: ${describe_list(s.list, r.known)}") }
+}
+
+priv fn take_frame(r: Renderer, sink: Sink, to: u64) needs { host.C, std.Unsafe } {
+    let samples = r.known.samples.to_u64()
+    if r.known.rate == 48000 {
+        take_channels(sink, samples, to)
+        return
+    }
+    take_channels(sink, samples, r.own + OWN_LOW + BEFORE_BYTES)
+    resample(r.own + OWN_WEIGHTS, r.own + OWN_LOW, samples, to)
+}
+
+// The thread
+
+/// How many frames of sound to be ahead of what is heard: three of the renderer's. After each time that
+/// wasn't enough it is half as many more, up to a fifth of a second.
+priv const FEWEST_AHEAD: u64 = 3 * FRAME
+priv const MOST_AHEAD: u64 = 40 * FRAME
+
+/// How long after a frame the next one is due, when the thread is `there` frames ahead and should be
+/// `ahead`. A device takes sound in larger pieces than a frame. Frames made as fast as it takes them would
+/// come several at once, and a program that adds sound with each would leave holes in it: Animal Crossing's
+/// voices crackled so in nxnative. So the clock sets the pace, and a tenth more or less makes up for the
+/// difference. Other sound that waits already is a reason to go slower, not to stop.
+fn pace(there: u64, ahead: u64) -> u64 {
+    if there > ahead { FRAME_NS + FRAME_NS / 10 } else if there + FRAME < ahead { FRAME_NS - FRAME_NS / 10 } else { FRAME_NS }
+}
+
+/// When the next frame is due after one that was due at `due`. If the thread woke late, those it missed
+/// follow at once, or it would lose its lead little by little. After more than it could ever be ahead,
+/// it begins anew.
+fn due_after(due: u64, now: u64, there: u64, ahead: u64) -> u64 {
+    let next = due + pace(there, ahead)
+    if next + MOST_AHEAD / FRAME * FRAME_NS < now { now } else { next }
+}
+
+/// If the machine takes nothing for so long, or so many frames wait, frames are still made by the clock
+/// but dropped. With a frame more there is always room in the line.
+priv const STALLED_NS: u64 = 100_000_000
+const MOST_THERE: u64 = 28_000
+
+/// When a renderer's frames are due. Frames follow each other at once only while some are overdue, and never
+/// more than `MOST_AHEAD` are: whatever the machine does, the clock sets the pace after that.
+@derive(Copy)
+struct Timing {
+    /// By the program's clock.
+    due: u64
+    /// How many frames of sound to be ahead.
+    ahead: u64
+    /// Since the last line about it.
+    late: u32
+    /// The lead is being built. Until it is there, no frame counts as late.
+    filling: bool
+    /// The machine takes nothing, or too much waits: frames are dropped.
+    full: bool
+    /// What the machine had played when that last changed, and when it was.
+    heard: u64
+    moved: u64
+}
+
+fn new_timing(now: u64) -> Timing {
+    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now }
+    t.fill(now)
+    t
+}
+
+/// Makes a whole lead overdue.
+priv fn Timing.fill(mut t: Timing, now: u64) {
+    t.filling = true
+    t.due = std.u64.saturating_sub(now, t.ahead / FRAME * FRAME_NS)
+}
+
+/// A frame is made now, with the thread `there` frames ahead and `done` played. Decides what becomes of it
+/// and when the next one is due.
+fn Timing.begin(mut t: Timing, now: u64, there: u64, done: u64) {
+    if done != t.heard || there == 0 {
+        t.heard = done
+        t.moved = now
+    }
+    let was_full = t.full
+    t.full = now - t.moved > STALLED_NS || there > MOST_THERE
+    if t.full {
+        // Nothing is gained by making up for frames that are dropped.
+        if !was_full { t.due = now }
+        t.due = due_after(t.due, now, t.ahead, t.ahead)
+        return
+    }
+    if was_full { t.fill(now) }
+    if t.filling && there + FRAME > t.ahead {
+        t.filling = false
+        t.due = now
+    }
+    t.due = due_after(t.due, now, there, t.ahead)
+}
+
+/// The sound had run out before the frame came.
+fn Timing.ran_out(mut t: Timing, now: u64) {
+    if t.filling { return }
+    t.late += 1
+    t.ahead = std.num.min(t.ahead + t.ahead / 2, MOST_AHEAD)
+    t.fill(now)
+}
+
+/// As important as Android's own threads for sound.
+priv const NICE: i32 = -16
+
+/// For the report, since the last line about them.
+@repr(C) @derive(Copy)
+priv struct Numbers { due: u32, late: u32, frames: u64, work: u64, longest: u64, gaps: u64, ahead: u64 }
+
+/// The life of the thread of renderer `i`, which is what the program's SDK passes on for us. The program
+/// could call this too.
+fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
+    if i >= MAX_RENDERERS { return }
+    let r = c.with_table({ t => t.renderers[i] })
+    // It may be closing already.
+    if (r.kind != TAKEN && r.kind != BUSY) || r.program == 0 || host.Call.swap(c.host.routines.swap, r.own + OWN_CLOSING + 4, 0, 1) != 0 { return }
+    host.name_thread("bogo renderer")
+    host.set_own_nice(NICE)
+    let (line, clock) = (c.f.line, c.host.clock)
+    let to = r.own + OWN_FRAME
+    let count = 0u64
+    let volume = 0.0f32
+    let gaps_before = gaps(line) ?? 0
+    let timing = new_timing(host.clock_time(clock))
+    while true {
+        let closing = host.Call.load(c.host.routines.load, r.own + OWN_CLOSING) != 0
+        let now = host.clock_time(clock)
+        if !closing && now < timing.due {
+            host.sleep_on(clock, timing.due - now)
+            continue
+        }
+        let (there, done) = locked(line, { => (ahead_of(line, clock, i), played(line, clock)) })
+        timing.begin(now, there, done)
+
+        c.hold(r)
+        let s = shared_of(r).read()
+        // The last frame before silence fades, and the first one after it rises.
+        let next = if s.started != 0 && s.fading == 0 && !closing && !timing.full { c.device_volume() } else { 0.0 }
+        let works = s.started != 0 || (s.fading != 0 && volume > 0.0)
+        if works { c.render(r, to) }
+        shared_of(r).write(Shared { fading: 0, ..shared_of(r).read() })
+        // Under the lock, so that no update comes between the frame and its signal.
+        if s.started != 0 { let _ = host.signal(c.host, r.event) }
+        c.release(r)
+
+        let is_silent = volume == 0.0 && next == 0.0
+        let was_late = locked(line) { =>
+            if timing.full && is_silent { return false }
+            let empty = ahead_of(line, clock, i) == 0
+            add_rendered(line, clock, i, to, FRAME, volume, next)
+            empty
+        }
+        volume = next
+        if was_late && !is_silent && !closing { timing.ran_out(host.clock_time(clock)) }
+        if works { count += 1 }
+        if count == LONG_ENOUGH || closing {
+            let gaps_now = gaps(line) ?? gaps_before + timing.late.to_u64()
+            c.pass_numbers(r, timing.late, std.u64.saturating_sub(gaps_now, gaps_before), timing.ahead)
+            gaps_before = gaps_now
+            timing.late = 0
+            count = 0
+        }
+        if closing { break }
+    }
+    locked(line, { => end_place(line, clock, i) })
+}
+
+/// Signals the events of started stand-ins that are due, and answers whether there are any to call this
+/// for again. For the same threads as `tell`.
+pub fn tick(a: Audio) -> bool needs { host.Native } {
+    let f = host.at<Fixed>(a.address).read()
+    if f.host == 0 { return false }
+    let h = host.at<host.Host>(f.host).read()
+    let now = host.clock_time(h.clock)
+    let (events, any): (Vec<u32>, bool) = ([], false)
+    let _ = host.C.mutex_lock(f.lock)
+    for r in host.at<Table>(f.table).read().renderers {
+        if r.kind != STAND_IN { continue }
+        let s = shared_of(r).read()
+        if s.started == 0 { continue }
+        any = true
+        if now >= s.due {
+            events.push(r.event)
+            shared_of(r).write(Shared { due: std.num.max(s.due + FRAME_NS, now), ..s })
+        }
+    }
+    let _ = host.C.mutex_unlock(f.lock)
+    for event in events { if event != 0 { let _ = host.signal(h, event) } }
+    any
+}
+
+/// Writing the report takes long, so another thread does it.
+priv fn Call.pass_numbers(c: Call, r: Renderer, late: u32, gaps: u64, ahead: u64) needs { host.Native } {
+    c.hold(r)
+    let s = shared_of(r).read()
+    shared_of(r).write(Shared { work: 0, longest: 0, frames: 0, ..s })
+    c.release(r)
+    if s.frames == 0 { return }
+    locked(c.f.line, { => host.at<Numbers>(r.own + OWN_NUMBERS).write(Numbers { due: 1, late, frames: s.frames, work: s.work, longest: s.longest, gaps, ahead }) })
+    let _ = host.C.sem_post(c.f.bell)
+}
+
+/// Writes lines that are due to the report. Any thread but the renderers' may call this, holding no lock.
+pub fn tell(a: Audio) needs { host.Native } {
+    let f = host.at<Fixed>(a.address).read()
+    if f.host == 0 { return }
+    for i in 0..MAX_RENDERERS {
+        let _ = host.C.mutex_lock(f.lock)
+        let own = host.at<Table>(f.table).read().renderers[i].own
+        let _ = host.C.mutex_unlock(f.lock)
+        if own == 0 { continue }
+        let at = host.at<Numbers>(own + OWN_NUMBERS)
+        let n = locked(f.line) { =>
+            let n = at.read()
+            at.write(Numbers { due: 0, ..n })
+            n
+        }
+        if n.due != 0 { host.note(host.at<host.Host>(f.host).read(), numbers_line(i, n)) }
+    }
+}
+
+fn numbers_line(i: u64, n: Numbers) -> str {
+    let each = n.work / std.num.max(n.frames, 1)
+    "sound: renderer $i made ${n.frames} frames of 5 ms in ${host.milliseconds(each)} ms each, longest ${host.milliseconds(n.longest)}, ${n.late} late, ${n.gaps} gaps, ${n.ahead / 48} ms ahead"
+}

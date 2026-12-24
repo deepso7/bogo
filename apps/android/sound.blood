@@ -44,7 +44,32 @@ priv struct Sound {
     condition: u64
     /// Guards `written` against two of the program's threads playing at once.
     writer_lock: u64
+    /// Only the audio thread uses it.
+    fade: Fade
 }
+
+/// A sound that is cut off would crackle, and so would one that goes on in its middle.
+@repr(C) @derive(Copy)
+priv struct Fade {
+    /// The last frame that was played, and the one that dies away because no other followed.
+    last: [i32; 2]
+    held: [i32; 2]
+    /// How loud that still is, and how loud new frames are. Out of `FADE`.
+    falling: u32
+    rising: u32
+    /// The last callback ended without frames.
+    stopped: u32
+    unused: u32
+}
+
+/// Frames: 5 ms.
+priv const FADE: u32 = 240
+/// So long after it began, the device has played it too.
+priv const FADE_NS: i64 = 30_000_000
+/// A sound that ended as quietly as this has not been cut off, and the next one begins at once.
+priv const QUIET: i32 = 64
+
+priv const NO_FADE: Fade = Fade { last: [0, 0], held: [0, 0], falling: 0, rising: FADE, stopped: 1, unused: 0 }
 
 priv const SOUND_WRITTEN: u64 = 0
 priv const SOUND_TAKEN: u64 = 8
@@ -53,11 +78,13 @@ priv const SOUND_FLOWING: u64 = 24
 priv const SOUND_MUTED: u64 = 28
 priv const SOUND_BELL: u64 = 32
 priv const SOUND_STREAM: u64 = 40
+/// Where `fade` is.
+priv const SOUND_FADE: u64 = SOUND_WANTED + 40
 priv const SOUND_LOCKS: u64 = 0x800
 priv const SOUND_FRAMES: u64 = 0x1000
 
 priv const NO_SOUND: Sound = Sound {
-    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, unused_too: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0
+    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, unused_too: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
 }
 
 shareable extern service Audio {
@@ -117,7 +144,44 @@ priv fn put_frames(sound: u64, from: u64, count: u64, most: u64) -> u64 needs { 
     n
 }
 
-/// Fills `to` with `count` frames, silent where the ring has none.
+/// Lets the sound fade where the ring's frames stop in `to`, after the first `n` of its `count`, and rise
+/// again where they go on.
+priv fn smooth(at: std.ffi.MutPtr<Fade>, to: u64, n: u64, count: u64) needs { std.Unsafe } {
+    let f = at.read()
+    let samples = host.at<i16>(to)
+    let i: u64 = 0
+    while i < n && (f.falling != 0 || f.rising != FADE) {
+        for (side, held) in [(0u64, f.held[0]), (1, f.held[1])] {
+            let v = samples.read_at(i * 2 + side).to_i32() * f.rising.to_i32() + held * f.falling.to_i32()
+            samples.write_at(i * 2 + side, std.num.clamp(v / FADE.to_i32(), -32768, 32767).to_i16())
+        }
+        f.rising = std.num.min(f.rising + 1, FADE)
+        f.falling = std.u32.saturating_sub(f.falling, 1)
+        i += 1
+    }
+    if n != 0 { f.last = [samples.read_at(n * 2 - 2).to_i32(), samples.read_at(n * 2 - 1).to_i32()] }
+    if n == count {
+        f.stopped = 0
+        at.write(f)
+        return
+    }
+    if f.stopped == 0 || n != 0 {
+        let was_cut = std.num.max(f.last[0], -f.last[0]) > QUIET || std.num.max(f.last[1], -f.last[1]) > QUIET
+        f.held = f.last
+        f.falling = if was_cut { FADE } else { 0 }
+        f.rising = if was_cut { 0 } else { FADE }
+        f.stopped = 1
+    }
+    i = n
+    while i < count && f.falling != 0 {
+        for (side, held) in [(0u64, f.held[0]), (1, f.held[1])] { samples.write_at(i * 2 + side, (held * f.falling.to_i32() / FADE.to_i32()).to_i16()) }
+        f.falling -= 1
+        i += 1
+    }
+    at.write(f)
+}
+
+/// Fills `to` with `count` frames, silent where the ring has none but for a short fade.
 priv fn fill(sound: u64, to: u64, count: u64) needs { host.Native } {
     let r = routines_in(sound)
     let taken = host.load_long(r, sound + SOUND_TAKEN)
@@ -125,6 +189,7 @@ priv fn fill(sound: u64, to: u64, count: u64) needs { host.Native } {
     let n = if muted { 0u64 } else { std.num.min(count, host.load_long(r, sound + SOUND_WRITTEN) - taken) }
     copy_frames(sound, taken, n, { place, done, size => host.C.copy(to + done, place, size) })
     let _ = host.C.set(to + n * FRAME_BYTES, 0, (count - n) * FRAME_BYTES)
+    smooth(host.at<Fade>(sound + SOUND_FADE), to, n, count)
     if muted { return }
     host.store_long(r, sound + SOUND_TAKEN, taken + n)
     // A program that stops playing leaves one gap, not one for every callback from then on.
@@ -200,7 +265,7 @@ priv fn change_sound(sound: u64, change: Sound -> Sound) needs { host.C, std.Uns
 priv const SOUND_WANTED: u64 = 56 + 80
 
 priv fn set_active(sound: u64, active: bool) needs { host.Native } {
-    // The callback goes silent at once. The stream follows when its thread gets to it.
+    // The callback goes silent within a few milliseconds. The stream follows when its thread gets to it.
     host.Call.store(routines_in(sound).store, sound + SOUND_MUTED, if active { 0 } else { 1 })
     change_sound(sound, { s => Sound { active: if active { 1 } else { 0 }, ..s } })
 }
@@ -213,6 +278,14 @@ priv fn sound_thread(sound: u64) -> u64 {
         keep_stream(sound)
     } }
     0
+}
+
+priv fn wants_sound(sound: u64) -> bool needs { host.C, std.Unsafe } {
+    let lock = host.at<Sound>(sound).read().lock
+    let _ = host.C.mutex_lock(lock)
+    let s = host.at<Sound>(sound).read()
+    let _ = host.C.mutex_unlock(lock)
+    s.used != 0 && s.active != 0
 }
 
 priv fn keep_stream(sound: u64) needs { host.Native, Audio } {
@@ -237,6 +310,13 @@ priv fn keep_stream(sound: u64) needs { host.Native, Audio } {
         playing = s.used != 0 && s.active != 0
         if !playing {
             if stream != 0 {
+                // Until the end of the sound has been heard, which the callback lets fade.
+                let _ = host.C.nanosleep([0, FADE_NS], 0)
+                if wants_sound(sound) {
+                    // The app is back already, and the stream never stopped.
+                    playing = true
+                    continue
+                }
                 let _ = Audio.pause(stream)
                 host.android_log("sound: the device ran out ${s.gaps} times, and its buffer is ${s.buffer} frames now")
             }

@@ -42,15 +42,34 @@ fn Call.acquire(c: Call, window: u64, index_at: u64) -> u64 needs { std.Unsafe }
     w.fences[k]
 }
 
-/// `nvnQueuePresentTexture(queue, window, index)`. Waits while the program is two frames ahead.
+/// The console's screen shows 60 pictures a second.
+priv const TURN_NS: u64 = 16_666_667
+/// A picture that is less late than this doesn't move the ones after it.
+priv const EARLY_ENOUGH_NS: u64 = 4_000_000
+/// Longer than any program means.
+priv const MAX_TURNS: u32 = 8
+
+/// When the picture after one that stays for `interval` turns may come. That one was due at `due`, and
+/// comes `now` or, if that's earlier, when it's due.
+fn due_after(due: u64, now: u64, interval: u32) -> u64 {
+    let start = if now > due && now - due > EARLY_ENOUGH_NS { now } else { due }
+    start + TURN_NS * std.num.min(interval, MAX_TURNS).to_u64()
+}
+
+/// `nvnQueuePresentTexture(queue, window, index)`. Waits while the program is two frames ahead, and until
+/// the picture before was there as long as the program wants. Programs keep their speed that way, and the
+/// device's screen may be faster than the console's.
 fn Call.present(c: Call) needs { Native } {
     let w = host.at<Window>(c.arg(1)).read()
     let k = c.int(2)
     if k >= w.made.count { return }
-    if w.made.interval > 1 { c.missing(NOTE_WINDOW, 0) { "each frame shown ${w.made.interval} times" } }
     let q = host.at<Queue>(c.arg(0)).read()
     let .Some(t) = host.at<Texture>(w.made.textures[k]).read().shape() else { return }
     if w.crop != [0u32; 4] && w.crop != [0, 0, t.width, t.height] { c.missing(NOTE_WINDOW, 1) { "a window that shows a part of its textures: ${w.crop[2]} by ${w.crop[3]} at ${w.crop[0]}, ${w.crop[1]}" } }
+    let clock = host.host_of(c.guest).clock
+    let now = host.clock_time(clock)
+    if w.made.interval != 0 && w.due > now { host.sleep_on(clock, w.due - now) }
+    w.due = due_after(w.due, now, w.made.interval)
     let fence = switch.graphics.show(c.graphics(), gfx.Slice { texture: c.real_texture(t) }, host.at<Device>(q.device).read().upper_left == 0)
     host.at<Queue>(c.arg(0)).write(Queue { fence, ..q })
     w.fences[k] = fence

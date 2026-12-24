@@ -90,6 +90,7 @@ For each feature:
 | Compute | The same tables. An indirect dispatch reads its counts on the GPU, but a shader that asks for the counts gets those of the submission |
 | Counters | Samples are counted by the GPU; the time is the CPU's at submission. The GPU's own clock would need a conversion that no game showed a need for |
 | Render conditions | Decided on the CPU when the draw is recorded, if the numbers are there. If the GPU still has them, it draws: too much is seen sooner than a black picture |
+| Present intervals | The thread that presents waits until the last picture has had its turns of 1/60 second. Counting the screen's own turns would make a program twice as fast on a screen with 120 Hz |
 | Multisampling | Vulkan's own samples and `Resolve`. The samples are never in the program's memory |
 | Separate textures and samplers | The two handles are joined when a draw needs them |
 | Transform feedback | Left out: nothing in nxnative's notes says that either game uses it |
@@ -128,7 +129,7 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 - Clears of some channels only, scaled or mirrored slices of volumes, shaders that read a stencil, copies between formats of whole numbers and of fractions.
 - Counters other than samples and times. They write zeros.
 - Vertices that stay for more than one instance, 8-bit indices, polygons drawn as lines, more than one viewport.
-- Windows that show a part of a texture, and present intervals above 1.
+- Windows that show a part of a texture.
 - Buffers of texels that don't start at a multiple of 256.
 
 `nvnTextureReadTexels` reads the program's memory. What the GPU drew is only there after a copy to a buffer, or another use of that memory: see `pkg/gfx`.

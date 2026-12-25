@@ -62,7 +62,7 @@ What is promised once `Commit` has answered that it worked:
 Why nothing can do worse. These hold after every single step, whatever fails or stops:
 
 - A copy of the save is the folder `save`, or one with a number. It is never changed, and only `save.part`, once it is complete, becomes one.
-- The last commit is the newest copy that is whole: the highest number first, then `save`. One that was cut off doesn't match the digest in its name. If a copy can't be read, no older one is taken for it: the mount fails, and the next try looks again.
+- The last commit is the newest copy that is whole: the highest number first, then `save`. One that was cut off doesn't match the digest in its name. If a copy can't be read, no older one is taken for it: the mount fails, and the next try looks again. Numbers begin again once the last copy is `save`. If the power goes before the disk has that name, that copy comes back with its number beside a newer one that wasn't confirmed, and either may be taken.
 - A copy is confirmed once `fsync` has worked for its files, and then for the folder that has its name. Until then nothing older is removed or renamed. So there is always a confirmed copy, except of a save that never had one.
 - When the last commit is confirmed, the others are removed, and then it is renamed to `save`. If another one had a number, the disk has to confirm their removal before that, since `save` counts as the oldest.
 

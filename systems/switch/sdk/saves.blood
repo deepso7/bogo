@@ -28,11 +28,11 @@ namespace switch.sdk
 struct Save { beside: host.Root, name: str, memory: u64 }
 
 /// What this process knows of a save: the number of the last commit that it made, if that was never confirmed, or
-/// 0, and what the storage can do.
+/// 0, what the storage can do, and the highest number that it has used.
 @repr(C) @derive(Copy)
-struct Memory { loose: u64, syncs: host.Syncs }
+struct Memory { loose: u64, syncs: host.Syncs, highest: u64 }
 
-const NOTHING_KNOWN: Memory = Memory { loose: 0, syncs: host.NOT_ASKED }
+const NOTHING_KNOWN: Memory = Memory { loose: 0, syncs: host.NOT_ASKED, highest: 0 }
 
 priv fn Save.recall(s: Save) -> Memory needs { std.Unsafe } { if s.memory == 0 { NOTHING_KNOWN } else { host.at<Memory>(s.memory).read() } }
 
@@ -105,7 +105,6 @@ priv const GONE: str = ".new.gone"
 
 /// Puts the last commit on the disk and in its place, and removes the others. If the disk refuses, or can't be read,
 /// everything that is whole stays as it is for another try, and a program can still get the last commit from there.
-/// If there is nothing but torn copies, an empty save takes their place.
 fn Save.settle(s: Save) -> Settled needs { host.Disk, std.Unsafe } {
     let m = s.recall()
     let settled = s.settle_with(mut m)
@@ -121,15 +120,10 @@ priv fn Save.settle_with(s: Save, mut m: Memory) -> Settled needs { host.Disk } 
     if copies.len() == 1 && copies[0] == s.name { return .InPlace }
     let torn: Vec<str> = []
     let found = s.last(copies, mut torn)
-    // Before the torn ones go: without them, nothing would tell the next start that there has to be a folder.
-    let made = found == .Missing && torn.len() > 0 && r.make_folder([s.name.clone()])
-    if made { let _ = r.keep_folder([], mut m.syncs) }
     // Whatever else happens. They may take the room that the program needs to start.
-    let removed = true
-    for name in torn { removed = s.drop(name) && removed }
+    for name in torn { let _ = s.drop(name) }
     let last = match found {
         .Found(name, _) => name
-        .Missing => return if made || torn.len() > 0 && r.make_folder([s.name.clone()]) { .InPlace } else if removed { .Missing } else { .Unknown }
         other => return other
     }
     let kept = r.keep_all([last.clone()], mut m.syncs)
@@ -199,7 +193,7 @@ fn Save.commit(s: Save) -> bool needs { host.C, host.Disk, std.Unsafe } {
     // Never one that there was before, even if the disk has a copy under it that nobody sees any more: this one
     // would take its place before it is confirmed. Two commits are never as close as a few nanoseconds, so that also
     // holds if somebody sets the clock back.
-    let number = host.Disk.time()
+    let number = std.num.max(host.Disk.time(), std.u64.saturating_add(s.recall().highest, 1))
     for name in copies { if s.numbered(name) is .Some(n) { number = std.num.max(number, std.u64.saturating_add(n.0, 1)) } }
     if !r.remove_all(s.place(".part")) { return false }
     if !r.copy_all(s.work(), s.place(".part")) || !s.publish(number) {
@@ -210,7 +204,7 @@ fn Save.commit(s: Save) -> bool needs { host.C, host.Disk, std.Unsafe } {
     // While the disk refuses, one more copy would stay with every commit. This one nobody ever relied on.
     let m = s.recall()
     if m.loose != 0 { for name in copies { if s.numbered(name) is .Some(n) && n.0 == m.loose { let _ = s.drop(name) } } }
-    s.remember(Memory { loose: number, ..m })
+    s.remember(Memory { loose: number, highest: number, ..m })
     true
 }
 
@@ -221,8 +215,8 @@ priv fn Save.publish(s: Save, number: u64) -> bool needs { host.Disk } {
 
 /// Finishes what the last run may have left of the save in the folder `path`. Answers what may be opened there
 /// without the SDK's own functions: `path`, or nothing if the last commit isn't there. Whoever starts a program takes
-/// this answer for everything but the SDK, which finds the commit wherever it is. A `path` where no save has ever
-/// been is the answer too, for whoever opens it to complain.
+/// this answer for everything but the SDK, which finds the commit wherever it is. Where there is no save yet, this
+/// makes an empty one, if the folder around it is there.
 pub fn recover_save(path: str) -> str needs { host.C, host.Entry, std.Unsafe } { provide { host.Disk.System } { recover(path) } }
 
 /// What to say if that is nothing.
@@ -230,23 +224,24 @@ pub const NOT_IN_PLACE: str = "warning: the last commit of the save can't be put
 
 fn recover(path: str) -> str needs { host.C, host.Disk, host.Entry, std.Unsafe } {
     if path.is_empty() { return "" }
-    let settled = settle_at(path)
     // One thing that can't be read once is no reason to hide the save for the whole run.
-    if settled == .Unknown { settled = settle_at(path) }
-    match settled {
-        .InPlace | .Missing => path.clone()
-        _ => ""
-    }
+    try_recover(path) ?? try_recover(path) ?? ""
 }
 
-/// `InPlace` too if there are other copies, but none is newer.
-priv fn settle_at(path: str) -> Settled needs { host.C, host.Disk, host.Entry, std.Unsafe } {
+/// `.None` if something can't be read.
+priv fn try_recover(path: str) -> Option<str> needs { host.C, host.Disk, host.Entry, std.Unsafe } {
     let root = host.try_root(beside(path))
-    if !root.exists() { return if root.is_missing() { .Missing } else { .Unknown } }
+    if !root.exists() { return if root.is_missing() { .Some(path.clone()) } else { .None } }
     let s = save_in(root, path, 0)
-    let settled = s.settle()
+    let in_place: Option<bool> = match s.settle() {
+        .InPlace => .Some(true)
+        .Found(name, _) => .Some(name == s.name)
+        // Whoever starts a program needs a folder. If something else has the name, such as a link, they open that.
+        .Missing => .Some(root.make_folder([s.name.clone()]) || (s.copies() ?? [""]).is_empty())
+        .Unknown => .None
+    }
     root.close()
-    if settled is .Found(name, _) && name == s.name { .InPlace } else { settled }
+    .Some(if in_place? { path.clone() } else { "" })
 }
 
 fn save_in(root: host.Root, path: str, memory: u64) -> Save { Save { beside: root, name: std.path.file_name(path) ?? "save", memory } }

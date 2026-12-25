@@ -103,7 +103,7 @@ test "the clock sets the pace, and other sound that waits only slows it a little
 
 /// A renderer's thread and a machine, with a clock of their own.
 @derive(Copy)
-priv struct Scene { t: Timing, now: u64, there: u64, done: u64, silent: bool, taken_at: u64, behind: u64, paused: u64 }
+priv struct Scene { t: Timing, now: u64, there: u64, done: u64, silent: bool, taken_at: u64, behind: u64, paused: u64, mute: bool }
 
 /// Lets `ns` pass, and answers how many frames were made. Making one takes 0.1 ms. Every `every` ns the
 /// machine takes up to `piece` frames of sound. `forgets` is one that never says that anything waits.
@@ -117,10 +117,8 @@ priv fn Scene.run(mut s: Scene, ns: u64, piece: u64, every: u64, forgets: bool) 
             // One more goes out while it fades.
             let dropped = s.t.full && s.silent
             let there = s.there
-            let empty = there == 0
             if !dropped { s.there += FRAME }
-            s.t.look_back(s.now, s.behind)
-            if empty && !dropped && !s.t.full { s.t.ran_out(s.now, s.paused) } else { s.t.ease(s.now, there) }
+            s.t.learn(s.now, Look { left: there, silent: s.mute || s.t.full, before: s.behind, behind: s.behind, paused: s.paused })
             s.silent = s.t.full
             made += 1
             s.now += 100_000
@@ -133,7 +131,21 @@ priv fn Scene.run(mut s: Scene, ns: u64, piece: u64, every: u64, forgets: bool) 
     made
 }
 
-priv fn new_scene() -> Scene { Scene { t: new_timing(1_000_000_000, 0), now: 1_000_000_000, there: 0, done: 0, silent: true, taken_at: 1_000_000_000, behind: 0, paused: 0 } }
+priv fn new_scene() -> Scene { Scene { t: new_timing(1_000_000_000, 0), now: 1_000_000_000, there: 0, done: 0, silent: true, taken_at: 1_000_000_000, behind: 0, paused: 0, mute: false } }
+
+/// The program is paused and goes on.
+priv fn Scene.pause(mut s: Scene) {
+    s.behind += 7_000_000_000
+    s.paused = s.now
+}
+
+/// Nothing is made for `ms`, and what waits is heard.
+priv fn Scene.stall(mut s: Scene, ms: u64) {
+    s.now += ms * 1_000_000
+    let heard = std.num.min(s.there, ms * 48)
+    s.there -= heard
+    s.done += heard
+}
 
 /// About 200 frames a second, but for one lead that may be built.
 priv fn is_steady(made: u64, seconds: u64) -> bool { made >= seconds * 198 && made <= seconds * 202 + 45 }
@@ -146,7 +158,7 @@ test "frames go by the clock whatever the machine does, and the lead comes back"
     assert s.t.late <= 2 && !s.t.filling && s.there >= FRAME
     // The sound runs out, and the machine stalls before the lead is there again.
     let ahead = s.t.ahead
-    s.t.ran_out(s.now, s.paused)
+    s.t.ran_out(s.now, false)
     s.there = FRAME
     s.t.moved = s.now - 2 * STALLED_NS
     s.t.heard = s.done
@@ -186,10 +198,7 @@ test "a machine that stalls now and then keeps the lead it needs" {
         let s = new_scene()
         for _ in 0..21600 / every {
             let _ = s.run(every * second, 192, 4_000_000, false)
-            s.now += 40_000_000
-            let heard = std.num.min(s.there, 1920)
-            s.there -= heard
-            s.done += heard
+            s.stall(40)
         }
         // As few as when the lead never gets shorter, but it doesn't keep more than it needs.
         assert s.t.late == 3 && s.t.ahead >= 1920 && s.t.ahead < 2430
@@ -200,17 +209,14 @@ test "a gap just after a pause doesn't change the lead, and one later does" {
     let second: u64 = 1_000_000_000
     let s = new_scene()
     let _ = s.run(10 * second, 192, 4_000_000, false)
+    assert s.t.gap_frame == 0
     for k in 0..18u64 {
-        s.behind += 7 * second
-        s.paused = s.now
+        s.pause()
         let _ = s.run(second / 10, 192, 4_000_000, false)
         // Two of them stall for 20 ms. From the first on there is a longer lead for half a second, which is
         // enough for the other.
         if k == 3 || k == 15 {
-            s.now += 20_000_000
-            let heard = std.num.min(s.there, 960)
-            s.there -= heard
-            s.done += heard
+            s.stall(20)
             let _ = s.run(second / 10, 192, 4_000_000, false)
         }
         assert s.t.ahead == (if k < 3 { FEWEST_AHEAD } else { 1080 })
@@ -222,16 +228,14 @@ test "a gap just after a pause doesn't change the lead, and one later does" {
     // It came about 20 frames after the pause, and 20 ms late.
     assert s.t.gap_frame >= 18 && s.t.gap_frame <= 22 && s.t.gap_ns >= 115_000_000 && s.t.gap_ns <= 130_000_000
     s.t.gap_frame = 0
-    s.behind += second
+    s.pause()
     let _ = s.run(6 * second / 10, 192, 4_000_000, false)
     s.there = 0
     let _ = s.run(second, 192, 4_000_000, false)
     assert s.t.late == 2 && s.t.ahead == 1080 && s.t.needed >= 1080 && s.t.gap_frame == 0
     // One that comes back too late for its first frame.
-    s.behind += second
-    s.paused = s.now
-    s.now += 40_000_000
-    s.there = 0
+    s.pause()
+    s.stall(40)
     let _ = s.run(second / 10, 192, 4_000_000, false)
     assert s.t.gap_frame == 1 && s.t.gap_ns / 1_000_000 == 40
 }
@@ -243,20 +247,105 @@ test "the longer lead after a pause goes when pauses don't need it, and stays wh
         let s = new_scene()
         let _ = s.run(10 * second, 192, 4_000_000, false)
         for k in 0..200u64 {
-            s.behind += second
-            s.paused = s.now
+            s.pause()
             let _ = s.run(second / 10, 192, 4_000_000, false)
             if k < 3 || every != 0 && k % every == 0 {
-                s.now += 40_000_000
-                let heard = std.num.min(s.there, 1920)
-                s.there -= heard
-                s.done += heard
+                s.stall(40)
             }
             let _ = s.run(5 * second, 192, 4_000_000, false)
             assert s.t.ahead == FEWEST_AHEAD
         }
         assert s.t.late <= most && s.t.on_return <= last && (every == 0 || s.t.on_return >= 1920)
     }
+}
+
+test "silence doesn't say how long the lead has to be" {
+    let second: u64 = 1_000_000_000
+    let s = new_scene()
+    let _ = s.run(10 * second, 192, 4_000_000, false)
+    s.there = 0
+    let _ = s.run(second, 192, 4_000_000, false)
+    assert s.t.ahead == 1080
+    // From now on it is silent, and runs out every minute for three hours.
+    s.mute = true
+    for _ in 0..180u64 {
+        s.there = 0
+        let _ = s.run(60 * second, 192, 4_000_000, false)
+    }
+    assert s.t.late == 1 && s.t.late_silent >= 180 && s.t.ahead == FEWEST_AHEAD
+}
+
+test "a gap before the first frame after a pause doesn't keep the longer lead" {
+    let second: u64 = 1_000_000_000
+    let s = new_scene()
+    let _ = s.run(10 * second, 192, 4_000_000, false)
+    // One that a longer lead helps with, then 160 that no lead can help.
+    s.pause()
+    let _ = s.run(second / 10, 192, 4_000_000, false)
+    s.stall(20)
+    let _ = s.run(5 * second, 192, 4_000_000, false)
+    assert s.t.late == 1 && s.t.on_return == 1080
+    for k in 0..160u64 {
+        s.pause()
+        s.stall(40)
+        s.t.gap_frame = 0
+        let _ = s.run(5 * second, 192, 4_000_000, false)
+        assert s.t.gap_frame == 1 && s.t.late.to_u64() == k + 2 && s.t.on_return <= 1080 && s.t.ahead == FEWEST_AHEAD
+    }
+    assert s.t.on_return <= FEWEST_AHEAD
+}
+
+test "the half second begins when the program goes on, not when the first frame comes" {
+    let second: u64 = 1_000_000_000
+    // The first frame comes so late, and the sound runs out again a tenth of a second later.
+    for (ms, lead, on_return) in [(300u64, FEWEST_AHEAD, 1080u64), (600, 1080, 0)] {
+        let s = new_scene()
+        let _ = s.run(10 * second, 192, 4_000_000, false)
+        s.pause()
+        s.stall(ms)
+        let _ = s.run(second / 10, 192, 4_000_000, false)
+        // The first gap doesn't count for the lead either way.
+        assert s.t.late == 1 && s.t.gap_frame == 1 && s.t.gap_ns / 1_000_000 == ms && s.t.ahead == FEWEST_AHEAD
+        s.there = 0
+        let _ = s.run(second, 192, 4_000_000, false)
+        assert s.t.late == 2 && s.t.ahead == lead && s.t.on_return == on_return
+    }
+}
+
+test "a look at the queue with a pause in its middle teaches nothing" {
+    let second: u64 = 1_000_000_000
+    for left in [0u64, 24] {
+        let s = new_scene()
+        let _ = s.run(10 * second, 192, 4_000_000, false)
+        let (needed, before) = (s.t.needed, s.behind)
+        s.pause()
+        s.t.learn(s.now, Look { left, silent: false, before, behind: s.behind, paused: s.paused })
+        // The gap counts, but nobody knows when it was.
+        assert s.t.late == (if left == 0 { 1 } else { 0 }) && s.t.gap_frame == 0
+        assert s.t.ahead == FEWEST_AHEAD && s.t.on_return == 0 && s.t.return_needed == 0 && s.t.needed == needed && !s.t.has_learned
+        // The next is the first after the pause.
+        s.t.filling = false
+        s.t.learn(s.now + 1_000_000, Look { left: 0, silent: false, before: s.behind, behind: s.behind, paused: s.paused })
+        assert s.t.gap_frame == 1 && s.t.gap_ns == 1_000_000 && s.t.on_return == 0
+        let _ = s.run(second, 192, 4_000_000, false)
+        assert s.t.ahead == FEWEST_AHEAD && s.t.needed == needed
+    }
+}
+
+test "pauses in silence don't make it forget what others needed" {
+    let second: u64 = 1_000_000_000
+    let s = new_scene()
+    let _ = s.run(10 * second, 192, 4_000_000, false)
+    s.pause()
+    let _ = s.run(second / 10, 192, 4_000_000, false)
+    s.stall(20)
+    let _ = s.run(5 * second, 192, 4_000_000, false)
+    s.mute = true
+    for _ in 0..150u64 {
+        s.pause()
+        let _ = s.run(second, 192, 4_000_000, false)
+    }
+    assert s.t.on_return == 1080 && s.t.returns <= 1
 }
 
 test "what runs out in silence is counted once, and apart" {

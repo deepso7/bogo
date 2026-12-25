@@ -13,12 +13,21 @@
 # save is on the disk.
 #
 # APK is an app that is built already; otherwise this builds it, with the tools tests/common.sh names.
+# APP is the name of an app beside bogo's own, for a game that shouldn't share it. It needs an APK of that name.
 set -eu
 [ $# -ge 2 ] || { sed -n '2,/^set -eu/s/^# \{0,1\}//p' "$0" | sed '$d' >&2; exit 2; }
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/tests/common.sh"
 export ANDROID_SERIAL="$1" ADB
 shift
+case ${APP:=dev.bogo.app} in
+    dev.bogo.app) ;;
+    dev.bogo.*) [ "$1" = --report ] || [ -n "${APK:-}" ] || stop "$APP needs an APK of its own" ;;
+    *) stop "$APP isn't one of bogo's apps" ;;
+esac
+export APP
+app=$APP
+[ -z "${APK:-}" ] || [ "$("$BUILD_TOOLS/aapt2" dump packagename "$APK")" = "$APP" ] || stop "$APK isn't $APP"
 
 lock_device
 check_android

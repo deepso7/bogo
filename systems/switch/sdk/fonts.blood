@@ -1,0 +1,100 @@
+/// The system's fonts: `nn::pl`. Nintendo's aren't ours to give away, so programs get one of Android's
+/// for all of them. It has no signs for the console's buttons, and may lack Chinese, Japanese and Korean.
+namespace switch.sdk
+
+/// The first of these that exists. The static one is smaller, and simpler for a program's own reader.
+priv const FOLDER: str = "/system/fonts"
+priv const FONTS: [str; 3] = ["RobotoStatic-Regular.ttf", "Roboto-Regular.ttf", "DroidSans.ttf"]
+
+/// `nn::pl::SharedFontType`: Latin and Japanese, three Chinese ones, Korean, and Nintendo's own signs.
+priv const KINDS: u64 = 6
+
+/// Eight bytes come before the font: that it isn't scrambled, and its size, scrambled all the same.
+/// Both by nxnative's `dm/host/hle_sdk16.c`.
+priv const HEADER_BYTES: u64 = 8
+priv const NOT_SCRAMBLED: u32 = 0x1802_9A7F
+priv const SIZE_KEY: u32 = 0x4962_1806
+
+priv const MOST_BYTES: u64 = 64 << 20
+
+/// The font, once it was read. `address` is where its header is, or 0.
+@repr(C) @derive(Copy)
+struct Font { address: u64, bytes: u64, tried: u64 }
+
+/// `nn::pl::SharedFontData`
+@repr(C) @derive(Copy)
+priv struct FontData { kind: u32, unused: u32, address: u64, bytes: u64 }
+
+@derive(Copy)
+enum FontCall { Load, IsLoaded, Address, Size, All }
+
+const FONT_CALLS: [(str, FontCall); 5] = [
+    ("_ZN2nn2pl21RequestSharedFontLoadENS0_14SharedFontTypeE", .Load), ("_ZN2nn2pl22GetSharedFontLoadStateENS0_14SharedFontTypeE", .IsLoaded)
+    ("_ZN2nn2pl20GetSharedFontAddressENS0_14SharedFontTypeE", .Address), ("_ZN2nn2pl17GetSharedFontSizeENS0_14SharedFontTypeE", .Size)
+    ("_ZN2nn2pl13GetSharedFontEPiPNS0_14SharedFontDataEiNS_8settings12LanguageCodeE", .All)
+]
+
+fn Call.fonts(c: Call, what: FontCall) -> u64 needs { host.Native, host.Entry } {
+    let f = c.font()
+    match what {
+        .Load => SUCCESS
+        .IsLoaded => flag(f.address != 0)
+        .Address => f.address
+        .Size => f.bytes
+        .All => c.list_fonts(f)
+    }
+}
+
+/// `GetSharedFont(&count, list, most, language)`: whether all are ready. The language only decides their
+/// order. These leave out the header.
+priv fn Call.list_fonts(c: Call, f: Font) -> u64 needs { host.Native, host.Entry } {
+    if f.address == 0 { return 0 }
+    let count = std.num.min(std.num.max(c.arg32(2).to_i32(), 0).to_u64(), KINDS)
+    for n in 0..count {
+        let data = FontData { kind: n.to_u32(), unused: 0, address: f.address + HEADER_BYTES, bytes: f.bytes - HEADER_BYTES }
+        if !c.put(c.arg(1) + n * std.mem.size_of<FontData>(), data) {
+            let _ = c.bad_pointer()
+            return 0
+        }
+    }
+    flag(c.put(c.arg(0), count.to_u32()))
+}
+
+/// Reads the font the first time. Other threads that ask wait for it.
+priv fn Call.font(c: Call) -> Font needs { host.Native, host.Entry } {
+    let _ = host.C.mutex_lock(c.s.font_lock)
+    let place = host.at<Font>(c.s.font)
+    if place.read().tried == 0 { place.write(c.read_font()) }
+    let out = place.read()
+    let _ = host.C.mutex_unlock(c.s.font_lock)
+    out
+}
+
+priv fn Call.read_font(c: Call) -> Font needs { host.Native, host.Entry } {
+    let folder = host.open_root(FOLDER) ?? host.NO_ROOT
+    defer folder.close()
+    for name in FONTS {
+        let file = folder.open([name.clone()], .Read)
+        if file < 0 { continue }
+        let size = std.num.max(host.C.lseek(file, 0, 2), 0).to_u64()
+        let address = if size == 0 || size > MOST_BYTES { 0 } else { read_behind_header(file, size) }
+        let _ = host.C.close(file)
+        if address == 0 || !host.share(c.host, address, size + HEADER_BYTES, true) { continue }
+        c.log("the system's fonts are $name, without the signs for the console's buttons")
+        return Font { address, bytes: size + HEADER_BYTES, tried: 1 }
+    }
+    c.log("warning: there is no font to give to the program, which may wait for one for ever")
+    Font { address: 0, bytes: 0, tried: 1 }
+}
+
+priv fn read_behind_header(file: i32, size: u64) -> u64 needs { host.C, std.Unsafe } {
+    let address = host.allocate(size + HEADER_BYTES) ?? return 0
+    host.at<[u32; 2]>(address).write([NOT_SCRAMBLED, std.u32.swap_bytes(size.to_u32() ^ SIZE_KEY)])
+    let done: u64 = 0
+    while done < size {
+        let n = host.C.pread(file, address + HEADER_BYTES + done, size - done, done.to_i64())
+        if n <= 0 { return 0 }
+        done += n.to_u64()
+    }
+    address
+}

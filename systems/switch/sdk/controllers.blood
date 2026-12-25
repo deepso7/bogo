@@ -49,10 +49,10 @@ priv struct Shake { low: f32, low_frequency: f32, high: f32, high_frequency: f32
 @derive(Copy)
 enum ControllerCall {
     SetStyles, Styles, Style, State(u32), States(u32), BindEvent, SetHold, Hold
-    Motors, MotorInfo, MotorReady, Shake, ShakeMany, Shaking, Allowed
+    Motors, MotorInfo, MotorReady, Shake, ShakeMany, Shaking, Allowed, Together, Lights, Colours
 }
 
-const CONTROLLER_CALLS: [(str, ControllerCall); 21] = [
+const CONTROLLER_CALLS: [(str, ControllerCall); 26] = [
     ("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", .SetStyles)
     ("_ZN2nn3hid24GetSupportedNpadStyleSetEv", .Styles), ("_ZN2nn3hid15GetNpadStyleSetERKj", .Style)
     ("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", .State(1)), ("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", .State(2))
@@ -60,6 +60,7 @@ const CONTROLLER_CALLS: [(str, ControllerCall); 21] = [
     ("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", .State(8)), ("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", .State(16))
     ("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", .States(1)), ("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", .States(2))
     ("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", .States(4))
+    ("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", .States(8)), ("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", .States(16))
     ("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE", .BindEvent)
     ("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", .SetHold), ("_ZN2nn3hid18GetNpadJoyHoldTypeEv", .Hold)
     ("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", .Motors)
@@ -69,6 +70,8 @@ const CONTROLLER_CALLS: [(str, ControllerCall); 21] = [
     ("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", .ShakeMany)
     ("_ZN2nn3hid23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21VibrationDeviceHandleE", .Shaking)
     ("_ZN2nn3hid20IsVibrationPermittedEv", .Allowed)
+    ("_ZN2nn3hid20GetNpadJoyAssignmentERKj", .Together), ("_ZN2nn3hid19GetPlayerLedPatternERKj", .Lights)
+    ("_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorES2_RKj", .Colours)
 ]
 
 fn Call.controllers(c: Call, what: ControllerCall) -> u64 needs { host.Native } {
@@ -105,8 +108,17 @@ fn Call.controllers(c: Call, what: ControllerCall) -> u64 needs { host.Native } 
         .ShakeMany => c.shake(c.arg(0), c.arg(1), std.num.min(c.arg32(2), 16).to_u64())
         .Shaking => c.give(0, idle_shake())
         .Allowed => 1
+        // Both halves are one controller.
+        .Together => 0
+        // The first of four lights.
+        .Lights => if c.get<u32>(c.arg(0)) == .Some(FIRST) { 1 } else { 0 }
+        // Dark grey, with grey buttons, on both sides.
+        .Colours => if c.put(c.arg(0), GREY) && c.put(c.arg(1), GREY) { SUCCESS } else { c.bad_pointer() }
     }
 }
+
+/// Red, green, blue and opacity in a byte each: the body, and the buttons.
+priv const GREY: [u32; 2] = [0xFF2D_2D2D, 0xFFE6_E6E6]
 
 priv fn idle_shake() -> Shake { Shake { low: 0.0, low_frequency: 160.0, high: 0.0, high_frequency: 320.0 } }
 
@@ -171,7 +183,7 @@ fn Controllers.look(mut k: Controllers, sample: u64) -> u32 {
 /// Fills in the state of the controller whose number is at `id_at`, in the style the program asks for.
 priv fn Call.give_states(c: Call, _count: u64, style: u32, id_at: u64) -> u64 needs { host.Native } {
     let .Some(id) = c.get<u32>(id_at) else { return c.bad_pointer() }
-    let out = PadState { sample: host.clock_time(c.host.clock) / SAMPLE_NS, buttons: 0, left_x: 0, left_y: 0, right_x: 0, right_y: 0, attributes: 0, unused: 0 }
+    let out = PadState { sample: c.sample(), buttons: 0, left_x: 0, left_y: 0, right_x: 0, right_y: 0, attributes: 0, unused: 0 }
     change_state(c.s, { s =>
         let k = s.controllers
         if style_of(k.styles, id) != style { return s }
@@ -188,7 +200,11 @@ priv fn Call.give_states(c: Call, _count: u64, style: u32, id_at: u64) -> u64 ne
 }
 
 /// The system looks at controllers this often.
-priv const SAMPLE_NS: u64 = 5_000_000
+const SAMPLE_NS: u64 = 5_000_000
+
+/// The number of the newest look.
+fn Call.sample(c: Call) -> u64 needs { host.Native } { host.clock_time(c.host.clock) / SAMPLE_NS }
+
 priv const CONNECTED: u32 = 1
 /// The left and the right half are connected.
 priv const BOTH_HALVES: u32 = 0x14

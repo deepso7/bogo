@@ -1,0 +1,68 @@
+/// What isn't a button: the touch screen, motion, a keyboard and a mouse. On a television nobody can
+/// touch the console's screen, and the program always hears that it is on one. The controller lies still.
+/// Layouts by libnx's `hid.h`.
+namespace switch.sdk
+
+/// `nn::hid::SixAxisSensorState`
+@repr(C) @derive(Copy)
+struct Motion {
+    since_last: i64
+    sample: u64
+    acceleration: [f32; 3]
+    turning: [f32; 3]
+    angle: [f32; 3]
+    /// Three directions of length 1.
+    direction: [f32; 9]
+    connected: u32
+    unused: u32
+}
+
+@derive(Copy)
+enum SensorCall { Touch(u64), TouchMany(u64), Motion, Keyboard, Nothing }
+
+const SENSOR_CALLS: [(str, SensorCall); 7] = [
+    ("_ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE", .Touch(1)), ("_ZN2nn3hid19GetTouchScreenStateILm16EEEvPNS0_16TouchScreenStateIXT_EEE", .Touch(16))
+    ("_ZN2nn3hid20GetTouchScreenStatesILm1EEEiPNS0_16TouchScreenStateIXT_EEEi", .TouchMany(1)), ("_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi", .TouchMany(16))
+    ("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE", .Motion)
+    ("_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE", .Keyboard), ("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", .Nothing)
+]
+
+fn Call.sensors(c: Call, what: SensorCall) -> u64 needs { host.Native } {
+    match what {
+        .Touch(fingers) => c.no_touch(fingers)
+        .TouchMany(fingers) => if c.arg32(1).to_i32() > 0 && c.no_touch(fingers) == SUCCESS { 1 } else { 0 }
+        .Motion => c.stillness()
+        // A sample and nothing pressed.
+        .Keyboard => c.give(0, [c.sample(), 0, 0, 0, 0, 0])
+        .Nothing => 0
+    }
+}
+
+/// The number of a sample and how many fingers there are, then 40 bytes for each that there could be.
+priv fn Call.no_touch(c: Call, fingers: u64) -> u64 needs { host.Native } {
+    let bytes = 16 + fingers * 40
+    if !host.can_write(c.guest, c.arg(0), bytes) { return c.bad_pointer() }
+    let _ = host.C.set(c.arg(0), 0, bytes)
+    c.give(0, c.sample())
+}
+
+priv const MOST_SAMPLES: u64 = 16
+
+/// `GetSixAxisSensorStates(states, most, handle)`: how many there are, the newest first.
+priv fn Call.stillness(c: Call) -> u64 needs { host.Native } {
+    let count = std.num.min(std.num.max(c.arg32(1).to_i32(), 0).to_u64(), MOST_SAMPLES)
+    let newest = c.sample()
+    for n in 0..count {
+        let still = Motion {
+            since_last: SAMPLE_NS.to_i64(), sample: newest - n
+            // Only its own weight.
+            acceleration: [0.0, 0.0, -1.0], turning: [0.0; 3], angle: [0.0; 3]
+            direction: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], connected: 1, unused: 0
+        }
+        if !c.put(c.arg(0) + n * std.mem.size_of<Motion>(), still) {
+            let _ = c.bad_pointer()
+            return n
+        }
+    }
+    count
+}

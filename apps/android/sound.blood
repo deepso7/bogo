@@ -30,7 +30,8 @@ priv struct Sound {
     burst: u32
     buffer: u32
     gaps: u32
-    unused_too: u32
+    /// Play as always, but only silence. Set before the program starts.
+    silent: u32
     routines: host.Routines
     // The rest is guarded by `lock`.
     /// The program has played something.
@@ -78,13 +79,14 @@ priv const SOUND_FLOWING: u64 = 24
 priv const SOUND_MUTED: u64 = 28
 priv const SOUND_BELL: u64 = 32
 priv const SOUND_STREAM: u64 = 40
+priv const SOUND_SILENT: u64 = 52
 /// Where `fade` is.
 priv const SOUND_FADE: u64 = SOUND_WANTED + 40
 priv const SOUND_LOCKS: u64 = 0x800
 priv const SOUND_FRAMES: u64 = 0x1000
 
 priv const NO_SOUND: Sound = Sound {
-    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, unused_too: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
+    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, silent: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
 }
 
 shareable extern service Audio {
@@ -198,6 +200,12 @@ priv fn fill(sound: u64, to: u64, count: u64) needs { host.Native } {
     host.Call.store(r.store, sound + SOUND_FLOWING, if n == count { 1 } else { 0 })
 }
 
+/// What the device gets: the ring's frames, or silence in their place.
+priv fn fill_device(sound: u64, to: u64, count: u64) needs { host.Native } {
+    fill(sound, to, count)
+    if host.at<u32>(sound + SOUND_SILENT).read() != 0 { let _ = host.C.set(to, 0, count * FRAME_BYTES) }
+}
+
 /// Plays frames for one of the program's threads.
 priv fn play_frames(sound: u64, from: u64, count: u64, most: u64) -> u64 needs { host.Native } {
     let s = host.at<Sound>(sound).read()
@@ -222,7 +230,7 @@ priv fn copy_frames(sound: u64, first: u64, count: u64, copy: |u64, u64, u64| ->
 @c_fn("bogo_audio_fill")
 priv fn on_audio_data(stream: u64, sound: u64, to: u64, count: i32) -> i32 {
     provide { host.C, std.Unsafe, Audio } { provide { host.Call } {
-        if count > 0 { fill(sound, to, count.to_u64()) }
+        if count > 0 { fill_device(sound, to, count.to_u64()) }
         let bell = host.at<u64>(sound + SOUND_BELL).read()
         if bell != 0 { let _ = host.C.sem_post(bell) }
         grow_buffer(sound, stream)

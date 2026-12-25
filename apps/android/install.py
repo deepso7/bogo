@@ -2,7 +2,8 @@
 starts this, with ADB and ANDROID_SERIAL set: first with --make-way, before it replaces the app."""
 import hashlib, json, os, re, subprocess, sys, tarfile, time
 
-ADB, APP, ACTIVITY = os.environ["ADB"], "dev.bogo.app", "dev.bogo.app/android.app.NativeActivity"
+ADB, APP = os.environ["ADB"], os.environ.get("APP") or "dev.bogo.app"
+ACTIVITY = f"{APP}/android.app.NativeActivity"
 FILES = f"/sdcard/Android/data/{APP}/files"
 # Larger files are copied on their own, and go on where they stopped.
 LARGE = 32 << 20
@@ -42,7 +43,10 @@ def local_files(folder):
 
 
 def device_files(folder):
-    lines = shell(f"mkdir -p {quote(folder)} && cd {quote(folder)} && find . -type f -exec stat -c '%s %n' {{}} +").splitlines()
+    # Not `-exec stat {} +`: Android's find gives it more names than fit, if a folder has tens of thousands.
+    # Nor a pipe between the two, which would hide that find failed.
+    found = shell(f"mkdir -p {quote(folder)} && cd {quote(folder)} && find . -type f -print0")
+    lines = shell(f"cd {quote(folder)} && xargs -0 -r stat -c '%s %n'", found.encode()).splitlines()
     return {path[2:]: int(size) for size, path in (l.split(" ", 1) for l in lines)}
 
 

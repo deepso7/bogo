@@ -231,3 +231,74 @@ test "an output counts what was heard of it" {
     o.ends[1] = 1500
     assert frames_played(o, 900) == 0 && frames_played(o, 1100) == 100 && frames_played(o, 1300) == 100 && frames_played(o, 1400) == 200 && frames_played(o, 1500) == 300 && frames_played(o, 9000) == 300
 }
+
+test "what programs read has the size they expect" {
+    assert std.mem.size_of<ClockSnapshot>() == 0xD0 && std.mem.size_of<Motion>() == 0x60
+    assert std.mem.size_of<Fixed>() <= 0x800 && std.mem.size_of<State>() <= image.HOST_PAGE - STATE_PLACE
+}
+
+test "a request to a service gets an answer of nothing, and nonsense gets none" {
+    let request: [u32; 64] = [0xAAAA_AAAA; 64]
+    // Eight words, and a body that begins at the fourth.
+    request[0] = 4
+    request[1] = 8
+    request[4] = 0x4943_4653
+    request[5] = 1
+    request[6] = 0
+    let answer = empty_answer(request, 64, false) ?? return assert false
+    assert answer[0] == 0 && answer[1] == 62 && answer[4] == 0x4F43_4653 && answer[5] == 1
+    for i in 6..64u64 { assert answer[i] == 0 }
+    assert empty_answer(request, 64, true) is .None
+    // In a small message the answer says that it is smaller, and one that doesn't fit isn't given.
+    assert (empty_answer(request, 16, false) ?? return assert false)[1] == 14
+    assert empty_answer(request, 8, false) is .Some(_) && empty_answer(request, 7, false) is .None && empty_answer(request, 0, false) is .None
+
+    // To an object of a domain, with the number of the process, a pointer and a buffer before the body.
+    let deep: [u32; 64] = [0; 64]
+    deep[0] = 4 | 1 << 16 | 1 << 24
+    deep[1] = 1 << 31 | 12
+    deep[2] = 1
+    deep[12] = 1
+    deep[16] = 0x4943_4653
+    let from_object = empty_answer(deep, 64, true) ?? return assert false
+    assert from_object[8] == 0x4F43_4653 && from_object[10] == 0
+    // The program lets go of the object.
+    deep[12] = 2
+    assert empty_answer(deep, 64, true) == .Some([0; 64])
+
+    // As many headers as there can be, and other kinds of messages.
+    assert empty_answer([0xFFFF_FFFF; 64], 64, true) is .None
+    let full: [u32; 64] = [0xFFFF_FFFF; 64]
+    full[0] = 0xFFFF_0004
+    assert empty_answer(full, 64, true) is .None && empty_answer(full, 64, false) is .None && empty_answer([0; 64], 64, false) is .None
+}
+
+test "a clock's source stays the same until the machine starts again" {
+    provide { host.C } { assert boot_source() == boot_source() && boot_source() != [0; 2] }
+    let (one, two) = ("2b5a5165-e662-4b24-a252-d83a5ab184c1\n", "2b5a5165-e662-4b24-a252-d83a5ab184c2\n")
+    assert source_from(one) == .Some([0x2B5A_5165_E662_4B24, 0xA252_D83A_5AB1_84C1]) && source_from(two) != source_from(one)
+    for bad in ["", "\n", "2b5a5165-e662-4b24-a252-d83a5ab184c", "2b5a5165-e662-4b24-a252-d83a5ab184c12", "00000000-0000-0000-0000-000000000000", "nonsense"] { assert source_from(bad) is .None }
+}
+
+test "only somebody who sets the clock changes how far it is ahead" {
+    let at = SteadyTime { seconds: 50, source: [1, 2] }
+    let old = ClockContext { offset: 1000, at }
+    for (offset, expected) in [(1000i64, 1000i64), (1001, 1000), (999, 1000), (1002, 1002), (-4000, -4000)] {
+        assert newer_context(old, ClockContext { offset, at }).offset == expected
+    }
+    assert newer_context(NO_CONTEXT, ClockContext { offset: 1, at }).offset == 1
+}
+
+test "how far the clock is ahead doesn't depend on when somebody looks" {
+    // 1000.3 seconds ahead, looked at ten times in a second.
+    for tenth in 0..10i64 {
+        let start: [i64; 2] = [50, tenth * 100_000_000]
+        let date: [i64; 2] = if tenth < 7 { [1050, start[1] + 300_000_000] } else { [1051, start[1] - 700_000_000] }
+        assert seconds_ahead(date, start) == 1000
+    }
+    assert seconds_ahead([10, 900_000_000], [5, 100_000_000]) == 6 && seconds_ahead([10, 100_000_000], [5, 900_000_000]) == 4
+}
+
+test "a language says where the console is from" {
+    assert region_for("ja") == 0 && region_for("en-US") == 1 && region_for("en-GB") == 2 && region_for("de") == 2 && region_for("ko") == 4
+}

@@ -1,16 +1,22 @@
 /// Pictures of how a picture is made, for finding errors that only one GPU has: what each pass left
 /// in its targets, and the commands. Off unless `capture` in the cache's folder has a file `when` as
 /// the render thread starts. That holds the seconds to wait, from the first picture on, once for each
-/// picture to capture, such as `20 60`.
+/// picture to capture, such as `20 60`. The word `volumes` captures the first pictures that draw into a
+/// 3D texture, as programs fill tables that way once and use them for long.
 ///
-/// A capture leaves `N.txt` with the commands, where N is one more than the seconds, and `N-PASS-TARGET.raw` with a line of text (width,
-/// height, format) and the rows. They are the program's own pictures: nothing for a bug report.
+/// A capture leaves `N.txt` with the commands, where N is one more than the seconds, or 2000001 and on for
+/// `volumes`. `N-PASS-TARGET.raw` has a line of text (width, height, format) and the rows, and
+/// `N-PASS-volume-SLOT.raw` a small 3D texture that was bound in the pass, with its slices one below the
+/// other. They are the program's own pictures: nothing for a bug report.
 namespace switch.graphics
 
 struct Capture {
     folder: str = ""
     /// The seconds still to come.
     times: Vec<u64> = []
+    /// How many pictures that fill volumes are still to be captured, and how many have been.
+    fills: u64 = 0
+    filled: u64 = 0
     /// When the first picture was shown, or 0.
     start: u64 = 0
     /// The picture being captured, or 0, and its next pass.
@@ -18,12 +24,17 @@ struct Capture {
     pass: u32 = 0
     text: std.bytes.Bytes = std.bytes.Bytes.new()
     colors: Vec<gfx.Slice> = []
+    volumes: Vec<(gfx.Stage, u32, gfx.Texture)> = []
     /// Guest memory of our own, for what the GPU hands over.
     buffer: u64 = 0
 }
 
 priv const MOST_SECONDS: u64 = 1_000_000
+priv const FILLS: u64 = 4
+const FIRST_FILL: u64 = 2_000_001
 priv const MOST_BYTES: u64 = 0x200_0000
+/// How long a side of a volume may be to be kept.
+priv const SMALL_SIDE: u32 = 64
 /// How much of a buffer is worth writing down.
 priv const SOME_BYTES: u64 = 0x2000
 
@@ -33,6 +44,7 @@ fn Capture.of(cache: str) -> Capture needs { std.sys.Fs } {
     let words = std.text.from_utf8(std.sys.Fs.read("$cache/capture/when") ?? { return out }) ?? { return out }
     out.folder = "$cache/capture"
     for w in words.trim().split(" ") {
+        if w == "volumes" { out.fills = FILLS }
         let n: Option<u64> = try std.num.parse_u64(w)
         if n is .Some(n) && n <= MOST_SECONDS { out.times.push(n) }
     }
@@ -57,6 +69,23 @@ fn Renderer.follow_capture(mut r: Renderer) needs { Drawing } {
     let _ = try r.capture.times.remove(0)
 }
 
+/// Whether to keep what these commands do. Starts a capture if they fill a volume and a file asks for that.
+fn Renderer.is_captured(mut r: Renderer, commands: [gfx.Command]) -> bool {
+    if r.capture.picture != 0 { return true }
+    if r.capture.fills == 0 || !commands.any({ c => fills_volume(c) }) { return false }
+    r.capture.picture = FIRST_FILL + r.capture.filled
+    r.capture.fills -= 1
+    r.capture.filled += 1
+    true
+}
+
+priv fn fills_volume(c: gfx.Command) -> bool {
+    match c {
+        .SetTargets { colors, .. } => colors.any({ s => s.texture.form is .Volume })
+        _ => false
+    }
+}
+
 /// Runs commands pass by pass and keeps what each leaves.
 fn Renderer.submit_captured(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
     let piece: Vec<gfx.Command> = []
@@ -68,9 +97,20 @@ fn Renderer.submit_captured(mut r: Renderer, commands: Vec<gfx.Command>) needs {
             r.capture.colors = colors.clone()
         }
         r.write_down(c)
+        r.note_volume(c)
         piece.push(c.clone())
     }
     r.end_pass(piece)
+}
+
+priv fn Renderer.note_volume(mut r: Renderer, c: gfx.Command) {
+    let (stage, slot, texture): (gfx.Stage, u32, Option<gfx.Texture>) = match c {
+        .SetTexture { stage, slot, view_, .. } => (stage, slot, .Some(view_.texture))
+        .SetTexels { stage, slot, .. } => (stage, slot, .None)
+        _ => return
+    }
+    r.capture.volumes = [v for v in r.capture.volumes if v.0 != stage || v.1 != slot]
+    if texture is .Some(t) && t.form is .Volume && std.num.max(std.num.max(t.width, t.height), t.depth) <= SMALL_SIDE { r.capture.volumes.push((stage, slot, t)) }
 }
 
 priv fn Renderer.write_down(mut r: Renderer, c: gfx.Command) needs { Drawing } {
@@ -110,13 +150,35 @@ priv fn Renderer.end_pass(mut r: Renderer, commands: Vec<gfx.Command>) needs { D
         r.submit_whole([.CopyFromTexture { from, area: gfx.Area { width, height }, to: gfx.Pixels { at: r.capture.buffer, stride } }])
         if r.gpu.is_empty() { return }
         let _ = try r.gpu[0].wait_all()
-        let out = std.bytes.Bytes.new()
-        out.push_str("$width $height ${from.texture.format}\n")
-        out.push_bytes(host.read_bytes(r.capture.buffer, bytes))
         r.capture.text.push_str("pass ${r.capture.pass} target $k\n")
-        let _ = try std.sys.Fs.write_atomic("${r.capture.folder}/${r.capture.picture}-${r.capture.pass}-$k.raw", out.into_vec())
+        r.keep("$k", "$width $height ${from.texture.format}\n", bytes)
     }
+    if commands.any({ c => c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } }) { r.keep_volumes() }
     r.capture.pass += 1
+}
+
+/// Keeps the volumes that are bound now, as the GPU has them.
+fn Renderer.keep_volumes(mut r: Renderer) needs { Drawing } {
+    for v in r.capture.volumes.clone() {
+        let t = v.2
+        let stride = t.width * t.format.storage().bytes
+        let slice = stride.to_u64() * t.height.to_u64()
+        r.submit_whole([.CopyFromTexture {
+            from: gfx.Slice { texture: t, level: 0, layer: z }, area: gfx.Area { width: t.width, height: t.height }
+            to: gfx.Pixels { at: r.capture.buffer + slice * z.to_u64(), stride }
+        } for z in 0..t.depth])
+        if r.gpu.is_empty() { return }
+        let _ = try r.gpu[0].wait_all()
+        r.keep("volume-${v.1}", "${t.width} ${t.height * t.depth} ${t.format}\n", slice * t.depth.to_u64())
+    }
+}
+
+/// Writes a file with what the GPU put in the capture's memory.
+priv fn Renderer.keep(mut r: Renderer, name: str, head: str, bytes: u64) needs { Drawing } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    out.push_bytes(host.read_bytes(r.capture.buffer, bytes))
+    let _ = try std.sys.Fs.write_atomic("${r.capture.folder}/${r.capture.picture}-${r.capture.pass}-$name.raw", out.into_vec())
 }
 
 priv fn Renderer.has_capture_memory(mut r: Renderer) -> bool needs { Drawing } {

@@ -36,6 +36,7 @@ What to know when recording:
 - `Announce` writes or adds a number when everything before it is done.
 - Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.
 - `add_memory` can cover memory that is known already, and `remove_memory` takes back any part. Guest memory then has all that the GPU did there. It only waits for the GPU if something used that part.
+- A target whose memory something else used last gets that first, which costs a move on the GPU. If the next draw surely paints all of it, that is left out (`covers.blood`). `set_covering` turns that off, or has each such draw checked.
 - When `is_lost` says the GPU stopped working, nothing works any more but `remove_memory` and `close`. Open a new `Gpu` and give it everything again.
 - Restarting strips in lists of points, lines and triangles needs `VK_EXT_primitive_topology_list_restart`. Without it, the highest index is an ordinary one there.
 - ASTC, BC and D24S8 textures are converted on the CPU for GPUs that lack them.

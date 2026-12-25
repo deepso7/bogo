@@ -19,6 +19,8 @@ struct Image {
     /// Guest memory as it was when the image was last brought up to date.
     shadow: u64
     fresh: bool
+    /// Whether its contents were given up because something else was drawn there.
+    lost: bool
     /// The last submission that compared guest memory, and the last that used the image.
     checked: u64
     used: u64
@@ -115,7 +117,11 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false) -> u64 needs { Nati
 }
 
 priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool) needs { Native, Tiling } fails { Error } {
-    g.settle(g.images[k].span, .Some(texture), replaced)?
+    let span = g.images[k].span
+    g.fetch_buffers(span)?
+    g.finish_landings(span, true)?
+    if !replaced && g.take_over(k)? { return }
+    g.settle_images(span, .Some(texture), replaced)?
     g.refresh_image(k, replaced)?
 }
 
@@ -190,7 +196,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     let count = t.layers.to_u64() * t.levels.to_u64()
     let image = Image {
         live: true, texture: t, places, span, handle, piece, format, uses: [UNUSED for _ in 0..count], views: [], storage
-        shadow, fresh: true, checked: 0, used: 0
+        shadow, fresh: true, lost: false, checked: 0, used: 0
     }
     let k: u64 = 0
     while k < g.images.len() && g.images[k].live { k += 1 }
@@ -233,23 +239,24 @@ fn Gpu.storage_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fai
 }
 
 /// Whether guest memory for one level still is what the image was made from.
-priv fn Gpu.is_same(g: Gpu, k: u64, at: u64, bytes: u64) -> bool needs { C } {
+fn Gpu.is_same(g: Gpu, k: u64, at: u64, bytes: u64) -> bool needs { C } {
     C.compare(g.host(g.images[k].span.at) + at, g.images[k].shadow + at, bytes) == 0
 }
 
 /// Copies levels the guest changed since the last time.
-priv fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling } fails { Error } {
-    if g.images[k].checked == g.round { return }
+fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling } fails { Error } {
+    let fresh = g.images[k].fresh || g.images[k].lost && !replaced
+    g.images[k].lost = false
+    if g.images[k].checked == g.round && !fresh { return }
     let looked = g.images[k].checked != 0
     g.images[k].checked = g.round
-    if looked && !g.images[k].fresh && g.is_quiet(g.images[k].span) { return }
+    if looked && !fresh && g.is_quiet(g.images[k].span) { return }
     let t = g.images[k].texture
     if t.samples > 1 {
         if g.images[k].fresh { g.clear_new(k) }
         g.images[k].fresh = false
         return
     }
-    let fresh = g.images[k].fresh
     g.images[k].fresh = false
     let host = g.host(t.at)
     let (start, before) = (g.now(), g.work.texturing)
@@ -306,7 +313,7 @@ fn Gpu.fill_image(mut g: Gpu, commands: u64, k: u64, p: Patch, rows: [u8]) needs
 }
 
 /// One copy, or two for depth and stencil.
-priv fn Gpu.buffer_copies(g: Gpu, k: u64, offset: u64, p: Patch) -> Vec<vk.BufferImageCopy> {
+fn Gpu.buffer_copies(g: Gpu, k: u64, offset: u64, p: Patch) -> Vec<vk.BufferImageCopy> {
     let (t, stored) = (g.images[k].texture, g.images[k].format)
     let volume = t.form is .Volume
     let one = vk.BufferImageCopy {

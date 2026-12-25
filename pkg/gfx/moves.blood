@@ -1,0 +1,168 @@
+/// Memory that several images share, without a way through guest memory. An image that comes into use
+/// where the GPU drew to others takes over their bytes on the GPU: all of them are put into a buffer in
+/// the order of guest memory, from the oldest to the newest, and then taken out as the new one has them.
+namespace gfx
+
+/// What the shader in `gen/moves.comp` reads.
+@repr(C) @derive(Copy)
+priv struct Job {
+    row_bytes: u32, rows: u32, row_words: u32, rows_at: u32
+    x_bits: u32, y_bits: u32, block_step: u32, row_step: u32
+    level_at: u32, guest_bytes: u32, to_rows: u32, depth: u32
+}
+
+/// More than any target, and what every GPU's shaders can have as one buffer.
+priv const MOST_MOVED: u64 = 0x800_0000
+/// Copies start at multiples of a texel, which can be 12 bytes, and of 16.
+priv const COPY_STEP: u64 = 48
+
+/// Brings image `k` up to date with images that are newer than it. If that needs guest memory, it does
+/// nothing and says no.
+fn Gpu.take_over(mut g: Gpu, k: u64) -> bool needs { Native, Tiling } fails { Error } {
+    let span = g.images[k].span
+    let from: Vec<u64> = []
+    for n in g.ahead {
+        if n == k { from.clear() } else if g.images[n].span.overlaps(span) { from.push(n) }
+    }
+    if from.is_empty() || !g.can_move(k) { return false }
+    let covered = false
+    for n in from {
+        if !g.can_move(n) || !g.has_guests(n) { return false }
+        covered = covered || g.images[n].span.holds(span)
+    }
+    let packed = up_to(span.bytes, 4)
+    for n in from { packed = std.num.max(packed, g.images[n].packed_bytes()) }
+    let whole = up_to(span.bytes, COPY_STEP) + std.num.max(packed, g.images[k].packed_bytes())
+    if whole > MOST_MOVED { return false }
+
+    // A new one gets guest memory once even if nothing of it will be left, for the bytes between rows.
+    g.refresh_image(k, covered && !g.images[k].fresh)?
+    g.leave_pass()?
+    let mirror = g.mirror(whole)?
+    g.between_moves()
+    g.move_image(mirror, span, k, false)?
+    for n in from { g.move_image(mirror, span, n, false)? }
+    g.move_image(mirror, span, k, true)?
+    g.ahead = [n for n in g.ahead if n != k && !(from.contains(n) && span.holds(g.images[n].span))]
+    for n in from { if span.holds(g.images[n].span) { g.images[n].lost = true } }
+    g.ahead.push(k)
+    true
+}
+
+/// Whether the shader can put an image's bytes in the order of guest memory.
+priv fn Gpu.can_move(g: Gpu, k: u64) -> bool needs { Tiling } {
+    let i = g.images[k]
+    let t = i.texture
+    if t.samples > 1 || t.depth > 1 || i.format != t.format || t.format.storage().kind is .DepthStencil || t.at % 4 != 0 { return false }
+    for l in i.places.levels { if steps(t, l) is .None { return false } }
+    true
+}
+
+/// Whether the guest wrote nothing where an image is since the GPU drew to it.
+priv fn Gpu.has_guests(mut g: Gpu, k: u64) -> bool needs { C, std.Unsafe } {
+    let span = g.images[k].span
+    if g.images[k].checked != 0 && g.is_quiet(span) { return true }
+    let start = g.now()
+    let same = g.is_same(k, 0, span.bytes)
+    g.work.compared += span.bytes
+    g.work.comparing += g.now() - start
+    same
+}
+
+/// The bytes of a row in a copy, which are whole words.
+priv fn Image.row_step(i: Image, l: Level) -> u64 {
+    let s = i.texture.format.storage()
+    if s.bytes >= 4 { l.row_bytes.to_u64() } else { up_to(l.width.to_u64(), 4) * s.bytes.to_u64() }
+}
+
+priv fn Image.packed_bytes(i: Image) -> u64 {
+    let out: u64 = 0
+    for l in i.places.levels { out += up_to(i.row_step(l) * l.rows.to_u64(), COPY_STEP) }
+    out * i.texture.layers.to_u64()
+}
+
+/// A buffer of the GPU's own, first for guest memory and then for rows. Its contents only matter until
+/// the next move.
+priv fn Gpu.mirror(mut g: Gpu, bytes: u64) -> u64 needs { Native } fails { Error } {
+    if g.moves is .Some(m) {
+        if m.piece.bytes >= bytes { return m.buffer }
+        g.retire(.Buffer { handle: m.buffer, piece: m.piece })
+        g.moves = .None
+    }
+    let usage = vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_STORAGE_BUFFER_BIT
+    let (buffer, piece) = g.make_buffer(up_to(bytes, 0x10_0000), usage, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+    g.moves = .Some(StreamBuffer { buffer, piece })
+    buffer
+}
+
+/// Has every step of a move wait for the one before it.
+priv fn Gpu.between_moves(mut g: Gpu) needs { Native } {
+    let (stages, writes) = (vk.PIPELINE_STAGE_TRANSFER_BIT | vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_SHADER_WRITE_BIT)
+    let info = g.d.scratch.put(vk.MemoryBarrier { src_access_mask: writes, dst_access_mask: writes | vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_SHADER_READ_BIT })
+    g.d.f.cmd_pipeline_barrier(g.commands(), stages, stages, 0, 1, info, 0, 0, 0, 0)
+}
+
+/// Puts an image into the buffer, of which the first part is the guest memory `span`, or takes it out.
+priv fn Gpu.move_image(mut g: Gpu, mirror: u64, span: Span, k: u64, out: bool) needs { Native, Tiling } fails { Error } {
+    let commands = g.commands()
+    let t = g.images[k].texture
+    let whole = Range { layer: 0, layers: t.layers, level: 0, levels: t.levels }
+    let copies: Vec<vk.BufferImageCopy> = []
+    let jobs: Vec<Job> = []
+    let at = up_to(span.bytes, COPY_STEP)
+    let texel = t.format.storage()
+    for layer in 0..t.layers {
+        for level in 0..t.levels {
+            let l = g.images[k].places.levels[level]
+            let step = g.images[k].row_step(l)
+            let one = g.buffer_copies(k, at, Patch { level, layer, area: Area { width: l.width, height: l.height } })[0]
+            if texel.bytes < 4 { one.buffer_row_length = up_to(l.width.to_u64(), 4).to_u32() }
+            copies.push(one)
+            let s = steps(t, l) ?? { fail bad("a layout the GPU doesn't know") }
+            let start = g.images[k].span.at + layer.to_u64() * g.images[k].places.layer_bytes + l.offset
+            jobs.push(Job {
+                row_bytes: l.row_bytes, rows: l.rows, row_words: (step / 4).to_u32(), rows_at: (at / 4).to_u32()
+                x_bits: s.x_bits, y_bits: s.y_bits, block_step: s.block_step, row_step: s.row_step
+                // Below 0 if the image starts before the span.
+                level_at: (std.u64.wrapping_sub(start, span.at) & 0xFFFF_FFFF).to_u32(), guest_bytes: up_to(span.bytes, 4).to_u32()
+                to_rows: if out { 1 } else { 0 }, depth: if t.format.is_depth() && t.format != .D16 { 1 } else { 0 }
+            })
+            at += up_to(step * l.rows.to_u64(), COPY_STEP)
+        }
+    }
+    let parts = g.d.scratch.list(copies)
+    if !out {
+        g.use_image(commands, k, whole, COPIED_FROM)
+        g.d.f.cmd_copy_image_to_buffer(commands, g.images[k].handle, COPIED_FROM.layout, mirror, copies.len().to_u32(), parts)
+        g.between_moves()
+    }
+    for j in jobs { g.run_job(mirror, j)? }
+    g.between_moves()
+    if out {
+        g.use_image(commands, k, whole, COPIED_TO)
+        g.d.f.cmd_copy_buffer_to_image(commands, mirror, g.images[k].handle, COPIED_TO.layout, copies.len().to_u32(), parts)
+        g.work.moved += g.images[k].span.bytes
+    }
+}
+
+priv fn Gpu.run_job(mut g: Gpu, mirror: u64, j: Job) needs { Native } fails { Error } {
+    let program = match g.mover {
+        .Some(p) => p
+        .None => {
+            let shader = Shader { words: MOVES.to_vec(), uniforms: [UniformSlot { slot: 0, binding: 0, bytes: 48 }], storage: [StorageSlot { slot: 0, binding: 1, written: true }] }
+            let p = g.put_compute(shader)?
+            g.mover = .Some(p)
+            p
+        }
+    }
+    let place = g.uniform_room(48)?
+    store(place.mapped, j)
+    let set_ = g.move_set(program, place.buffer, mirror)?
+    let commands = g.commands()
+    let layout = g.programs[program].layout
+    g.d.f.cmd_bind_pipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g.programs[program].pipeline)
+    let offsets: [u32] = [place.offset.to_u32()]
+    g.d.f.cmd_bind_descriptor_sets(commands, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, g.d.scratch.list([set_]), 1, g.d.scratch.list(offsets))
+    g.d.f.cmd_dispatch(commands, (j.row_bytes + 127) / 128, (j.rows + 7) / 8, 1)
+    g.state.forget_compute()
+}

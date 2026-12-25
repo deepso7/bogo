@@ -33,6 +33,9 @@ pub struct Gpu {
     round: u64
     buffers: Vec<Buffer>
     nothing: Option<StreamBuffer>
+    /// See `moves.blood`: the buffer, and the program.
+    moves: Option<StreamBuffer>
+    mover: Option<u32>
     order: Order
     uniforms: Map<UniformKey, Place>
     /// Descriptor sets of this submission, by what is in them.
@@ -100,6 +103,8 @@ pub struct Work {
     /// Images that went back to guest memory.
     pub returned: u64 = 0
     pub returning: u64 = 0
+    /// Images that took over what others left in their memory, on the GPU.
+    pub moved: u64 = 0
     pub buffers: u64 = 0
     pub uniforms: u64 = 0
     pub sets: u64 = 0
@@ -113,7 +118,7 @@ pub fn Work.since(a: Work, b: Work) -> Work {
     Work {
         submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
         compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
-        returned: a.returned - b.returned, returning: a.returning - b.returning
+        returned: a.returned - b.returned, returning: a.returning - b.returning, moved: a.moved - b.moved
         buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
         pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
     }
@@ -206,7 +211,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, buffers: [], nothing: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, buffers: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}
     }
     for _ in 0..SLOTS {
@@ -483,7 +488,8 @@ pub fn Gpu.close(move g: Gpu) needs { Native } {
     for s in g.samplers { g.d.f.destroy_sampler(g.d.at, s.1, 0) }
     g.close_pipelines()
     for k in 0..SLOTS { g.close_slot(k) }
-    if g.nothing is .Some(n) {
+    for b in [g.nothing, g.moves] {
+        let .Some(n) = b else { continue }
         g.d.f.destroy_buffer(g.d.at, n.buffer, 0)
         g.d.release(mut g.heap, n.piece)
     }
@@ -661,6 +667,7 @@ fn Gpu.finish_landings(mut g: Gpu, span: Span, written: bool) needs { Native, Ti
 fn Gpu.settle_images(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
     if replaced {
         // What is only partly under the new contents is older than them, and may never be needed.
+        for n in g.ahead { if span.holds(g.images[n].span) { g.images[n].lost = true } }
         g.ahead = [n for n in g.ahead if !span.holds(g.images[n].span)]
         return
     }

@@ -162,7 +162,7 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
 9. **A sync that was never used counts as finished,** and a finished one stays finished.
 10. **`nvnDeviceGetInteger` must answer the console's numbers,** the version included: some games refuse to start.
 11. **The crop may be set on the display layer** instead of the window. Link's Awakening in handheld mode draws 1280x720 into 1080p textures that way.
-12. **Targets share memory within a picture.** One large game puts shadow maps, the depth buffer and small blur targets of different sizes at the same addresses, inside one virtual pool. Each must be cleared or read back in the right order, or parts of an older picture show through.
+12. **Targets share memory within a picture.** One large game puts shadow maps, the depth buffer and small blur targets of different sizes at the same addresses, inside one virtual pool. Each must be cleared or read back in the right order, or parts of an older picture show through. The clears are sometimes left out by a condition, so a target can start with the bytes of another format and size. Rearranging those on the GPU saves a wait and a trip through guest memory for each.
 13. **`CPU_NO_ACCESS` is a promise worth using.** Pools with it hold that game's targets and most of its textures. Without looking for changes there, a picture needs 25 MB compared instead of 228.
 14. **Clears can hang on a render condition.** The game clears a target only if something drew there since the last clear: the program writes one number, a timestamp report puts 0 in the other. A timestamp report's count is 0, not the time.
 

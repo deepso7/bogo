@@ -28,6 +28,7 @@ What to know when recording:
 - `work` counts draws, bytes and the time of each kind of work, to find out what a picture costs.
 - What shaders write to buffers is in guest memory once a later `Signal` is done. What they change next to the guest's own writes is merged byte by byte.
 - What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil. Targets that overlap are kept in order of age, so one that is cleared before anybody reads it never goes back.
+- A target or texture in memory where the GPU drew something else takes over those bytes on the GPU, with a small compute shader, if the layout has a formula (`Tiling.steps`). Volumes, stencil and textures with several samples still go through guest memory, and so does everything the guest wrote to as well.
 - `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
 - `SetConstants` brings a uniform buffer's bytes with the command, for what isn't in guest memory.
 - `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to write one of them, a draw goes ahead and a clear waits.

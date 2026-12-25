@@ -438,7 +438,7 @@ priv fn Scene.commit_with(w: Scene, content: u64) -> u64 {
 /// `after` is the scene that the last `act` led to, `lost` what `lose` has found before.
 priv struct Search { after: Option<Scene>, queues: [Vec<Scene>; 4], seen: Set<str>, starts: Map<str, u64>, lost: Map<str, u64>, digests: Map<str, u64>, wrong: Vec<str>, runs: u64, losses: u64 }
 
-bundle Searching = { host.C, host.Disk, host.Entry, Hand, std.Unsafe }
+bundle Searching = { host.C, host.Call, host.Disk, host.Entry, Hand, std.Unsafe }
 
 /// Runs `f` on a disk, and gives the disk back as it is then.
 priv fn on<T>(mut m: Model, fault: Fault, stop: u64, f: || -> T) -> T needs { Hand } {
@@ -481,7 +481,8 @@ priv fn Search.first(mut s: Search, m: Model) -> Option<u64> needs { Searching }
     let key = m.plain_key(0)
     if s.starts.lookup(key) is .Some(known) { return if known == NEVER { .None } else { .Some(known) } }
     let d = m.again()
-    let place = on(mut d, NO_FAULT, NEVER) { => recover(PATH, true) }
+    let lines: Vec<str> = []
+    let place = on(mut d, NO_FAULT, NEVER) { => recover(PATH, true, mut lines) }
     let can = place.is_empty() || node_of(d.nodes[0].names, "save") is .Some(_)
     d = m.again()
     let began = can && on(mut d, NO_FAULT, NEVER) { => save_with(0).begin() }
@@ -584,6 +585,15 @@ priv fn Search.lose(mut s: Search, mut w: Scene) needs { Searching } {
 /// What the save's folder holds for whoever opens it itself.
 priv fn Scene.in_place(w: Scene) -> Option<u64> { .Some(w.commit_with(w.m.commit_in(node_of(w.m.nodes[0].names, "save")?)?)) }
 
+/// The log hears of each damaged copy that went from `before` to `after`, and of nothing else, and what it says is right.
+priv fn Search.check_lines(mut s: Search, before: Scene, after: Scene, lines: Vec<str>) {
+    let gone = [e.0.clone() for e in before.m.nodes[0].names if save_with(0).numbered(e.0) is .Some(_) && before.m.commit_in(e.1) != .Some(s.commit_of(e.0)) && node_of(after.m.nodes[0].names, e.0) is .None]
+    let said = [l.clone() for l in lines if l.contains("damaged")]
+    if said.len() != gone.len() || !gone.all({ g => said.any({ l => l.contains(g) }) }) { s.complain(after, "the log says $said") }
+    let any = after.m.nodes[0].names.any({ e => e.0.starts_with("save") && !is_scratch(e.0) && after.m.commit_in(e.1) is .Some(c) && c != 0 })
+    for l in said { if l.contains("starts empty") && any || l.contains("used instead") && !any { s.complain(after, "the log says $l") } }
+}
+
 /// Does one thing on a copy of the scene, with faults or until it is stopped. Answers the calls for the disk.
 priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, memory: u64) -> Vec<(Kind, bool)> needs { Searching } {
     s.runs += 1
@@ -612,10 +622,11 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
     }
     let settled: Settled = .Missing
     let place = ""
+    let lines: Vec<str> = []
     let done = on(mut n.m, fault, stop) { =>
         match a {
             .Recover | .RecoverInApp => {
-                place = recover(PATH, a == .Recover)
+                place = recover(PATH, a == .Recover, mut lines)
                 true
             }
             .Start => save.begin()
@@ -654,6 +665,7 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
     match a {
         .Recover | .RecoverInApp => {
             let got = n.in_place()
+            s.check_lines(w, n, lines)
             if a == .RecoverInApp && n.last == 0 && w.in_place() is .None && got is .Some(_) { s.complain(n, "a save that the program never made") }
             n.memory = NOTHING_KNOWN
             n.synced = (false, false)
@@ -929,7 +941,7 @@ priv enum Share {
 }
 
 /// Looks at that share, and says what is wrong. Nothing if all is well.
-priv fn look(share: Share) -> Vec<str> needs { host.C, host.Entry, std.Unsafe, std.sys.Host } {
+priv fn look(share: Share) -> Vec<str> needs { host.C, host.Call, host.Entry, std.Unsafe, std.sys.Host } {
     provide { Pretended() } {
         let memory = host.allocate(std.mem.size_of<Memory>()) ?? return ["no memory"]
         let s = Search { after: .None, queues: [[], [], [], []], seen: Set.new(), starts: Map.new(), lost: Map.new(), digests: Map.new(), wrong: [], runs: 0, losses: 0 }
@@ -1005,30 +1017,30 @@ priv fn Search.look_on(mut s: Search, most: u64, memory: u64) -> u64 needs { Sea
     looked
 }
 
-test "a start from what a version without numbers left loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Old).is_empty() } }
+test "a start from what a version without numbers left loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Old).is_empty() } } }
 
-test "a start beside a newer copy loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.WithNew).is_empty() } }
+test "a start beside a newer copy loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.WithNew).is_empty() } } }
 
-test "a start beside a torn copy loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.WithTorn).is_empty() } }
+test "a start beside a torn copy loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.WithTorn).is_empty() } } }
 
-test "a start with several numbers, or with nothing whole, loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Numbers).is_empty() } }
+test "a start with several numbers, or with nothing whole, loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Numbers).is_empty() } } }
 
-test "a new commit loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Next([.Commit])).is_empty() } }
+test "a new commit loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Next([.Commit])).is_empty() } } }
 
-test "a commit of the same content loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Next([.Again])).is_empty() } }
+test "a commit of the same content loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Next([.Again])).is_empty() } } }
 
-test "a commit of earlier content loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Next([.Back])).is_empty() } }
+test "a commit of earlier content loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Next([.Back])).is_empty() } } }
 
-test "a start or a settle after a commit loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Next([.Start, .Settle])).is_empty() } }
+test "a start or a settle after a commit loses nothing, whatever fails" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Next([.Start, .Settle])).is_empty() } } }
 
-test "a start or a settle loses nothing if the storage says only then that it can't sync" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Later([.Start, .Settle])).is_empty() } }
+test "a start or a settle loses nothing if the storage says only then that it can't sync" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Later([.Start, .Settle])).is_empty() } } }
 
-test "a second failure after one at a start or a settle loses nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Twice([.Start, .Settle])).is_empty() } }
+test "a second failure after one at a start or a settle loses nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Twice([.Start, .Settle])).is_empty() } } }
 
-test "a second failure after one at a commit loses nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Twice([.Commit])).is_empty() } }
+test "a second failure after one at a commit loses nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Twice([.Commit])).is_empty() } } }
 
-test "a second failure after one at a commit of the same content loses nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Twice([.Again])).is_empty() } }
+test "a second failure after one at a commit of the same content loses nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Twice([.Again])).is_empty() } } }
 
-test "a removal that didn't end takes no room that a save needs" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Cramped).is_empty() } }
+test "a removal that didn't end takes no room that a save needs" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Cramped).is_empty() } } }
 
-test "storage that changes its mind about folders costs nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { assert look(.Changing).is_empty() } }
+test "storage that changes its mind about folders costs nothing" { provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { host.Call } { assert look(.Changing).is_empty() } } }

@@ -24,8 +24,9 @@
 /// Before, a commit went from its number to `save.next` and `save` to `save.old`. Those are still read.
 namespace switch.sdk
 
-/// Where a save is: a name in an open folder. `memory` is the address of a `Memory`, or 0.
-struct Save { beside: host.Root, name: str, memory: u64 }
+/// Where a save is: a name in an open folder. `memory` is the address of a `Memory`, or 0, and `host` that of the
+/// `host.Host` whose log hears of damaged copies, or 0.
+struct Save { beside: host.Root, name: str, memory: u64, host: u64 = 0 }
 
 /// What this process knows of a save: the number of the last commit that it made, if that was never confirmed, or
 /// 0, what the storage can do, and the highest number that it has used.
@@ -105,14 +106,17 @@ priv const GONE: str = ".new.gone"
 
 /// Puts the last commit on the disk and in its place, and removes the others. If the disk refuses, or can't be read,
 /// everything that is whole stays as it is for another try, and a program can still get the last commit from there.
-fn Save.settle(s: Save) -> Settled needs { host.Disk, std.Unsafe } {
+fn Save.settle(s: Save) -> Settled needs { host.Disk, host.Native } {
     let m = s.recall()
-    let settled = s.settle_with(mut m)
+    let lines: Vec<str> = []
+    let settled = s.settle_with(mut m, mut lines)
     s.remember(m)
+    if s.host != 0 { for l in lines { host.say(host.at<host.Host>(s.host).read(), l) } }
     settled
 }
 
-priv fn Save.settle_with(s: Save, mut m: Memory) -> Settled needs { host.Disk } {
+/// `lines` gets what belongs in the log.
+priv fn Save.settle_with(s: Save, mut m: Memory, mut lines: Vec<str>) -> Settled needs { host.Disk } {
     let r = s.beside
     // First, for they may take the room that anything else needs.
     s.tidy()
@@ -121,10 +125,11 @@ priv fn Save.settle_with(s: Save, mut m: Memory) -> Settled needs { host.Disk } 
     let torn: Vec<str> = []
     let found = s.last(copies, mut torn)
     // Whatever else happens. They may take the room that the program needs to start.
-    for name in torn { let _ = s.drop(name) }
+    let left: Vec<str> = []
+    for name in torn { if s.drop(name) { lines.push(s.damage(name, found)) } else { left.push(name.clone()) } }
     let last = match found {
-        .Found(name, _) => name
-        other => return other
+        .Found(name, _) => name.clone()
+        other => return other.clone()
     }
     let kept = r.keep_all([last.clone()], mut m.syncs)
     // Its name only after its files: a commit that got on the disk by halves, in two tries that both failed, would
@@ -136,11 +141,27 @@ priv fn Save.settle_with(s: Save, mut m: Memory) -> Settled needs { host.Disk } 
     for name in copies {
         if name == last { continue }
         if name != s.name { others = true }
-        gone = s.drop(name) && gone
+        let dropped = s.drop(name)
+        if dropped && left.contains(name) { lines.push(s.damage(name, found)) }
+        gone = dropped && gone
     }
     // Without its number it is older than any other copy. So those must be gone for good.
     if !gone || others && r.keep_folder([], mut m.syncs) == .Refused { return .Found(last, kept) }
     if last == s.name || r.rename([last.clone()], [s.name.clone()]) { .Found(s.name.clone(), kept) } else { .Found(last, kept) }
+}
+
+/// What the log says once the torn copy `name` is removed. A `save` with nothing in it may never have been a commit.
+priv fn Save.damage(s: Save, name: str, found: Settled) -> str needs { host.Disk } {
+    let inside: Option<Vec<str>> = match found {
+        .Found(last, _) => if last == s.name { s.beside.names([last.clone()]) } else { .Some([last.clone()]) }
+        .Unknown => .None
+        _ => .Some([])
+    }
+    let now = match inside {
+        .Some(names) => if names.is_empty() { "There is nothing older, so the save starts empty." } else { "The last one before it that is whole is used instead." }
+        .None => "The other copies can't be read right now, so it isn't known yet which one is used."
+    }
+    "warning: a stored copy of the save was damaged and has been removed ($name). The power probably went while it was being stored. $now"
 }
 
 /// Whether a program that asks has a save.
@@ -160,7 +181,7 @@ fn exists_at(path: str) -> bool needs { host.C, host.Disk, host.Entry, std.Unsaf
 
 /// Gives the program a fresh copy of the last commit, and forgets what it hadn't committed. A save
 /// that doesn't exist yet starts empty.
-fn Save.begin(s: Save) -> bool needs { host.C, host.Disk, std.Unsafe } {
+fn Save.begin(s: Save) -> bool needs { host.Disk, host.Native } {
     let r = s.beside
     let last = match s.settle() {
         .InPlace => s.name.clone()
@@ -186,7 +207,7 @@ priv fn hex16(v: u64) -> str {
 
 /// Makes what the program wrote count. If this fails, the last commit still does. `settle` must follow
 /// soon, on whichever thread.
-fn Save.commit(s: Save) -> bool needs { host.C, host.Disk, std.Unsafe } {
+fn Save.commit(s: Save) -> bool needs { host.Disk, host.Native } {
     let r = s.beside
     let _ = s.settle()
     let copies = s.copies() ?? return false
@@ -218,23 +239,29 @@ priv fn Save.publish(s: Save, number: u64) -> bool needs { host.Disk } {
 /// this answer for everything but the SDK, which finds the commit wherever it is. Where there is no save yet,
 /// `path` is the answer too. `makes` is for whoever can't start without a folder there: it makes an empty one, if the
 /// folder around it is there. A program that asks then hears that it has a save.
-pub fn recover_save(path: str, makes: bool) -> str needs { host.C, host.Entry, std.Unsafe } { provide { host.Disk.System } { recover(path, makes) } }
+/// `lines` gets what belongs in the log.
+pub fn recover_save(path: str, makes: bool, mut lines: Vec<str>) -> str needs { host.C, host.Entry, std.Unsafe } {
+    let folder = provide { host.Disk.System } { recover(path, makes, mut lines) }
+    if folder != path { lines.push(NOT_IN_PLACE.clone()) }
+    folder
+}
 
 /// What to say if that is nothing.
-pub const NOT_IN_PLACE: str = "warning: the last commit of the save can't be put in its place. The SDK's functions still look for it, but nothing else gets a folder for saves this time: is the storage full, or can't it be read?"
+priv const NOT_IN_PLACE: str = "warning: the last commit of the save can't be put in its place. The SDK's functions still look for it, but nothing else gets a folder for saves this time: is the storage full, or can't it be read?"
 
-fn recover(path: str, makes: bool) -> str needs { host.C, host.Disk, host.Entry, std.Unsafe } {
+fn recover(path: str, makes: bool, mut lines: Vec<str>) -> str needs { host.C, host.Disk, host.Entry, std.Unsafe } {
     if path.is_empty() { return "" }
     // One thing that can't be read once is no reason to hide the save for the whole run.
-    try_recover(path, makes) ?? try_recover(path, makes) ?? ""
+    try_recover(path, makes, mut lines) ?? try_recover(path, makes, mut lines) ?? ""
 }
 
 /// `.None` if something can't be read.
-priv fn try_recover(path: str, makes: bool) -> Option<str> needs { host.C, host.Disk, host.Entry, std.Unsafe } {
+priv fn try_recover(path: str, makes: bool, mut lines: Vec<str>) -> Option<str> needs { host.C, host.Disk, host.Entry, std.Unsafe } {
     let root = host.try_root(beside(path))
     if !root.exists() { return if root.is_missing() { .Some(path.clone()) } else { .None } }
     let s = save_in(root, path, 0)
-    let in_place: Option<bool> = match s.settle() {
+    let m = NOTHING_KNOWN
+    let in_place: Option<bool> = match s.settle_with(mut m, mut lines) {
         .InPlace => .Some(true)
         .Found(name, _) => .Some(name == s.name)
         // If something else has the name, such as a link, they open that.

@@ -397,6 +397,8 @@ priv const STRETCH_NS: u64 = 1_800_000_000_000
 /// That says nothing about the lead it needs while it runs, so a longer one lasts only as long, and is
 /// built at once after the next pause.
 priv const RETURN_NS: u64 = 500_000_000
+/// The longer lead is never longer than what was needed after these last pauses and as many before them.
+priv const RETURNS: u32 = 10
 
 /// How long after a frame the next one is due, when the thread is `there` frames ahead and should be
 /// `ahead`. A device takes sound in larger pieces than a frame. Frames made as fast as it takes them would
@@ -448,6 +450,11 @@ struct Timing {
     lasting: u64
     /// The lead for that time, once the sound ran out in it.
     on_return: u64
+    /// Pauses since that was last looked at, and the longest lead that was needed after them and after those
+    /// before.
+    returns: u32
+    return_needed: u64
+    return_needed_before: u64
     /// Frames since the last pause, counted from 1.
     frame: u64
     /// The first gap after a pause since the last line about it: with which of those frames it ended, or 0,
@@ -457,7 +464,7 @@ struct Timing {
 }
 
 fn new_timing(now: u64, behind: u64) -> Timing {
-    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0, behind, settled: 0, lasting: 0, on_return: 0, frame: 0, gap_frame: 0, gap_ns: 0 }
+    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0, behind, settled: 0, lasting: 0, on_return: 0, returns: 0, return_needed: 0, return_needed_before: 0, frame: 0, gap_frame: 0, gap_ns: 0 }
     t.fill(now)
     t
 }
@@ -499,6 +506,13 @@ fn Timing.look_back(mut t: Timing, now: u64, behind: u64) {
         t.frame = 1
         t.settled = now + RETURN_NS
         if t.lasting == 0 { t.lasting = t.ahead }
+        t.returns += 1
+        if t.returns > RETURNS {
+            t.on_return = std.num.min(t.on_return, std.num.max(t.return_needed, t.return_needed_before))
+            t.return_needed_before = t.return_needed
+            t.return_needed = 0
+            t.returns = 1
+        }
     } else if t.lasting != 0 && now >= t.settled {
         t.ahead = t.lasting
         t.lasting = 0
@@ -518,21 +532,27 @@ fn Timing.ran_out(mut t: Timing, now: u64, paused: u64) {
     if t.lasting == 0 { t.needed = std.num.max(t.needed, t.ahead) } else {
         t.on_return = std.num.max(t.on_return, t.ahead)
         t.ahead = t.on_return
+        t.return_needed = std.num.max(t.return_needed, t.on_return)
     }
     t.fill(now)
 }
 
-/// `left` frames were still there when the next ones came. What was used up of the lead was needed, and a
-/// frame more to be safe. A shorter lead drops nothing: the pace takes it back a tenth slower.
+/// The lead that would have been enough when `left` frames were still there: what was used up, and a frame
+/// more to be safe.
+priv fn Timing.needs(t: Timing, left: u64) -> u64 { std.u64.saturating_sub(t.ahead, left) + FRAME }
+
+/// `left` frames were still there when the next ones came. A shorter lead drops nothing: the pace takes it
+/// back a tenth slower.
 fn Timing.ease(mut t: Timing, now: u64, left: u64) {
     if t.lasting != 0 {
         if t.ahead < t.on_return && !t.full {
             t.ahead = t.on_return
             t.fill(now)
         }
+        if !t.filling && !t.full { t.return_needed = std.num.max(t.return_needed, t.needs(left)) }
         return
     }
-    if !t.filling && !t.full { t.needed = std.num.max(t.needed, std.u64.saturating_sub(t.ahead, left) + FRAME) }
+    if !t.filling && !t.full { t.needed = std.num.max(t.needed, t.needs(left)) }
     if now - t.stretch < STRETCH_NS { return }
     t.ahead = std.num.clamp(std.num.max(t.needed, t.needed_before), FEWEST_AHEAD, t.ahead)
     t.needed_before = t.needed

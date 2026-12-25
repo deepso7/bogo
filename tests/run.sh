@@ -75,7 +75,7 @@ test_place() {
     test_endings "$place"
     [ "$place" = shell ] || test_report "$place"
     expect "$place" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
-    repeat "$place" threads "$rounds"
+    test_threads "$place" "$rounds"
     repeat "$place" functions "$rounds"
     # Programs in the adb shell have no picture, input or sound.
     if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' && test_nvn shell; else test_graphics "$place" && test_vulkan "$place"; fi
@@ -90,6 +90,7 @@ test_place() {
         ADB=$ADB python3 "$root/tests/scene.py" vulkan "$APP_TIMES" </dev/null || fail "app vulkan" "see above"
         ADB=$ADB python3 "$root/tests/scene.py" scene3d "$APP_TIMES" ${SCREENSHOT:+"$SCREENSHOT"} </dev/null || fail "app scene3d" "see above"
     fi
+    judge_threads "$place"
     echo "$place: $((failures - before)) failures"
 }
 

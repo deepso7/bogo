@@ -1,5 +1,5 @@
 // Threads, locks, condition variables, events, timeouts and address waits. Returns 0, or the number
-// of the first test that failed.
+// of the first test that failed, or 99 if the machine was too busy to judge the loops that read the clock.
 #define MEMORY_FUNCTIONS
 #include "sync.h"
 
@@ -391,19 +391,29 @@ static void notes_region(void *argument) {
 
 // Threads that read the clock often. One that only waits should sleep, and one that works must not.
 
-#define CLOCK_TEST (30 * TICKS_PER_MILLISECOND)
+// Bogo may take 4 ms until it looks at a loop again, so a piece mustn't be much shorter.
+#define PIECE (10 * TICKS_PER_MILLISECOND)
 #define LONG_GAP (TICKS_PER_MILLISECOND / 20)
+// Before a sleep bogo stops the clock for a few reads, for up to 0.2 ms. That is no sleep, though the clock jumps then.
+#define SLEEP_GAP (TICKS_PER_MILLISECOND / 5)
 struct job { u32 rounds, result; };
 static struct job jobs[64];
 static u32 spin_lock, next_job;
-static u64 times[4], lost, last_read;
+static u64 times[4], lost, last_read, long_gap;
 static volatile float due_in;
+static volatile u32 comparing;
+
+// In a comparison, a call in each round. After any call bogo starts anew to see whether a thread only waits, so it
+// never makes this one sleep. This one does nothing and takes no lock.
+static void maybe_call(void) { if (comparing) bogo_host_add(0, 0); }
 
 // The time between two reads that one job can't explain.
 static u64 read_and_note(void) {
     u64 now = read_clock();
-    if (now - last_read > LONG_GAP) lost += now - last_read;
-    return last_read = now;
+    if (now - last_read > long_gap) lost += now - last_read;
+    last_read = now;
+    maybe_call();
+    return now;
 }
 
 __attribute__((noinline)) static void run_job(struct job *j) {
@@ -447,44 +457,107 @@ static void locks_and_unlocks(u64 end) {
 
 static void also_locks(void *argument) {
     set_self(argument);
-    u64 end = read_clock() + CLOCK_TEST;
+    u64 end = read_clock() + PIECE;
     while (read_clock() < end) {
-        while (swap_if(&spin_lock, 0, 1) != 0) if (read_clock() >= end) return;
+        maybe_call();
+        while (swap_if(&spin_lock, 0, 1) != 0) {
+            if (read_clock() >= end) return;
+            maybe_call();
+        }
         run_job(&jobs[2]);
         store(&spin_lock, 0);
     }
 }
 
-// Which part of 100 of the time was lost, at the best of a few tries: the machine may be busy.
-static u32 lost_in(void (*loop)(u64 end), int most) {
-    u32 best = most ? 0 : 100;
-    for (u32 i = 0; i < 5; i++) {
-        u64 begin = last_read = read_clock();
-        lost = 0;
-        loop(begin + CLOCK_TEST);
-        u32 part = (u32)(lost * 100 / (read_clock() - begin));
-        if (most ? part > best : part < best) best = part;
+#define MOST_PAIRS 100
+#define ENOUGH 8
+static u8 losses[2][MOST_PAIRS];
+static u32 not_judged;
+
+// Which part of 100 of one piece was lost.
+static u32 lost_in(void (*loop)(u64 end), u32 compare) {
+    comparing = compare;
+    long_gap = loop == waits_by_clock ? SLEEP_GAP : LONG_GAP;
+    bogo_host_add(0, 0);
+    if (loop == locks_and_unlocks && !start(0, also_locks, 0)) add_to(&trouble, 1);
+    u64 begin = last_read = read_clock();
+    lost = 0;
+    loop(begin + PIECE);
+    u32 part = (u32)(lost * 100 / (read_clock() - begin));
+    if (loop == locks_and_unlocks && !join(1)) add_to(&trouble, 1);
+    store(&spin_lock, 0);
+    return part;
+}
+
+static u32 put_text(char *out, u32 n, const char *text) {
+    while (*text) out[n++] = *text++;
+    return n;
+}
+
+static u32 put_number(char *out, u32 n, u32 value) {
+    u32 digits = 1;
+    while (value / digits >= 10) digits *= 10;
+    for (; digits; digits /= 10) out[n++] = (char)('0' + value / digits % 10);
+    return n;
+}
+
+static void say_losses(const char *name, const char *problem, u32 pairs) {
+    static char out[1024];
+    u32 n = put_text(out, put_text(out, put_text(out, 0, "clock loops: "), name), problem);
+    out[n++] = '\n';
+    call_print((u64)out, n, 0, 0);
+    for (u32 side = 0; side < 2; side++) {
+        n = put_text(out, 0, side ? "  lost of 100, with a call in each round:" : "  lost of 100, as it is:");
+        for (u32 i = 0; i < pairs; i++) {
+            out[n++] = ' ';
+            n = put_number(out, n, losses[side][i]);
+        }
+        out[n++] = '\n';
+        call_print((u64)out, n, 0, 0);
     }
-    return best;
+}
+
+// Whether bogo leaves a loop that works alone, or makes one that waits sleep. A busy machine takes time from any
+// loop, so pieces of it take turns with pieces that have a call in each round and are the same otherwise.
+//
+// A loop that works must lose less than `limit` of 100 in one piece: a sleep of bogo's would be in all of them.
+// The comparison can't excuse a loss. What else bogo might do to a thread, at each read or at any time, slows both
+// loops, and then nothing is judged. That fails too, if it stays so when tests/common.sh runs this again. Only the
+// words would blame the machine, so on one that isn't busy they mean bogo.
+//
+// A loop that waits must sleep in nearly every pair whose comparison shows that the machine took nothing.
+static int is_right(const char *name, void (*loop)(u64 end), u32 limit) {
+    int waits = loop == waits_by_clock;
+    u32 clean = 0, slept = 0, pairs = 0;
+    while (pairs < MOST_PAIRS && !(waits && clean == ENOUGH)) {
+        for (u32 k = 0; k < 2; k++) losses[(pairs + k) % 2][pairs] = (u8)lost_in(loop, (pairs + k) % 2);
+        u32 as_it_is = losses[0][pairs], compared = losses[1][pairs];
+        pairs++;
+        if (!waits && as_it_is < limit) return 1;
+        clean += compared < limit;
+        slept += compared < limit && as_it_is > 50;
+    }
+    if (waits && clean == ENOUGH && slept >= ENOUGH - 1) return 1;
+    // By chance, a loop that nobody slows down looks slow beside so many clean ones once in a thousand times.
+    if (clean >= ENOUGH) {
+        say_losses(name, waits ? " doesn't sleep" : " is slowed down by bogo", pairs);
+        return 0;
+    }
+    say_losses(name, " not judged, as the machine is too busy", pairs);
+    not_judged++;
+    return 1;
 }
 
 static int clock_loops(void) {
+    trouble = 0;
     for (u32 i = 0; i < 64; i++) jobs[i].rounds = 50 + i * 8;
-    CHECK(lost_in(waits_by_clock, 1) > 60);
-    CHECK(lost_in(times_jobs, 0) < 10);
-    CHECK(lost_in(works_until, 0) < 10);
+    CHECK(is_right("waiting for a time", waits_by_clock, 10));
+    CHECK(is_right("jobs with a profiler", times_jobs, 10));
+    CHECK(is_right("work until a deadline", works_until, 10));
     jobs[0].rounds = 1;
-    CHECK(lost_in(works_until, 0) < 10);
-    for (u32 tries = 0;; tries++) {
-        CHECK(tries < 5);
-        CHECK(start(0, also_locks, 0));
-        u64 begin = last_read = read_clock();
-        lost = 0;
-        locks_and_unlocks(begin + CLOCK_TEST);
-        CHECK(join(1));
-        store(&spin_lock, 0);
-        if (lost * 5 < CLOCK_TEST) break;
-    }
+    CHECK(is_right("little work until a deadline", works_until, 10));
+    CHECK(is_right("a contested spin lock", locks_and_unlocks, 20));
+    CHECK(trouble == 0);
     return 1;
 }
 
@@ -515,5 +588,5 @@ HIDDEN int fixture_entry(u64 zero, u32 handle) {
     if (zero != 0) return 100;
     for (u32 i = 0; i < sizeof tests / sizeof *tests; i++)
         if (!tests[i]()) return (int)i + 1;
-    return 0;
+    return not_judged ? 99 : 0;
 }

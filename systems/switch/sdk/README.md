@@ -65,7 +65,8 @@ Why nothing can do worse. These hold after every single step, whatever fails or 
 - The last commit is the newest copy that is whole: the highest number first, then `save`. One that was cut off doesn't match the digest in its name. If a copy can't be read, no older one is taken for it: the mount fails, and the next try looks again.
 - A number is the time in nanoseconds, or one more than the highest there is, so none is used twice. If somebody sets the clock back and then the power goes, a copy that the disk still has under a higher number can win over a newer one that wasn't confirmed yet.
 - A copy is confirmed once `fsync` has worked for its files, and then for the folder that has its name. Until then nothing older is removed or renamed. So there is always a confirmed copy, except of a save that never had one.
-- What has to go is renamed to `save.gone`, which nobody reads, and then deleted. A copy that doesn't match its digest goes first, whatever else fails: it may take the room that the program needs to start.
+- What has to go is renamed to `save.new.gone`, which nobody reads, and then deleted. What is left of that, and of `save.part`, goes before anything else is done, and then each copy that doesn't match its digest, whatever else fails: they may take the room that the program needs to start.
+- If nothing but such torn copies is there, an empty `save` is made before they go, so a program that has saved once always finds a folder.
 - When the last commit is confirmed, the others are removed, and then it is renamed to `save`. If another one had a number, the disk has to confirm their removal before that, since `save` counts as the oldest.
 
 | What is there | The last commit | Confirmed |
@@ -80,7 +81,9 @@ While the disk refuses, a commit removes the one before it if this process made 
 
 Storage that can't sync a file or a folder at all says so with EINVAL or the like. What it answers first counts for the whole run: once it has worked, such an error is a failure like any other.
 
-**Who opens the save without the SDK:** the test program's file functions and the SD card's service open the folder `save` itself. Before a program starts, `recover_save` finishes what the last run left and answers what they may open. If the last commit can't be put in its place, that is nothing: the log says so, the program starts, and the SDK's functions find the commit where it is. A program that uses only its SD card has no such commits, so it always gets its folder, unless that can't even be listed.
+**Names beside `save`:** `save.work`, `save.part`, `save.next`, `save.old` and all that begin with `save.new.` belong to bogo, which may replace or delete them. Nothing else in that folder is touched. With another name for the save, they begin with that one.
+
+**Who opens the save without the SDK:** the test program's file functions and the SD card's service open the folder `save` itself. Before a program starts, `recover_save` finishes what the last run left and answers what they may open. If the last commit can't be put in its place, that is nothing: the log says so, the program starts, and the SDK's functions find the commit where it is. A program that uses only its SD card has no such commits, so it gets what is at the path, a link to a folder too, unless the folder around it can't be read twice in a row. If a link is in the place of a commit that is whole, the SDK's functions use the commit, and the others get nothing.
 
 **What isn't covered:** after `fsync` failed with EIO, Linux may answer the next one with success, although the data never got there. The older copy is removed then. If the power goes before Linux has written the data some other way, the save is damaged. It was the same before saves had numbers, and takes a disk that fails and a loss of power.
 

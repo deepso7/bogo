@@ -17,7 +17,7 @@
 /// - A copy is confirmed once the disk has said that it has the files in it and its name. Until then nothing that
 ///   is older is removed or renamed. So there is always a confirmed copy that is whole, but for a new save.
 /// - No number is used twice, so a new copy can't take the place of one that only the disk still has under its number.
-/// - What has to go is renamed to `save.gone` first, which nobody reads. So no name ever has half of a copy.
+/// - What has to go is renamed to `save.new.gone` first, which nobody reads. So no name ever has half of a copy.
 /// - Only what is at `save` with nothing newer beside it may be opened by anyone but the SDK; see `recover_save`.
 /// - `save` was confirmed before it got that name, when it was the only copy left. It is the oldest then.
 ///
@@ -95,33 +95,49 @@ priv fn Save.last(s: Save, copies: [str], mut torn: Vec<str>) -> Settled needs {
 priv fn Save.drop(s: Save, name: str) -> bool needs { host.Disk } {
     let r = s.beside
     if r.look([name.clone()]) == .Nothing { return true }
-    if !r.remove_all(s.place(".gone")) || !r.rename([name.clone()], s.place(".gone")) { return false }
-    let _ = r.remove_all(s.place(".gone"))
+    if !r.remove_all(s.place(GONE)) || !r.rename([name.clone()], s.place(GONE)) { return false }
+    let _ = r.remove_all(s.place(GONE))
     true
 }
 
+/// The ending of what is being removed. Like a copy's, but without a number, so nobody takes it for one.
+priv const GONE: str = ".new.gone"
+
 /// Puts the last commit on the disk and in its place, and removes the others. If the disk refuses, or can't be read,
 /// everything that is whole stays as it is for another try, and a program can still get the last commit from there.
+/// If there is nothing but torn copies, an empty save takes their place.
 fn Save.settle(s: Save) -> Settled needs { host.Disk, std.Unsafe } {
+    let m = s.recall()
+    let settled = s.settle_with(mut m)
+    s.remember(m)
+    settled
+}
+
+priv fn Save.settle_with(s: Save, mut m: Memory) -> Settled needs { host.Disk } {
     let r = s.beside
+    // First, for they may take the room that anything else needs.
+    s.tidy()
     let copies = s.copies() ?? return .Unknown
     if copies.len() == 1 && copies[0] == s.name { return .InPlace }
     let torn: Vec<str> = []
     let found = s.last(copies, mut torn)
+    // Before the torn ones go: without them, nothing would tell the next start that there has to be a folder.
+    let made = found == .Missing && torn.len() > 0 && r.make_folder([s.name.clone()])
+    if made { let _ = r.keep_folder([], mut m.syncs) }
     // Whatever else happens. They may take the room that the program needs to start.
-    for name in torn { let _ = s.drop(name) }
+    let removed = true
+    for name in torn { removed = s.drop(name) && removed }
     let last = match found {
         .Found(name, _) => name
+        .Missing => return if made || torn.len() > 0 && r.make_folder([s.name.clone()]) { .InPlace } else if removed { .Missing } else { .Unknown }
         other => return other
     }
-    let m = s.recall()
     let kept = r.keep_all([last.clone()], mut m.syncs)
     // Its name only after its files: a commit that got on the disk by halves, in two tries that both failed, would
     // be there without anyone knowing.
     if kept != .Refused { kept = kept.with(r.keep_folder([], mut m.syncs)) }
-    if kept != .Refused { m.loose = 0 }
-    s.remember(m)
     if kept == .Refused { return .Found(last, kept) }
+    m.loose = 0
     let (gone, others) = (true, false)
     for name in copies {
         if name == last { continue }
@@ -161,12 +177,11 @@ fn Save.begin(s: Save) -> bool needs { host.C, host.Disk, std.Unsafe } {
         }
         .Unknown => return false
     }
-    s.tidy()
     r.remove_all(s.work()) && r.copy_all([last], s.work())
 }
 
 /// Removes what nobody can use any more.
-priv fn Save.tidy(s: Save) needs { host.Disk } { for ending in [".part", ".gone"] { let _ = s.beside.remove_all(s.place(ending)) } }
+priv fn Save.tidy(s: Save) needs { host.Disk } { for ending in [".part", GONE] { let _ = s.beside.remove_all(s.place(ending)) } }
 
 /// Always as long, so that names are in the order of their numbers.
 priv fn hex16(v: u64) -> str {
@@ -215,20 +230,23 @@ pub const NOT_IN_PLACE: str = "warning: the last commit of the save can't be put
 
 fn recover(path: str) -> str needs { host.C, host.Disk, host.Entry, std.Unsafe } {
     if path.is_empty() { return "" }
-    let root = host.try_root(beside(path))
-    if !root.exists() { return if root.is_missing() { path.clone() } else { "" } }
-    let s = save_in(root, path, 0)
-    let names = root.names([]) ?? []
-    let in_place = match s.settle() {
-        .InPlace => true
-        .Found(name, _) => name == s.name
-        // A new, empty one, if a first commit got lost.
-        .Missing => !names.any({ n => n.starts_with("${s.name}.") }) || root.make_folder([s.name.clone()])
-        .Unknown => false
+    let settled = settle_at(path)
+    // One thing that can't be read once is no reason to hide the save for the whole run.
+    if settled == .Unknown { settled = settle_at(path) }
+    match settled {
+        .InPlace | .Missing => path.clone()
+        _ => ""
     }
-    s.tidy()
+}
+
+/// `InPlace` too if there are other copies, but none is newer.
+priv fn settle_at(path: str) -> Settled needs { host.C, host.Disk, host.Entry, std.Unsafe } {
+    let root = host.try_root(beside(path))
+    if !root.exists() { return if root.is_missing() { .Missing } else { .Unknown } }
+    let s = save_in(root, path, 0)
+    let settled = s.settle()
     root.close()
-    if in_place { path.clone() } else { "" }
+    if settled is .Found(name, _) && name == s.name { .InPlace } else { settled }
 }
 
 fn save_in(root: host.Root, path: str, memory: u64) -> Save { Save { beside: root, name: std.path.file_name(path) ?? "save", memory } }

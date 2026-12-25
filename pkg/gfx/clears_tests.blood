@@ -1,0 +1,153 @@
+/// Clears that wait for a pass, and what else is in the memory they clear.
+namespace gfx
+
+/// What a draw uses the memory of a cleared target as.
+@derive(Copy, Show)
+priv enum Reader { Texture, Image, Texels, ImageTexels, Storage, Uniform, Vertices, Indices, Records }
+
+/// What the draw's vertex shader looks at besides: nothing, or a target drawn to before it.
+@derive(Copy, Show)
+priv enum Beside { Nothing, Drawn }
+
+@derive(Copy, Show)
+priv enum Clear { All, Part, AllAfterDraw, PartAfterDraw }
+
+/// Four words for each pixel.
+priv const CLEARED: u64 = PICTURE
+priv const CLEARED_BYTES: u64 = 0x4000
+priv fn cleared_target() -> Texture { target(CLEARED, .Rgba32Uint) }
+
+/// The first pixel of a target after a draw to it that uses the memory of a second one, just cleared.
+priv fn after_clear(mut b: Bench, reader: Reader, beside: Beside, clear: Clear) -> [u8; 4] needs { Native, Tiling } fails { Error } {
+    let fragment = match reader {
+        .Texture => texture_fragment()
+        .Image => loading_fragment(.Plane)
+        .Texels => fetching_fragment(TextureSlot { slot: 7, binding: 1, shape: .Buffer })
+        .ImageTexels => loading_fragment(.Buffer)
+        .Storage => storage_fragment()
+        .Uniform => uniform_fragment()
+        // The tests' software driver crashes when a shader without resources draws to two targets.
+        .Vertices => texture_fragment()
+        .Indices | .Records => uniform_fragment()
+    }
+    let p = b.g.add_program(if beside is .Drawn { looking_vertex() } else { plain_vertex() }, .Some(fragment))?
+    let all = Span { at: CLEARED, bytes: CLEARED_BYTES }
+    b.write(CLEARED, [0u8; 0x4000])
+    // Three corners of a triangle over everything come first, then the rest of a box.
+    b.write(VERTICES, box(-1.0, -1.0, 3.0, 3.0, 0.0, [0.0; 4]))
+    // Only the last row is green.
+    b.write(OTHER_TARGET, all_of([0, 0, 0, 255]))
+    b.write(OTHER_TARGET + 31 * 128, all_of([0, 255, 0, 255])[..128])
+    let (one, zero) = (1.0f32.to_bits(), 0u32)
+    let value = match reader {
+        .Indices => [0u32, 1, 2, 2]
+        .Records => [6u32, 1, 0, 0]
+        _ => [zero, one, zero, one]
+    }
+    let seen = target(DEPTH_TARGET)
+    let commands = setup(seen, p, 192)
+    add(mut commands, [.ClearColor { target: 0, value: BLACK }])
+    // The draw's own target is also cleared, so a pass is left and entered between the clears.
+    add(mut commands, [.SetTargets { colors: [Slice { texture: target() }, Slice { texture: cleared_target() }], depth: .None }, .ClearColor { target: 0, value: BLACK }])
+    add(mut commands, [
+        .SetBlend { targets: [Blend {}, Blend { write_mask: 0 }], constant: [0.0; 4] }
+        .SetTexture { stage: .Vertex, slot: 8, view_: View { texture: seen }, sampler: Sampler {} }
+        .SetIndexBuffer { span: all, wide: true }
+    ])
+    match reader {
+        .Texture => { commands.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: Texture { at: CLEARED, format: .Rgba32Float, width: 16, height: 64, layout: .Linear { stride: 256 } } }, sampler: Sampler {} }) }
+        .Image => { commands.push(.SetImage { stage: .Fragment, slot: 5, view_: View { texture: Texture { at: CLEARED, format: .Rgba32Uint, width: 16, height: 64, layout: .Linear { stride: 256 } } } }) }
+        .Texels => { commands.push(.SetTexels { stage: .Fragment, slot: 7, span: all, format: .Rgba32Float }) }
+        .ImageTexels => { commands.push(.SetImageTexels { stage: .Fragment, slot: 5, span: all, format: .Rgba32Uint }) }
+        .Storage => { commands.push(.SetStorage { stage: .Fragment, slot: 9, span: all }) }
+        .Uniform => { commands.push(.SetUniform { stage: .Fragment, slot: 3, span: Span { at: CLEARED, bytes: 256 } }) }
+        .Vertices => {
+            commands.push(.SetVertexLayout {
+                attributes: [Attribute { location: 0, format: .Rgba32Float }, Attribute { location: 1, buffer: 1, format: .Rgba32Float }]
+                streams: [Stream { stride: 32 }, Stream { stride: 16 }]
+            })
+            commands.push(.SetVertexBuffer { index: 1, span: all })
+            commands.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: target(OTHER_TARGET) }, sampler: Sampler { wrap_x: .Edge, wrap_y: .Edge } })
+        }
+        .Indices | .Records => { commands.push(.SetConstants { stage: .Fragment, slot: 3, bytes: floats([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0]) }) }
+    }
+    let go: Command = match reader {
+        .Indices => .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: false }
+        .Records => .DrawIndirect { shape: .Triangles, at: CLEARED, draws: 1, stride: 0 }
+        _ => draw(0, 6)
+    }
+    if clear is .AllAfterDraw | .PartAfterDraw { for _ in 0..2 { commands.push(go.clone()) } }
+    if clear is .Part | .PartAfterDraw { commands.push(.SetScissor(Area { width: SIDE, height: 8 })) }
+    commands.push(.ClearColor { target: 1, value })
+    if clear is .Part | .PartAfterDraw { commands.push(.SetScissor(whole())) }
+    commands.push(go)
+    b.g.submit(commands)?
+    let image = b.g.read(Slice { texture: target() })?
+    let kept = b.g.read(Slice { texture: cleared_target() })?
+    assert word_at(kept, 0) == value[0] && word_at(kept, 4) == value[1]
+    pixel(image, 0, 0)
+}
+
+test "a draw sees memory as a clear before it left it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let wrong: Vec<str> = []
+        for reader in [Reader.Texture, .Image, .Texels, .ImageTexels, .Storage, .Uniform, .Vertices, .Indices, .Records] {
+            for beside in [Beside.Nothing, .Drawn] {
+                for clear in [Clear.All, .Part, .AllAfterDraw, .PartAfterDraw] {
+                    let b = Bench.open()?
+                    let got = after_clear(mut b, reader, beside, clear)?
+                    if got != [0, 255, 0, 255] { wrong.push("$reader, $beside, $clear") }
+                    b.close()?
+                }
+            }
+        }
+        assert std.text.join(wrong, "; ") == ""
+    } }
+}
+
+test "a clear of depth comes before a draw that has its memory as a buffer" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(storage_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0; 4]))
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .SetTargets { colors: [Slice { texture: target() }], depth: .Some(Slice { texture: target(DEPTH_TARGET, .D32Float) }) }
+            .SetStorage { stage: .Fragment, slot: 9, span: Span { at: DEPTH_TARGET, bytes: 256 } }
+            .ClearDepth { depth: .Some(1.0), stencil: .None }, draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        assert pixel(b.g.read(Slice { texture: target() })?, 9, 9) == [255; 4]
+        b.close()?
+    } }
+}
+
+test "a dispatch and what the GPU writes come after a clear of the same memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_compute(adding_compute())?
+        let start: Vec<Command> = [.SetTargets { colors: [Slice { texture: cleared_target() }], depth: .None }, .ClearColor { target: 0, value: [7, 1, 1, 9] }]
+        let commands = start.clone()
+        add(mut commands, [
+            .SetComputeProgram(p), .SetUniform { stage: .Compute, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }
+            .SetStorage { stage: .Compute, slot: 0, span: Span { at: CLEARED, bytes: 256 } }, .SetStorage { stage: .Compute, slot: 1, span: Span { at: RESULT, bytes: 256 } }
+            .Dispatch([4, 1, 1]), .Signal(1)
+        ])
+        b.g.submit(commands)?
+        b.g.wait(1)?
+        assert b.read(RESULT, 16) == words([7, 1, 1, 9])
+        // The numbers of groups are cleared memory too.
+        commands = start.clone()
+        add(mut commands, [.SetStorage { stage: .Compute, slot: 1, span: Span { at: RESULT + 256, bytes: 256 } }, .DispatchIndirect { at: CLEARED }, .Signal(2)])
+        b.g.submit(commands)?
+        b.g.wait(2)?
+        assert b.read(RESULT + 256, 32) == words([7, 1, 1, 9, 7, 1, 1, 0])
+        // A number and a count land on top of a clear.
+        commands = start.clone()
+        add(mut commands, [.Announce { at: CLEARED + 4, value: 55, adds: false }, .StartCounting, .WriteCount { at: CLEARED + 32 }, .StopCounting])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: cleared_target() })?
+        assert [word_at(image, k * 4) for k in 0..12u64].view_of().eq([7, 55, 1, 9, 7, 1, 1, 9, 0, 0, 1, 9])
+        b.close()?
+    } }
+}

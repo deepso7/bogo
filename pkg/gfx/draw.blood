@@ -102,6 +102,9 @@ priv fn Gpu.clear_now(mut g: Gpu, what: vk.ClearAttachment) needs { Native } {
     let attachment = g.d.scratch.put(what)
     let rect = g.d.scratch.put(vk.ClearRect { rect: rect(a), layer_count: 1 })
     g.d.f.cmd_clear_attachments(g.commands(), 1, attachment, 1, rect)
+    // The next draw looks at everything again, as it may have the target's memory as something else.
+    g.state.ready = false
+    g.moment += 1
 }
 
 priv fn rect(a: Area) -> vk.Rect2D {
@@ -181,11 +184,50 @@ priv fn Gpu.frame(mut g: Gpu, pass: u64, views: [u64], width: u32, height: u32) 
     handle
 }
 
+priv fn State.has_clears(s: State) -> bool {
+    for c in s.clear_colors { if c.is_some() { return true } }
+    s.clear_depth.is_some() || s.clear_stencil.is_some()
+}
+
+/// Whether a clear that waits is for something in a range.
+priv fn State.clears_in(s: State, span: Span) -> bool needs { Tiling } fails { Error } {
+    for k in 0..s.colors.len() { if s.clear_colors[k].is_some() && s.colors[k].texture.span()?.overlaps(span) { return true } }
+    (s.clear_depth.is_some() || s.clear_stencil.is_some()) && s.depth is .Some(d) && d.texture.span()?.overlaps(span)
+}
+
+/// Does the clears that wait if one is for something in a range. Nothing shows that the memory of a target
+/// is old until its clear is recorded, so this comes before any look at the range.
+fn Gpu.clear_before(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
+    if g.state.drawing || !g.state.has_clears() { return }
+    if g.state.clears_in(span)? { g.do_clears()? }
+}
+
+/// The same for everything a draw uses besides its targets.
+priv fn Gpu.clear_before_draw(mut g: Gpu, program: u32, stages: [Stage], reads: [Access]) needs { Native, Tiling } fails { Error } {
+    if g.state.drawing || !g.state.has_clears() { return }
+    let spans = [r.span for r in reads]
+    for stage in stages {
+        let s = stage.set_index()
+        for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
+            let slot = g.programs[program].shaders[s].shader.uniforms[n].slot
+            if !g.state.has_constants(stage, slot) { spans.push(g.bound_uniform(stage, slot)?) }
+        }
+        for n in 0..g.programs[program].shaders[s].shader.storage.len() { spans.push(g.bound_storage(stage, g.programs[program].shaders[s].shader.storage[n].slot)?) }
+        for n in 0..g.programs[program].shaders[s].shader.images.len() {
+            let i = g.programs[program].shaders[s].shader.images[n]
+            spans.push(if i.shape is .Buffer { g.bound_texels(stage, i.slot, true)?.span } else { g.bound_image(stage, i.slot)?.texture.span()? })
+        }
+        for n in 0..g.programs[program].shaders[s].shader.textures.len() {
+            let t = g.programs[program].shaders[s].shader.textures[n]
+            spans.push(if t.shape is .Buffer { g.bound_texels(stage, t.slot, false)?.span } else { g.bound_texture(stage, t)?.view_.texture.span()? })
+        }
+    }
+    for span in spans { g.clear_before(span)? }
+}
+
 /// Does the clears that still wait for a pass.
 fn Gpu.do_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
-    let waiting = g.state.clear_depth.is_some() || g.state.clear_stencil.is_some()
-    for c in g.state.clear_colors { waiting = waiting || c.is_some() }
-    if !waiting || g.state.drawing { return }
+    if g.state.drawing || !g.state.has_clears() { return }
     // If this can't be done, it can't be done later either.
     try { g.enter_pass()? } catch {
         e => {
@@ -202,7 +244,8 @@ fn Gpu.leave_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 }
 
 /// Ends the render pass, if there is one, for a draw that opens it again. Clears go on waiting for that:
-/// done now, they would take a pass of their own, whose result the next has to load.
+/// done now, they would take a pass of their own, whose result the next has to load. The draw doesn't look
+/// at what they clear, or `clear_before_draw` would have done them.
 fn Gpu.end_pass(mut g: Gpu) needs { Native, Tiling } {
     if g.state.drawing {
         g.end_query()
@@ -258,7 +301,9 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     if !quick {
         news = News { vertices: true, uniforms: [true; 3], resources: [true; 3] }
         new = stages.clone()
-        found = g.get_ready(program, stages, new, g.vertex_reads(indices.is_some(), records)?, true)?
+        let reads = g.vertex_reads(indices.is_some(), records)?
+        g.clear_before_draw(program, stages, reads)?
+        found = g.get_ready(program, stages, new, reads, true)?
     }
 
     let commands = g.commands()
@@ -302,7 +347,7 @@ fn records(at: u64, count: u32, stride: u32, bytes: u64) -> Span {
 }
 
 fn Gpu.draw_indirect(mut g: Gpu, span: Span, draws: u32, stride: u32, indexed: bool) needs { Native, Tiling } fails { Error } {
-    let (buffer, at) = g.place_of(g.buffer(span)?, span)
+    let (buffer, at) = g.place_of(g.ready_buffer(span)?, span)
     let commands = g.commands()
     let (calls, each) = if g.d.many_indirect || draws <= 1 { (1u32, draws) } else { (draws, 1u32) }
     for k in 0..calls {
@@ -322,7 +367,7 @@ fn Gpu.dispatch(mut g: Gpu, groups: [u32; 3]) needs { Native, Tiling } fails { E
 
 fn Gpu.dispatch_indirect(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
     g.prepare_compute(.Some(span))?
-    let (buffer, at) = g.place_of(g.buffer(span)?, span)
+    let (buffer, at) = g.place_of(g.ready_buffer(span)?, span)
     g.d.f.cmd_dispatch_indirect(g.commands(), buffer, at)
 }
 
@@ -486,20 +531,13 @@ priv fn Gpu.find_image_texels(mut g: Gpu, stage: Stage, slot: ImageSlot) -> Texe
     TexelsFound { buffer: g.buffer(t.span)?, span: t.span, format, binding: slot.binding, image: true, written: slot.written }
 }
 
-/// A shader that looks at a target must see it cleared.
-priv fn Gpu.end_pass_to_use(mut g: Gpu, t: Texture) needs { Native, Tiling } fails { Error } {
-    let target = g.state.depth is .Some(d) && d.texture.span()?.overlaps(t.span()?)
-    for c in g.state.colors { target = target || c.texture.span()?.overlaps(t.span()?) }
-    if target { g.leave_pass()? } else { g.end_pass() }
-}
-
 priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled needs { Native, Tiling } fails { Error } {
     let t = g.bound_texture(stage, slot)?
     let range_ = sampled_range(t.view_, slot) catch { Error { problem, .. } => { fail bad("slot ${slot.slot} of the $stage shader: $problem") } }
     let k = g.image(t.view_.texture)?
     let how = g.state.use_of(k, SAMPLED)
     if !g.images[k].is_ready(range_, how) || how.writes && !g.state.drawing {
-        g.end_pass_to_use(t.view_.texture)?
+        g.end_pass()
         g.use_image(g.commands(), k, range_, how)
     }
     g.images[k].used = g.submission
@@ -518,7 +556,7 @@ priv fn Gpu.find_image(mut g: Gpu, stage: Stage, slot: ImageSlot) -> ImageFound 
     let k = g.storage_image(t)?
     let next = if slot.written { STORED } else { LOADED }
     if slot.written || !g.images[k].is_ready(range_, next) {
-        g.end_pass_to_use(t)?
+        g.end_pass()
         g.use_image(g.commands(), k, range_, next)
     }
     if slot.written { g.mark_ahead(k) }
@@ -547,14 +585,14 @@ priv fn Gpu.bind_vertices(mut g: Gpu, commands: u64, indexed: bool) needs { Nati
     // One more than the layout has, for attributes that are missing from it.
     for k in 0..std.num.min(g.state.streams.len() + 1, MAX_STREAMS.to_u64()) {
         let bound: Option<Span> = if g.state.uses_stream(k) { g.state.vertices[k] } else { .None }
-        let (handle, at) = if bound is .Some(span) { g.place_of(g.buffer(span)?, span) } else { (g.zeros()?, 0u64) }
+        let (handle, at) = if bound is .Some(span) { g.place_of(g.ready_buffer(span)?, span) } else { (g.zeros()?, 0u64) }
         handles.push(handle)
         offsets.push(at)
     }
     g.d.f.cmd_bind_vertex_buffers(commands, 0, handles.len().to_u32(), g.d.scratch.list(handles), g.d.scratch.list(offsets))
     if indexed {
         let span = g.state.indices ?? NOWHERE
-        let (handle, at) = g.place_of(g.buffer(span)?, span)
+        let (handle, at) = g.place_of(g.ready_buffer(span)?, span)
         g.d.f.cmd_bind_index_buffer(commands, handle, at, if g.state.wide_indices { vk.INDEX_TYPE_UINT32 } else { vk.INDEX_TYPE_UINT16 })
     }
 }

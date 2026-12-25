@@ -111,11 +111,23 @@ priv fn rect(a: Area) -> vk.Rect2D {
     vk.Rect2D { offset: vk.Offset2D { x: a.x.to_i32(), y: a.y.to_i32() }, extent: vk.Extent2D { width: a.width, height: a.height } }
 }
 
+/// Refuses targets that this GPU can't draw to, apart from what `check_size` says of each.
+fn Gpu.check_pass(mut g: Gpu) needs { Native } fails { Error } {
+    if g.state.colors.len() > g.d.limits.max_color_attachments.to_u64() { fail bad("${g.state.colors.len()} colour targets, and this GPU can have ${g.d.limits.max_color_attachments}") }
+    for k in 0..g.state.colors.len() {
+        let format = g.state.colors[k].texture.format
+        if !g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { fail bad("this GPU can't draw to $format") }
+    }
+    let (width, height) = g.state.size()
+    if width > g.d.limits.max_framebuffer_width || height > g.d.limits.max_framebuffer_height { fail bad("this GPU has no targets of $width by $height") }
+}
+
 /// Opens a render pass for the current targets, with the clears that wait for it.
 fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.state.drawing { return }
     let colors = g.state.colors.clone()
     if colors.len() == 0 && g.state.depth is .None { fail bad("there is no target to draw to") }
+    g.check_pass()?
     // Finding the images can end the submission, so all of them come before anything is recorded.
     let images: Vec<u64> = []
     for k in 0..colors.len() { images.push(g.image(colors[k].texture, g.state.clear_colors[k].is_some(), .Some(colors[k].level))?) }
@@ -128,7 +140,6 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     for k in 0..colors.len() {
         let c = colors[k]
         let format = c.texture.format
-        if !g.d.supports(format.storage().vk, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { fail bad("this GPU can't draw to $format") }
         let how = g.state.use_of(images[k], DRAWN_TO)
         g.use_image(commands, images[k], Range { layer: c.texture.array_layer(c.layer), level: c.level }, how)
         views.push(g.view_of(images[k], format, .Plane, Range { layer: c.layer, level: c.level }, PLAIN_PARTS, .Target)?)
@@ -302,6 +313,8 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     if quick {
         let passes = g.work.passes
         let reads = if news.vertices { g.vertex_reads(indices.is_some(), .None)? } else { [] }
+        // Without all that the draw reads, nothing says that it covers a target.
+        g.few = .None
         found = g.get_ready(program, stages, new, reads, new.len() > 0 || !g.state.steady)?
         quick = g.moment == moment && g.work.passes == passes
     }

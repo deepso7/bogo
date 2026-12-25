@@ -14,18 +14,20 @@ priv enum Twist {
     ReadsTarget, VerticesInTarget, GpuVertices, GpuIndices, TwoTargets, SecondLayer, SecondLevelScissored, Mirrored, ClippedAway, CopyLands, ShaderWrites, SharesDepth, WritesInBranch
     /// One of two targets is covered, but the shader doesn't write the other.
     WritesOne
+    /// One of two targets is covered, and the draw is added to the other.
+    AddsToOther
 }
 
 /// Whether the move is skipped.
 priv fn Twist.is_covered(t: Twist) -> bool {
-    t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .FirstLevel | .SecondLevel
+    t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .AddsToOther | .FirstLevel | .SecondLevel
 }
 
-priv const ALL_TWISTS: [Twist; 51] = [
+priv const ALL_TWISTS: [Twist; 52] = [
     .None, .Indexed, .WideIndices, .Base, .Doubled, .UpsideDown, .CullsBack, .OtherBuffer, .Counted, .NoAlpha, .GuestVertices, .LaterVertices
     .Shifted, .Slanted, .Small, .Culled, .TooNear, .TooFar, .Behind, .Blended, .Masked, .Scissored, .SmallViewport, .DepthTested, .StencilTested
     .Discards, .BranchDiscards, .WritesBuffer, .Instances, .TwoTriangles, .Strip, .Uniform, .Branches, .PerInstance, .ShortFormat
-    .ReadsTarget, .VerticesInTarget, .GpuVertices, .GpuIndices, .TwoTargets, .FirstLevel, .SecondLevel, .SecondLevelScissored, .SecondLayer, .Mirrored, .ClippedAway, .CopyLands, .ShaderWrites, .SharesDepth, .WritesInBranch, .WritesOne
+    .ReadsTarget, .VerticesInTarget, .GpuVertices, .GpuIndices, .TwoTargets, .FirstLevel, .SecondLevel, .SecondLevelScissored, .SecondLayer, .Mirrored, .ClippedAway, .CopyLands, .ShaderWrites, .SharesDepth, .WritesInBranch, .WritesOne, .AddsToOther
 ]
 
 priv const INDICES: u64 = VERTICES + 0x1000
@@ -100,6 +102,17 @@ priv fn branching_fragment() -> Shader {
     w.finish(.Fragment)
 }
 
+/// Gives a second target a quarter of everything.
+priv fn two_colors_fragment() -> Shader {
+    let w = Writer.new(1)
+    let color = w.read(0)
+    w.write(0, color)
+    let (of, quarter) = (w.vec4(), w.m.f32(0.25))
+    let all = w.m.composite(of, [quarter, quarter, quarter, quarter])
+    w.write(1, all)
+    w.finish(.Fragment)
+}
+
 /// The target's memory as something else, which was drawn to before.
 priv fn older() -> Texture { target(TARGET, .R16Float) }
 
@@ -124,6 +137,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .WritesBuffer => counting_fragment()
         .ReadsTarget => texture_fragment()
         .WritesInBranch => branching_fragment()
+        .AddsToOther => two_colors_fragment()
         _ => color_fragment()
     }
     let (flat, add_, program) = (b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?, b.g.add_compute(adding_compute())?, b.g.add_program(vertex, .Some(fragment))?)
@@ -176,6 +190,10 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         colors.push(Slice { texture: target(OTHER_TARGET) })
         add(mut commands, [.SetTargets { colors: [Slice { texture: target(OTHER_TARGET, .R16Float) }], depth: .None }, .ClearColor { target: 0, value: BLACK }])
     }
+    if t is .AddsToOther {
+        colors.push(Slice { texture: target(OTHER_TARGET) })
+        add(mut commands, [.SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .None }, .ClearColor { target: 0, value: color(0.25, 0.0, 0.0, 0.0) }])
+    }
     // Something else goes to the half of the target's memory that the older texture doesn't have.
     if t is .CopyLands { commands.push(.CopyFromTexture { from: Slice { texture: target(PICTURE) }, area: whole_width(4), to: Pixels { at: TARGET + 0x900, stride: SIDE * 4 } }) }
     if t is .ShaderWrites {
@@ -201,6 +219,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .Mirrored => { commands.push(.SetRaster(Raster { clamp_depth: true })) }
         .Culled => { commands.push(.SetRaster(Raster { cull: .Back })) }
         .Blended => { commands.push(.SetBlend { targets: [Blend { on: true, target: .One }], constant: [0.0; 4] }) }
+        .AddsToOther => { commands.push(.SetBlend { targets: [Blend {}, Blend { on: true, target: .One }], constant: [0.0; 4] }) }
         .Masked => { commands.push(.SetBlend { targets: [Blend { write_mask: 7 }], constant: [0.0; 4] }) }
         .NoAlpha => { commands.push(.SetBlend { targets: [Blend { write_mask: 7 }], constant: [0.0; 4] }) }
         .SecondLevel => { add(mut commands, [.SetViewport(Viewport { width: 16.0, height: 16.0 }), .SetScissor(Area { width: 16, height: 16 })]) }
@@ -261,6 +280,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         assert word_at(b.read(COPY, 4), 0) == 1024
     }
     if t is .TwoTargets { out.append_copy(b.g.read(Slice { texture: target(TARGET + 0x800) })?) }
+    if t is .AddsToOther { out.append_copy(b.g.read(Slice { texture: target(OTHER_TARGET) })?) }
     let old = b.g.read(Slice { texture: older() })?
     let covered = b.g.work().since(before).covered
     let said = b.g.take_uncovered()
@@ -284,6 +304,13 @@ test "a draw that covers its target needs nothing moved, and others do" {
             if x.2 != want || y.2 != want { wrong.push("$t: ${x.2} and ${y.2} covered") }
         }
         assert std.text.join(wrong, "\n") == ""
+    } }
+}
+
+test "checking a covered target leaves the draw's other targets as they were" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let (moved, checked) = (after_twist(.AddsToOther, .Move)?, after_twist(.AddsToOther, .Check)?)
+        assert checked.2 == 1 && checked.0 == moved.0
     } }
 }
 
@@ -322,6 +349,16 @@ test "a vertex shader that gives more than a position proves nothing" {
     }
 }
 
+test "a vertex shader whose floats may be less exact proves nothing" {
+    let plain = plain_vertex().words
+    // Relaxed precision allows 16 bits, and the fast modes sums in another order: for one result, a part of a
+    // block, or the whole shader.
+    let rough: Vec<Vec<u32>> = [[71 | 3 << 16, 1, 0], [72 | 4 << 16, 1, 0, 0], [71 | 4 << 16, 1, 40, 16], [72 | 5 << 16, 1, 0, 40, 16], [331 | 5 << 16, 1, 6028, 1, 1]]
+    for d in rough { assert !can_follow(with_decoration(plain, d)) }
+    // One that says nothing about that.
+    assert can_follow(with_decoration(plain, [71 | 3 << 16, 1, 42]))
+}
+
 test "an extended instruction with a variable's number still lets a position be followed" {
     let place: [Known; 4] = [.Exact(0), .Exact(0), .Exact(0), .Exact(0x3F80_0000)]
     // The position stays known, unless the instruction gets a variable.
@@ -350,7 +387,7 @@ test "an extended instruction with a variable's number still lets a position be 
 
 /// How a draw over everything can be refused.
 @derive(Copy, Eq, Show)
-priv enum Refusal { OtherNumbers, NoTexture, ReadsOtherTarget }
+priv enum Refusal { OtherNumbers, NoTexture, ReadsOtherTarget, WideTarget, WideDepth, OtherFormat, WideFrame }
 
 /// What a target and the texture that was there before have after such a draw.
 priv fn after_refusal(r: Refusal, level: Option<u32>, how: Covering) -> Vec<u8> needs { Native, Tiling } fails { Error } {
@@ -368,11 +405,24 @@ priv fn after_refusal(r: Refusal, level: Option<u32>, how: Covering) -> Vec<u8> 
     ]
     let picture = if r is .OtherNumbers { target(PICTURE, .R32Uint) } else { target(OTHER_TARGET) }
     if r is .ReadsOtherTarget { colors.push(Slice { texture: target(OTHER_TARGET), level: 0 }) }
+    let wide = Texture { width: SIDE * 2, ..target(PICTURE) }
+    if r is .WideTarget { colors.push(Slice { texture: Texture { layout: .Linear { stride: SIDE * 8 }, ..wide } }) }
+    if r is .OtherFormat { colors.push(Slice { texture: target(PICTURE, .Rg32Float) }) }
+    let depth: Option<Slice> = if r is .WideDepth { .Some(Slice { texture: Texture { format: .D32Float, layout: .Linear { stride: SIDE * 8 }, ..wide } }) } else { .None }
     if r != .NoTexture { commands.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: picture }, sampler: Sampler {} }) }
     add(mut commands, [
-        .SetTargets { colors, depth: .None }, .SetViewport(Viewport { width: side.to_f32(), height: side.to_f32() }), .SetScissor(Area { width: side, height: side })
+        .SetTargets { colors, depth }, .SetViewport(Viewport { width: side.to_f32(), height: side.to_f32() }), .SetScissor(Area { width: side, height: side })
         .SetProgram(program), vertex_layout(), .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 96 } }, draw(0, 3)
     ])
+    if r is .WideTarget | .WideDepth { b.g.d.limits.max_image_dimension2_d = SIDE }
+    if r is .OtherFormat { b.g.d.features.insert(Format.Rg32Float.storage().vk, vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT) }
+    if r is .WideFrame {
+        // Only now, or nothing could have been drawn before.
+        let before = commands[..commands.len() - 1].to_vec()
+        b.g.submit(before)?
+        b.g.d.limits.max_framebuffer_width = side - 1
+        commands = [draw(0, 3)]
+    }
     let result = try b.g.submit(commands)
     assert result is .Err(_)
     let said = b.g.take_uncovered()
@@ -384,18 +434,24 @@ priv fn after_refusal(r: Refusal, level: Option<u32>, how: Covering) -> Vec<u8> 
     out
 }
 
-test "a refused draw takes nothing from the target it would have covered" {
-    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
-        let wrong: Vec<str> = []
-        let refusals: [Refusal; 3] = [.OtherNumbers, .NoTexture, .ReadsOtherTarget]
-        let levels: [Option<u32>; 3] = [.None, .Some(0), .Some(1)]
-        for r in refusals { for level in levels {
-            // With two targets both have to be of one size.
-            if r is .ReadsOtherTarget && level == .Some(1) { continue }
-            if after_refusal(r, level, .Move)? != after_refusal(r, level, .Skip)? { wrong.push("$r at ${level ?? 9}") }
-        } }
-        assert std.text.join(wrong, ", ") == ""
+/// The refusals that change what is in the targets, compared with a GPU that skips no moves.
+priv fn losses(refusals: [Refusal]) -> str needs { Native, Tiling } fails { Error } {
+    let wrong: Vec<str> = []
+    let levels: [Option<u32>; 3] = [.None, .Some(0), .Some(1)]
+    for r in refusals { for level in levels {
+        // With two targets both have to be of one size.
+        if r is .ReadsOtherTarget && level == .Some(1) { continue }
+        if after_refusal(r, level, .Move)? != after_refusal(r, level, .Skip)? { wrong.push("$r at ${level ?? 9}") }
     } }
+    std.text.join(wrong, ", ")
+}
+
+test "a refused draw takes nothing from the target it would have covered" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } { assert losses([.OtherNumbers, .NoTexture, .ReadsOtherTarget])? == "" } }
+}
+
+test "a draw refused for another target takes nothing from the one it would have covered" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } { assert losses([.WideTarget, .WideDepth, .OtherFormat, .WideFrame])? == "" } }
 }
 
 test "a draw refused when its target was already given up says so" {

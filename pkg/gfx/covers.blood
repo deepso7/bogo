@@ -101,8 +101,12 @@ fn can_follow(words: [u32]) -> bool {
             54 => { functions += 1 }
             // Phi, merges, branches, a switch, kill, unreachable, calls and copies of memory.
             245 | 246 | 247 | 249 | 250 | 251 | 252 | 255 | 57 | 63 | 64 => { return false }
-            // A block with a position or anything else built in.
-            72 => { if n > 3 && words[at + 3] == 11 { return false } }
+            // Floats that may be less exact than `ROUNDING` says.
+            71 => { if n > 2 && is_rough(words[at + 2]) { return false } }
+            // The same for a part of a block, or one with a position or anything else built in.
+            72 => { if n > 3 && (words[at + 3] == 11 || is_rough(words[at + 3])) { return false } }
+            // Modes with an id, of which one allows this for the whole shader.
+            331 => { return false }
             // Decorations by the group, which nobody writes any more.
             73 | 74 | 75 => { return false }
             _ => {}
@@ -111,6 +115,9 @@ fn can_follow(words: [u32]) -> bool {
     }
     functions == 1
 }
+
+/// Whether a decoration lets the GPU calculate with 16 bits, or in another order.
+priv fn is_rough(decoration: u32) -> bool { decoration == 0 || decoration == 40 }
 
 /// What a vertex shader without branches gives as the position. `inputs` are its attributes by location.
 fn position_from(words: [u32], inputs: [(u32, [Known; 4])]) -> [Known; 4] {
@@ -315,8 +322,16 @@ fn Gpu.covered_targets(mut g: Gpu, program: u32, spans: [Span]) -> Vec<u64> need
     // If the draw is refused after all, it must be before anything is lost. After this, only a GPU that has run
     // out of something can refuse it.
     if g.reads_a_target(spans)? || !g.can_bind(program)? { return [] }
+    g.check_all_targets()?
     let _ = g.pipeline(g.pipeline_key(program, few.shape, few.restart))?
     out
+}
+
+/// Refuses a draw to targets that the GPU can't have, the depth included, before any of them changes.
+priv fn Gpu.check_all_targets(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    for k in 0..g.state.colors.len() { g.make_known(g.state.colors[k].texture)? }
+    if g.state.depth is .Some(d) { g.make_known(d.texture)? }
+    g.check_pass()?
 }
 
 /// Whether something the draw uses is in the memory of any of its targets, which may be refused.
@@ -355,7 +370,6 @@ priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Nativ
     let b = if k < g.state.blends.len() { g.state.blends[k] } else { Blend {} }
     let parts = t.format.all_parts()
     if b.on || b.write_mask & parts != parts { return false }
-    if !g.d.supports(t.format.storage().vk, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { return false }
     let span = t.span()?
     // Without anything newer there is nothing to move.
     let own = g.known.lookup(Texture { format: t.format.plain(), ..t })
@@ -449,12 +463,16 @@ pub fn Gpu.take_uncovered(mut g: Gpu) -> Vec<str> { std.mem.take(mut g.uncovered
 // Checking it.
 
 /// Draws once more, over other colours than the ones a covered target had before. What is there afterwards must
-/// be the same, or the target wasn't covered.
+/// be the same, or the target wasn't covered. Targets that it blends with have it already, so they are left out.
 fn Gpu.check_covered(mut g: Gpu, c: Command, targets: [u64]) needs { Native, Tiling } fails { Error } {
     if g.state.counting { return }
     let first = [g.contents(g.state.colors[k])? for k in targets]
     for k in targets { g.state.clear_colors[k] = .Some([0x3F80_0000; 4]) }
-    g.draw_once(c)?
+    let (blends, constant) = (g.state.blends.clone(), g.state.blend_constant)
+    g.state.set(.SetBlend { targets: [if b.on { Blend { write_mask: 0 } } else { b } for b in blends], constant })
+    let again = try g.draw_once(c)
+    g.state.set(.SetBlend { targets: blends, constant })
+    again?
     for n in 0..targets.len() {
         let slice = g.state.colors[targets[n]]
         if g.contents(slice)? != first[n] {

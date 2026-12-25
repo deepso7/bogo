@@ -33,7 +33,7 @@ pub struct Abilities {
     /// Whether `WriteCount` gives the number of samples. Otherwise only whether there were any.
     pub exact_counts: bool = false
     /// What shaders can ask for with 32-bit floats: to treat denormals as 0, to keep them, and to keep
-    /// the sign of 0, infinity and NaN.
+    /// the sign of 0, infinity and NaN. Left out if asking breaks something else.
     pub flushes_denormals: bool = false
     pub keeps_denormals: bool = false
     pub keeps_special: bool = false
@@ -297,14 +297,24 @@ priv fn Device.choose_features(mut d: Device, got: vk.PhysicalDeviceFeatures, op
     }
 }
 
+/// `VK_DRIVER_ID_QUALCOMM_PROPRIETARY`
+priv const QUALCOMM: u32 = 8
+
+/// Whether shaders can ask for denormals to be 0. Qualcomm's driver offers it, but in a fragment shader that
+/// asks, `FragCoord` reads as 0: measured on an Adreno 750 with driver 512.762.24. So nothing asks there,
+/// and the driver decides about denormals.
+fn can_flush(offered: bool, driver: u32) -> bool { offered && driver != QUALCOMM }
+
 /// Drivers with Vulkan 1.2 or later say what shaders can ask of floats.
 priv fn Device.ask_floats(mut d: Device) needs { Native } {
     if d.can.spirv < 0x1_0500 { return }
-    let floats = d.scratch.put(vk.PhysicalDeviceFloatControlsProperties {})
+    let driver = d.scratch.put(vk.PhysicalDeviceDriverProperties {})
+    let floats = d.scratch.put(vk.PhysicalDeviceFloatControlsProperties { p_next: driver })
     let at = d.scratch.put(vk.PhysicalDeviceProperties2 { p_next: floats })
     d.f.get_physical_device_properties2(d.physical, at)
     let got: vk.PhysicalDeviceFloatControlsProperties = load(floats)
-    d.can.flushes_denormals = got.shader_denorm_flush_to_zero_float32 == 1
+    let who: vk.PhysicalDeviceDriverProperties = load(driver)
+    d.can.flushes_denormals = can_flush(got.shader_denorm_flush_to_zero_float32 == 1, who.driver_id)
     d.can.keeps_denormals = got.shader_denorm_preserve_float32 == 1
     d.can.keeps_special = got.shader_signed_zero_inf_nan_preserve_float32 == 1
 }

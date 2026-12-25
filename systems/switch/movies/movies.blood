@@ -12,8 +12,9 @@ pub struct Movies { address: u64 }
 @repr(C) @derive(Copy)
 priv struct Fixed {
     decoders: Decoders
-    /// Guards the list of decoders.
+    /// Guards the list of decoders, and wakes who waits for a change of it.
     lock: u64
+    changed: u64
     list: u64
     host: u64
     /// Where the program can call `signal_events`, and the machine the decoder's thread.
@@ -24,12 +25,20 @@ priv struct Fixed {
     originals: [u64; 24]
 }
 
-/// One of the program's decoders, by the address of the library's object. Its records stay when it goes, for
-/// the next one.
+/// One of the program's decoders, by the address of the library's object.
+///
+/// Whoever uses one is counted in `users` from `enter` to `leave`. Who destroys it makes it `CHANGING`, so that
+/// nobody else gets in, wakes those who wait inside, and frees its memory when the last has left. The records stay
+/// for the next decoder in this place, which has another `generation`.
 @repr(C) @derive(Copy)
 priv struct Decoder {
     object: u64
     kind: u32
+    users: u32
+    place: u32
+    generation: u32
+    /// The thread that signals has come.
+    signals: u32
     unused: u32
     known: u64
     /// The program's: the list of its events, and what was in it when it passed that.
@@ -129,7 +138,7 @@ pub fn new_movies(decoders: Decoders) -> Movies needs { host.C, std.Unsafe } fai
     // The low bits of the address say which function was called; see `functions`.
     let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
     let _ = host.C.mutex_init(page + 0x800, 0)
-    host.at<Fixed>(page).write(Fixed { decoders, lock: page + 0x800, list: page + 0x1000, host: 0, signals: 0, decode: 0, theirs: [0; 14], originals: [0; 24] })
+    host.at<Fixed>(page).write(Fixed { decoders, lock: page + 0x800, changed: host.new_conditions(1)?, list: page + 0x1000, host: 0, signals: 0, decode: 0, theirs: [0; 14], originals: [0; 24] })
     Movies { address: page }
 }
 
@@ -168,19 +177,28 @@ priv fn call_at(ctx: u64, guest: u64, data: u64) -> Call needs { std.Unsafe } {
 priv fn call(ctx: u64, guest: u64, data: u64) {
     provide { host.C, std.Unsafe } { provide { host.Call } {
         let c = call_at(ctx, guest, data)
-        let answer = if CALLS[c.function].1 is .Create { c.create() } else {
-            let d = c.decoder()
-            if d.kind == OPEN { c.answer(d) } else if d.kind == EMPTY { c.pass() } else { FAILED }
-        }
-        host.at<u64>(ctx).write(answer)
+        host.at<u64>(ctx).write(match CALLS[c.function].1 {
+            .Create => c.create()
+            .Destroy => if c.end(c.arg(0)) { c.arg(0) } else { c.pass() }
+            _ => c.use_decoder()
+        })
     } }
+}
+
+/// Only functions of the library that do little are called inside, which never end the thread: it has to `leave`.
+priv fn Call.use_decoder(c: Call) -> u64 needs { host.Native } {
+    let d = c.enter()
+    if d.kind == EMPTY { return c.pass() }
+    if d.kind != OPEN { return FAILED }
+    let answer = c.answer(d)
+    c.leave(d.place)
+    answer
 }
 
 priv fn Call.answer(c: Call, d: Decoder) -> u64 needs { host.Native } {
     let k = host.at<Known>(d.known).read()
     match CALLS[c.function].1 {
-        .Create => FAILED
-        .Destroy => c.destroy(d, k)
+        .Create | .Destroy => FAILED
         .Configure => c.configure(k)
         .Events => c.register(d)
         .Start => c.start(k)
@@ -193,7 +211,7 @@ priv fn Call.answer(c: Call, d: Decoder) -> u64 needs { host.Native } {
         .TakeOutput => c.take_output(k)
         .OutputBuffer => c.output_buffer(k)
         .OutputBufferAndFormat => {
-            if c.arg(2) == 0 && c.arg(3) == 0 { return BAD_ARGUMENT }
+            // Without a place for the format the library copies nothing either.
             let result = c.buffer_format(k, c.arg(3))
             if result != SUCCESS { result } else { c.output_buffer(k) }
         }
@@ -241,35 +259,58 @@ priv fn Call.with_list<T>(c: Call, f: |mut [Decoder; 8]| -> T) -> T needs { host
     out
 }
 
-priv const NO_DECODER: Decoder = Decoder { object: 0, kind: 0, unused: 0, known: 0, events: 0, first: [0; 4], thread_memory: 0 }
+priv const NO_DECODER: Decoder = Decoder { object: 0, kind: 0, users: 0, place: 0, generation: 0, signals: 0, unused: 0, known: 0, events: 0, first: [0; 4], thread_memory: 0 }
 
-/// The decoder that the call is about. One of the library's own isn't in the list.
-priv fn Call.decoder(c: Call) -> Decoder needs { host.C, std.Unsafe } {
+priv fn find(list: [Decoder; 8], object: u64) -> Option<u64> {
+    for i in 0..MOST_DECODERS { if list[i].object == object && list[i].kind != EMPTY { return .Some(i) } }
+    .None
+}
+
+/// The decoder that the call is about. If it is `OPEN`, `leave` must follow. One of the library's own isn't in
+/// the list.
+priv fn Call.enter(c: Call) -> Decoder needs { host.C, std.Unsafe } {
     let object = c.arg(0)
     c.with_list { list =>
-        for d in list { if d.object == object && d.kind != EMPTY { return d } }
-        NO_DECODER
+        let i = find(list, object) ?? return NO_DECODER
+        if list[i].kind == OPEN { list[i].users += 1 }
+        list[i]
     }
 }
 
-priv fn Call.change(c: Call, object: u64, f: Decoder -> Decoder) needs { host.C, std.Unsafe } {
-    c.with_list({ list => for i in 0..MOST_DECODERS { if list[i].object == object && list[i].kind != EMPTY { list[i] = f(list[i]) } } })
+priv fn Call.leave(c: Call, place: u32) needs { host.C, std.Unsafe } {
+    c.with_list({ list => list[place.to_u64()].users -= 1 })
+    let _ = host.C.cond_broadcast(c.f.changed)
+}
+
+/// Waits, looking at the list, until `f` is content.
+priv fn Call.when(c: Call, f: |mut [Decoder; 8]| -> bool) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(c.f.lock)
+    let all = host.at<[Decoder; 8]>(c.f.list)
+    let list = all.read()
+    while !f(mut list) {
+        let _ = host.C.cond_wait(c.f.changed, c.f.lock)
+        list = all.read()
+    }
+    all.write(list)
+    let _ = host.C.mutex_unlock(c.f.lock)
 }
 
 /// Has the decoder's thread stand still, changes the state, and lets it go on. Afterwards no event is being
 /// signalled either.
 priv fn at_rest(k: Known, f: |mut State| -> ()) needs { host.C, std.Unsafe } {
     let state = host.at<State>(k.state)
+    let _ = host.C.mutex_lock(k.turn)
     let _ = host.C.mutex_lock(k.lock)
-    state.write(State { hold: state.read().hold + 1, ..state.read() })
+    state.write(State { hold: 1, ..state.read() })
     while state.read().busy != 0 || state.read().signalling != 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
     let s = state.read()
-    s.hold -= 1
+    s.hold = 0
     f(mut s)
     state.write(s)
     let _ = host.C.cond_signal(k.work)
     let _ = host.C.cond_broadcast(k.news)
     let _ = host.C.mutex_unlock(k.lock)
+    let _ = host.C.mutex_unlock(k.turn)
 }
 
 // Making a decoder
@@ -282,9 +323,8 @@ priv const IN_MEMORY: u32 = 1
 priv fn Call.create(c: Call) -> u64 needs { host.Native } {
     let (object, kind) = (c.arg(0), c.arg32(1))
     // Memory that is used again without an end for what was there.
-    let before = c.decoder()
-    if before.kind == OPEN { let _ = c.destroy(before, host.at<Known>(before.known).read()) }
-    c.with_list({ list => for i in 0..MOST_DECODERS { if list[i].object == object && list[i].kind == DESTROYED { list[i] = Decoder { known: list[i].known, ..NO_DECODER } } } })
+    let _ = c.end(object)
+    c.with_list({ list => if find(list, object) is .Some(i) { list[i] = empty(list[i]) } })
     // Its decoders for sound work on the main processor.
     if kind == 0 || kind > VP9 { return c.pass() }
     let why = if kind != VP8 && kind != VP9 { "H.264 isn't supported yet" }
@@ -297,34 +337,43 @@ priv fn Call.create(c: Call) -> u64 needs { host.Native } {
     object
 }
 
+/// The place of a decoder that is gone, for the next one.
+priv fn empty(d: Decoder) -> Decoder { Decoder { known: d.known, place: d.place, generation: d.generation, ..NO_DECODER } }
+
 /// Answers what went wrong, or "".
 priv fn Call.make(c: Call, object: u64, kind: u32) -> str needs { host.Native } {
     let missing = std.text.join([host.readable_name(THEIRS[i]) for i in 0..THEIRS.len() if c.f.theirs[i] == 0], ", ")
     if !missing.is_empty() { return "it lacks $missing" }
-    let found: Option<u64> = .None
+    let new_page = host.allocate(image.HOST_PAGE) ?? return "there is no memory for it"
+    let d = NO_DECODER
     c.with_list({ list =>
         // A place that was never used first, to remember for long which ones are destroyed.
         for wanted in [EMPTY, DESTROYED] {
             for i in 0..MOST_DECODERS {
-                if found is .Some(_) || list[i].kind != wanted { continue }
-                list[i] = Decoder { object, kind: CHANGING, known: list[i].known, ..NO_DECODER }
-                found = .Some(i)
+                if list[i].kind != wanted { continue }
+                let known = if list[i].known == 0 { new_page } else { list[i].known }
+                list[i] = Decoder { object, kind: CHANGING, place: i.to_u32(), generation: list[i].generation % 0xFFFF_FFFF + 1, known, ..NO_DECODER }
+                d = list[i]
+                return
             }
         }
     })
-    let .Some(n) = found else { return "bogo has room for $MOST_DECODERS decoders" }
-    let known = c.with_list({ list => list[n].known })
-    if known == 0 { known = host.allocate(image.HOST_PAGE) ?? return "there is no memory for it" }
-    let why = c.prepare(known, kind)
-    let memory: u64 = 0
-    if why.is_empty() { why = c.start_threads(known, mut memory) }
+    if d.known != new_page { let _ = host.C.munmap(new_page, image.HOST_PAGE) }
+    if d.kind == EMPTY { return "bogo has room for $MOST_DECODERS decoders" }
+    let why = c.prepare(d.known, kind)
+    if why.is_empty() { why = c.start_threads(d) }
     // Without one the library's own is used, and must get the calls.
-    c.with_list({ list => list[n] = if why.is_empty() { Decoder { object, kind: OPEN, known, thread_memory: memory, ..NO_DECODER } } else { Decoder { known, ..NO_DECODER } } })
+    c.with_list({ list =>
+        let i = d.place.to_u64()
+        if why.is_empty() { list[i].kind = OPEN } else { list[i] = empty(list[i]) }
+    })
+    let _ = host.C.cond_broadcast(c.f.changed)
     why
 }
 
 // Where things are in a decoder's records.
 priv const KNOWN_LOCK: u64 = 0x400
+priv const KNOWN_TURN: u64 = 0x440
 priv const KNOWN_ATTRIBUTES: u64 = 0x480
 priv const KNOWN_STATE: u64 = 0x800
 priv const KNOWN_SCRATCH: u64 = 0x2000
@@ -334,6 +383,7 @@ priv fn Call.prepare(c: Call, known: u64, kind: u32) -> str needs { host.Native 
     let conditions = before.work
     if conditions == 0 {
         let _ = host.C.mutex_init(known + KNOWN_LOCK, 0)
+        let _ = host.C.mutex_init(known + KNOWN_TURN, 0)
         conditions = host.new_conditions(3) ?? return "there is no memory for it"
     }
     let shared = host.allocate(SHARED_BYTES) ?? return "there is no memory for its packets"
@@ -342,7 +392,7 @@ priv fn Call.prepare(c: Call, known: u64, kind: u32) -> str needs { host.Native 
         return "there is no memory for its packets"
     } }
     let k = Known {
-        decoders: c.f.decoders, kind, unused: 0, host: c.f.host, lock: known + KNOWN_LOCK, state: known + KNOWN_STATE
+        decoders: c.f.decoders, kind, unused: 0, host: c.f.host, lock: known + KNOWN_LOCK, turn: known + KNOWN_TURN, state: known + KNOWN_STATE
         work: conditions, rest: conditions + host.CONDITION_SIZE, news: conditions + host.CONDITION_SIZE * 2, shared, kept, scratch: known + KNOWN_SCRATCH
     }
     host.at<Known>(known).write(k)
@@ -369,69 +419,76 @@ priv const STACK_BYTES: u64 = 0x1_0000
 priv const THREAD_BYTES: u64 = STACK_BYTES + 0x1000
 
 /// Signals for the decoder's thread, which isn't the program's: the SDK asks which thread takes its locks.
-priv fn Call.start_threads(c: Call, known: u64, mut memory: u64) -> str needs { host.Native } {
-    let k = host.at<Known>(known).read()
-    memory = c.theirs(NEW, [THREAD_BYTES + image.GUEST_PAGE])
+priv fn Call.start_threads(c: Call, d: Decoder) -> str needs { host.Native } {
+    let k = host.at<Known>(d.known).read()
+    let memory = c.theirs(NEW, [THREAD_BYTES + image.GUEST_PAGE])
     let stack = image.align_up(memory, image.GUEST_PAGE)
     let thread = stack + STACK_BYTES
     // The program's own number, or the one in the middle.
     let priority = if c.arg32(4) < 32 { c.arg(4) & 0xFFFF_FFFF } else { 16 }
     let result = if memory == 0 || !host.can_write(c.guest, memory, THREAD_BYTES + image.GUEST_PAGE) { FAILED } else {
         let _ = host.C.set(memory, 0, THREAD_BYTES + image.GUEST_PAGE)
-        c.theirs(CREATE_THREAD, [thread, c.f.signals, known, stack, STACK_BYTES, priority]) & 0xFFFF_FFFF
+        c.theirs(CREATE_THREAD, [thread, c.f.signals, ticket(d), stack, STACK_BYTES, priority]) & 0xFFFF_FFFF
     }
     if result != SUCCESS {
         if memory != 0 { let _ = c.theirs(DELETE, [memory]) }
         c.unshare(k)
         return "its thread can't be made, ${host.hex(result)}"
     }
+    c.with_list({ list => list[d.place.to_u64()].thread_memory = memory })
     let _ = c.theirs(START_THREAD, [thread])
     let id: u64 = 0
-    let attributes = known + KNOWN_ATTRIBUTES
+    let attributes = d.known + KNOWN_ATTRIBUTES
     let _ = host.C.attr_init(attributes)
     let _ = host.C.attr_set_detached(attributes, 1)
-    if host.C.pthread_create(mut id, attributes, std.ffi.CFn.from_raw(c.f.decode), known) == 0 { return "" }
+    if host.C.pthread_create(mut id, attributes, std.ffi.CFn.from_raw(c.f.decode), d.known) == 0 { return "" }
     k.with_state({ s => s.gone = 1 })
-    c.end_threads(k, memory)
+    c.end_threads(Decoder { thread_memory: memory, ..d }, k)
     c.unshare(k)
     "its thread can't be made"
 }
 
-/// Waits until both threads are gone, the decoder's with the machine's decoder.
-priv fn Call.end_threads(c: Call, k: Known, memory: u64) needs { host.Native } {
-    at_rest(k, { s =>
+/// Waits until both threads are gone, the decoder's with the machine's decoder, and everyone who still uses it.
+/// It is `CHANGING`, so nobody comes any more.
+priv fn Call.end_threads(c: Call, d: Decoder, k: Known) needs { host.Native } {
+    let state = host.at<State>(k.state)
+    k.with_state({ s =>
         s.started = 0
         s.quit = 1
     })
-    let state = host.at<State>(k.state)
+    for waiting in [k.work, k.rest, k.news] { let _ = host.C.cond_broadcast(waiting) }
     let _ = host.C.mutex_lock(k.lock)
     while state.read().gone == 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
     let _ = host.C.mutex_unlock(k.lock)
-    let thread = image.align_up(memory, image.GUEST_PAGE) + STACK_BYTES
+    let thread = image.align_up(d.thread_memory, image.GUEST_PAGE) + STACK_BYTES
     let _ = c.theirs(WAIT_THREAD, [thread])
     let _ = c.theirs(DESTROY_THREAD, [thread])
-    let _ = c.theirs(DELETE, [memory])
+    let _ = c.theirs(DELETE, [d.thread_memory])
+    c.when({ list => list[d.place.to_u64()].users == 0 })
 }
 
 priv fn Call.unshare(c: Call, k: Known) needs { host.Native } {
     if host.share(c.host, k.shared, SHARED_BYTES, false) { free_memory(k) }
 }
 
-priv fn Call.destroy(c: Call, d: Decoder, k: Known) -> u64 needs { host.Native } {
-    // Only one of two threads that destroy it goes on.
-    let first = c.with_list { list =>
-        for i in 0..MOST_DECODERS {
-            if list[i].object != d.object || list[i].kind != OPEN { continue }
-            list[i].kind = CHANGING
-            return true
-        }
-        false
-    }
-    if !first { return d.object }
-    c.end_threads(k, d.thread_memory)
+/// Destroys the decoder of this object, and answers false if there never was one of ours. Of two threads that do
+/// this the second waits for the first, and nothing is left when either is back.
+priv fn Call.end(c: Call, object: u64) -> bool needs { host.Native } {
+    let d = NO_DECODER
+    c.when({ list =>
+        let i = find(list, object) ?? return true
+        if list[i].kind == CHANGING { return false }
+        d = list[i]
+        if d.kind == OPEN { list[i].kind = CHANGING }
+        true
+    })
+    if d.kind != OPEN { return d.kind == DESTROYED }
+    let k = host.at<Known>(d.known).read()
+    c.end_threads(d, k)
     c.unshare(k)
-    c.change(d.object, { d => Decoder { kind: DESTROYED, ..d } })
-    d.object
+    c.with_list({ list => list[d.place.to_u64()].kind = DESTROYED })
+    let _ = host.C.cond_broadcast(c.f.changed)
+    true
 }
 
 // Settings
@@ -468,19 +525,20 @@ priv fn Call.configure(c: Call, k: Known) -> u64 needs { host.Native } {
 priv fn Call.register(c: Call, d: Decoder) -> u64 needs { host.Native } {
     let events = c.arg(1)
     let first: [u64; 4] = [0; 4]
-    for i in 0..4u64 { first[i] = event_at(c, events, i) }
-    c.change(d.object, { d => Decoder { events, first, ..d } })
+    for i in 0..4u64 { first[i] = event_at(c, events, i) ?? 0 }
+    c.with_list({ list => list[d.place.to_u64()] = Decoder { events, first, ..list[d.place.to_u64()] } })
     SUCCESS
 }
 
 /// The least an event object can take.
 priv const EVENT_BYTES: u64 = 0x28
 
-/// The event at place `i` of the program's list, or 0 if it isn't one that can be signalled.
-priv fn event_at(c: Call, events: u64, i: u64) -> u64 needs { host.Native } {
-    if events == 0 || events % 8 != 0 || events >= host.ADDRESS_END || !host.can_read(c.guest, events + i * 8, 8) { return 0 }
+/// The event at place `i` of the program's list, or 0 if it wants none. `.None` if something else is there now.
+priv fn event_at(c: Call, events: u64, i: u64) -> Option<u64> needs { host.Native } {
+    if events == 0 { return .Some(0) }
+    if events % 8 != 0 || events >= host.ADDRESS_END || !host.can_read(c.guest, events + i * 8, 8) { return .None }
     let event = host.at<u64>(events + i * 8).read()
-    if event == 0 || event % 8 != 0 || !host.can_write(c.guest, event, EVENT_BYTES) { 0 } else { event }
+    if event == 0 || event % 8 == 0 && host.can_write(c.guest, event, EVENT_BYTES) { .Some(event) } else { .None }
 }
 
 // Starting and stopping
@@ -495,22 +553,25 @@ priv fn Call.start(c: Call, k: Known) -> u64 needs { host.Native } {
         return FAILED
     }
     let state = host.at<State>(k.state)
-    let now = host.monotonic()
+    // Until there is an answer nobody stops it, and only its end comes between.
+    let _ = host.C.mutex_lock(k.turn)
     let _ = host.C.mutex_lock(k.lock)
-    state.write(State { must_open: 1, started: 1, failed: 0, news: NEWS_INPUT, not_before: now + START_NS, ..state.read() })
+    if state.read().quit == 0 { state.write(State { must_open: 1, started: 1, failed: 0, news: 0, ..state.read() }) }
     let _ = host.C.cond_signal(k.work)
-    while state.read().must_open != 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
-    let failed = state.read().failed != 0
+    while state.read().must_open != 0 && state.read().quit == 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
+    let runs = state.read().failed == 0 && state.read().quit == 0
+    if runs { state.write(State { news: state.read().news | NEWS_INPUT, not_before: host.monotonic() + START_NS, ..state.read() }) }
     let _ = host.C.mutex_unlock(k.lock)
+    let _ = host.C.mutex_unlock(k.turn)
     let _ = host.C.cond_signal(k.news)
-    if failed { FAILED } else { SUCCESS }
+    if runs { SUCCESS } else { FAILED }
 }
 
 /// Afterwards no event comes any more: some programs destroy theirs at once.
 priv fn Call.stop(c: Call, k: Known, remember: bool) -> u64 needs { host.Native } {
     let now = host.monotonic()
     at_rest(k, { s =>
-        s.clear(now)
+        s.clear(now, false)
         s.started = 0
         s.failed = 0
         s.must_open = 0
@@ -524,7 +585,7 @@ priv fn Call.stop(c: Call, k: Known, remember: bool) -> u64 needs { host.Native 
 priv fn Call.flush(c: Call, k: Known) -> u64 needs { host.Native } {
     let now = host.monotonic()
     at_rest(k, { s =>
-        s.clear(now)
+        s.clear(now, s.started != 0)
         s.must_flush = 1
     })
     SUCCESS
@@ -561,8 +622,6 @@ priv fn Call.send(c: Call, k: Known) -> u64 needs { host.Native } {
     let (n, offset, size, flags) = (c.arg32(1).to_u64(), c.arg32(2).to_u64(), c.arg32(3).to_u64(), c.arg32(5))
     let time = host.at<i64>(c.x).read_at(4)
     let result = k.with_state { s =>
-        // Another thread destroys it, and its memory with it.
-        if s.quit != 0 { return FAILED }
         let result = s.send(n, offset, size, time, flags)
         if result == SUCCESS && s.width == 0 && size > 0 {
             let frame = frame_of(k.kind, host.read_bytes(k.shared + SHARED_INPUTS + n * INPUT_BYTES + offset, std.num.min(size, FRAME_START)), 0)
@@ -599,34 +658,28 @@ priv fn Call.take_output(c: Call, k: Known) -> u64 needs { host.Native } {
 priv fn Call.output_buffer(c: Call, k: Known) -> u64 needs { host.Native } {
     let (n, buffer) = (c.arg32(1).to_u64(), c.arg(2))
     if n >= OUTPUTS || buffer == 0 { return BAD_ARGUMENT }
+    let wanted = k.with_state({ s => s.owned(n) })
     // From the start: some programs pass one that they have read up to its end.
     let _ = c.theirs(SET_RANGE, [buffer, 0, 0])
     let (to, room) = (c.theirs(DATA, [buffer]), c.theirs(CAPACITY, [buffer]))
-    // While it is copied, neither a flush nor the decoder may take the output away.
-    let problem: u64 = SUCCESS
-    let size: u64 = 0
+    // While it is copied, neither a flush nor the decoder can take the output away.
     let need: u64 = 0
-    let can: u64 = 0
-    let o = k.with_state({ s => s.outputs[n] })
-    if o.width != 0 {
-        need = packed_size(o.width.to_u64(), o.height.to_u64())
-        if to != 0 && room >= need && host.can_write(c.guest, to, need) { can = need }
-    }
-    k.with_state({ s =>
-        let now = s.outputs[n]
+    let first = false
+    let result = k.with_state { s =>
+        // Only one that the program has, and still the same: the decoder may be writing to any other.
+        if wanted is .None || s.owned(n) != wanted { return FAILED }
+        let o = s.outputs[n]
         // An output without a picture is empty.
-        if now.width == 0 || now.at == 0 { return }
-        if now.width != o.width || now.height != o.height || can == 0 { problem = BAD_ARGUMENT } else {
-            let _ = host.C.copy(to, now.at, can)
-            size = can
-        }
-    })
-    if problem != SUCCESS {
-        c.say("a picture of $need bytes doesn't fit the program's $room at ${host.hex(to)}")
-        return problem
+        if o.width == 0 || o.at == 0 { return SUCCESS }
+        need = packed_size(o.width.to_u64(), o.height.to_u64())
+        if to != 0 && room >= need && host.copy_to_guest(c.guest, to, o.at, need) { return SUCCESS }
+        first = s.told == 0
+        s.told = 1
+        BAD_ARGUMENT
     }
-    let _ = c.theirs(SET_RANGE, [buffer, 0, size])
-    SUCCESS
+    if result == SUCCESS && need != 0 { let _ = c.theirs(SET_RANGE, [buffer, 0, need]) }
+    if first { c.say("a picture of $need bytes doesn't fit the program's $room at ${host.hex(to)}") }
+    result
 }
 
 priv fn Call.release(c: Call, k: Known) -> u64 needs { host.Native } {
@@ -649,7 +702,7 @@ priv fn Call.buffer_format(c: Call, k: Known, to: u64) -> u64 needs { host.Nativ
     if to == 0 || n >= OUTPUTS { return BAD_ARGUMENT }
     let s = k.with_state { s =>
         let o = s.outputs[n]
-        if o.width == 0 { (s.width, s.height, s.colour) } else { (o.width, o.height, o.colour) }
+        if s.owned(n) is .None || o.width == 0 { (s.width, s.height, s.colour) } else { (o.width, o.height, o.colour) }
     }
     c.write_format(k, to, s.0, s.1, s.2)
     SUCCESS
@@ -674,30 +727,43 @@ priv fn Call.buffer_size(c: Call, k: Known) -> u64 needs { host.Native } {
 
 // Events
 
-/// Runs on a thread that the program's SDK made, for as long as the decoder lives. Its argument is the
-/// address of the `Known`.
+/// What the thread that signals gets, instead of an address: the program can call its function too.
+priv fn ticket(d: Decoder) -> u64 { d.generation.to_u64() << 8 | d.place.to_u64() }
+
+/// Runs on a thread that the program's SDK made, for as long as the decoder lives. Its argument is the `ticket`.
 @c_fn("bogo_movie_signals")
 priv fn signal_events(ctx: u64, guest: u64, data: u64) {
     provide { host.C, std.Unsafe } { provide { host.Call } {
         let c = call_at(ctx, guest, data)
-        let known = c.arg(0)
-        let k = host.at<Known>(known).read()
-        while next_news(k) is .Some(news) {
-            let d = c.with_list { list =>
-                for d in list { if d.known == known { return d } }
-                NO_DECODER
+        let mine = c.arg(0)
+        host.at<u64>(ctx).write(0)
+        let d = NO_DECODER
+        c.with_list({ list =>
+            for i in 0..MOST_DECODERS {
+                if list[i].generation == 0 || ticket(list[i]) != mine || list[i].kind != OPEN && list[i].kind != CHANGING || list[i].signals != 0 { continue }
+                list[i].signals = 1
+                list[i].users += 1
+                d = list[i]
+                return
             }
+        })
+        if d.kind == EMPTY {
+            c.say("the program calls a function of bogo's by itself, and nothing happens")
+            return
+        }
+        let k = host.at<Known>(d.known).read()
+        while next_news(k) is .Some(news) {
+            let d = c.with_list({ list => list[d.place.to_u64()] })
             // The format first, and an error last.
             for i in [2u64, 0, 1, 3] {
                 if news >> i.to_u32() & 1 == 0 { continue }
-                let now = event_at(c, d.events, i)
-                let event = if now != 0 { now } else if d.first[i] != 0 && host.can_write(c.guest, d.first[i], EVENT_BYTES) { d.first[i] } else { 0 }
+                let event = event_at(c, d.events, i) ?? if d.first[i] != 0 && host.can_write(c.guest, d.first[i], EVENT_BYTES) { d.first[i] } else { 0 }
                 if event != 0 { let _ = c.theirs(SIGNAL_EVENT, [event]) }
             }
             k.with_state({ s => s.signalling = 0 })
             let _ = host.C.cond_broadcast(k.rest)
         }
-        host.at<u64>(ctx).write(0)
+        c.leave(d.place)
     } }
 }
 

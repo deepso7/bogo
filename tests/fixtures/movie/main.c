@@ -1,5 +1,6 @@
 // Plays two small movies as a game does, from `nnMain`, and compares every picture. Without an argument it checks
 // everything. 1 plays them again and again until the app is closed, and 2 and 3 ask for video that isn't supported.
+// 4 to 7 are single tests of what `everything` has too.
 #define MEMORY_FUNCTIONS
 #include "names.h"
 #include "movie.h"
@@ -149,11 +150,47 @@ static int flushes(void) {
         CHECK(fill(&d, &vp9, SECOND_KEY, kept, 700));
         CHECK(send(&d, kept, 0, 1, 0, 0) == BAD);
         for (int i = 1; i < 6; i++) CHECK(input(&d, &n) && fill(&d, &vp9, SECOND_KEY + i, n, 700));
-        CHECK(output(&d, &vp9, SECOND_KEY, 700, &n) && release(&d, n) == 0);
+        CHECK(output(&d, &vp9, SECOND_KEY, 700, &n));
+        // Which isn't the one that was released.
+        CHECK(release(&d, n) == 0);
         // After the end, too.
         CHECK(flush(&d) == 0 && play(&d, &vp9, THIRD_KEY, THIRD_KEY + 5, 900, 1) && flush(&d) == 0);
     }
     CHECK(load(&events[ERROR].times) == 0 && stop(&d) == 0);
+    destroy(&d);
+    return 1;
+}
+
+// A thread still has a picture when another one flushes. It can read it, and when it gives it back, it doesn't give
+// back somebody else's.
+static int left_behind(void) {
+    struct decoder d;
+    s32 n, old, new[8];
+    s64 when;
+    u32 flags;
+    CHECK(open(&d, &vp9, 1) && start(&d) == 0);
+    for (int i = 0; i < 6; i++) CHECK(input(&d, &n) && fill(&d, &vp9, i, n, 0));
+    CHECK(output(&d, &vp9, 0, 0, &old) && flush(&d) == 0);
+    int sent = 0, taken = 0;
+    for (int i = 0; i < 200 && taken < 8; i++, rest()) {
+        s32 left;
+        if (sent < 14 && take_input(&d, &n, &left) == 0) { CHECK(fill(&d, &vp9, SECOND_KEY + sent, n, 0)); sent++; }
+        if (take_output(&d, &new[taken], &when, &flags, &left) == 0) { CHECK(new[taken] != old); taken++; }
+        struct buffer b;
+        buffer_set(&b, picture + 8, PICTURE);
+        CHECK(output_buffer(&d, old, &b) == 0 && b.size == PICTURE);
+        u64 sum = 0xcbf29ce484222325;
+        for (u32 k = 0; k < PICTURE; k++) sum = (sum ^ picture[8 + k]) * 0x100000001b3;
+        CHECK(sum == vp9.sums[0]);
+        if (taken == 8) break;
+    }
+    CHECK(taken == 8 && release(&d, old) == 0 && release(&d, old) == 0);
+    struct buffer b;
+    buffer_set(&b, picture, PICTURE);
+    CHECK(output_buffer(&d, old, &b) == NO_DECODER && b.size == 0);
+    // A packet after a stop is nobody's, even when the next movie has begun.
+    CHECK(input(&d, &n) && stop(&d) == 0 && send(&d, n, 0, 0, 0, THE_END) != 0 && start(&d) == 0 && send(&d, n, 0, 0, 0, THE_END) != 0);
+    CHECK(play(&d, &vp9, 0, 5, 0, 1));
     destroy(&d);
     return 1;
 }
@@ -272,6 +309,185 @@ static int at_once(void) {
     return 1;
 }
 
+// A decoder goes while two threads are in the middle of using it, one of them starting it. Whatever they were
+// promised is true, and they come back.
+static u32 users_done;
+static void use(void *decoder) {
+    static struct values v;
+    static u8 other[PICTURE];
+    s32 n, left;
+    s64 when;
+    u32 flags;
+    memset(&v, 0, sizeof v), set_number(&v, "width", WIDTH), set_number(&v, "height", HEIGHT);
+    while (load(&finished) == 0) {
+        struct buffer b;
+        configure(decoder, &v), flush(decoder), output_format(decoder, &v), set_events(decoder, list);
+        if (take_output(decoder, &n, &when, &flags, &left) == 0) buffer_set(&b, other, PICTURE), output_buffer(decoder, n, &b), release(decoder, n);
+    }
+    add_to(&users_done, 1);
+}
+static void start_and_stop(void *decoder) {
+    while (load(&finished) == 0) start(decoder), stop(decoder);
+    add_to(&users_done, 1);
+}
+static int taken_away(void) {
+    static u8 stacks[2][0x4000] __attribute__((aligned(0x1000)));
+    static u64 threads[2][16];
+    for (int i = 0; i < 40; i++) {
+        struct decoder d, late;
+        finished = users_done = 0;
+        CHECK(open(&d, &vp9, 1));
+        late = d;
+        CHECK(create_thread(threads[0], use, &late, stacks[0], sizeof stacks[0], 16) == 0 && create_thread(threads[1], start_and_stop, &late, stacks[1], sizeof stacks[1], 16) == 0);
+        start_thread(threads[0]), start_thread(threads[1]);
+        for (int k = 0; k < i % 5; k++) rest();
+        destroy(&d);
+        for (int k = 0; k < i % 3; k++) rest();
+        // What comes later is told so, and never reaches the library.
+        CHECK(start(&late) == NO_DECODER && flush(&late) == NO_DECODER);
+        add_to(&finished, 1);
+        for (int k = 0; k < 5000 && load(&users_done) < 2; k++) rest();
+        CHECK(load(&users_done) == 2);
+        for (int k = 0; k < 2; k++) wait_thread(threads[k]), destroy_thread(threads[k]);
+        CHECK(load(&sdk_counts()->threads) == 0 && load(&sdk_counts()->memory) == 0 && load(&sdk_counts()->strangers) == 0);
+    }
+    return 1;
+}
+
+// The same with each step at the worst time, which the SDK's functions make last.
+static struct decoder theirs;
+static s32 held;
+static u32 answer;
+static void fetch(void *unused) {
+    static u8 other[PICTURE];
+    struct buffer b;
+    (void)unused;
+    buffer_set(&b, other, PICTURE), answer = output_buffer(&theirs, held, &b), add_to(&users_done, 1);
+}
+static void do_flush(void *unused) { (void)unused, flush(&theirs), add_to(&users_done, 1); }
+static void do_stop(void *unused) { (void)unused, stop(&theirs), add_to(&users_done, 1); }
+static void do_start(void *unused) { (void)unused, answer = start(&theirs), add_to(&users_done, 1); }
+static u64 helpers[2][16];
+static void help(int i, void (*f)(void *)) {
+    static u8 stacks[2][0x4000] __attribute__((aligned(0x1000)));
+    create_thread(helpers[i], f, 0, stacks[i], sizeof stacks[i], 16), start_thread(helpers[i]);
+}
+static int helped(u32 count) {
+    for (int i = 0; i < 5000 && load(&users_done) < count; i++) rest();
+    CHECK(load(&users_done) == count);
+    for (u32 i = 0; i < count; i++) wait_thread(helpers[i]), destroy_thread(helpers[i]);
+    users_done = 0;
+    return 1;
+}
+static int inside(void) {
+    for (int i = 0; i < 5000 && load(&sdk_counts()->inside) == 0; i++) rest();
+    CHECK(load(&sdk_counts()->inside) == 1);
+    return 1;
+}
+static int worst_times(void) {
+    struct decoder d;
+    s32 n;
+    struct counts *c = sdk_counts();
+    users_done = 0;
+    // The decoder goes while a picture is fetched. Nobody is in the middle of a call afterwards.
+    CHECK(open(&d, &vp9, 1) && start(&d) == 0);
+    for (int i = 0; i < 6; i++) CHECK(input(&d, &n) && fill(&d, &vp9, i, n, 0));
+    CHECK(output(&d, &vp9, 0, 0, &held));
+    theirs = d, c->slow_data = 100, help(0, fetch);
+    CHECK(inside());
+    destroy(&d);
+    CHECK(load(&c->inside) == 0);
+    c->slow_data = 0;
+    CHECK(helped(1) && (answer == 0 || answer == NO_DECODER));
+    // A start comes while a stop waits. It is told that the decoder runs, so it has to.
+    CHECK(open(&d, &vp9, 1));
+    theirs = d, c->slow_signal = 100;
+    CHECK(start(&d) == 0 && inside());
+    help(0, do_stop);
+    for (int i = 0; i < 20; i++) rest();
+    help(1, do_start);
+    CHECK(helped(2) && answer == 0);
+    c->slow_signal = 0;
+    CHECK(play(&d, &vp9, 0, 12, 0, 1) && stop(&d) == 0);
+    // And while a flush waits, and then the decoder goes.
+    c->slow_signal = 100;
+    CHECK(start(&d) == 0 && inside());
+    help(0, do_flush);
+    for (int i = 0; i < 20; i++) rest();
+    help(1, do_start);
+    for (int i = 0; i < 20; i++) rest();
+    destroy(&d);
+    CHECK(load(&c->inside) == 0);
+    c->slow_signal = 0;
+    CHECK(helped(2) && load(&c->threads) == 0 && load(&c->memory) == 0 && load(&c->strangers) == 0);
+    return 1;
+}
+
+// Another thread takes the memory away and gives it back while a picture is copied there.
+static u8 shaky[(PICTURE + 0xfff) & ~0xfffu] __attribute__((aligned(0x1000)));
+static u32 shaken;
+static void shake(void *nothing) {
+    (void)nothing;
+    while (load(&finished) == 0) {
+        call_set_permission((u64)shaky, sizeof shaky, 1, 0);
+        call_set_permission((u64)shaky, sizeof shaky, 3, 0);
+        add_to(&shaken, 1);
+    }
+}
+static int shaky_memory(void) {
+    static u8 stack[0x4000] __attribute__((aligned(0x1000)));
+    static u64 thread[16];
+    struct decoder d;
+    struct buffer b;
+    s32 n;
+    u32 good = 0;
+    CHECK(open(&d, &vp9, 1) && start(&d) == 0 && call_set_permission((u64)shaky, sizeof shaky, 1, 0) == 0);
+    for (int i = 0; i < 6; i++) CHECK(input(&d, &n) && fill(&d, &vp9, i, n, 0));
+    CHECK(output(&d, &vp9, 0, 0, &n));
+    buffer_set(&b, shaky, PICTURE);
+    CHECK(output_buffer(&d, n, &b) == BAD && call_set_permission((u64)shaky, sizeof shaky, 3, 0) == 0);
+    finished = 0;
+    CHECK(create_thread(thread, shake, 0, stack, sizeof stack, 16) == 0);
+    start_thread(thread);
+    for (int i = 0; i < 20000 || load(&shaken) < 1000; i++) {
+        u32 result = output_buffer(&d, n, &b);
+        CHECK(result == 0 || result == BAD);
+        good += result == 0;
+    }
+    add_to(&finished, 1), wait_thread(thread), destroy_thread(thread);
+    CHECK(good > 0 && output_buffer(&d, n, &b) == 0);
+    destroy(&d);
+    return 1;
+}
+
+// What the library does with places that the program leaves empty, and a function that isn't the program's to call.
+void bogo_movie_signals(void *);
+static int empty_places(void) {
+    struct decoder d;
+    struct buffer b;
+    static struct event *wanted[4];
+    s32 n;
+    CHECK(open(&d, &vp9, 1));
+    for (int i = 0; i < 4; i++) wanted[i] = &events[i];
+    CHECK(set_events(&d, wanted) == 0);
+    // Only one is wanted from here on. The others may be gone.
+    wanted[INPUT] = wanted[FORMAT] = wanted[ERROR] = 0;
+    CHECK(start(&d) == 0);
+    for (int i = 0; i < 6; i++) CHECK(input(&d, &n) && fill(&d, &vp9, i, n, 0));
+    CHECK(output(&d, &vp9, 0, 0, &n));
+    for (int i = 0; i < 2000 && load(&events[OUTPUT].times) == 0; i++) rest();
+    CHECK(load(&events[OUTPUT].times) > 0 && load(&events[INPUT].times) == 0 && load(&events[FORMAT].times) == 0);
+    // Without a place for the format it copies nothing.
+    memset(picture, 0x5a, sizeof picture);
+    buffer_set(&b, picture, PICTURE);
+    CHECK(output_with_format(&d, n, &b, 0) == BAD && b.size == 0 && picture[0] == 0x5a && picture[PICTURE - 1] == 0x5a);
+    void (*signals)(void *) = bogo_movie_signals;
+    signals(0), signals((void *)0x10), signals(&d), signals((void *)0x100), signals((void *)-1L);
+    CHECK(output(&d, &vp9, 1, 0, &n));
+    destroy(&d);
+    return 1;
+}
+
 // The library still does what it can by itself, and at the address where one of ours was, too.
 static int sound(void) {
     struct counts *c = sdk_counts();
@@ -294,7 +510,10 @@ EXPORT void nnMain(void) {
         if (!whole(&vp9, 8, 1) || !whole(&vp8, 2, 1)) return;
         call_print((u64)"movie: once more\n", 17, 0, 0);
     }
-    if (sound() && whole(&vp9, 0, 1) && whole(&vp9, 11, 0) && whole(&vp8, 3, 1) && halfway() && flushes() && all_held() && wrong_use() && again() && at_once() && sound())
+    int alone = what == 4 ? worst_times() && taken_away() : what == 5 ? left_behind() : what == 6 ? shaky_memory() : what == 7 ? empty_places() : 0;
+    if (alone) call_print((u64)"movie: all right\n", 17, 0, 0);
+    if (what != 0) return;
+    if (sound() && whole(&vp9, 0, 1) && whole(&vp9, 11, 0) && whole(&vp8, 3, 1) && halfway() && flushes() && all_held() && wrong_use() && again() && at_once() && worst_times() && taken_away() && left_behind() && shaky_memory() && empty_places() && sound())
         call_print((u64)"movie: all right\n", 17, 0, 0);
 }
 

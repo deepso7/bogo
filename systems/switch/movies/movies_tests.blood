@@ -74,9 +74,29 @@ priv fn problem_with(p: Picture) -> str {
     } catch { host.Error { problem } => problem }
 }
 
+test "an odd width cuts the last pair of colours, as the library does" {
+    provide { host.C, std.Unsafe } {
+        let (from, to) = (host.allocate(0x1000)?, host.allocate(0x1000)?)
+        for i in 0..64u64 { host.at<u8>(from).write_at(i, i.to_u8()) }
+        // 5 by 5 in rows of 8: pairs, and then a plane for each colour.
+        for (format, colours) in [(21u32, [40u8, 41, 42, 43, 44, 48, 49, 50, 51, 52]), (19, [40, 52, 41, 53, 42, 44, 56, 45, 57, 46])] {
+            let _ = host.C.set(to, 99, 0x1000)
+            let l = layout_of(Picture { size: 64, format, width: 5, height: 5, stride: 8, slice: 5, ..NO_PICTURE })?
+            copy_picture(l, from, to)
+            assert packed_size(5, 5) == 35 && host.read_bytes(to, 10) == [0, 1, 2, 3, 4, 8, 9, 10, 11, 12]
+            assert host.read_bytes(to + 25, 10) == colours && host.at<u8>(to).read_at(35) == 99
+        }
+    }
+}
+
 test "a picture that bogo can't read is named" {
     let good = Picture { size: 10 * 9, format: 21, width: 4, height: 4, stride: 10, slice: 6, ..NO_PICTURE }
     assert problem_with(good) == "none"
+    // Padding that the decoder doesn't speak of shows only in the number of bytes. Without any it is as good as said.
+    let tight = Picture { size: 24, format: 21, width: 4, height: 4, ..NO_PICTURE }
+    assert problem_with(tight) == "none" && problem_with(Picture { format: 19, ..tight }) == "none" && problem_with(Picture { slice: 4, stride: 4, size: 100, ..tight }) == "none"
+    assert problem_with(Picture { size: 4 * (6 + 2), stride: 4, ..tight }).contains("how many rows it has") && problem_with(Picture { slice: 4, size: 8 * 6, ..tight }).contains("how long its rows are")
+    assert problem_with(Picture { stride: 0xFFFF_FFFF, slice: 0xFFFF_FFFF, ..good }).contains("rows of 4294967295 bytes")
     assert problem_with(Picture { format: 54, ..good }) == "its colour format is 0x36, which bogo doesn't know"
     assert problem_with(Picture { size: 60, ..good }).contains("would need 74 bytes, and there are 60")
     assert problem_with(Picture { stride: 3, ..good }).contains("rows of 3 bytes")
@@ -120,34 +140,75 @@ test "inputs go round, and none comes after the end" {
     s.input_done(0)
     s.input_done(2)
     assert s.news == 0 && s.next_input() is .None && s.take_input(0) is .None
-    s.clear(5)
+    s.clear(5, true)
     assert s.take_input(5) is .Some(_)
 }
 
 test "an input that a flush took back can still be sent, and isn't given out twice" {
     let s = State { started: 1, ..NEW_STATE }
     for n in 0..INPUTS { assert s.take_input(0) == .Some((n, INPUTS - 1 - n)) }
-    s.clear(1000)
+    s.clear(1000, true)
     assert s.take_input(2000) is .None && s.input_at == 1000 + TAKEN_NS
     assert s.send(2, 0, 1, 0, 0) == SUCCESS && s.next_input() == .Some(2) && s.send(2, 0, 1, 0, 0) == BAD_ARGUMENT
     assert s.take_input(1000 + TAKEN_NS) == .Some((0, 2))
 }
 
+test "what the program had at a flush keeps its index for a while, and after a stop it can't be sent" {
+    let s = State { started: 1, ..NEW_STATE }
+    for n in 0..OUTPUTS { s.output_done(n, Output { time: n.to_i64(), ..NO_OUTPUT }) }
+    for _ in 0..3u64 { assert s.take_output() is .Some(_) }
+    let before = s.owned(1)
+    s.clear(1000, true)
+    // 0 to 2 can still be read, and aren't given out. The others can't be read, and are.
+    assert before is .Some(_) && s.owned(1) == before && s.owned(3) is .None && s.free_output(1000) == .Some(3)
+    s.release(0)
+    s.release(0)
+    assert s.owned(0) is .None
+    for n in 3..OUTPUTS { s.output_done(n, NO_OUTPUT) }
+    assert s.free_output(1000) == .Some(0)
+    s.output_done(0, NO_OUTPUT)
+    assert s.free_output(1000 + TAKEN_NS - 1) is .None && s.free_at() == 1000 + TAKEN_NS && s.free_output(1000 + TAKEN_NS) is .Some(_)
+    // A late release of 1 leaves everyone else's alone, also when 1 is another picture that nobody has.
+    s.release(1)
+    s.output_done(1, NO_OUTPUT)
+    s.release(1)
+    assert s.outputs_ahead() == 15
+    // Another picture isn't taken for the one before it.
+    let t = State { started: 1, ..NEW_STATE }
+    t.output_done(0, NO_OUTPUT)
+    let _ = t.take_output()
+    let first = t.owned(0)
+    t.release(0)
+    t.output_done(0, NO_OUTPUT)
+    assert t.take_output() == .Some((0, 0)) && t.owned(0) != first
+
+    // Packets after a stop, also when it runs again or was flushed before.
+    let i = State { started: 1, ..NEW_STATE }
+    for _ in 0..3u64 { assert i.take_input(0) is .Some(_) }
+    i.clear(1000, true)
+    assert i.send(0, 0, 1, 0, 0) == SUCCESS
+    i.clear(1000, false)
+    i.started = 0
+    assert i.send(1, 0, 1, 0, END) == BAD_ARGUMENT
+    i.started = 1
+    assert i.send(1, 0, 1, 0, END) == BAD_ARGUMENT && i.ended == 0 && i.next_input() is .None && i.take_input(1001) == .Some((0, 1))
+}
+
 test "outputs wait in order, and only the program's own are released" {
     let s = State { started: 1, ..NEW_STATE }
     for n in 0..OUTPUTS {
-        assert s.free_output() == .Some(n)
+        assert s.free_output(0) == .Some(n)
         s.output_done(n, Output { time: n.to_i64(), ..NO_OUTPUT })
     }
-    assert s.free_output() is .None && s.news == NEWS_OUTPUT
+    assert s.free_output(0) is .None && s.news == NEWS_OUTPUT
     s.release(0)
-    assert s.free_output() is .None
+    assert s.free_output(0) is .None
     assert s.take_output() == .Some((0, 15)) && s.take_output() == .Some((1, 14)) && s.outputs_ahead() == 16
     s.release(1)
     s.release(1)
     s.release(99)
-    assert s.free_output() == .Some(1)
-    s.clear(0)
+    assert s.free_output(0) == .Some(1)
+    s.clear(0, true)
     assert s.take_output() is .None && s.outputs_ahead() == 0
 }
 
@@ -171,6 +232,8 @@ priv struct Fake {
 
 priv const NO_PACKET: Packet = Packet { at: 0, size: 0, time: 0, flags: 0, unused: 0 }
 
+priv const FAKE: Fake = Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] }
+
 @c_fn("bogo_movie_test_open")
 priv fn fake_open(at: u64, request: u64, _c: u64) -> u64 {
     provide { std.Unsafe } {
@@ -190,6 +253,7 @@ priv fn fake_put(at: u64, packet: u64, _c: u64) -> u64 {
     provide { std.Unsafe } {
         let f = host.at<Fake>(at).read()
         if f.count == 5 { return NOT_YET }
+        if host.at<Packet>(packet).read().size == 13 { return TOO_LARGE }
         f.packets[f.count] = host.at<Packet>(packet).read()
         // The first byte after the header tells the pictures apart.
         f.packets[f.count].unused = if f.packets[f.count].size > 10 { host.at<u8>(f.packets[f.count].at + 10).read().to_u32() } else { 0 }
@@ -261,10 +325,11 @@ priv fn begin(fake: Fake) -> Known needs { Testing } fails { host.Error } {
     host.at<Fake>(at).write(fake)
     let known = host.allocate(0x4000)?
     let _ = host.C.mutex_init(known + 0x400, 0)
+    let _ = host.C.mutex_init(known + 0x440, 0)
     let conditions = host.new_conditions(3)?
     let k = Known {
         decoders: Decoders { data: at, open: Fakes.open().raw(), put: Fakes.put().raw(), take: Fakes.take().raw(), give: Fakes.give().raw(), flush: Fakes.flush().raw(), close: Fakes.close().raw() }
-        kind: VP9, unused: 0, host: host.new_host(host.Options { functions: [] })?, lock: known + 0x400, state: known + 0x800, work: conditions, rest: conditions + host.CONDITION_SIZE, news: conditions + host.CONDITION_SIZE * 2
+        kind: VP9, unused: 0, host: host.new_host(host.Options { functions: [] })?, lock: known + 0x400, turn: known + 0x440, state: known + 0x800, work: conditions, rest: conditions + host.CONDITION_SIZE, news: conditions + host.CONDITION_SIZE * 2
         shared: host.allocate(SHARED_INPUTS + INPUTS * INPUT_BYTES)?, kept: host.allocate(KEPT_BYTES)?, scratch: known + 0x2000
     }
     host.at<Known>(known).write(k)
@@ -326,7 +391,7 @@ priv fn end(k: Known) -> bool needs { host.C, std.Unsafe } {
 
 test "a movie comes out whole and in order, and then its end alone" {
     provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
-        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        let k = begin(FAKE)?
         for n in 0..12u64 { assert send_packet(k, n) }
         for n in 0..10u64 { assert next(k, true) == .Some((n.to_i64() * 100, 0, (n + 1).to_u8())) }
         assert k.with_state({ s => s.news }) & NEWS_FORMAT != 0
@@ -338,7 +403,7 @@ test "a movie comes out whole and in order, and then its end alone" {
 
 test "a program that holds every picture stops the decoder, and each one it gives back lets it go on" {
     provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
-        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        let k = begin(FAKE)?
         // 16 outputs, 5 in the machine's decoder and 4 inputs.
         for n in 0..25u64 { assert send_packet(k, n) }
         assert soon(k, { s => s.outputs_ahead() == 16 })
@@ -350,6 +415,7 @@ test "a program that holds every picture stops the decoder, and each one it give
         assert next(k, false) == .Some((1600, 0, 17)) && send_packet(k, 25)
         // The end while everything is held.
         k.with_state({ s => for n in 0..OUTPUTS { s.release(n) } })
+        let _ = wake(k)
         assert send_end(k, 26)
         for n in 17..26u64 { assert next(k, false) == .Some((n.to_i64() * 100, 0, (n + 1).to_u8())) }
         assert next(k, false) == .Some((2600, END, 0)) && end(k)
@@ -359,7 +425,7 @@ test "a program that holds every picture stops the decoder, and each one it give
 test "after a decoder is lost another goes on, and no picture is missing or comes twice" {
     provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
         for lost in [1u64, 2, 7, 9] {
-            let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: lost, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+            let k = begin(Fake { lost_after: lost, ..FAKE })?
             for n in 0..9u64 {
                 assert send_packet(k, n)
                 if n >= 2 { assert next(k, true) == .Some(((n - 2).to_i64() * 100, 0, (n - 1).to_u8())) }
@@ -373,32 +439,72 @@ test "after a decoder is lost another goes on, and no picture is missing or come
 
 test "a decoder that can't start or can't be read is said to have failed" {
     provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
-        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 1, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        let k = begin(Fake { refuses: 1, ..FAKE })?
         assert soon(k, { s => s.failed != 0 && s.last_error == 0x1000 && s.news & NEWS_ERROR != 0 && s.must_open == 0 }) && end(k)
-        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 54, unused: 0, packets: [NO_PACKET; 8] })?
+        let k = begin(Fake { format: 54, ..FAKE })?
         for n in 0..3u64 { assert send_packet(k, n) }
         assert soon(k, { s => s.failed != 0 && s.outputs_ahead() == 0 }) && end(k)
     } }
 }
 
+/// Sends bytes that no decoder can begin with.
+priv fn send_other(k: Known, size: u64, flags: u32) -> bool needs { host.C, std.Unsafe } {
+    soon(k, { s =>
+        let .Some(it) = s.take_input(host.monotonic()) else { return false }
+        let _ = host.C.set(k.shared + SHARED_INPUTS + it.0 * INPUT_BYTES, 0x86, 16)
+        s.send(it.0, 0, size, 700, flags) == SUCCESS
+    }) && wake(k)
+}
+
+test "a decoder that is lost with nothing left to send comes back or fails, and nobody waits forever" {
+    provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
+        // An end alone is all that another one needs.
+        let k = begin(Fake { lost_after: 1, ..FAKE })?
+        assert send_other(k, 0, END) && next(k, true) == .Some((700, END, 0)) && fake_of(k).opened == 2 && end(k)
+        // Without a key frame there is no way back.
+        let k = begin(Fake { lost_after: 1, ..FAKE })?
+        for _ in 0..3u64 { assert send_other(k, 12, 0) }
+        assert soon(k, { s => s.failed != 0 && s.news & NEWS_ERROR != 0 }) && end(k)
+        // One that takes no packet of this size isn't lost, and another one wouldn't take it either.
+        let k = begin(FAKE)?
+        assert send_other(k, 13, 0) && soon(k, { s => s.failed != 0 }) && fake_of(k).opened == 1 && end(k)
+    } }
+}
+
+test "a decoder that waits for the app to come back doesn't keep a stop waiting" {
+    provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
+        let k = begin(Fake { lost_after: 1, ..FAKE })?
+        let clock = host.at<host.Host>(k.host).read().clock
+        host.pause(clock)
+        for n in 0..3u64 { assert send_packet(k, n) }
+        assert soon(k, { s => fake_of(k).closed == 1 && s.busy == 0 })
+        let _ = host.C.nanosleep(host.timespec(150_000_000), 0)
+        assert fake_of(k).opened == 1
+        // This would wait until the app is back.
+        at_rest(k, { s => s.clear(0, true) })
+        host.resume(clock)
+        assert next(k, true) == .Some((0, 0, 1)) && fake_of(k).opened == 2 && end(k)
+    } }
+}
+
 test "a flush drops what was sent, and stopping closes the machine's decoder" {
     provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
-        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        let k = begin(FAKE)?
         for round in 0..20u64 {
             for n in 0..4 + round % 4 { assert send_packet(k, n) }
             at_rest(k, { s =>
-                s.clear(0)
+                s.clear(0, true)
                 s.must_flush = 1
             })
             for n in 20..23u64 { assert send_packet(k, n) }
             assert next(k, true) == .Some((2000, 0, 21))
             at_rest(k, { s =>
-                s.clear(0)
+                s.clear(0, true)
                 s.must_flush = 1
             })
         }
         at_rest(k, { s =>
-            s.clear(0)
+            s.clear(0, false)
             s.started = 0
             s.must_close = 1
         })

@@ -312,19 +312,50 @@ fn Gpu.covered_targets(mut g: Gpu, program: u32, spans: [Span]) -> Vec<u64> need
     let (width, height) = g.state.size()
     let raster = Raster { clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, ..g.state.raster }
     if !triangle_covers(corners, g.state.viewport, raster, width, height) { return [] }
-    // If the draw is refused after all, it must be before anything is lost.
+    // If the draw is refused after all, it must be before anything is lost. After this, only a GPU that has run
+    // out of something can refuse it.
+    if g.reads_a_target(spans)? || !g.can_bind(program)? { return [] }
     let _ = g.pipeline(g.pipeline_key(program, few.shape, few.restart))?
     out
 }
 
+/// Whether something the draw uses is in the memory of any of its targets, which may be refused.
+priv fn Gpu.reads_a_target(g: Gpu, spans: [Span]) -> bool needs { Tiling } fails { Error } {
+    let targets = g.state.colors.clone()
+    if g.state.depth is .Some(d) { targets.push(d) }
+    for t in targets {
+        let span = t.texture.span()?
+        for s in spans { if s.overlaps(span) { return true } }
+    }
+    false
+}
+
+/// Refuses a draw whose slots don't fit its shaders, as `find_slots` does. Says no if it can't tell yet.
+priv fn Gpu.can_bind(mut g: Gpu, program: u32) -> bool needs { Native, Tiling } fails { Error } {
+    let stages: [Stage; 2] = [.Vertex, .Fragment]
+    for stage in stages {
+        let s = stage.set_index()
+        for n in 0..g.programs[program].shaders[s].shader.storage.len() {
+            if g.bound_storage(stage, g.programs[program].shaders[s].shader.storage[n].slot)?.bytes > g.d.limits.max_storage_buffer_range { return false }
+        }
+        if g.programs[program].shaders[s].shader.images.len() > 0 { return false }
+        for n in 0..g.programs[program].shaders[s].shader.textures.len() {
+            let slot = g.programs[program].shaders[s].shader.textures[n]
+            if slot.shape is .Buffer { let _ = g.find_texels(stage, slot)? } else { let _ = g.bound_range(stage, slot)? }
+        }
+    }
+    true
+}
+
 /// Whether nothing but the shape of a draw keeps it from replacing all of a target, and that would save a move.
-priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Tiling } fails { Error } {
+priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Native, Tiling } fails { Error } {
     let target = g.state.colors[k]
     let t = target.texture
     if t.layers != 1 || t.depth != 1 || t.samples != 1 || !g.state.covers(target) { return false }
     let b = if k < g.state.blends.len() { g.state.blends[k] } else { Blend {} }
     let parts = t.format.all_parts()
     if b.on || b.write_mask & parts != parts { return false }
+    if !g.d.supports(t.format.storage().vk, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { return false }
     let span = t.span()?
     // Without anything newer there is nothing to move.
     let own = g.known.lookup(Texture { format: t.format.plain(), ..t })
@@ -412,7 +443,7 @@ pub enum Covering {
 
 pub fn Gpu.set_covering(mut g: Gpu, how: Covering) { g.covering = how }
 
-/// What `Covering.Check` found since the last time somebody asked.
+/// What `Covering.Check` found since the last time somebody asked, and which targets a refused draw left black.
 pub fn Gpu.take_uncovered(mut g: Gpu) -> Vec<str> { std.mem.take(mut g.uncovered) }
 
 // Checking it.

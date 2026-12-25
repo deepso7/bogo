@@ -347,3 +347,69 @@ test "an extended instruction with a variable's number still lets a position be 
         assert "$given ${position_from(words, [(0, place)])[3] is .Exact(_)}" == "$given ${!given}"
     }
 }
+
+/// How a draw over everything can be refused.
+@derive(Copy, Eq, Show)
+priv enum Refusal { OtherNumbers, NoTexture, ReadsOtherTarget }
+
+/// What a target and the texture that was there before have after such a draw.
+priv fn after_refusal(r: Refusal, level: Option<u32>, how: Covering) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+    let b = Bench.open()?
+    b.g.set_covering(how)
+    let program = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+    b.write(VERTICES, large())
+    let to = if level.is_some() { Texture { layout: .Tiled(0), levels: 2, ..target() } } else { target() }
+    let of = level ?? 0
+    let colors: Vec<Slice> = [Slice { texture: to, level: of }]
+    let side = SIDE >> of
+    let commands: Vec<Command> = [
+        .SetTargets { colors: [Slice { texture: older() }], depth: .None }, .ClearColor { target: 0, value: color(0.75, 0.0, 0.0, 0.0) }
+        .SetTargets { colors: [Slice { texture: below() }], depth: .None }, .ClearColor { target: 0, value: color(0.0, 0.5, 0.0, 0.0) }
+    ]
+    let picture = if r is .OtherNumbers { target(PICTURE, .R32Uint) } else { target(OTHER_TARGET) }
+    if r is .ReadsOtherTarget { colors.push(Slice { texture: target(OTHER_TARGET), level: 0 }) }
+    if r != .NoTexture { commands.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: picture }, sampler: Sampler {} }) }
+    add(mut commands, [
+        .SetTargets { colors, depth: .None }, .SetViewport(Viewport { width: side.to_f32(), height: side.to_f32() }), .SetScissor(Area { width: side, height: side })
+        .SetProgram(program), vertex_layout(), .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 96 } }, draw(0, 3)
+    ])
+    let result = try b.g.submit(commands)
+    assert result is .Err(_)
+    let said = b.g.take_uncovered()
+    assert std.text.join(said, ", ") == ""
+    let out = b.g.read(Slice { texture: to })?
+    if level.is_some() { out.append_copy(b.g.read(Slice { texture: to, level: 1 })?) }
+    out.append_copy(b.g.read(Slice { texture: older() })?)
+    b.close()?
+    out
+}
+
+test "a refused draw takes nothing from the target it would have covered" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let wrong: Vec<str> = []
+        let refusals: [Refusal; 3] = [.OtherNumbers, .NoTexture, .ReadsOtherTarget]
+        let levels: [Option<u32>; 3] = [.None, .Some(0), .Some(1)]
+        for r in refusals { for level in levels {
+            // With two targets both have to be of one size.
+            if r is .ReadsOtherTarget && level == .Some(1) { continue }
+            if after_refusal(r, level, .Move)? != after_refusal(r, level, .Skip)? { wrong.push("$r at ${level ?? 9}") }
+        } }
+        assert std.text.join(wrong, ", ") == ""
+    } }
+}
+
+test "a draw refused when its target was already given up says so" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        b.g.submit([.SetTargets { colors: [Slice { texture: target() }], depth: .None }])?
+        b.g.covered = [0]
+        b.g.say_what_is_lost()
+        assert b.g.take_uncovered().len() == 0
+        b.g.state.clear_colors[0] = .Some([0; 4])
+        b.g.say_what_is_lost()
+        let said = b.g.take_uncovered()
+        assert said.len() == 1 && said[0].contains("black")
+        b.g.covered.clear()
+        b.close()?
+    } }
+}

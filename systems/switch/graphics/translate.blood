@@ -75,7 +75,17 @@ priv fn BoundForm.fits(f: BoundForm, t: gfx.TextureSlot) -> bool {
 }
 
 @derive(Copy, Eq, Hash)
-enum About { Attribute, Color, VertexTexture, FragmentTexture, ComputeTexture, VertexImage, FragmentImage, ComputeImage }
+enum About { Attribute, Color, VertexTexture, FragmentTexture, ComputeTexture, VertexImage, FragmentImage, ComputeImage, AlphaTest }
+
+/// The fragment shader's constant buffer for an alpha test: the number to compare with, and what a
+/// pixel needs to stay, from 0 for never to 7 for always. Programs are translated for the second.
+pub const ALPHA_TEST: u32 = 31
+const ALWAYS: u32 = 7
+
+fn alpha_test(bytes: [u8]) -> Vec<Fact> {
+    let compare = if bytes.len() >= 8 { std.bytes.load_u32_le(bytes, 4) } else { ALWAYS }
+    if compare >= ALWAYS { [] } else { [Fact { about: .AlphaTest, index: compare, number: .Uint }] }
+}
 
 fn texture_of(stage: gfx.Stage) -> About { match stage { .Vertex => .VertexTexture, .Fragment => .FragmentTexture, .Compute => .ComputeTexture } }
 fn image_of(stage: gfx.Stage) -> About { match stage { .Vertex => .VertexImage, .Fragment => .FragmentImage, .Compute => .ComputeImage } }
@@ -153,6 +163,8 @@ fn float_bits(can: gfx.Abilities) -> u32 {
 }
 
 priv fn options(stage: gfx.Stage, facts: [Fact], floats: u32) -> maxwell.Options {
+    let alpha_test: Option<maxwell.AlphaTest> = .None
+    if stage == .Fragment { for f in facts { if f.about == .AlphaTest { alpha_test = .Some(maxwell.AlphaTest { compare: f.index, bank: ALPHA_TEST }) } } }
     maxwell.Options {
         // pkg/gfx has a descriptor set for each stage.
         set: if stage == .Fragment { 1 } else { 0 }
@@ -162,6 +174,7 @@ priv fn options(stage: gfx.Stage, facts: [Fact], floats: u32) -> maxwell.Options
         images: [maxwell.ImageFact { handle: handle_of(f.index), number: to_maxwell(f.number) } for f in facts if f.about == image_of(stage)]
         floats: maxwell.FloatControls { flushes_denormals: floats & 1 != 0, keeps_denormals: floats & 2 != 0, keeps_special: floats & 4 != 0 }
         storage_alignment: gfx.STORAGE_ALIGNMENT.to_u32()
+        alpha_test
     }
 }
 
@@ -293,6 +306,7 @@ fn matters(f: Fact, r: Ready, compute: bool) -> bool {
     let first: gfx.Stage = if compute { .Compute } else { .Vertex }
     if f.about == .Attribute { return !compute && r.vertex.inputs.any({ p => p.location == f.index }) }
     if f.about == .Color { return r.fragment is .Some(s) && s.outputs.any({ p => p.location == f.index }) }
+    if f.about == .AlphaTest { return r.fragment is .Some(s) && s.outputs.any({ p => p.location == 0 }) }
     if uses(r.vertex, first, f) { return true }
     r.fragment is .Some(s) && uses(s, .Fragment, f)
 }
@@ -386,7 +400,7 @@ priv fn cache_name(s: Source, facts: [Fact], floats: u32) -> str {
     std.enc.hex_32(std.crypto.sha256(all))
 }
 
-priv const ABOUTS: [About; 8] = [.Attribute, .Color, .VertexTexture, .FragmentTexture, .ComputeTexture, .VertexImage, .FragmentImage, .ComputeImage]
+priv const ABOUTS: [About; 9] = [.Attribute, .Color, .VertexTexture, .FragmentTexture, .ComputeTexture, .VertexImage, .FragmentImage, .ComputeImage, .AlphaTest]
 
 /// What an earlier run left, if the file is whole.
 priv fn load_translation(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {

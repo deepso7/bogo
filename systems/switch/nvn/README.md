@@ -125,7 +125,7 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 ## Not there
 
 - Geometry and tessellation shaders. A program with one is made, but what it would draw is left out.
-- Transform feedback, indirect draws, `DrawTexture`, sparse textures and textures whose pages in a virtual pool are apart, advanced blending, logic operations and the alpha test.
+- Transform feedback, indirect draws, `DrawTexture`, sparse textures and textures whose pages in a virtual pool are apart, advanced blending and logic operations.
 - Clears of some channels only, scaled or mirrored slices of volumes, shaders that read a stencil, copies between formats of whole numbers and of fractions.
 - Counters other than samples and times. They write zeros.
 - Vertices that stay for more than one instance, 8-bit indices, polygons drawn as lines, more than one viewport.

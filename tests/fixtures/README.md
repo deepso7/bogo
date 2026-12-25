@@ -46,6 +46,7 @@ The host must provide:
 | `functions` | Host functions called from both modules, callbacks between them, and files. Needs `rom` as `rom:/` and an empty `save:/` |
 | `start` | Starting a program made with the SDK, at `nnMain`, a host function in place of one of the program's own, and every function of `switch.sdk` that Hades is known to call, with wrong use too. With 1 it saves until something kills it, with 2 it checks that save, and with 3 it says what the controller does |
 | `audio` | `switch.audio`, with an `sdk.c` that leaves its result where the real SDK does: pace, updates and their event, stopping, both kinds of sound at once, several renderers, 32 kHz, closing and opening again, no handle left, wrong use, and Opus. With 1 it plays a tone, with 2 the result can't be found, and with 3 the SDK can't render |
+| `movie` | `switch.movies`, with an `sdk.c` whose movie library works as the real one does: every picture of a VP9 and a VP8 movie, times, the end, events, stopping halfway, flushing, holding all pictures, several decoders, wrong use, and nothing left behind. With 1 it plays them until the app is closed, and with 2 and 3 it asks for video that isn't supported. The movies are our own, made by `make-movie.sh` |
 | `endings` | Every way to end other than returning. The host's argument picks one |
 | `missing` | An import nobody provides, and an unknown system call |
 | `bench` | The cost of one system call and one import call |

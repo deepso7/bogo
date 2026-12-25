@@ -34,6 +34,7 @@ The app runs the pack in `files/pack` in its external files folder, with `files/
 | `measure.blood` | With `measure` in `files/argument`, measures full-screen copies and lists all the driver has, instead of running a program |
 | `video.blood`, `layout.blood` | Pictures that the program draws itself, shown by `gfx.Screen`, and where they are in the window |
 | `input.blood` | What is held down, as one plain record |
+| `movies.blood` | Android's video decoders |
 | `sound.blood` | The queue of samples, and the stream that plays it |
 | `install.sh`, `install.py` | Copy a game to a device, start it, and fetch its report |
 | `functions.blood` | What programs can call: `tests/fixtures/app.h` |

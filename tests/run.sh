@@ -62,6 +62,7 @@ test_place() {
     if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' && test_nvn shell; else test_graphics "$place" && test_vulkan "$place"; fi
     case $place in qemu) expect qemu load 2002 0 "*scene: all right 0 0*result: returned 0" || true ;; app) test_load app "$LOAD_SECONDS" 2000 ;; esac
     test_audio "$place" "$APP_TIMES"
+    test_movie "$place" "$APP_TIMES"
     expect "$place" bench 0 0 '*result: returned 0' && echo "$output" | grep ' ns' | sed "s/^/$place ($(processor "$place")): /"
     if [ "$place" = app ]; then
         test_controller

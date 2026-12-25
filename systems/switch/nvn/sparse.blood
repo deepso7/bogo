@@ -38,7 +38,10 @@ fn Call.add_virtual(c: Call, bytes: u64) -> u64 needs { Native } {
     if bytes == 0 || bytes > MOST_VIRTUAL { return 0 }
     let whole = image.align_up(bytes, image.HOST_PAGE)
     let at = host.reserve(whole) ?? { return 0 }
-    let table = host.allocate(whole / PAGE * 8) ?? { return 0 }
+    let table = host.allocate(whole / PAGE * 8) ?? {
+        let _ = host.C.munmap(at, whole)
+        return 0
+    }
     let all = c.virtual_pools()
     let _ = host.C.mutex_lock(all)
     let free = [k for k in 0..MAX_VIRTUAL if virtual_pool(all, k).read().at == 0]
@@ -50,7 +53,10 @@ fn Call.add_virtual(c: Call, bytes: u64) -> u64 needs { Native } {
         })
     }
     let _ = host.C.mutex_unlock(all)
-    if free.is_empty() { 0 } else { at }
+    if !free.is_empty() { return at }
+    let _ = host.C.munmap(at, whole)
+    let _ = host.C.munmap(table, whole / PAGE * 8)
+    0
 }
 
 /// Lists that were submitted don't need it any more.
@@ -77,11 +83,12 @@ struct Mapping { pool: u64, from: u64, to: u64, bytes: u64, storage_class: u64 }
 fn Call.map_virtual(c: Call) -> u64 needs { Native } {
     let p = host.at<Pool>(c.arg(0)).read()
     if p.flags & POOL_VIRTUAL == 0 || p.at == 0 { return 0 }
-    let good = true
     let all = c.virtual_pools()
     let _ = host.C.mutex_lock(all)
     let v = find_virtual(all, p.at)
-    for k in 0..c.int(1).to_u64() {
+    // The program can write to the object, and use a copy of it after the pool is gone.
+    let good = v.bytes != 0 && v.at == p.at && p.bytes <= v.bytes
+    for k in 0..if good { c.int(1).to_u64() } else { 0 } {
         let m = host.at<Mapping>(c.arg(2)).read_at(k)
         let from = if m.pool == 0 { Pool { at: 0, bytes: std.u64.MAX, flags: 0 } } else { host.at<Pool>(m.pool).read() }
         let fits = m.to <= p.bytes && m.bytes <= p.bytes - m.to && (m.pool == 0 || from.at != 0 && from.flags & POOL_VIRTUAL == 0 && m.from <= from.bytes && m.bytes <= from.bytes - m.from)

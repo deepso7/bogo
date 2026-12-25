@@ -3,7 +3,7 @@
 /// the render thread starts. That holds the seconds to wait, from the first picture on, once for each
 /// picture to capture, such as `20 60`.
 ///
-/// A capture leaves `N.txt` with the commands, and `N-PASS-TARGET.raw` with a line of text (width,
+/// A capture leaves `N.txt` with the commands, where N is one more than the seconds, and `N-PASS-TARGET.raw` with a line of text (width,
 /// height, format) and the rows. They are the program's own pictures: nothing for a bug report.
 namespace switch.graphics
 
@@ -22,6 +22,7 @@ struct Capture {
     buffer: u64 = 0
 }
 
+priv const MOST_SECONDS: u64 = 1_000_000
 priv const MOST_BYTES: u64 = 0x200_0000
 /// How much of a buffer is worth writing down.
 priv const SOME_BYTES: u64 = 0x2000
@@ -33,7 +34,7 @@ fn Capture.of(cache: str) -> Capture needs { std.sys.Fs } {
     out.folder = "$cache/capture"
     for w in words.trim().split(" ") {
         let n: Option<u64> = try std.num.parse_u64(w)
-        if n is .Some(n) { out.times.push(n) }
+        if n is .Some(n) && n <= MOST_SECONDS { out.times.push(n) }
     }
     out
 }
@@ -82,8 +83,10 @@ priv fn Renderer.write_down(mut r: Renderer, c: gfx.Command) needs { Drawing } {
         .SetVertexBuffer { span, .. } | .SetIndexBuffer { span, .. } | .SetUniform { span, .. } | .SetStorage { span, .. } => span
         _ => return
     }
-    if span.at == 0 { return }
-    r.capture.text.push_str("  ${digits(host.read_bytes(span.at, std.num.min(span.bytes, SOME_BYTES)))}\n")
+    // Nothing has checked the command yet, so this may be anywhere.
+    let part = gfx.Span { at: span.at, bytes: std.num.min(span.bytes, SOME_BYTES) }
+    if r.gpu.is_empty() || !r.gpu[0].known_memory().any({ m => part.at >= m.at && part.at - m.at <= m.bytes && part.bytes <= m.bytes - (part.at - m.at) }) { return }
+    r.capture.text.push_str("  ${digits(host.read_bytes(part.at, part.bytes))}\n")
 }
 
 /// Two hex digits for each byte, in their order.
@@ -117,10 +120,9 @@ priv fn Renderer.end_pass(mut r: Renderer, commands: Vec<gfx.Command>) needs { D
 }
 
 priv fn Renderer.has_capture_memory(mut r: Renderer) -> bool needs { Drawing } {
-    if r.capture.buffer != 0 { return true }
     if r.gpu.is_empty() { return false }
-    let at = image.align_up(host.allocate(MOST_BYTES + 0x1_0000) ?? { return false }, 0x1_0000)
-    if (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at, bytes: MOST_BYTES }, host: at })).is_err() { return false }
-    r.capture.buffer = at
-    true
+    if r.capture.buffer == 0 { r.capture.buffer = image.align_up(host.allocate(MOST_BYTES + 0x1_0000) ?? { return false }, 0x1_0000) }
+    let at = r.capture.buffer
+    // Fine to say again, and needed after the GPU was lost.
+    (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at, bytes: MOST_BYTES }, host: at })).is_ok()
 }

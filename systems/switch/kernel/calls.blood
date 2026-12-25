@@ -5,9 +5,9 @@
 namespace switch.kernel
 
 /// The system calls with an answer, here or in `system_call`.
-priv const ANSWERED: [u32; 41] = [
+priv const ANSWERED: [u32; 42] = [
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17
-    0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x21, 0x25, 0x26, 0x27, 0x29, 0x2C, 0x2D, 0x34, 0x35, 0x45
+    0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x21, 0x25, 0x26, 0x27, 0x29, 0x2C, 0x2D, 0x34, 0x35, 0x36, 0x45
 ]
 
 pub fn answers(number: u32) -> bool { ANSWERED.any { n => n == number } }
@@ -55,7 +55,7 @@ pub fn run_call(mut k: Kernel, mut ctx: image.Context, me: u64, number: u32, now
         0x0F => result = k.set_core_mask(me, w0, w1.to_i32(), x[2])
         0x10 => {
             // The host's own core numbers mean nothing to a program that expects four.
-            ctx.x[0] = std.num.max(k.threads[me].core, 0).to_u64()
+            ctx.x[0] = current_core(k.threads[me]).to_u64()
             return DONE
         }
         0x11 => result = k.signal_event(w0)
@@ -86,6 +86,9 @@ pub fn run_call(mut k: Kernel, mut ctx: image.Context, me: u64, number: u32, now
         0x2D => result = k.unmap_physical_memory(x[0], x[1])
         0x34 => return k.wait_result(mut ctx, me, k.wait_for_address(me, x[0], w1, w2.to_i32(), now, x[3].to_i64()))
         0x35 => result = k.signal_to_address(x[0], w1, w2.to_i32(), w3.to_i32())
+        // Finishes what a thread does that was asked to stop while its core was held for it. No core ever
+        // is here.
+        0x36 => {}
         0x45 => match k.create_event() {
             .Ok(made) => {
                 ctx.x[1] = made.0.to_u64()
@@ -120,6 +123,14 @@ pub fn Kernel.set_priority(mut k: Kernel, me: u64, handle: u32, priority: i32) -
 /// while Linux only gives it a larger share: about a quarter more for each step. Programs use 28 to
 /// 59 as a rule, which becomes -8 to 7. Below -10 are Android's own threads for the screen and sound.
 priv fn nice_for(priority: i32) -> i32 { std.num.max((priority - DEFAULT_PRIORITY) / 2, -10) }
+
+/// The core a thread is on, as far as a program can tell: the one it prefers, or else the first it may
+/// use. Programs number their workers by this, so threads tied to different cores must differ.
+priv fn current_core(t: Thread) -> u32 {
+    if t.core >= 0 { return t.core.to_u32() }
+    for i in 0..CORES.to_u32() { if t.affinity >> i.to_u64() & 1 != 0 { return i } }
+    0
+}
 
 /// Core -1 names no preferred core, -2 the process's default, and -3 keeps the one it had.
 pub fn Kernel.set_core_mask(mut k: Kernel, me: u64, handle: u32, core: i32, mask: u64) -> u32 {

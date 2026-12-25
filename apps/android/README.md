@@ -55,6 +55,8 @@ With `{ "nintendo_layout": false }` in `files/settings.json` a button is what An
 
 With `"start_incomplete": true` a program starts even if it needs functions that nobody provides, and stops when it calls one. Such a name may stand for data instead of a function, which can't be told apart; then the program reads nonsense, so this isn't the default.
 
+With `"silent": true` a program plays its sound as always, but nobody hears it. That is for tests: the device's volume stays as it is.
+
 Sound goes out in the device's own bursts, with an exclusive stream where the device allows one. Its buffer starts at two bursts and grows by one whenever it runs empty. The log says how large it is.
 
 Programs that draw with the GPU use `systems/switch/graphics` instead, which has the window from their first `bogo_gfx_present` on. `bogo_video_present` then answers -1.

@@ -1,0 +1,50 @@
+namespace host
+
+test "calls are counted by place, with their answers, and only once" {
+    provide { C, Entry, std.Unsafe } {
+        let (list, seen) = (allocate(TALLIES * std.mem.size_of<Tally>())?, allocate(TALLIES * std.mem.size_of<Tally>())?)
+        assert TALLY_BYTES == MAX_THREADS * TALLIES * std.mem.size_of<Tally>()
+        for answer in [7u64, 7, 9] { count_call(list, 0x1000, 0x2000, 5, answer) }
+        count_call(list, 0x1000, 0x2004, 5, 1)
+        let first = take_tallies(list, seen)
+        assert first.len() == 2
+        for t in first {
+            assert t.pc == 0x1000 && t.code == 5
+            assert answers(t) == (if t.caller == 0x2000 { "3 times, changed 1 times, 0x7 to 0x9" } else { "1 times, always 0x1" })
+        }
+        assert take_tallies(list, seen).is_empty()
+        count_call(list, 0x1000, 0x2000, 5, 8)
+        let again = take_tallies(list, seen)
+        assert again.len() == 1 && answers(again[0]) == "1 times, changed 1 times, 0x9 to 0x8"
+    }
+}
+
+test "a table that is taken in the middle of a call has every call once" {
+    provide { C, Entry, std.Unsafe } {
+        let (list, seen) = (allocate(TALLIES * std.mem.size_of<Tally>())?, allocate(TALLIES * std.mem.size_of<Tally>())?)
+        for _ in 0..100 { count_call(list, 0x1000, 0x2000, 5, 7) }
+        let place = TALLIES
+        for n in 0..TALLIES { if at<Tally>(list).read_at(n).pc != 0 { place = n } }
+        // The thread has read the record, and writes it after the table was taken.
+        let t = at<Tally>(list).read_at(place)
+        assert take_tallies(list, seen)[0].times == 100
+        at<Tally>(list).write_at(place, Tally { times: t.times + 1, ..t })
+        let next = take_tallies(list, seen)
+        assert next.len() == 1 && next[0].times == 1 && take_tallies(list, seen).is_empty()
+        // Nor does a count that begins again at 0 matter.
+        at<Tally>(list).write_at(place, Tally { times: 0xFFFF_FFFF, ..t })
+        let _ = take_tallies(list, seen)
+        for _ in 0..3 { count_call(list, 0x1000, 0x2000, 5, 7) }
+        assert answers(take_tallies(list, seen)[0]) == "3 times, always 0x7"
+    }
+}
+
+test "more places than fit are left out" {
+    provide { C, Entry, std.Unsafe } {
+        let seen = allocate(TALLIES * std.mem.size_of<Tally>())?
+        let list = allocate((TALLIES + 1) * std.mem.size_of<Tally>())?
+        for i in 1..(TALLIES * 2) { count_call(list, i * 4, i, 0, 0) }
+        let kept = take_tallies(list, seen)
+        assert kept.len() > TALLIES / 2 && kept.len() <= TALLIES && at<Tally>(list).read_at(TALLIES).pc == 0
+    }
+}

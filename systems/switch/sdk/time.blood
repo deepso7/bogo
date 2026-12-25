@@ -1,0 +1,308 @@
+/// The time: `nn::time`, and the parts of the C library that ask it. Every clock of the program's is
+/// Android's, in Android's time zone.
+namespace switch.sdk
+
+shareable extern service Clocks {
+    fn time(at: u64) -> i64 = "time"
+    fn mktime(@ptr mut parts: [u64]) -> i64 = "mktime"
+    fn localtime_r(@ptr time: [i64], @ptr mut parts: [u64]) -> u64 = "localtime_r"
+}
+
+@derive(Copy)
+enum ClockCall {
+    IsReady, Now, PosixNow, Timespec(i32), SteadyNow, Context, NotSet, Never
+    LocalTime, LocalTimeShared, FromLocalTime, ToCalendar, FromCalendar
+    ZoneName, ZoneRule, Snapshot(u8), Between, ChangedByUser
+}
+
+const CLOCK_CALLS: [(str, ClockCall); 25] = [
+    ("_ZN2nn4time13IsInitializedEv", .IsReady), ("_ZN2nn4time23StandardUserSystemClock3nowEv", .Now)
+    ("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", .PosixNow)
+    ("_ZN2nn4time25AdjustableUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", .PosixNow)
+    ("_ZN2nn4time41GetStandardUserSystemClockCurrentTimespecEP8timespec", .Timespec(REAL_TIME))
+    ("_ZN2nn4time43GetAdjustableUserSystemClockCurrentTimespecEP8timespec", .Timespec(REAL_TIME))
+    ("_ZN2nn4time37GetStandardSteadyClockCurrentTimespecEP8timespec", .Timespec(SINCE_START))
+    ("_ZN2nn4time19StandardSteadyClock19GetCurrentTimePointEPNS0_20SteadyClockTimePointE", .SteadyNow)
+    ("_ZN2nn4time38GetStandardSteadyClockCurrentTimePointEPNS0_20SteadyClockTimePointE", .SteadyNow)
+    ("_ZN2nn4time23StandardUserSystemClock21GetSystemClockContextEPNS0_18SystemClockContextE", .Context)
+    ("_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", .NotSet)
+    ("_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", .Never)
+    ("localtime", .LocalTimeShared), ("localtime_r", .LocalTime), ("mktime", .FromLocalTime)
+    ("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE", .ToCalendar)
+    ("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeERKNS0_12TimeZoneRuleE", .ToCalendar)
+    ("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeE", .FromCalendar)
+    ("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeERKNS0_12TimeZoneRuleE", .FromCalendar)
+    ("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", .ZoneName)
+    ("_ZN2nn4time16LoadTimeZoneRuleEPNS0_12TimeZoneRuleERKNS0_12LocationNameE", .ZoneRule)
+    ("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_", .Snapshot(1))
+    ("_ZN2nn4time13ClockSnapshot31CreateWithAdjustableSystemClockEPS1_", .Snapshot(2))
+    ("_ZN2nn4time20CalculateSpanBetweenEPNS_8TimeSpanERKNS0_13ClockSnapshotES5_", .Between)
+    ("_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKNS0_13ClockSnapshotES3_", .ChangedByUser)
+]
+
+/// Linux's numbers: the date, and the time since the machine started, sleep included.
+priv const REAL_TIME: i32 = 0
+priv const SINCE_START: i32 = 7
+
+fn Call.clocks(c: Call, what: ClockCall) -> u64 needs { host.Native, Clocks } {
+    match what {
+        .IsReady => 1
+        .Now => Clocks.time(0).to_u64()
+        .PosixNow => c.give(0, Clocks.time(0))
+        .Timespec(clock) => c.give(0, read_clock(clock))
+        .SteadyNow => c.give(0, c.steady_now())
+        .Context => c.give(0, c.clock_context())
+        .NotSet => {
+            c.once("the clock that the network sets was never set")
+            CLOCK_NOT_SET
+        }
+        .Never => 0
+        .LocalTime => c.split_time(c.arg(0), c.arg(1))
+        .LocalTimeShared => {
+            let page = c.shared_page()
+            if page == 0 { 0 } else { c.split_time(c.arg(0), page + SHARED_TIME) }
+        }
+        .FromLocalTime => c.join_time()
+        .ToCalendar => c.to_calendar()
+        .FromCalendar => c.from_calendar()
+        .ZoneName => c.give(0, c.zone_place())
+        .ZoneRule => {
+            // The functions that take a rule are here too, and don't read it.
+            c.once("every time zone is the machine's own")
+            SUCCESS
+        }
+        .Snapshot(kind) => c.snapshot(kind)
+        .Between => c.between()
+        .ChangedByUser => c.changed_by_user()
+    }
+}
+
+priv fn read_clock(clock: i32) -> [i64; 2] needs { host.C } {
+    let out: [i64; 2] = [0; 2]
+    let _ = host.C.clock_gettime(clock, mut out)
+    out
+}
+
+// Clocks. A steady clock counts seconds from some start, which its number names; a clock with a date
+// is that plus an offset.
+
+/// `nn::time::SteadyClockTimePoint`
+@repr(C) @derive(Copy)
+struct SteadyTime { seconds: i64, source: [u64; 2] }
+
+/// `nn::time::SystemClockContext`
+@repr(C) @derive(Copy)
+struct ClockContext { offset: i64, at: SteadyTime }
+
+const NO_CONTEXT: ClockContext = ClockContext { offset: 0, at: SteadyTime { seconds: 0, source: [0; 2] } }
+
+priv fn Call.steady_now(c: Call) -> SteadyTime needs { host.C } { SteadyTime { seconds: read_clock(SINCE_START)[0], source: c.s.clock_source } }
+
+/// The number of the steady clock. It begins again when the machine starts, so each start needs another:
+/// programs keep times in their saves and only compare those with the same number. Linux has a number
+/// for each start, which every app may read. Without it, times from before this run can't be compared.
+fn boot_source() -> [u64; 2] needs { host.C } {
+    if source_from(host.proc_text(c"/proc/sys/kernel/random/boot_id")) is .Some(source) { return source }
+    let random = Vec.zeroed_u8(16)
+    let _ = host.C.getrandom(mut random, 0)
+    let out: [u64; 2] = [1, 0]
+    for i in 0..16u64 { out[i / 8] ^= random[i].to_u64() << (i % 8 * 8) }
+    out
+}
+
+/// 32 digits and some dashes, not all 0.
+fn source_from(text: str) -> Option<[u64; 2]> {
+    let out: [u64; 2] = [0; 2]
+    let digits: u64 = 0
+    for b in std.bytes.of_str(text) {
+        // A dash, or the end of the line.
+        if b == 0x2D || b == 0x0A { continue }
+        let digit = if b >= 0x30 && b <= 0x39 { b - 0x30 } else if b >= 0x61 && b <= 0x66 { b - 0x61 + 10 } else { return .None }
+        if digits == 32 { return .None }
+        out[digits / 16] = out[digits / 16] << 4 | digit.to_u64()
+        digits += 1
+    }
+    if digits != 32 || out == [0; 2] { .None } else { .Some(out) }
+}
+
+/// Stays the same until somebody sets Android's clock: programs take any other change for a player who
+/// moves the time.
+priv fn Call.clock_context(c: Call) -> ClockContext needs { host.Native } {
+    let now = c.steady_now()
+    let offset = seconds_ahead(read_clock(REAL_TIME), read_clock(SINCE_START))
+    let out = NO_CONTEXT
+    change_state(c.s, { s =>
+        out = newer_context(s.clock, ClockContext { offset, at: now })
+        State { clock: out, ..s }
+    })
+    out
+}
+
+/// How far `date` is ahead, to the nearest second. The difference of whole seconds would change with the
+/// moment, so that two runs of the app would seem to have different clocks.
+fn seconds_ahead(date: [i64; 2], start: [i64; 2]) -> i64 {
+    let rest = date[1] - start[1]
+    date[0] - start[0] + (if rest >= SECOND / 2 { 1 } else if rest < -SECOND / 2 { -1 } else { 0 })
+}
+
+/// Two clocks read one after the other can seem to differ by a second.
+fn newer_context(old: ClockContext, new: ClockContext) -> ClockContext {
+    let moved = new.offset - old.offset
+    if old.at.source == new.at.source && moved >= -1 && moved <= 1 { old } else { new }
+}
+
+/// `nn::time::ClockSnapshot`. Without a network, what comes from it stays 0.
+@repr(C) @derive(Copy)
+struct ClockSnapshot {
+    user: ClockContext
+    network: ClockContext
+    user_time: i64
+    network_time: i64
+    user_date: CalendarTime
+    network_date: CalendarTime
+    user_extra: CalendarExtra
+    network_extra: CalendarExtra
+    at: SteadyTime
+    zone: [u8; 36]
+    corrects_itself: u8
+    kind: u8
+    unused: [u8; 2]
+}
+
+priv fn Call.snapshot(c: Call, kind: u8) -> u64 needs { host.Native, Clocks } {
+    let time = Clocks.time(0)
+    let (date, extra) = date_of(time) ?? return NO_SUCH_TIME
+    c.give(0, ClockSnapshot {
+        user: c.clock_context(), network: NO_CONTEXT, user_time: time, network_time: 0
+        user_date: date, network_date: NO_DATE, user_extra: extra, network_extra: NO_EXTRA
+        at: c.steady_now(), zone: c.zone_place(), corrects_itself: 0, kind, unused: [0; 2]
+    })
+}
+
+/// `CalculateSpanBetween(span, from, to)`: whether they can be compared.
+priv fn Call.between(c: Call) -> u64 needs { host.Native } {
+    let (Some(from), Some(to)) = (c.get<ClockSnapshot>(c.arg(1)), c.get<ClockSnapshot>(c.arg(2))) else {
+        let _ = c.bad_pointer()
+        return 0
+    }
+    flag(from.at.source == to.at.source && c.put(c.arg(0), std.i64.wrapping_mul(std.i64.wrapping_sub(to.at.seconds, from.at.seconds), SECOND)))
+}
+
+/// In nanoseconds, how far somebody set the clock between two snapshots.
+priv fn Call.changed_by_user(c: Call) -> u64 needs { host.Native } {
+    let (Some(from), Some(to)) = (c.get<ClockSnapshot>(c.arg(0)), c.get<ClockSnapshot>(c.arg(1))) else {
+        let _ = c.bad_pointer()
+        return 0
+    }
+    if from.user.at.source != to.user.at.source || from.corrects_itself != 0 && to.corrects_itself != 0 { return 0 }
+    let moved = std.i64.wrapping_sub(to.user.offset, from.user.offset)
+    // Nobody sets a clock by a second, but the snapshots may come from two runs; see `newer_context`.
+    if moved >= -1 && moved <= 1 { return 0 }
+    std.i64.wrapping_mul(moved, SECOND).to_u64()
+}
+
+priv const SECOND: i64 = 1_000_000_000
+
+// Dates. `struct tm` is the same on both sides, 7 words of 8 bytes, but the last one points to a text.
+
+priv const TIME_ZONE: u64 = 6
+
+/// Where the shared page has the name of the time zone.
+priv fn Call.zone_name(c: Call, zone: u64) -> u64 needs { host.Native } {
+    let page = c.shared_page()
+    if page == 0 { return 0 }
+    let name = if zone == 0 { "UTC" } else { host.read_c_text(zone) }
+    let bytes = std.bytes.of_str(name[..std.num.min(name.len(), 7)])
+    bytes.push(0)
+    let _ = host.C.copy_in(page + SHARED_ZONE, bytes)
+    page + SHARED_ZONE
+}
+
+/// `nn::time::LocationName`: such as "Europe/Berlin", in 36 bytes.
+priv fn Call.zone_place(c: Call) -> [u8; 36] needs { std.Unsafe } {
+    let name = std.bytes.of_str(host.read_c_text(c.s.zone))
+    let out: [u8; 36] = [0; 36]
+    for i in 0..std.num.min(name.len(), 35) { out[i] = name[i] }
+    out
+}
+
+/// Answers `to`, as `localtime_r` does, or 0.
+priv fn Call.split_time(c: Call, from: u64, to: u64) -> u64 needs { host.Native, Clocks } {
+    let time = c.get<i64>(from) ?? return 0
+    let parts: [u64; 7] = [0; 7]
+    // Years that don't fit.
+    if Clocks.localtime_r([time], mut parts) == 0 { return 0 }
+    parts[TIME_ZONE] = c.zone_name(parts[TIME_ZONE])
+    if c.put(to, parts) { to } else { 0 }
+}
+
+/// `mktime`: also corrects the parts it was given.
+priv fn Call.join_time(c: Call) -> u64 needs { host.Native, Clocks } {
+    let parts = c.get<[u64; 7]>(c.arg(0)) ?? return std.u64.MAX
+    parts[TIME_ZONE] = 0
+    let time = Clocks.mktime(mut parts)
+    parts[TIME_ZONE] = c.zone_name(parts[TIME_ZONE])
+    if c.put(c.arg(0), parts) { time.to_u64() } else { std.u64.MAX }
+}
+
+/// `nn::time::CalendarTime` and `CalendarAdditionalInfo`.
+@repr(C) @derive(Copy)
+struct CalendarTime { year: i16, month: u8, day: u8, hour: u8, minute: u8, second: u8, unused: u8 }
+
+@repr(C) @derive(Copy)
+struct CalendarExtra { weekday: i32, day_of_year: i32, zone: [u8; 8], summer: i32, offset: i32 }
+
+priv const NO_DATE: CalendarTime = CalendarTime { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, unused: 0 }
+priv const NO_EXTRA: CalendarExtra = CalendarExtra { weekday: 0, day_of_year: 0, zone: [0; 8], summer: 0, offset: 0 }
+
+/// `struct tm` begins with 9 numbers of 4 bytes: seconds, minutes, hours, day, month, year, weekday, day
+/// of the year, and whether it is summer time.
+priv fn tm_part(words: [u64; 7], n: u64) -> i32 { (words[n / 2] >> (n % 2 * 32) & 0xFFFF_FFFF).to_u32().to_i32() }
+
+/// The date in the machine's own time zone. None if the year doesn't fit.
+priv fn date_of(time: i64) -> Option<(CalendarTime, CalendarExtra)> needs { std.Unsafe, Clocks } {
+    let words: [u64; 7] = [0; 7]
+    if Clocks.localtime_r([time], mut words) == 0 { return .None }
+    let year = tm_part(words, 5).to_i64() + 1900
+    // The program's own type for a year has no room for more.
+    if year < 0 || year > 32767 { return .None }
+    let zone: [u8; 8] = [0; 8]
+    let name = std.bytes.of_str(host.read_c_text(words[TIME_ZONE]))
+    for i in 0..std.num.min(name.len(), 7) { zone[i] = name[i] }
+    let date = CalendarTime {
+        year: year.to_i16(), month: tm_part(words, 4).to_u8() + 1, day: tm_part(words, 3).to_u8()
+        hour: tm_part(words, 2).to_u8(), minute: tm_part(words, 1).to_u8(), second: tm_part(words, 0).to_u8(), unused: 0
+    }
+    let extra = CalendarExtra {
+        weekday: tm_part(words, 6), day_of_year: tm_part(words, 7), zone
+        summer: tm_part(words, 8), offset: words[5].to_i64().to_i32()
+    }
+    .Some((date, extra))
+}
+
+/// `ToCalendarTime(date, extra, time, ..)`
+priv fn Call.to_calendar(c: Call) -> u64 needs { host.Native, Clocks } {
+    let time = c.get<i64>(c.arg(2)) ?? return c.bad_pointer()
+    let (date, extra) = date_of(time) ?? return NO_SUCH_TIME
+    // The program may leave out what it doesn't need.
+    if c.arg(0) != 0 && !c.put(c.arg(0), date) || c.arg(1) != 0 && !c.put(c.arg(1), extra) { return c.bad_pointer() }
+    SUCCESS
+}
+
+/// `ToPosixTime(&count, times, most, date, ..)`. When clocks go back an hour there would be two answers,
+/// and Android gives one.
+priv fn Call.from_calendar(c: Call) -> u64 needs { host.Native, Clocks } {
+    let d = c.get<CalendarTime>(c.arg(3)) ?? return c.bad_pointer()
+    let parts: [u64; 7] = [0; 7]
+    parts[0] = d.second.to_u64() | d.minute.to_u64() << 32
+    parts[1] = d.hour.to_u64() | d.day.to_u64() << 32
+    parts[2] = low_word(d.month.to_i64() - 1) | low_word(d.year.to_i64() - 1900) << 32
+    // Whether it is summer time is for Android to find out.
+    parts[4] = low_word(-1)
+    let time = Clocks.mktime(mut parts)
+    let room = c.arg32(2).to_i32() > 0
+    if room && !c.put(c.arg(1), time) { return c.bad_pointer() }
+    c.give(0, if room { 1u32 } else { 0 })
+}
+
+priv fn low_word(v: i64) -> u64 { v.to_u64() & 0xFFFF_FFFF }

@@ -1,0 +1,195 @@
+/// Sessions with the system's services, for programs that bring a service's client themselves and only
+/// use the SDK to send its messages. bogo has no services behind the SDK. For the few in `SERVED` every
+/// request succeeds with nothing in the answer; any other name is refused, as for a service that isn't
+/// there, and the log names it.
+///
+/// The idea and the list are nxnative's (`dm/host/hle_sf.c`); messages by switchbrew.org/wiki/IPC_Marshalling.
+namespace switch.sdk
+
+/// Services for which "nothing" is a true answer.
+priv const SERVED: [(str, str); 1] = [("olsc:u", "saves are never backed up online")]
+
+const MAX_SESSIONS: u64 = 64
+/// Session handles, apart from the kernel's: those have a generation above bit 12.
+priv const FIRST_SESSION: u64 = 0xB0
+
+/// What a place in `State.sessions` holds.
+priv const FREE: u8 = 0
+priv const PLAIN: u8 = 1
+/// Its messages also name an object behind the session.
+priv const DOMAIN: u8 = 2
+
+@derive(Copy)
+enum SessionCall { Ready, Connect, Close, PointerRoom, ToDomain, Copy, Send }
+
+const SESSION_CALLS: [(str, SessionCall); 9] = [
+    ("_ZN2nn2sf4hipc31InitializeHipcServiceResolutionEv", .Ready), ("_ZN2nn2sf4hipc29FinalizeHipcServiceResolutionEv", .Ready)
+    ("_ZN2nn2sf4hipc20ConnectToHipcServiceEPNS_3svc6HandleEPKc", .Connect), ("_ZN2nn2sf4hipc24CloseClientSessionHandleENS_3svc6HandleE", .Close)
+    ("_ZN2nn2sf4hipc6client22QueryPointerBufferSizeEPtNS_3svc6HandleE", .PointerRoom)
+    ("_ZN2nn2sf4hipc6client22ConvertSessionToDomainEPNS0_4cmif18CmifDomainObjectIdENS_3svc6HandleE", .ToDomain)
+    ("_ZN2nn2sf4hipc6client16DuplicateSessionEPNS_3svc6HandleES4_", .Copy), ("_ZN2nn2sf4hipc6client18DuplicateSessionExEPNS_3svc6HandleES4_j", .Copy)
+    ("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", .Send)
+]
+
+fn Call.sessions(c: Call, what: SessionCall) -> u64 needs { host.Native } {
+    match what {
+        .Ready => SUCCESS
+        .Connect => c.connect_service()
+        .Close => {
+            let handle = c.arg(0)
+            if c.session(handle) == FREE { c.not_a_session() } else {
+                c.set_session(handle, FREE)
+                SUCCESS
+            }
+        }
+        // The program doesn't need to know that nobody reads what it sends.
+        .PointerRoom => if c.session(c.arg(1)) == FREE { c.not_a_session() } else { c.give(0, 0u16) }
+        .ToDomain => {
+            if c.session(c.arg(1)) == FREE { return c.not_a_session() }
+            // First, because a call that fails changes nothing.
+            if !c.put(c.arg(0), 1u32) { return c.bad_pointer() }
+            c.set_session(c.arg(1), DOMAIN)
+            SUCCESS
+        }
+        .Copy => {
+            let kind = c.session(c.arg(1))
+            if kind == FREE { c.not_a_session() } else { c.new_session(kind) }
+        }
+        .Send => c.send_request()
+    }
+}
+
+priv fn place_of_session(handle: u64) -> Option<u64> {
+    let h = handle & 0xFFFF_FFFF
+    if h < FIRST_SESSION || h >= FIRST_SESSION + MAX_SESSIONS { .None } else { .Some(h - FIRST_SESSION) }
+}
+
+priv fn Call.session(c: Call, handle: u64) -> u8 needs { host.C, std.Unsafe } { if place_of_session(handle) is .Some(i) { state_of(c.s).sessions[i] } else { FREE } }
+
+priv fn Call.set_session(c: Call, handle: u64, kind: u8) needs { host.C, std.Unsafe } {
+    let i = place_of_session(handle) ?? return
+    change_state(c.s, { s =>
+        let all = s.sessions
+        all[i] = kind
+        State { sessions: all, ..s }
+    })
+}
+
+priv fn Call.not_a_session(c: Call) -> u64 needs { host.Native } {
+    c.once("the program uses a session that bogo didn't open")
+    INVALID_HANDLE
+}
+
+/// `ConnectToHipcService(&handle, name)`
+priv fn Call.connect_service(c: Call) -> u64 needs { host.Native } {
+    let .Some(text) = c.text(1) else { return c.bad_pointer() }
+    let name = std.text.from_utf8_lossy(text)
+    for (known, why) in SERVED {
+        if name != known { continue }
+        c.once("the program connects to $known itself, and gets empty answers: $why")
+        return c.new_session(PLAIN)
+    }
+    c.name_missing(name)
+    NO_SUCH_SERVICE
+}
+
+/// Says so once for each name, or nearly: names that share a place are told apart too rarely to matter,
+/// and a program may go on trying.
+priv fn Call.name_missing(c: Call, name: str) needs { host.Native } {
+    let place: u64 = 0
+    for b in std.bytes.of_str(name) { place = (place * 31 + b.to_u64()) % 128 }
+    let told = host.at<u8>(c.s.told + (c.function / 256 * 256 + 128 + place))
+    if told.read() != 0 { return }
+    told.write(1)
+    c.log("warning: the program connects to the service $name, which nobody answers for")
+}
+
+/// Puts the handle of a new session where register 0 points.
+priv fn Call.new_session(c: Call, kind: u8) -> u64 needs { host.Native } {
+    // Before a place is taken, which nobody could give back.
+    if !c.put(c.arg(0), 0u32) { return c.bad_pointer() }
+    let found: Option<u64> = .None
+    change_state(c.s, { s =>
+        let all = s.sessions
+        for i in 0..MAX_SESSIONS {
+            if all[i] != FREE { continue }
+            all[i] = kind
+            found = .Some(i)
+            return State { sessions: all, ..s }
+        }
+        s
+    })
+    let .Some(i) = found else {
+        c.once("the program has more than $MAX_SESSIONS sessions")
+        return NO_SUCH_SERVICE
+    }
+    c.give(0, (FIRST_SESSION + i).to_u32())
+}
+
+// Messages, in 32-bit words.
+
+const MESSAGE_WORDS: u64 = 64
+
+/// `SendSyncRequest(handle, buffer, size)`: the answer goes where the request was, and no further than
+/// `size`. What a smaller buffer lacks reads as 0. A larger one has data behind the message.
+priv fn Call.send_request(c: Call) -> u64 needs { host.Native } {
+    let kind = c.session(c.arg(0))
+    if kind == FREE { return c.not_a_session() }
+    let (at, words) = (c.arg(1), std.num.min(c.arg(2) / 4, MESSAGE_WORDS))
+    if at % 4 != 0 || !host.can_write(c.guest, at, words * 4) { return c.bad_pointer() }
+    let message: [u32; 64] = [0; 64]
+    for i in 0..words { message[i] = host.at<u32>(at).read_at(i) }
+    match empty_answer(message, words, kind == DOMAIN) {
+        .Some(answer) => {
+            for i in 0..words { host.at<u32>(at).write_at(i, answer[i]) }
+            SUCCESS
+        }
+        .None => {
+            c.once("a message to a service makes no sense")
+            INVALID_HANDLE
+        }
+    }
+}
+
+/// Kinds of messages.
+priv const REQUEST: u32 = 4
+priv const REQUEST_WITH_CONTEXT: u32 = 6
+/// Kinds of requests to a domain.
+priv const TO_OBJECT: u32 = 1
+priv const CLOSE_OBJECT: u32 = 2
+/// "SFCI" before what goes in, "SFCO" before what comes out.
+priv const IN: u32 = 0x4943_4653
+priv const OUT: u32 = 0x4F43_4653
+
+/// "It worked", with zeroes for whatever was asked, or none if `m` isn't a request, or its first `words`
+/// have no room for the answer.
+fn empty_answer(m: [u32; 64], words: u64, domain: bool) -> Option<[u32; 64]> {
+    let kind = m[0] & 0xFFFF
+    if kind != REQUEST && kind != REQUEST_WITH_CONTEXT { return .None }
+    let body = body_of(m)
+    let out: [u32; 64] = [0; 64]
+    let answer: u64 = if domain { 8 } else { 4 }
+    if words < answer + 4 { return .None }
+    if domain && m[body] & 0xFF == CLOSE_OBJECT { return .Some(out) }
+    if domain && m[body] & 0xFF != TO_OBJECT { return .None }
+    let request = body + answer - 4
+    if m[request] != IN { return .None }
+    // As much data as there is room for, so whatever the program expects reads as 0.
+    out[1] = (words - 2).to_u32()
+    out[answer] = OUT
+    out[answer + 1] = m[request + 1]
+    .Some(out)
+}
+
+/// Where the body begins, behind the headers: 16 bytes at a time. They have at most 77 words, so the
+/// number is kept so small that eight more fit.
+priv fn body_of(m: [u32; 64]) -> u64 {
+    let at: u64 = 2
+    if m[1] >> 31 != 0 {
+        let extra = m[2].to_u64()
+        at += 1 + (extra & 1) * 2 + (extra >> 1 & 15) + (extra >> 5 & 15)
+    }
+    let pointers = m[0] >> 16 & 15
+    let buffers = (m[0] >> 20 & 15) + (m[0] >> 24 & 15) + (m[0] >> 28 & 15)
+    std.num.min((at + pointers.to_u64() * 2 + buffers.to_u64() * 3 + 3) / 4 * 4, MESSAGE_WORDS - 8)
+}

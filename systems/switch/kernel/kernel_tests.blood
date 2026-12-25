@@ -504,3 +504,98 @@ test "important threads get a larger share, within what an app may ask for" {
     assert nice_for(DEFAULT_PRIORITY) == 0 && nice_for(28) == -8 && nice_for(59) == 7
     assert nice_for(0) == -10 && nice_for(LOWEST_PRIORITY) <= 19
 }
+
+/// A host thread that waits for `thread` of the kernel at `kernel`. `next` is what the wait answered, or
+/// `STILL_WAITS`; the kernel's lock guards it.
+@repr(C) @derive(Copy)
+priv struct Waiter { h: host.Host, kernel: u64, ctx: u64, thread: u64, until: u64, next: u64 = STILL_WAITS }
+
+priv const STILL_WAITS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@c_fn("bogo_kernel_test_wait")
+priv fn wait_in_thread(at: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call, Records } {
+        let w = host.at<Waiter>(at).read()
+        let _ = host.C.mutex_lock(w.h.lock)
+        let next = wait_once(w.h, host.at<Fixed>(w.kernel).read(), w.kernel, w.ctx, w.thread, w.until)
+        host.at<Waiter>(at).write(Waiter { next, ..w })
+        let _ = host.C.mutex_unlock(w.h.lock)
+    } }
+    0
+}
+
+/// In the unused rest of a clock's page: the clock's own `load`, and how often `watched_load` was asked
+/// whether the clock is paused.
+priv const REAL_LOAD: u64 = 2048
+priv const ASKED: u64 = 2056
+
+/// Stands in for a clock's `load`. All else in `Clock` that it reads is at the very start.
+@c_fn("bogo_kernel_test_load")
+priv fn watched_load(at: u64) -> u32 {
+    provide { std.Unsafe } { provide { host.Call } {
+        let clock = at & ~(image.GUEST_PAGE - 1)
+        let value = host.Call.load(host.at<u64>(clock + REAL_LOAD).read(), at)
+        if at != clock { host.Call.store(host.routines_of(clock).store, clock + ASKED, 1) }
+        value
+    } }
+}
+
+/// Puts `watched_load` in the place of `load`, wherever the clock keeps it.
+priv fn watch_clock(clock: u64) -> bool needs { std.Unsafe, TestThread } {
+    let real = host.routines_of(clock).load
+    host.at<u64>(clock + REAL_LOAD).write(real)
+    for k in 0..32u64 {
+        if host.at<u64>(clock).read_at(k) != real { continue }
+        host.at<u64>(clock).write_at(k, TestThread.load().raw())
+        if host.routines_of(clock).load != real { return true }
+        // Another function with the same address.
+        host.at<u64>(clock).write_at(k, real)
+    }
+    false
+}
+
+/// Looks again and again whether something is so, for at most 5 seconds.
+priv fn soon(is_so: || -> bool) -> bool needs { host.C } {
+    for _ in 0..5000u64 {
+        if is_so() { return true }
+        let _ = host.C.nanosleep(host.timespec(1_000_000), 0)
+    }
+    false
+}
+
+shareable extern service TestThread {
+    @c_symbol("bogo_kernel_test_wait") fn wait() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_kernel_test_load") fn load() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+test "a wait that ends in a pause leaves the kernel to the others" {
+    provide { std.Unsafe, host.C, host.Entry, Entry, TestThread } { provide { host.Call } {
+        let r = rig()?
+        put(r, 8, 5)
+        let next = ask(mut r, 2, 0x34, [r.heap + 8, 2, 5, 1000]).next
+        assert next & 0xFF == BLOCK
+        let h = host.at<host.Host>(r.k.fixed.host).read()
+        let (kernel, ctx, at) = (host.allocate(std.mem.size_of<Kernel>())?, host.allocate(std.mem.size_of<image.Context>())?, host.allocate(std.mem.size_of<Waiter>())?)
+        host.at<Kernel>(kernel).write(r.k)
+        host.at<image.Context>(ctx).write(host.empty_context())
+        host.at<Waiter>(at).write(Waiter { h, kernel, ctx, thread: 2, until: next >> 8 })
+        host.pause(h.clock)
+        assert watch_clock(h.clock)
+        let load = host.at<u64>(h.clock + REAL_LOAD).read()
+        let id: u64 = 0
+        assert host.C.pthread_create(mut id, 0, TestThread.wait(), at) == 0
+        // The thread asks whether the clock is paused once its wait has run out, and not before.
+        assert soon({ => host.Call.load(load, h.clock + ASKED) != 0 })
+        assert soon({ => host.C.mutex_trylock(h.lock) == 0 })
+        assert host.at<Waiter>(at).read().next == STILL_WAITS
+        let _ = host.C.mutex_unlock(h.lock)
+        host.resume(h.clock)
+        assert soon({ =>
+            let _ = host.C.mutex_lock(h.lock)
+            let next = host.at<Waiter>(at).read().next
+            let _ = host.C.mutex_unlock(h.lock)
+            next != STILL_WAITS
+        })
+        assert host.at<Waiter>(at).read().next == DONE && host.at<image.Context>(ctx).read().x[0] == TIMED_OUT.to_u64()
+    } }
+}

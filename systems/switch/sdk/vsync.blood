@@ -7,6 +7,10 @@ priv const PICTURE_NS: u64 = 16_666_667
 
 /// `nn::vi::GetDisplayVsyncEvent(event, display)`
 fn Call.vsync_event(c: Call) -> u64 needs { host.Native, Entry } {
+    if !c.has_vsync_room() {
+        c.once("the program has more than $MAX_VSYNC events for the screen")
+        return NO_EVENT
+    }
     let handle = c.make_event(c.arg(0), true)
     if handle == 0 { return BAD_POINTER }
     let (found, first) = (false, false)
@@ -21,10 +25,30 @@ fn Call.vsync_event(c: Call) -> u64 needs { host.Native, Entry } {
         }
         s
     })
-    if !found { c.once("the program has more than $MAX_VSYNC events for the screen, so this one never comes") }
+    // Another thread was faster. The program would wait forever for an event that nobody signals.
+    if !found { return NO_EVENT }
     let id: u64 = 0
-    if first && host.C.pthread_create(mut id, 0, Entry.vsync(), c.s.state - STATE_PLACE) != 0 { c.once("warning: there is no thread for the screen's event, so it never comes") }
+    if first && host.C.pthread_create(mut id, 0, Entry.vsync(), c.s.state - STATE_PLACE) != 0 {
+        c.once("warning: there is no thread for the screen's event")
+        forget_vsync(c.s, handle)
+        change_state(c.s, { s => State { vsync_runs: 0, ..s } })
+        return NO_EVENT
+    }
     SUCCESS
+}
+
+/// If every place is taken, looks which events the program has closed, as the thread only does with the
+/// next picture. Only a signal tells, so for the others that comes early once.
+priv fn Call.has_vsync_room(c: Call) -> bool needs { host.Native } {
+    let all = state_of(c.s).vsync
+    if all.any({ h => h == 0 }) { return true }
+    let found = false
+    for h in all {
+        if host.signal(c.host, h) { continue }
+        forget_vsync(c.s, h)
+        found = true
+    }
+    found
 }
 
 @c_fn("bogo_sdk_vsync")

@@ -31,6 +31,7 @@ static int replaced(void) {
 }
 
 EXPORT void nnMain(void) {
+    begun = ticks();
     u64 what = bogo_host_argument();
     if (what == 1 || what == 4) { save_until_killed(what == 4 ? 200 * MILLISECOND : 0); return; }
     if (what == 2) { check_killed_save(); return; }

@@ -26,6 +26,18 @@ static int own_client(void) {
     CHECK(send_message(copy, message, sizeof message) == 0 && message[8] == 0x4F434653 && message[12] == 0);
     close_session(session);
     CHECK(send_message(session, message, sizeof message) != 0 && copy_session(&copy, session) != 0 && send_message(3, message, sizeof message) != 0);
+    // An answer stays within the size of the message, and one without room for it is refused.
+    for (u32 i = 0; i < 64; i++) message[i] = 0x77777777;
+    message[0] = 4, message[1] = 8, message[4] = 0x49434653;
+    CHECK(connect_service(&session, "olsc:u") == 0 && send_message(session, message, 24) != 0 && message[4] == 0x49434653);
+    CHECK(send_message(session, message, 64) == 0 && message[4] == 0x4F434653 && message[1] == 14 && message[15] == 0 && message[16] == 0x77777777 && message[63] == 0x77777777);
+    // A call that fails changes nothing: the session is no domain, and no place is used up.
+    CHECK(make_domain(NOWHERE, session) != 0);
+    message[0] = 4, message[1] = 8, message[4] = 0x49434653;
+    CHECK(send_message(session, message, sizeof message) == 0 && message[4] == 0x4F434653);
+    for (int i = 0; i < 100; i++) CHECK(connect_service(NOWHERE, "olsc:u") != 0 && copy_session(NOWHERE, session) != 0);
+    CHECK(copy_session(&copy, session) == 0);
+    close_session(copy), close_session(session);
     // Places are used again.
     for (int i = 0; i < 200; i++) { CHECK(connect_service(&session, "olsc:u") == 0); close_session(session); }
     return 1;
@@ -72,6 +84,9 @@ static int clocks(void) {
     CHECK(take_snapshot(&first) == 0 && take_snapshot(NOWHERE) != 0 && first.kind == 1 && first.user_time >= now && first.network_time == 0 && first.user_date.year == date.year);
     second = first, second.at.seconds += 5, second.user.offset += 60;
     CHECK(span_between(&back, &first, &second) == 1 && back == 5000000000 && changed_by_user(&first, &second) == 60000000000 && changed_by_user(&first, NOWHERE) == 0);
+    // Two runs may differ by a second, which isn't the user's doing.
+    second.user.offset = first.user.offset + 1;
+    CHECK(changed_by_user(&first, &second) == 0 && changed_by_user(&second, &first) == 0);
     second.at.source[0]++;
     CHECK(span_between(&back, &first, &second) == 0);
     return 1;
@@ -98,6 +113,9 @@ static int fonts(void) {
     CHECK(list[0].bytes[0] == 0 && list[0].bytes[1] == 1 && all_fonts(&count, NOWHERE, 6, 0) == 0 && all_fonts(&count, NOWHERE, -1, 0) == 1 && count == 0);
     return 1;
 }
+
+// When `nnMain` began.
+static u64 begun;
 
 struct motion { s64 since_last, sample; float weight[3], turning[3], angle[3], direction[9]; u32 connected, unused; };
 struct touches { s64 sample; s32 count, unused; u8 fingers[16][40]; };
@@ -127,7 +145,9 @@ static int sensors(void) {
     CHECK(keys[0] > 0 && keys[1] == 0 && mice(NOWHERE, 1) == 0 && small[1] == 0 && small[7] == 77);
     CHECK(colours(left, right, &one) == 0 && left[0] == right[0] && colours(NOWHERE, right, &one) != 0 && lights(&one) == 1 && lights(&two) == 0);
     volumes(&a, &b);
-    CHECK(region() >= 0 && region() <= 4 && a == 1 && b == 1 && time_active() > 0);
+    CHECK(region() >= 0 && region() <= 4 && a == 1 && b == 1);
+    // Since the program started, not the machine. Loading may have taken a while before `begun`.
+    CHECK(time_active() > 0 && (u64)time_active() / MILLISECOND < (ticks() - begun) / TICKS_PER_MILLISECOND + 10000);
     return 1;
 }
 
@@ -176,6 +196,20 @@ static int absent(void) {
     CHECK(nnsocketSocket(2, 1, 0) == -1 && nnsocketGetLastErrno() != 0 && nnsocketPoll(0, 0, 0) == -1 && nnsslInitialize() == 0 && nnsslConnectionCreate(0, 0) != 0);
     CHECK(find_address("example.com", 0, 0, &address) != 0 && address == 0 && address_error(4)[0]);
     show_error(0x202);
+
+    // Those that the program has closed make room at once, and more than there is room for fail.
+    static struct event some[5];
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 4; i++) {
+            CHECK(vsync_event(&some[i], 0) == 0);
+            call_close(some[i].reader, 0, 0, 0), call_close(some[i].writer, 0, 0, 0);
+        }
+        CHECK(vsync_event(&some[4], 0) == 0 && is_signalled(&some[4], 1000 * MILLISECOND));
+        call_close(some[4].reader, 0, 0, 0), call_close(some[4].writer, 0, 0, 0);
+    }
+    for (int i = 0; i < 4; i++) CHECK(vsync_event(&some[i], 0) == 0);
+    CHECK(vsync_event(&some[4], 0) != 0 && vsync_event(NOWHERE, 0) != 0 && wireless_event(NOWHERE) != 0);
+    for (int i = 0; i < 4; i++) call_close(some[i].reader, 0, 0, 0), call_close(some[i].writer, 0, 0, 0);
 
     // Sixty pictures a second, so half a second has 30. Emulators are slow.
     CHECK(vsync_event(&picture, 0) == 0);

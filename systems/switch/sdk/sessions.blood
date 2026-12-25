@@ -46,8 +46,10 @@ fn Call.sessions(c: Call, what: SessionCall) -> u64 needs { host.Native } {
         .PointerRoom => if c.session(c.arg(1)) == FREE { c.not_a_session() } else { c.give(0, 0u16) }
         .ToDomain => {
             if c.session(c.arg(1)) == FREE { return c.not_a_session() }
+            // First, because a call that fails changes nothing.
+            if !c.put(c.arg(0), 1u32) { return c.bad_pointer() }
             c.set_session(c.arg(1), DOMAIN)
-            c.give(0, 1u32)
+            SUCCESS
         }
         .Copy => {
             let kind = c.session(c.arg(1))
@@ -104,6 +106,8 @@ priv fn Call.name_missing(c: Call, name: str) needs { host.Native } {
 
 /// Puts the handle of a new session where register 0 points.
 priv fn Call.new_session(c: Call, kind: u8) -> u64 needs { host.Native } {
+    // Before a place is taken, which nobody could give back.
+    if !c.put(c.arg(0), 0u32) { return c.bad_pointer() }
     let found: Option<u64> = .None
     change_state(c.s, { s =>
         let all = s.sessions
@@ -126,13 +130,20 @@ priv fn Call.new_session(c: Call, kind: u8) -> u64 needs { host.Native } {
 
 const MESSAGE_WORDS: u64 = 64
 
-/// `SendSyncRequest(handle, buffer, size)`: the answer goes where the request was.
+/// `SendSyncRequest(handle, buffer, size)`: the answer goes where the request was, and no further than
+/// `size`. What a smaller buffer lacks reads as 0. A larger one has data behind the message.
 priv fn Call.send_request(c: Call) -> u64 needs { host.Native } {
     let kind = c.session(c.arg(0))
     if kind == FREE { return c.not_a_session() }
-    let .Some(message) = c.get<[u32; 64]>(c.arg(1)) else { return c.bad_pointer() }
-    match empty_answer(message, kind == DOMAIN) {
-        .Some(answer) => if c.put(c.arg(1), answer) { SUCCESS } else { c.bad_pointer() }
+    let (at, words) = (c.arg(1), std.num.min(c.arg(2) / 4, MESSAGE_WORDS))
+    if at % 4 != 0 || !host.can_write(c.guest, at, words * 4) { return c.bad_pointer() }
+    let message: [u32; 64] = [0; 64]
+    for i in 0..words { message[i] = host.at<u32>(at).read_at(i) }
+    match empty_answer(message, words, kind == DOMAIN) {
+        .Some(answer) => {
+            for i in 0..words { host.at<u32>(at).write_at(i, answer[i]) }
+            SUCCESS
+        }
         .None => {
             c.once("a message to a service makes no sense")
             INVALID_HANDLE
@@ -150,19 +161,21 @@ priv const CLOSE_OBJECT: u32 = 2
 priv const IN: u32 = 0x4943_4653
 priv const OUT: u32 = 0x4F43_4653
 
-/// "It worked", with zeroes for whatever was asked, or none if `m` isn't a request.
-fn empty_answer(m: [u32; 64], domain: bool) -> Option<[u32; 64]> {
+/// "It worked", with zeroes for whatever was asked, or none if `m` isn't a request, or its first `words`
+/// have no room for the answer.
+fn empty_answer(m: [u32; 64], words: u64, domain: bool) -> Option<[u32; 64]> {
     let kind = m[0] & 0xFFFF
     if kind != REQUEST && kind != REQUEST_WITH_CONTEXT { return .None }
     let body = body_of(m)
     let out: [u32; 64] = [0; 64]
     let answer: u64 = if domain { 8 } else { 4 }
+    if words < answer + 4 { return .None }
     if domain && m[body] & 0xFF == CLOSE_OBJECT { return .Some(out) }
     if domain && m[body] & 0xFF != TO_OBJECT { return .None }
     let request = body + answer - 4
     if m[request] != IN { return .None }
     // As much data as there is room for, so whatever the program expects reads as 0.
-    out[1] = (MESSAGE_WORDS - 2).to_u32()
+    out[1] = (words - 2).to_u32()
     out[answer] = OUT
     out[answer + 1] = m[request + 1]
     .Some(out)

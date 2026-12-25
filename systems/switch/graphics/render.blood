@@ -49,6 +49,8 @@ struct Renderer {
     /// How often the GPU was lost since the last frame that worked.
     losses: u32
     said: Set<str>
+    /// Whether it was said that a draw covers its target.
+    covers: bool
     capture: Capture
 }
 
@@ -70,7 +72,7 @@ const MOST_KINDS: u64 = 8
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
         g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
-        waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new(), capture: Capture { text: std.bytes.Bytes.new() }
+        waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new(), covers: false, capture: Capture { text: std.bytes.Bytes.new() }
     }
 }
 
@@ -124,6 +126,7 @@ fn Renderer.open(mut r: Renderer) needs { Drawing } {
     try {
         let gpu = gfx.Gpu.open(options)?
         say(r.g, "graphics: ${gpu.name()}")
+        gpu.set_covering(r.capture.covering)
         if r.capture.timed {
             // It draws just as well without.
             try { if !gpu.time_parts()? { r.warn("this GPU doesn't tell the time") } } catch { gfx.Error { problem, .. } => { r.warn(problem) } }
@@ -153,6 +156,17 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
     commands.push(.Signal(j.fence))
     r.waiting.push(j.fence)
     r.submit(commands)
+    r.say_covers()
+}
+
+/// Says at once what `Covering.Check` finds, and the first time a draw covers its target. `tests/common.sh` looks
+/// for both.
+priv fn Renderer.say_covers(mut r: Renderer) needs { host.Native } {
+    if r.gpu.is_empty() { return }
+    for problem in r.gpu[0].take_uncovered() { r.warn(problem) }
+    if r.covers || r.gpu[0].work().covered == 0 { return }
+    r.covers = true
+    say(r.g, "graphics: a draw covers its target, so nothing is moved there")
 }
 
 fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
@@ -163,52 +177,82 @@ fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing 
 fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
     if r.gpu.is_empty() { return }
     let rest = r.with_targets(commands)
-    for tries in 0..=MAX_FAILURES {
-        let failed: Option<gfx.Error> = .None
-        try { r.gpu[0].submit(rest)? } catch { gfx.Error { command, problem } => { failed = .Some(gfx.Error { command, problem: problem.clone() }) } }
-        let .Some(e) = failed else { return }
-        if r.gpu[0].is_lost() {
-            r.recover()
-            return
+    let failures: u64 = 0
+    while failures < MAX_FAILURES {
+        let .Some(e) = r.attempt(rest) else { return }
+        // A list that doesn't pass the check hasn't run at all. Any other ran up to the failure.
+        if (try gfx.check(rest, r.gpu[0].known_memory())).is_err() {
+            rest = r.sound(rest)
+            continue
         }
         let .Some(k) = e.command else {
             r.warn(e.problem)
-            return
+            break
         }
         r.leave_out(rest[k], e.problem)
-        // A list that doesn't pass the check hasn't run at all. Any other ran up to the failure.
-        // Without its targets, what follows would draw over the ones from before.
-        let sets_targets = rest[k] is .SetTargets { .. }
-        let was_last = k + 1 == rest.len()
-        let at = k
-        if (try gfx.check(rest, r.gpu[0].known_memory())).is_ok() {
-            rest = rest[k..].to_vec()
-            at = 0
-        }
-        if sets_targets {
-            rest[at] = .SetTargets { colors: [], depth: .None }
-            rest = r.with_targets(rest)
-        } else { let _ = try rest.remove(at) }
-        if tries + 1 == MAX_FAILURES {
-            // The last one still runs, unless it's what just failed.
-            let last: Vec<gfx.Command> = if was_last || rest.is_empty() { [] } else { [rest[rest.len() - 1].clone()] }
-            let (given_up, new_targets) = (0u64, false)
-            for n in 0..rest.len() {
-                if rest[n] is .SetTargets { colors, depth } {
-                    new_targets = true
-                    // Most likely what stands for bad ones.
-                    if colors.is_empty() && depth is .None { continue }
-                }
-                if n + last.len() < rest.len() { given_up += 1 }
+        let next: Vec<gfx.Command> = if rest[k] is .SetTargets { .. } { [no_targets()] } else { [] }
+        for c in rest[k + 1..] { next.push(c.clone()) }
+        rest = r.with_targets(next)
+        failures += 1
+    }
+    r.give_up(rest)
+}
+
+/// Runs commands and gives what went wrong, unless that was the end of the GPU. Then there is a new one, with the
+/// state that the program has set.
+priv fn Renderer.attempt(mut r: Renderer, commands: [gfx.Command]) -> Option<gfx.Error> needs { Drawing } {
+    let failed: Option<gfx.Error> = .None
+    try { r.gpu[0].submit(commands)? } catch { gfx.Error { command, problem } => { failed = .Some(gfx.Error { command, problem: problem.clone() }) } }
+    if failed.is_some() && r.gpu[0].is_lost() {
+        r.recover()
+        return .None
+    }
+    failed
+}
+
+/// The commands that pass the check. Without its targets, what follows would draw over the ones from before.
+priv fn Renderer.sound(mut r: Renderer, commands: [gfx.Command]) -> Vec<gfx.Command> needs { Drawing } {
+    let memory = r.gpu[0].known_memory()
+    let out: Vec<gfx.Command> = []
+    for k in 0..commands.len() {
+        try {
+            gfx.check(commands[k..k + 1], memory)?
+            out.push(commands[k].clone())
+        } catch {
+            gfx.Error { problem, .. } => {
+                r.leave_out(commands[k], problem)
+                if commands[k] is .SetTargets { .. } { out.push(no_targets()) }
             }
-            if given_up > 0 { count_in(mut r.left_out, "commands after $MAX_FAILURES that failed", given_up) }
-            // The next list may count on targets from this one.
-            rest = if new_targets { [.SetTargets { colors: [], depth: .None }] } else { [] }
-            for c in last { rest.push(c.clone()) }
-            rest = r.with_targets(rest)
         }
     }
+    r.with_targets(out)
 }
+
+/// Drops what is left of a list, apart from its last command, which tells that the list is done. The targets are
+/// then the ones that the list would have left, or none if those can't be used, but never older ones: the next list
+/// may count on them. Each runs by itself, so that none can stop another.
+priv fn Renderer.give_up(mut r: Renderer, rest: [gfx.Command]) needs { Drawing } {
+    let losses = r.losses
+    let targets: Option<u64> = .None
+    for k in 0..rest.len() { if rest[k] is .SetTargets { .. } { targets = .Some(k) } }
+    // What stands for bad targets isn't a command that was lost.
+    let lost: u64 = 0
+    for k in 0..rest.len() { if k + 1 < rest.len() && targets != .Some(k) && rest[k] != no_targets() { lost += 1 } }
+    if lost > 0 { count_in(mut r.left_out, "rest of a list that was given up", lost) }
+    if targets is .Some(k) {
+        if r.attempt([rest[k].clone()]) is .Some(e) {
+            r.leave_out(rest[k], e.problem)
+            if r.attempt([no_targets()]) is .Some(e) { r.warn(e.problem) }
+        }
+    }
+    // A new GPU has the targets already, and nobody waits for the old one.
+    if rest.is_empty() || targets == .Some(rest.len() - 1) || r.losses != losses { return }
+    let last = r.with_targets([rest[rest.len() - 1].clone()])
+    if last.is_empty() { return }
+    if r.attempt(last) is .Some(e) { r.leave_out(last[0], e.problem) }
+}
+
+priv fn no_targets() -> gfx.Command { .SetTargets { colors: [], depth: .None } }
 
 /// Says and counts that a command was left out.
 priv fn Renderer.leave_out(mut r: Renderer, c: gfx.Command, problem: str) needs { host.Native } {
@@ -246,7 +290,7 @@ priv fn Renderer.with_targets(mut r: Renderer, commands: [gfx.Command]) -> Vec<g
 }
 
 /// Which command it is, without what is in it.
-priv fn name_of(c: gfx.Command) -> str {
+fn name_of(c: gfx.Command) -> str {
     let text = "$c"
     let end = text.find(" ") ?? text.len()
     text[..end].strip_prefix("Command.") ?? text
@@ -557,7 +601,7 @@ fn left_out_line(counts: [(str, u64)], n: u64) -> str {
 
 /// The averages of `n` pictures.
 fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
-    "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)}, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}"
+    "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)} and nothing for ${host.tenths(w.covered * 10 / n)} covered targets, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}"
 }
 
 priv fn Renderer.save_pipelines(mut r: Renderer) needs { Drawing } {

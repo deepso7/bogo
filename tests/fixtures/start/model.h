@@ -151,6 +151,8 @@ static int one_change(u32 what) {
 static int each_change(void) {
     u64 file;
     u32 flush = 1;
+    // Which another check mounted. Only the last unmount gives anything up.
+    unmount("save");
     CHECK(mount_device_save("device") == 0 && clean_folder("device:/") == 0 && create_folder("device:/x") == 0);
     CHECK(create_file("device:/x/a", 1) == 0 && create_file("device:/a", 3) == 0 && open_file(&file, "device:/a", WRITE) == 0);
     CHECK(write_file(file, 0, "abc", 3, &flush) == 0);

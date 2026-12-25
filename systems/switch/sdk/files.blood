@@ -37,7 +37,8 @@ struct Files {
     beside_save: host.Root
     /// A write to the save failed since the last commit.
     damaged: u32
-    unused: u32
+    /// The working copy holds the last commit and nothing else.
+    unchanged: u32
     mounts: [Mount; 16]
     open: [OpenFile; 1024]
     lists: [List; 64]
@@ -138,7 +139,7 @@ fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
     let nothing = Mount { kind: NOTHING, unused: 0, name: [0; 16] }
     let closed = OpenFile { descriptor: -1, generation: 0, mode: 0, kind: 0, users: 0, closing: 0 }
     host.at<Files>(s.files).write(Files {
-        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unused: 0
+        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unchanged: 0
         mounts: [nothing; 16], open: [closed; 1024], lists: [List { entries: 0, count: 0, next: 0, generation: 0 }; 64]
     })
 }
@@ -146,6 +147,7 @@ fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
 // The records are read and written piece by piece: all of them together are 30 KB.
 
 priv const DAMAGED: u64 = 16
+priv const UNCHANGED: u64 = 20
 priv const MOUNTS: u64 = 24
 priv const OPEN: u64 = MOUNTS + 16 * 24
 priv const LISTS: u64 = OPEN + 1024 * 24
@@ -178,6 +180,14 @@ priv fn Call.with_save<T>(c: Call, f: || -> T) -> T needs { host.C } {
     let out = f()
     let _ = host.C.mutex_unlock(c.s.save_lock)
     out
+}
+
+/// The same for what changes the working copy, or may have. Every such call goes through here.
+priv fn Call.with_change<T>(c: Call, f: || -> T) -> T needs { host.C, std.Unsafe } {
+    c.with_save() {
+        c.set_unchanged(false)
+        f()
+    }
 }
 
 // Mounts
@@ -246,9 +256,19 @@ priv fn Call.open_save(c: Call) -> bool needs { host.Native, host.Entry } {
         let root = c.open_folder(beside(path)) ?? return false
         host.at<host.Root>(c.s.files).write_at(1, root)
     }
+    // Some programs mount for every file that they look at.
+    if host.at<u32>(c.s.files + UNCHANGED).read() != 0 && host.at<host.Root>(c.s.files).read_at(1).look(c.save().work()) == .Folder { return true }
     c.set_damaged(false)
-    let ready = c.settled() { c.save().begin() }
+    let ready = c.begin_save()
     if !ready { c.log("warning: the save in $path can't be prepared: is the storage full?") }
+    ready
+}
+
+/// Goes back to the last commit. The caller holds the save's lock.
+priv fn Call.begin_save(c: Call) -> bool needs { host.Native } {
+    c.set_unchanged(false)
+    let ready = c.settled() { c.save().begin() }
+    c.set_unchanged(ready)
     ready
 }
 
@@ -273,6 +293,8 @@ priv fn Call.save(c: Call) -> Save needs { std.Unsafe } {
 }
 
 priv fn Call.set_damaged(c: Call, on: bool) needs { std.Unsafe } { host.at<u32>(c.s.files + DAMAGED).write(if on { 1 } else { 0 }) }
+
+priv fn Call.set_unchanged(c: Call, on: bool) needs { std.Unsafe } { host.at<u32>(c.s.files + UNCHANGED).write(if on { 1 } else { 0 }) }
 
 priv fn Call.save_exists(c: Call) -> bool needs { host.Native, host.Entry } {
     let path = host.read_c_text(c.s.save)
@@ -303,7 +325,7 @@ priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native } {
         // A program may not look whether its writes worked. What they left is no save.
         if host.at<u32>(c.s.files + DAMAGED).read() != 0 {
             c.log("warning: a write to the save failed, so this commit is refused and the last one stays")
-            let ready = c.settled() { c.save().begin() }
+            let ready = c.begin_save()
             if ready { c.set_damaged(false) }
             return NO_SPACE
         }
@@ -314,6 +336,7 @@ priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native } {
             c.log("warning: the save can't be stored, and the last one stays: is the storage full?")
             return NO_SPACE
         }
+        c.set_unchanged(true)
         let _ = host.C.sem_post(c.s.committed)
         c.log("save stored in ${host.milliseconds(host.monotonic() - start)} ms")
         SUCCESS
@@ -391,7 +414,7 @@ priv fn Call.change_entry(c: Call, what: FileCall) -> u64 needs { host.Native } 
     }
     if p.kind == ROM { return READ_ONLY }
     if p.is_top && !(what is .Clean) { return if what is .CreateFolder || what is .CreateFile { PATH_EXISTS } else { BAD_PATH } }
-    c.with_save() {
+    c.with_change() {
         let found = p.root.look(p.parts)
         let is_file = found is .File(_)
         let makes = what is .CreateFile || what is .CreateFolder
@@ -440,7 +463,7 @@ priv fn Call.rename_entry(c: Call) -> u64 needs { host.Native } {
     }
     if from.kind == ROM || to.kind == ROM { return READ_ONLY }
     if from.is_top || to.is_top { return BAD_PATH }
-    c.with_save() {
+    c.with_change() {
         if from.root.look(from.parts) == .Nothing || to.root.look(to.parts[..to.parts.len() - 1]) != .Folder { return PATH_NOT_FOUND }
         if to.root.look(to.parts) != .Nothing { return PATH_EXISTS }
         // A folder can't go into itself; the program's mistake, not the disk's.
@@ -581,7 +604,7 @@ priv fn Call.write_file(c: Call) -> u64 needs { host.Native } {
     c.with_file(c.arg(0)) { f =>
         if f.mode & WRITE == 0 { return WRONG_MODE }
         if offset > SAVE_BYTES || size > SAVE_BYTES - offset { return BAD_OFFSET }
-        c.with_save() {
+        c.with_change() {
             if offset + size > size_of_file(f) && f.mode & APPEND == 0 { return NO_APPEND }
             let done: u64 = 0
             while done < size {
@@ -598,7 +621,7 @@ priv fn Call.set_file_size(c: Call) -> u64 needs { host.Native } {
     c.with_file(c.arg(0)) { f =>
         if f.mode & WRITE == 0 { return WRONG_MODE }
         if c.arg(1) > SAVE_BYTES { return NO_SPACE }
-        c.with_save() { if host.C.ftruncate(f.descriptor, c.arg(1).to_i64()) == 0 { SUCCESS } else { c.write_failed() } }
+        c.with_change() { if host.C.ftruncate(f.descriptor, c.arg(1).to_i64()) == 0 { SUCCESS } else { c.write_failed() } }
     }
 }
 

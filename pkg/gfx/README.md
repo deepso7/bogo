@@ -87,7 +87,7 @@ BLOOD_CC=<cc-android, as in tests/run.sh> blood build --release --target android
 adb push scenes /data/local/tmp/ && adb shell /data/local/tmp/scenes
 ```
 
-`gfx_tests.speed.main` measures frames of 4,096 draws in the same way, or on Linux with `blood build --release -o speed gfx_tests.speed.main`. `Gpu.times` splits the time of the drawing thread into recording, submission and waiting.
+`gfx_tests.speed.main` measures frames of 4,096 simple draws, and of a picture with as much in it as a game's, in the same way, or on Linux with `blood build --release -o speed gfx_tests.speed.main`. `Gpu.times` splits the time of the drawing thread into recording, submission and waiting.
 
 `astc_tests.blood` compares the ASTC decoder with hashes of what Arm's `astcenc` 5.2.0 makes of the same random blocks.
 

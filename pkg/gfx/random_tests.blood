@@ -34,6 +34,8 @@ priv enum Step {
     Pair { one: Spot, two: Spot, value: u32 }
     /// The same, and each word also to a place in a buffer.
     PairAndWords { one: Spot, two: Spot, value: u32, at: u64, to: u64 }
+    /// Puts a triangle into the memory at `at` and paints with it: all, except as many columns and rows.
+    Cover { to: Spot, columns: u32, rows: u32, value: u32, at: u64 }
     /// Paints if the two 64-bit numbers there are the same, or aren't.
     When { a: u64, b: u64, same: bool, to: Spot, area: Area, value: u32 }
     /// Clears part of `common_samples`, paints it with a shader that also writes the colour to a buffer, and
@@ -109,6 +111,7 @@ priv fn Step.makes(s: Step) -> Vec<Span> needs { Tiling } fails { Error } {
     let (spots, words): (Vec<Spot>, Vec<u64>) = match s {
         .Clear { to, .. } | .Paint { to, .. } | .Sample { to, .. } | .Texel { to, .. } | .Attribute { to, .. } | .Mix { to, .. } | .Store { to, .. } => ([to], [])
         .ToTexture { to, .. } | .Copy { to, .. } | .Resolve { to, .. } | .When { to, .. } => ([to], [])
+        .Cover { to, at, .. } => return [common_textures()[to.n].span()?, Span { at: COMMON + at, bytes: 96 }]
         .Stamp { to, into, .. } => ([to, into], [])
         .Tally { to, at, .. } => ([to], [at])
         .Pair { one, two, .. } => ([one, two], [])
@@ -198,6 +201,15 @@ priv fn Model.put_word(mut m: Model, at: u64, value: u32) { for k in 0..4u32 { m
 
 priv fn Model.fill_samples(mut m: Model, a: Area, value: u32) { for y in a.y..a.y + a.height { for x in a.x..a.x + a.width { m.samples[(y * 16 + x).to_u64()] = value } } }
 
+/// One that has everything right of and below a pixel.
+priv fn triangle_from(to: Spot, columns: u32, rows: u32) -> Vec<u8> {
+    let (width, height) = to.size()
+    let (x, y) = (columns.to_f32() * 2.0 / width.to_f32() - 1.0, rows.to_f32() * 2.0 / height.to_f32() - 1.0)
+    let out: Vec<u8> = []
+    for p in [(x, y), (x + 6.0, y), (x, y + 6.0)] { out.append_copy(floats([p.0, p.1, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])) }
+    out
+}
+
 /// Some bytes that depend on `value`.
 priv fn made_up(n: u64, value: u32) -> Vec<u8> { [((((value.to_u64() + 1) * (k + 7) * 40503) >> 13) & 255).to_u8() for k in 0..n] }
 
@@ -235,6 +247,12 @@ priv fn Model.run(mut m: Model, s: Step) needs { Tiling } fails { Error } {
             m.stamp(one, area, value)?
             if one.n != two.n { m.restore(two.n, old)? }
             m.stamp(two, area, value ^ 0xFFFF_FFFF)?
+        }
+        .Cover { to, columns, rows, value, at } => {
+            let (width, height) = to.size()
+            let bytes = triangle_from(to, columns, rows)
+            for k in 0..bytes.len() { m.bytes[at + k] = bytes[k] }
+            m.fill(to, Area { x: columns, y: rows, width: width - columns, height: height - rows }, value)?
         }
         .When { a, b, same, to, area, value } => {
             let equal = m.word(a) == m.word(b) && m.word(a + 4) == m.word(b + 4)
@@ -372,6 +390,15 @@ priv fn Programs.commands(p: Programs, s: Step) -> Vec<Command> needs { Tiling }
         .Tally { to, area, at } => {
             let out = set_draw(to, area, p.tally, VERTICES + 256)
             add(mut out, [.SetStorage { stage: .Fragment, slot: 9, span: Span { at: COMMON + at, bytes: 4 } }, draw(0, 6)])
+            out
+        }
+        .Cover { to, columns, rows, value, at } => {
+            let (width, height) = to.size()
+            let out: Vec<Command> = [.Update { at: COMMON + at, bytes: triangle_from(to, columns, rows) }]
+            add(mut out, p.commands(.Paint { to, area: Area { width, height }, value })?)
+            let last = out.len() - 1
+            out[last] = .SetVertexBuffer { index: 0, span: Span { at: COMMON + at, bytes: 96 } }
+            out.push(draw(0, 3))
             out
         }
         .When { a, b, same, to, area, value } => {
@@ -545,7 +572,7 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
         let (one, two) = (d.spot(), d.spot())
         let (at, to) = (d.roll(COMMON_BYTES / 4 - 256) * 4, d.roll(COMMON_BYTES / 4 - 256) * 4)
         let bytes = 4 + d.roll(256) * 4
-        let kind = d.roll(36)
+        let kind = d.roll(39)
         let next: Option<Step> = match kind {
             0 | 1 | 2 => .Some(.Clear { to: bound, area, value })
             3 => {
@@ -599,6 +626,10 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
             }
             29 => .Some(if d.roll(2) == 0 { .Samples { area: d.area((16, 16)), value } } else { .NoteSamples { area: d.area((16, 16)), at: (if d.roll(2) == 0 { at } else { 0x2800 + at / 4 }) / 256 * 256, value } })
             30 => .Some(.ResolveSamples)
+            35 | 36 | 37 => {
+                let (columns, rows) = (if d.roll(4) == 0 { d.roll(3).to_u32() } else { 0 }, if d.roll(4) == 0 { d.roll(3).to_u32() } else { 0 })
+                .Some(.Cover { to: bound, columns, rows, value, at })
+            }
             31 | 32 | 33 | 34 => {
                 // Often two next to each other, or where there are several samples, of which guest memory gets nothing.
                 let from = if d.roll(4) == 0 { common_samples().span()? } else { common_textures()[one.n].span()? }

@@ -41,7 +41,7 @@ priv fn State.samples(s: State) -> u32 {
 }
 
 /// The size all targets have in common.
-priv fn State.size(s: State) -> (u32, u32) {
+fn State.size(s: State) -> (u32, u32) {
     let (width, height) = (MAX_SIZE, MAX_SIZE)
     let all = s.colors.clone()
     if s.depth is .Some(d) { all.push(d) }
@@ -61,7 +61,7 @@ priv fn State.visible(s: State) -> Area {
 }
 
 /// Whether a clear covers a target completely.
-priv fn State.covers(s: State, target: Slice) -> bool {
+fn State.covers(s: State, target: Slice) -> bool {
     target.is_all(s.visible())
 }
 
@@ -207,6 +207,11 @@ fn Gpu.clear_before(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Err
 /// The same for everything a draw uses besides its targets.
 priv fn Gpu.clear_before_draw(mut g: Gpu, program: u32, stages: [Stage], reads: [Access]) needs { Native, Tiling } fails { Error } {
     if !g.clears_wait() { return }
+    for span in g.used_spans(program, stages, reads)? { g.clear_before(span)? }
+}
+
+/// The memory of everything a draw uses besides its targets.
+priv fn Gpu.used_spans(mut g: Gpu, program: u32, stages: [Stage], reads: [Access]) -> Vec<Span> needs { Tiling } fails { Error } {
     let spans = [r.span for r in reads]
     for stage in stages {
         let s = stage.set_index()
@@ -224,7 +229,7 @@ priv fn Gpu.clear_before_draw(mut g: Gpu, program: u32, stages: [Stage], reads: 
             spans.push(if t.shape is .Buffer { g.bound_texels(stage, t.slot, false)?.span } else { g.bound_texture(stage, t)?.view_.texture.span()? })
         }
     }
-    for span in spans { g.clear_before(span)? }
+    spans
 }
 
 /// Does the clears that still wait for a pass.
@@ -339,6 +344,9 @@ priv fn Gpu.get_ready(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], r
     if shares { g.share_targets(program, stages)? }
     let found = [g.find_slots(program, s)? for s in new]
     g.put_resources_in_order(found, reads)?
+    // For a target that the draw covers, a clear is as good as what is there.
+    for k in g.covered { g.state.clear_colors[k] = .Some([0; 4]) }
+    g.work.covered += g.covered.len()
     g.enter_pass()?
     g.check_feedback(found)?
     found
@@ -422,12 +430,18 @@ priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [St
         for r in reads { let _ = g.buffer(r.span)? }
         for s in stages { g.refresh_uniforms(program, s)? }
         for s in new { g.refresh_slots(program, s)? }
+        g.covered.clear()
         if draws && !g.state.drawing {
-            for k in 0..g.state.colors.len() { let _ = g.image(g.state.colors[k].texture, g.state.clear_colors[k].is_some())? }
+            if g.few.is_some() && g.covering != .Move { g.covered = g.covered_targets(program, g.used_spans(program, stages, reads)?)? }
+            for k in 0..g.state.colors.len() {
+                let t = g.state.colors[k].texture
+                if !g.covered.contains(k) { let _ = g.image(t, g.state.clear_colors[k].is_some())? } else { g.make_known(t)? }
+            }
             if g.state.depth is .Some(d) { let _ = g.image(d.texture, g.state.clears_depth(d))? }
         }
         if g.moment == before { return }
     }
+    g.covered.clear()
 }
 
 priv fn Gpu.refresh_uniforms(mut g: Gpu, program: u32, stage: Stage) needs { Native, Tiling } fails { Error } {
@@ -775,7 +789,7 @@ priv fn Gpu.whole_layout(g: Gpu, program: u32) -> (Vec<Attribute>, Vec<Stream>) 
     (attributes, streams)
 }
 
-priv fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) -> PipelineKey needs { Native } {
+fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) -> PipelineKey needs { Native } {
     let s = g.state.depth_state
     // These are set while drawing, so they mustn't make a new pipeline.
     s.front = Stencil { reference: 0, read_mask: 0, write_mask: 0, ..s.front }

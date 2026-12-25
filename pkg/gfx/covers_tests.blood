@@ -1,0 +1,275 @@
+/// Draws that cover a target, or seem to: only if they surely do is what was there left behind.
+namespace gfx
+
+/// What is different from a draw of one triangle over everything.
+@derive(Copy, Eq, Show)
+priv enum Twist {
+    // Those that cover the target.
+    None, Indexed, WideIndices, Base, Doubled, UpsideDown, CullsBack, OtherBuffer, Counted, NoAlpha, GuestVertices, LaterVertices
+    // Those that don't, or where it isn't sure.
+    Shifted, Slanted, Small, Culled, TooNear, TooFar, Behind, Blended, Masked, Scissored, SmallViewport, DepthTested, StencilTested
+    Discards, BranchDiscards, WritesBuffer, Instances, TwoTriangles, Strip, Uniform, Branches, PerInstance, ShortFormat
+    ReadsTarget, VerticesInTarget, GpuVertices, GpuIndices, TwoTargets, SecondLevel, SecondLayer, Mirrored, ClippedAway, CopyLands, ShaderWrites, SharesDepth, WritesInBranch
+    /// One of two targets is covered, but the shader doesn't write the other.
+    WritesOne
+}
+
+/// Whether the move is skipped.
+priv fn Twist.is_covered(t: Twist) -> bool {
+    t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne
+}
+
+priv const ALL_TWISTS: [Twist; 49] = [
+    .None, .Indexed, .WideIndices, .Base, .Doubled, .UpsideDown, .CullsBack, .OtherBuffer, .Counted, .NoAlpha, .GuestVertices, .LaterVertices
+    .Shifted, .Slanted, .Small, .Culled, .TooNear, .TooFar, .Behind, .Blended, .Masked, .Scissored, .SmallViewport, .DepthTested, .StencilTested
+    .Discards, .BranchDiscards, .WritesBuffer, .Instances, .TwoTriangles, .Strip, .Uniform, .Branches, .PerInstance, .ShortFormat
+    .ReadsTarget, .VerticesInTarget, .GpuVertices, .GpuIndices, .TwoTargets, .SecondLevel, .SecondLayer, .Mirrored, .ClippedAway, .CopyLands, .ShaderWrites, .SharesDepth, .WritesInBranch, .WritesOne
+]
+
+priv const INDICES: u64 = VERTICES + 0x1000
+
+/// Goes clockwise from the corner at the top left, twice the size of the target.
+priv fn large(x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, w: f32 = 1.0, size: f32 = 1.0) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in [(-1.0f32, -1.0f32), (3.0, -1.0), (-1.0, 3.0)] { out.append_copy(floats([p.0 * size + x, p.1 * size + y, z, w, 0.0, 1.0, 0.0, 1.0])) }
+    out
+}
+
+/// Twice the position, but not twice its depth.
+priv fn doubling_vertex() -> Shader {
+    let w = Writer.new(0)
+    let (place, more) = (w.read(0), w.read(1))
+    let (of, two, one) = (w.vec4(), w.m.f32(2.0), w.m.f32(1.0))
+    let by = w.m.composite(of, [two, two, one, one])
+    let more_place = w.m.op(.FMul, of, [place, by])
+    w.position(more_place)
+    w.write(0, more)
+    w.finish(.Vertex)
+}
+
+/// The same as `plain_vertex`, but only for vertices with a red below 1.
+priv fn branching_vertex() -> Shader {
+    let w = Writer.new(0)
+    let (place, more) = (w.read(0), w.read(1))
+    let (f, yes, one) = (w.m.f32_type(), w.m.bool_type(), w.m.f32(1.0))
+    let red = w.m.extract(f, more, 0)
+    let below = w.m.op(.FOrdLessThan, yes, [red, one])
+    let branch = w.m.begin_if(below)
+    w.position(place)
+    w.m.begin_else(mut branch)
+    w.m.end_if(move branch)
+    w.write(0, more)
+    w.finish(.Vertex)
+}
+
+/// Leaves out all pixels, or those in the left half.
+priv fn leaving_fragment(half: bool) -> Shader {
+    let w = Writer.new(1)
+    let color = w.read(0)
+    w.write(0, color)
+    w.m.capability(.DemoteToHelperInvocation)
+    if half {
+        let of = w.vec4()
+        let at = w.m.global(.Input, of)
+        w.m.decorate(at, .BuiltIn, .Some(spirv.BuiltIn.FragCoord.code()))
+        let (f, yes, middle) = (w.m.f32_type(), w.m.bool_type(), w.m.f32(16.0))
+        let place = w.m.op(.Load, of, [at])
+        let x = w.m.extract(f, place, 0)
+        let left = w.m.op(.FOrdLessThan, yes, [x, middle])
+        let branch = w.m.begin_if(left)
+        w.m.act(.DemoteToHelperInvocation, [])
+        w.m.begin_else(mut branch)
+        w.m.end_if(move branch)
+    } else { w.m.act(.DemoteToHelperInvocation, []) }
+    w.finish(.Fragment)
+}
+
+/// Writes its colour in a branch that all pixels take.
+priv fn branching_fragment() -> Shader {
+    let w = Writer.new(1)
+    let color = w.read(0)
+    let (f, yes, one) = (w.m.f32_type(), w.m.bool_type(), w.m.f32(1.0))
+    let red = w.m.extract(f, color, 0)
+    let below = w.m.op(.FOrdLessThan, yes, [red, one])
+    let branch = w.m.begin_if(below)
+    w.write(0, color)
+    w.m.begin_else(mut branch)
+    w.m.end_if(move branch)
+    w.finish(.Fragment)
+}
+
+/// The target's memory as something else, which was drawn to before.
+priv fn older() -> Texture { target(TARGET, .R16Float) }
+
+priv fn whole_width(rows: u32) -> Area { Area { width: SIDE, height: rows } }
+
+/// What is in the target and in the older texture after the draw, and how many targets were covered.
+priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open()?
+    b.g.set_covering(how)
+    let vertex = match t {
+        .Doubled => doubling_vertex()
+        .Uniform => moving_vertex()
+        .Branches => branching_vertex()
+        _ => plain_vertex()
+    }
+    let fragment = match t {
+        .Discards => leaving_fragment(false)
+        .BranchDiscards => leaving_fragment(true)
+        .WritesBuffer => counting_fragment()
+        .ReadsTarget => texture_fragment()
+        .WritesInBranch => branching_fragment()
+        _ => color_fragment()
+    }
+    let (flat, add_, program) = (b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?, b.g.add_compute(adding_compute())?, b.g.add_program(vertex, .Some(fragment))?)
+    let one_pixel = 2.0f32 / SIDE.to_f32()
+    let vertices = match t {
+        .Shifted => large(one_pixel, 0.0, 0.0, 1.0, 1.0)
+        // The corner at the bottom right isn't in it.
+        .Slanted => large(-0.03, -0.03, 0.0, 1.0, 0.97)
+        .Small => large(0.0, 0.0, 0.0, 1.0, 0.4)
+        .Doubled => large(0.0, 0.0, 0.0, 1.0, 0.5)
+        .TooNear => large(0.0, 0.0, -0.25, 1.0, 1.0)
+        .TooFar => large(0.0, 0.0, 1.25, 1.0, 1.0)
+        // After the division it would cover everything.
+        .Mirrored => large(0.0, 0.0, 0.0, -1.0, -1.0)
+        .ClippedAway => large(1.0, 1.0, 0.0, 1.0, 2.0)
+        .Behind => large(0.0, 0.0, 0.0, -1.0, 1.0)
+        .TwoTriangles | .Strip => box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0])
+        _ => large()
+    }
+    b.write(VERTICES, vertices)
+    if t is .Base { b.write(VERTICES + 32, large()) }
+    if t is .Indexed | .Base | .GpuIndices { b.write(INDICES, [0, 0, 1, 0, 2, 0]) }
+    if t is .WideIndices { b.write(INDICES, words([0, 1, 2])) }
+    // What a shader copies later. Where it goes, there is a triangle that covers everything.
+    b.write(SOURCE, large(one_pixel * 4.0, 0.0, 0.0, 1.0, 1.0))
+    if t is .GpuIndices { b.write(SOURCE, [0, 0, 1, 0, 1, 0, 0, 0]) }
+    let to = match t {
+        .SecondLevel => Texture { layout: .Tiled(0), levels: 2, ..target() }
+        .SecondLayer => Texture { layout: .Tiled(0), layers: 2, ..target() }
+        .NoAlpha => target(TARGET, .R11g11b10Float)
+        _ => target()
+    }
+
+    // The older texture gets two colours, and with them the target has contents.
+    let c = floats([0.0, 0.0, 0.0, 0.0, 0.5, 0.25, 0.0, 1.0])
+    let commands: Vec<Command> = [
+        .SetTargets { colors: [Slice { texture: older() }], depth: .None }, .ClearColor { target: 0, value: color(0.75, 0.0, 0.0, 0.0) }
+        .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetScissor(Area { x: 3, y: 5, width: 20, height: 21 }), .SetProgram(flat), vertex_layout()
+        .SetVertexBuffer { index: 0, span: Span { at: VERTICES + 0x800, bytes: 192 } }, .SetConstants { stage: .Fragment, slot: 3, bytes: c }, draw(0, 6)
+        .SetScissor(whole()), .SetProgram(program), .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 192 } }
+    ]
+    b.write(VERTICES + 0x800, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 0.0, 0.0, 0.0]))
+    let depth: Option<Slice> = if t is .DepthTested | .StencilTested { .Some(Slice { texture: target(DEPTH_TARGET, if t is .StencilTested { .D32FloatS8 } else { .D32Float }) }) } else { .None }
+    if t is .StencilTested { depth = .Some(Slice { texture: Texture { at: DEPTH_TARGET, format: .D32FloatS8, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * 8 } } }) }
+    if t is .SharesDepth { depth = .Some(Slice { texture: target(TARGET + 0x800, .D32Float) }) }
+    let colors: Vec<Slice> = [Slice { texture: to }]
+    if t is .WritesOne {
+        colors.push(Slice { texture: target(OTHER_TARGET) })
+        add(mut commands, [.SetTargets { colors: [Slice { texture: target(OTHER_TARGET, .R16Float) }], depth: .None }, .ClearColor { target: 0, value: BLACK }])
+    }
+    // Something else goes to the half of the target's memory that the older texture doesn't have.
+    if t is .CopyLands { commands.push(.CopyFromTexture { from: Slice { texture: target(PICTURE) }, area: whole_width(4), to: Pixels { at: TARGET + 0x900, stride: SIDE * 4 } }) }
+    if t is .ShaderWrites {
+        commands.push(.SetComputeProgram(add_))
+        add(mut commands, add_to(SOURCE, TARGET + 0x900, 64, UNIFORMS))
+    }
+    // Half of the first one is in the second one's memory.
+    if t is .TwoTargets { colors.push(Slice { texture: target(TARGET + 0x800) }) }
+    if t is .GpuVertices { 
+        commands.push(.SetComputeProgram(add_))
+        add(mut commands, add_to(SOURCE, VERTICES, 96, UNIFORMS))
+    }
+    if t is .GpuIndices { 
+        commands.push(.SetComputeProgram(add_))
+        add(mut commands, add_to(SOURCE, INDICES, 8, UNIFORMS))
+    }
+    if t is .VerticesInTarget { add(mut commands, [.CopyBuffer { from: Span { at: VERTICES, bytes: 96 }, to: TARGET + 0x400 }, .SetVertexBuffer { index: 0, span: Span { at: TARGET + 0x400, bytes: 192 } }]) }
+    commands.push(.SetTargets { colors, depth })
+    match t {
+        .UpsideDown => { commands.push(.SetViewport(Viewport { y: 32.0, width: 32.0, height: -32.0 })) }
+        // Clockwise is the front, and that is how it goes.
+        .CullsBack => { commands.push(.SetRaster(Raster { cull: .Back, front_clockwise: true })) }
+        .Mirrored => { commands.push(.SetRaster(Raster { clamp_depth: true })) }
+        .Culled => { commands.push(.SetRaster(Raster { cull: .Back })) }
+        .Blended => { commands.push(.SetBlend { targets: [Blend { on: true, target: .One }], constant: [0.0; 4] }) }
+        .Masked => { commands.push(.SetBlend { targets: [Blend { write_mask: 7 }], constant: [0.0; 4] }) }
+        .NoAlpha => { commands.push(.SetBlend { targets: [Blend { write_mask: 7 }], constant: [0.0; 4] }) }
+        .Scissored => { commands.push(.SetScissor(Area { width: 32, height: 31 })) }
+        .SmallViewport | .ClippedAway => { commands.push(.SetViewport(Viewport { width: 31.0, height: 32.0 })) }
+        .DepthTested => { add(mut commands, [.ClearDepth { depth: .Some(0.0), stencil: .None }, .SetDepth(Depth { on: true, compare: .Less })]) }
+        .StencilTested => {
+            let s = Stencil { compare: .Equal, reference: 1 }
+            add(mut commands, [.ClearDepth { depth: .Some(0.0), stencil: .Some(0) }, .SetDepth(Depth { stencil_on: true, front: s, back: s })])
+        }
+        .WritesBuffer => { commands.push(.SetStorage { stage: .Fragment, slot: 9, span: Span { at: COPY, bytes: 64 } }) }
+        .Uniform => { commands.push(.SetConstants { stage: .Vertex, slot: 2, bytes: floats([one_pixel, 0.0, 0.0, 0.0]) }) }
+        .ReadsTarget => { commands.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: target(TARGET + 0x800) }, sampler: Sampler {} }) }
+        .OtherBuffer => { commands.push(.SetStorage { stage: .Fragment, slot: 9, span: Span { at: TARGET, bytes: 64 } }) }
+        .PerInstance => {
+            commands.push(.SetVertexLayout {
+                attributes: [Attribute { location: 0, format: .Rgba32Float }, Attribute { location: 1, offset: 16, format: .Rgba32Float }], streams: [Stream { stride: 32, per_instance: true }]
+            })
+        }
+        .ShortFormat => {
+            b.write(VERTICES, large())
+            commands.push(.SetVertexLayout {
+                attributes: [Attribute { location: 0, format: .Rgba16Float }, Attribute { location: 1, offset: 16, format: .Rgba32Float }], streams: [Stream { stride: 32 }]
+            })
+        }
+        .Counted => { commands.push(.StartCounting) }
+        _ => {}
+    }
+    if t is .Indexed | .Base | .GpuIndices { commands.push(.SetIndexBuffer { span: Span { at: INDICES, bytes: 6 }, wide: false }) }
+    if t is .WideIndices { commands.push(.SetIndexBuffer { span: Span { at: INDICES, bytes: 12 }, wide: true }) }
+    if t is .GuestVertices | .LaterVertices {
+        // The guest has another triangle first, and puts the right one there between two lists.
+        b.write(VERTICES, large(one_pixel * 4.0, 0.0, 0.0, 1.0, 1.0))
+        if t is .LaterVertices { add(mut commands, [.SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .None }, draw(0, 3), .SetTargets { colors: [Slice { texture: to }], depth: .None }]) }
+        b.g.submit(commands)?
+        b.write(VERTICES, large())
+        commands = []
+    }
+    commands.push(match t {
+        .Indexed | .WideIndices | .GpuIndices => .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: false }
+        .Base => .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 1, instances: 1, first_instance: 0, restart: false }
+        .Instances => .Draw { shape: .Triangles, first: 0, count: 3, instances: 2, first_instance: 0 }
+        .TwoTriangles => draw(0, 6)
+        .Strip => .Draw { shape: .TriangleStrip, first: 0, count: 4, instances: 1, first_instance: 0 }
+        _ => draw(0, 3)
+    })
+    if t is .Counted { add(mut commands, [.StopCounting, .WriteCount { at: COPY }]) }
+    let before = b.g.work()
+    b.g.submit(commands)?
+    let out = b.g.read(Slice { texture: to })?
+    if t is .Counted {
+        b.g.wait_all()?
+        assert word_at(b.read(COPY, 4), 0) == 1024
+    }
+    if t is .TwoTargets { out.append_copy(b.g.read(Slice { texture: target(TARGET + 0x800) })?) }
+    let old = b.g.read(Slice { texture: older() })?
+    let covered = b.g.work().since(before).covered
+    let said = b.g.take_uncovered()
+    assert std.text.join(said, ", ") == ""
+    b.close()?
+    (out, old, covered)
+}
+
+test "a draw that covers its target needs nothing moved, and others do" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let wrong: Vec<str> = []
+        for t in ALL_TWISTS {
+            let (moved, skipped, checked) = (try after_twist(t, .Move), try after_twist(t, .Skip), try after_twist(t, .Check))
+            if moved is .Err(e) {
+                wrong.push("$t: ${e.problem}")
+                continue
+            }
+            let (a, x, y) = (moved?, skipped?, checked?)
+            if a.2 != 0 || a.0 != x.0 || a.1 != x.1 || a.0 != y.0 || a.1 != y.1 { wrong.push("$t: other pixels") }
+            let want: u64 = if t.is_covered() { 1 } else { 0 }
+            if x.2 != want || y.2 != want { wrong.push("$t: ${x.2} and ${y.2} covered") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    } }
+}

@@ -1,0 +1,441 @@
+/// Proves that a draw paints every pixel of a target, so that what was there before doesn't matter. Such a draw
+/// is the same as one after a clear of the whole target, and a clear needs nothing moved (see `moves.blood`).
+/// The proof is for what post-processing does: one triangle over everything, with a vertex shader that hardly
+/// changes its place. That shader runs here, on what the GPU has in its buffers. Whatever isn't understood, or
+/// isn't exact enough, is no proof.
+namespace gfx
+
+/// A draw of three vertices.
+@derive(Copy)
+struct Few { first: u32, base: i32, indexed: bool, restart: bool, shape: Shape }
+
+/// What is known of a word in a shader.
+@derive(Copy)
+enum Known {
+    Nothing
+    /// Its bits.
+    Exact(u32)
+    /// A float at most `off` from `value` on any GPU, whichever way it rounds.
+    Near { value: f64, off: f64 }
+}
+
+/// Where a pointer in a shader goes.
+@derive(Copy)
+priv enum Pointer {
+    None
+    All(u64)
+    Part { of: u64, part: u64 }
+    /// Somewhere that isn't followed.
+    Somewhere
+}
+
+/// A corner of a triangle before the division by `w`.
+@derive(Copy)
+struct Corner { x: (f64, f64), y: (f64, f64), z: (f64, f64), w: (f64, f64) }
+
+/// Longer shaders do more than this.
+priv const MOST_WORDS: u64 = 4096
+/// How much a float operation can be off, relative to its result. Rounding can go either way.
+priv const ROUNDING: f64 = 0.00000011920929
+/// Smaller floats can become 0.
+priv const TINY: f64 = 0.000000000000000000000000000000000000011754944
+/// How far inside the triangle the middle of each pixel must be, in pixels. For a triangle that just covers the
+/// target it's half a pixel. `MOST_OFF` is how much of this the corners can be off.
+priv const INSIDE: f64 = 0.25
+priv const MOST_OFF: f64 = 0.0625
+
+fn Known.float(k: Known) -> Option<(f64, f64)> {
+    let (value, off) = match k {
+        .Nothing => return .None
+        .Near { value, off } => (value, off)
+        .Exact(bits) => {
+            if bits >> 23 & 255 == 255 { return .None }
+            let v = std.f32.from_bits(bits).to_f64()
+            (v, if v != 0.0 && size_of(v) < TINY { TINY } else { 0.0 })
+        }
+    }
+    // An infinite one is of no use either.
+    if size_of(value) + off < 1.0e30 { .Some((value, off)) } else { .None }
+}
+
+priv fn size_of(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
+
+/// The result of an operation on floats that are off by some, which makes it off by `off` before rounding.
+priv fn rounded(value: f64, off: f64) -> Known {
+    // Only an exact 0 stays exact.
+    if value == 0.0 && off == 0.0 { return .Exact(0) }
+    .Near { value, off: off + (size_of(value) + off) * ROUNDING + TINY }
+}
+
+priv fn sum(a: Known, b: Known, sign: f64) -> Known {
+    let .Some(x) = a.float() else { return .Nothing }
+    let .Some(y) = b.float() else { return .Nothing }
+    rounded(x.0 + y.0 * sign, x.1 + y.1)
+}
+
+priv fn product(a: Known, b: Known) -> Known {
+    let .Some(x) = a.float() else { return .Nothing }
+    let .Some(y) = b.float() else { return .Nothing }
+    rounded(x.0 * y.0, size_of(x.0) * y.1 + size_of(y.0) * x.1 + x.1 * y.1)
+}
+
+priv fn negative(a: Known) -> Known {
+    match a {
+        .Nothing => .Nothing
+        .Exact(bits) => .Exact(bits ^ 0x8000_0000)
+        .Near { value, off } => .Near { value: 0.0 - value, off }
+    }
+}
+
+priv const NOTHING: [Known; 4] = [.Nothing, .Nothing, .Nothing, .Nothing]
+
+/// Whether a vertex shader is one that `position_from` can follow, as far as that is clear without its inputs.
+fn can_follow(words: [u32]) -> bool {
+    if words.len() > MOST_WORDS { return false }
+    let functions: u64 = 0
+    let at: u64 = 5
+    while at < words.len() {
+        let n = (words[at] >> 16).to_u64()
+        if n == 0 || at + n > words.len() { return false }
+        match words[at] & 0xFFFF {
+            54 => { functions += 1 }
+            // Phi, merges, branches, a switch, kill, unreachable, calls and copies of memory.
+            245 | 246 | 247 | 249 | 250 | 251 | 252 | 255 | 57 | 63 | 64 => { return false }
+            // A block with a position in it.
+            72 => { if n > 3 && words[at + 3] == 11 { return false } }
+            _ => {}
+        }
+        at += n
+    }
+    functions == 1
+}
+
+/// What a vertex shader without branches gives as the position. `inputs` are its attributes by location.
+fn position_from(words: [u32], inputs: [(u32, [Known; 4])]) -> [Known; 4] {
+    let ids = words[3].to_u64()
+    // By id: what it is, where it points, how many floats or words its type has, what a pointer type points to,
+    // and what a variable holds.
+    let known = [NOTHING for _ in 0..ids]
+    let pointers = [Pointer.None for _ in 0..ids]
+    let sizes = [0u32 for _ in 0..ids]
+    let pointees = [0u64 for _ in 0..ids]
+    let held = [NOTHING for _ in 0..ids]
+    let locations: Vec<(u64, u32)> = []
+    let builtins: Vec<(u64, u32)> = []
+    let position: Option<u64> = .None
+    let inside = false
+    let at: u64 = 5
+    while at < words.len() {
+        let n = (words[at] >> 16).to_u64()
+        let w = words[at..at + n]
+        at += n
+        let code = w[0] & 0xFFFF
+        // Types have their id first, and what makes something has it after its type.
+        let (of, id) = (if n > 1 { w[1].to_u64() } else { 0 }, if n > 2 { w[2].to_u64() } else { 0 })
+        match code {
+            71 => {
+                if w[2] == 30 { locations.push((of, w[3])) }
+                if w[2] == 11 { builtins.push((of, w[3])) }
+            }
+            // Whole numbers and floats of 32 bits.
+            21 | 22 => { sizes[of] = if w[2] == 32 { 1 } else { 0 } }
+            23 => { sizes[of] = if sizes[w[2].to_u64()] == 1 && w[3] <= 4 { w[3] } else { 0 } }
+            32 => { pointees[of] = w[3].to_u64() }
+            43 => { if sizes[of] == 1 { known[id][0] = .Exact(w[3]) } }
+            44 | 80 => {
+                // Only from single words, not from shorter vectors.
+                if sizes[of] > 1 && n - 3 == sizes[of].to_u64() { for k in 3..n { known[id][k - 3] = known[w[k].to_u64()][0] } }
+            }
+            54 => { inside = true }
+            59 => {
+                pointers[id] = if sizes[pointees[of]] > 0 { .All(id) } else { .Somewhere }
+                if n > 4 { held[id] = known[w[4].to_u64()] }
+                let builtin: Option<u32> = .None
+                for b in builtins { if b.0 == id { builtin = .Some(b.1) } }
+                if w[3] == 1 && builtin.is_none() {
+                    for l in locations { if l.0 == id { for i in inputs { if i.0 == l.1 { held[id] = i.1 } } } }
+                }
+                if w[3] == 3 && builtin is .Some(b) {
+                    if b == 0 { position = .Some(id) }
+                    // The size of a point doesn't matter. A layer or how it's clipped does.
+                    if b > 1 { return NOTHING }
+                }
+            }
+            65 => {
+                pointers[id] = .Somewhere
+                if n == 5 && pointers[w[3].to_u64()] is .All(from) && known[w[4].to_u64()][0] is .Exact(part) && part < 4 { pointers[id] = .Part { of: from, part: part.to_u64() } }
+            }
+            61 => {
+                match pointers[w[3].to_u64()] {
+                    .All(from) => { known[id] = held[from] }
+                    .Part { of: from, part } => { known[id][0] = held[from][part] }
+                    _ => {}
+                }
+            }
+            62 => {
+                let from = known[w[2].to_u64()]
+                match pointers[of] {
+                    .All(to) => { held[to] = from }
+                    .Part { of: to, part } => { held[to][part] = from[0] }
+                    // It could be anything that is held.
+                    _ => { return NOTHING }
+                }
+            }
+            81 => { if n == 5 && w[4] < 4 { known[id][0] = known[w[3].to_u64()][w[4].to_u64()] } }
+            124 => { if sizes[of] > 0 && sizes[of] <= 4 { known[id] = known[w[3].to_u64()] } }
+            127 => { for k in 0..4u64 { known[id][k] = negative(known[w[3].to_u64()][k]) } }
+            129 => { for k in 0..4u64 { known[id][k] = sum(known[w[3].to_u64()][k], known[w[4].to_u64()][k], 1.0) } }
+            131 => { for k in 0..4u64 { known[id][k] = sum(known[w[3].to_u64()][k], known[w[4].to_u64()][k], -1.0) } }
+            133 => { for k in 0..4u64 { known[id][k] = product(known[w[3].to_u64()][k], known[w[4].to_u64()][k]) } }
+            253 => { return if position is .Some(p) { held[p] } else { NOTHING } }
+            248 | 56 => {}
+            _ => {
+                // Nothing is known of what it makes. If it could write a variable, that's the end of it.
+                if inside { for k in 1..n { if w[k].to_u64() < ids && !(pointers[w[k].to_u64()] is .None) { return NOTHING } } }
+            }
+        }
+    }
+    NOTHING
+}
+
+/// Which colour targets a fragment shader writes for every pixel of a triangle: before each of its ends, and
+/// without leaving out any pixels or samples.
+fn always_written(words: [u32]) -> [bool; 8] {
+    let none = [false; 8]
+    let out = [true; 8]
+    let locations: Vec<(u32, u32)> = []
+    let outputs: Vec<(u32, u32)> = []
+    let (functions, ends) = (0u64, 0u64)
+    let here = [false; 8]
+    let at: u64 = 5
+    while at < words.len() {
+        let n = (words[at] >> 16).to_u64()
+        if n == 0 || at + n > words.len() { return none }
+        let w = words[at..at + n]
+        at += n
+        match w[0] & 0xFFFF {
+            54 => { functions += 1 }
+            // Leaving out pixels in the ways there are, and calls, which could do it.
+            252 | 255 | 4416 | 5380 | 57 => { return none }
+            71 => {
+                if w[2] == 30 { locations.push((w[1], w[3])) }
+                // The sample mask.
+                if w[2] == 11 && w[3] == 20 { return none }
+            }
+            72 => { if n > 4 && w[3] == 11 { return none } }
+            59 => { if w[3] == 3 { for l in locations { if l.0 == w[2] && l.1 < 8 { outputs.push(l) } } } }
+            248 => { here = none }
+            62 => { for o in outputs { if o.0 == w[1] { here[o.1.to_u64()] = true } } }
+            253 => {
+                ends += 1
+                for k in 0..8u64 { out[k] = out[k] && here[k] }
+            }
+            _ => {}
+        }
+    }
+    if functions == 1 && ends > 0 { out } else { none }
+}
+
+/// Whether a triangle covers the middle of every pixel of a target, which the viewport must hold.
+fn triangle_covers(corners: [Corner; 3], v: Viewport, r: Raster, width: u32, height: u32) -> bool {
+    let (left, top) = (v.x.to_f64(), v.y.to_f64())
+    let (right, bottom) = (left + v.width.to_f64(), top + v.height.to_f64())
+    let (w, h) = (width.to_f64(), height.to_f64())
+    // It can be upside down, but not mirrored.
+    if !(left <= 0.0 && right >= w && std.num.min(top, bottom) <= 0.0 && std.num.max(top, bottom) >= h) { return false }
+    let most = 16384.0
+    if !(left >= -most && right <= most && top >= -most && top <= most && bottom >= -most && bottom <= most) { return false }
+    let at: [(f64, f64); 3] = [(0.0, 0.0); 3]
+    for k in 0..3u64 {
+        let c = corners[k]
+        let low = c.w.0 - c.w.1
+        if !(low > 0.001) { return false }
+        // Nothing of it is in front of the near or behind the far plane.
+        if !(r.clamp_depth || c.z.0 - c.z.1 >= 0.0 && c.z.0 + c.z.1 <= low) { return false }
+        let (x, y) = (c.x.0 / c.w.0, c.y.0 / c.w.0)
+        // Far away the GPU's own numbers get coarse.
+        if !(size_of(x) <= 8.0 && size_of(y) <= 8.0) { return false }
+        let (off_x, off_y) = ((c.x.1 + size_of(x) * c.w.1) / low, (c.y.1 + size_of(y) * c.w.1) / low)
+        if !(off_x * size_of(right - left) * 0.5 <= MOST_OFF && off_y * size_of(bottom - top) * 0.5 <= MOST_OFF) { return false }
+        at[k] = (left + (x + 1.0) * 0.5 * (right - left), top + (y + 1.0) * 0.5 * (bottom - top))
+    }
+    // Positive if it goes clockwise on the screen, where y is down.
+    let area = (at[1].0 - at[0].0) * (at[2].1 - at[0].1) - (at[2].0 - at[0].0) * (at[1].1 - at[0].1)
+    if !(size_of(area) >= 1.0) { return false }
+    let front = area > 0.0 == r.front_clockwise
+    let seen = match r.cull {
+        .None => true
+        .Back => front
+        .Front => !front
+        .Both => false
+    }
+    if !seen { return false }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 }
+    for k in 0..3u64 {
+        let (a, b) = (at[k], at[(k + 1) % 3])
+        let (x, y) = (b.0 - a.0, b.1 - a.1)
+        let long = std.num.max(size_of(x), size_of(y))
+        let middles: [(f64, f64)] = [(0.5, 0.5), (w - 0.5, 0.5), (0.5, h - 0.5), (w - 0.5, h - 0.5)]
+        for p in middles {
+            // The length of an edge is at most this, which only makes the test stricter.
+            if !((x * (p.1 - a.1) - y * (p.0 - a.0)) * sign >= INSIDE * 1.4143 * long) { return false }
+        }
+    }
+    true
+}
+
+/// The bits of `write_mask` for the parts a format has.
+priv fn Format.all_parts(f: Format) -> u32 {
+    match f {
+        .R8 | .R8Snorm | .R8Uint | .R8Sint | .R16 | .R16Snorm | .R16Uint | .R16Sint | .R16Float | .R32Uint | .R32Sint | .R32Float => 1
+        .Rg8 | .Rg8Snorm | .Rg8Uint | .Rg8Sint | .Rg16 | .Rg16Snorm | .Rg16Uint | .Rg16Sint | .Rg16Float | .Rg32Uint | .Rg32Sint | .Rg32Float => 3
+        .R11g11b10Float => 7
+        _ => 15
+    }
+}
+
+/// Which colour targets a draw that is about to open a pass covers, of those whose memory has something newer.
+/// Everything else it uses must be up to date already. What it uses is `spans`.
+fn Gpu.covered_targets(mut g: Gpu, program: u32, spans: [Span]) -> Vec<u64> needs { Native, Tiling } fails { Error } {
+    let out: Vec<u64> = []
+    let .Some(few) = g.few else { return out }
+    let d = g.state.depth_state
+    if d.on || d.stencil_on || g.programs[program].writes { return out }
+    for k in 0..g.state.colors.len() {
+        if g.programs[program].always[k] && g.state.clear_colors[k].is_none() && g.can_replace(k, spans)? { out.push(k) }
+    }
+    if out.is_empty() { return out }
+    let .Some(corners) = g.corners(program, few) else { return [] }
+    let (width, height) = g.state.size()
+    let raster = Raster { clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, ..g.state.raster }
+    if !triangle_covers(corners, g.state.viewport, raster, width, height) { return [] }
+    // If the draw is refused after all, it must be before anything is lost.
+    let _ = g.pipeline(g.pipeline_key(program, few.shape, few.restart))?
+    out
+}
+
+/// Whether nothing but the shape of a draw keeps it from replacing all of a target, and that would save a move.
+priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Tiling } fails { Error } {
+    let target = g.state.colors[k]
+    let t = target.texture
+    if t.levels != 1 || t.layers != 1 || t.depth != 1 || t.samples != 1 || !g.state.covers(target) { return false }
+    let b = if k < g.state.blends.len() { g.state.blends[k] } else { Blend {} }
+    let parts = t.format.all_parts()
+    if b.on || b.write_mask & parts != parts { return false }
+    let span = t.span()?
+    // Without anything newer there is nothing to move.
+    let own = g.known.lookup(Texture { format: t.format.plain(), ..t })
+    let newer = false
+    for n in g.ahead { newer = if own == .Some(n) { false } else { newer || g.images[n].span.overlaps(span) } }
+    if !newer { return false }
+    // What shaders wrote there or is on its way may be all there is of something between the rows.
+    for s in g.slots { for l in s.landings { if l.span.overlaps(span) { return false } } }
+    for w in g.writers { for s in g.buffers[w].written { if s.overlaps(span) { return false } } }
+    for s in spans { if s.overlaps(span) { return false } }
+    for n in 0..g.state.colors.len() { if n != k && g.state.colors[n].texture.span()?.overlaps(span) { return false } }
+    if g.state.depth is .Some(d) && d.texture.span()?.overlaps(span) { return false }
+    true
+}
+
+/// Where the draw's three vertices go.
+priv fn Gpu.corners(mut g: Gpu, program: u32, few: Few) -> Option<[Corner; 3]> needs { C, std.Unsafe } {
+    if g.programs[program].follow.is_empty() { return .None }
+    let nowhere = (0.0f64, 0.0f64)
+    let out = [Corner { x: nowhere, y: nowhere, z: nowhere, w: nowhere }; 3]
+    for n in 0..3u32 {
+        let .Some(vertex) = g.vertex_number(few, n) else { return .None }
+        let inputs: Vec<(u32, [Known; 4])> = []
+        for a in g.state.attributes { inputs.push((a.location, g.attribute(a, vertex))) }
+        let p = position_from(g.programs[program].follow, inputs)
+        let .Some(x) = p[0].float() else { return .None }
+        let .Some(y) = p[1].float() else { return .None }
+        let .Some(z) = p[2].float() else { return .None }
+        let .Some(w) = p[3].float() else { return .None }
+        out[n.to_u64()] = Corner { x, y, z, w }
+    }
+    .Some(out)
+}
+
+/// The number of a draw's `n`th vertex.
+priv fn Gpu.vertex_number(mut g: Gpu, few: Few, n: u32) -> Option<u64> needs { C, std.Unsafe } {
+    let at = few.first.to_u64() + n.to_u64()
+    if !few.indexed { return .Some(at) }
+    let .Some(s) = g.state.indices else { return .None }
+    let bytes: u64 = if g.state.wide_indices { 4 } else { 2 }
+    let .Some(from) = g.gpus_bytes(s, at * bytes, bytes) else { return .None }
+    let index = if g.state.wide_indices { load<u32>(from) } else { load<u16>(from).to_u32() }
+    // The highest one can mean that another shape starts.
+    if index == (if g.state.wide_indices { 0xFFFF_FFFFu32 } else { 0xFFFF }) { return .None }
+    let vertex = index.to_i64() + few.base.to_i64()
+    if vertex < 0 { .None } else { .Some(vertex.to_u64()) }
+}
+
+/// What the shader gets for an attribute of a vertex. Parts that the format doesn't have are 0, 0, 0, 1.
+priv fn Gpu.attribute(mut g: Gpu, a: Attribute, vertex: u64) -> [Known; 4] needs { C, std.Unsafe } {
+    let parts: u64 = match a.format {
+        .R32Float => 1
+        .Rg32Float => 2
+        .Rgb32Float => 3
+        .Rgba32Float => 4
+        _ => return NOTHING
+    }
+    let k = a.buffer.to_u64()
+    if k >= g.state.streams.len() || g.state.streams[k].per_instance { return NOTHING }
+    let .Some(s) = g.state.vertices[k] else { return NOTHING }
+    let .Some(from) = g.gpus_bytes(s, vertex * g.state.streams[k].stride.to_u64() + a.offset.to_u64(), parts * 4) else { return NOTHING }
+    let out: [Known; 4] = [.Exact(0), .Exact(0), .Exact(0), .Exact(0x3F80_0000)]
+    for n in 0..parts { out[n] = .Exact(load<u32>(from + n * 4)) }
+    out
+}
+
+/// The bytes at `at` in a bound range as the GPU has them, if it's sure which: only the guest wrote there, and
+/// the copy that shows what the GPU got is of now. If the GPU wrote them, they're only known once it's done.
+priv fn Gpu.gpus_bytes(mut g: Gpu, bound: Span, at: u64, bytes: u64) -> Option<u64> {
+    if at + bytes > bound.bytes || !g.is_apart(bound) { return .None }
+    let .Some(k) = g.holder(bound) else { return .None }
+    if g.buffers[k].fresh { return .None }
+    .Some(g.buffers[k].shadow + (bound.at - g.buffers[k].span.at) + at)
+}
+
+/// What to do about draws that cover a target.
+@derive(Copy, Eq, Show)
+pub enum Covering {
+    /// Move what is in the target's memory all the same.
+    Move
+    Skip
+    /// Skip it, and draw each of them twice to see whether it was right. Slow.
+    Check
+}
+
+pub fn Gpu.set_covering(mut g: Gpu, how: Covering) { g.covering = how }
+
+/// What `Covering.Check` found since the last time somebody asked.
+pub fn Gpu.take_uncovered(mut g: Gpu) -> Vec<str> { std.mem.take(mut g.uncovered) }
+
+// Checking it.
+
+/// Draws once more, over other colours than the ones a covered target had before. What is there afterwards must
+/// be the same, or the target wasn't covered.
+fn Gpu.check_covered(mut g: Gpu, c: Command, targets: [u64]) needs { Native, Tiling } fails { Error } {
+    if g.state.counting { return }
+    let first = [g.contents(g.state.colors[k])? for k in targets]
+    for k in targets { g.state.clear_colors[k] = .Some([0x3F80_0000; 4]) }
+    g.draw_once(c)?
+    for n in 0..targets.len() {
+        let slice = g.state.colors[targets[n]]
+        if g.contents(slice)? != first[n] {
+            g.work.uncovered += 1
+            g.uncovered.push("program ${g.state.program ?? 0} doesn't cover ${slice.texture.short()}, but it looked like it")
+        }
+    }
+}
+
+/// What a target has now, after everything recorded so far.
+priv fn Gpu.contents(mut g: Gpu, slice: Slice) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+    g.leave_pass()?
+    g.keep(slice)?
+    let now = g.submission
+    g.flush()?
+    g.finish(now)?
+    std.mem.take(mut g.kept)
+}

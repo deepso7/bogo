@@ -385,9 +385,14 @@ priv fn take_frame(r: Renderer, sink: Sink, to: u64) needs { host.C, std.Unsafe 
 // The thread
 
 /// How many frames of sound to be ahead of what is heard: three of the renderer's. After each time that
-/// wasn't enough it is half as many more, up to a fifth of a second.
+/// wasn't enough it is half as many more, up to a fifth of a second. `Timing.ease` takes it back.
 priv const FEWEST_AHEAD: u64 = 3 * FRAME
 priv const MOST_AHEAD: u64 = 40 * FRAME
+
+/// How long the lead is watched before it gets shorter. Twice as long after each time that the sound ran
+/// out, so that a machine that stalls now and then has a stall in what is watched.
+priv const FIRST_WATCH_NS: u64 = 10_000_000_000
+priv const LONGEST_WATCH_NS: u64 = 640_000_000_000
 
 /// How long after a frame the next one is due, when the thread is `there` frames ahead and should be
 /// `ahead`. A device takes sound in larger pieces than a frame. Frames made as fast as it takes them would
@@ -428,10 +433,15 @@ struct Timing {
     /// What the machine had played when that last changed, and when it was.
     heard: u64
     moved: u64
+    /// Since when the lead is watched, for how long, and the fewest frames that were left in that time
+    /// when the next ones came.
+    watched: u64
+    watch: u64
+    fewest: u64
 }
 
 fn new_timing(now: u64) -> Timing {
-    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now }
+    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now, watched: now, watch: FIRST_WATCH_NS, fewest: MOST_AHEAD }
     t.fill(now)
     t
 }
@@ -470,7 +480,27 @@ fn Timing.ran_out(mut t: Timing, now: u64) {
     if t.filling { return }
     t.late += 1
     t.ahead = std.num.min(t.ahead + t.ahead / 2, MOST_AHEAD)
+    t.watch = std.num.min(t.watch * 2, LONGEST_WATCH_NS)
     t.fill(now)
+}
+
+/// `left` frames were still there when the next ones came. A lead that was never needed whole gives up
+/// half of what was left at the worst moment beyond one frame, so that moment would have gone well with the
+/// shorter lead too. Nothing is dropped: the pace takes it back a tenth slower.
+fn Timing.ease(mut t: Timing, now: u64, left: u64) {
+    if t.filling || t.full {
+        t.watch_again(now)
+        return
+    }
+    t.fewest = std.num.min(t.fewest, std.num.min(left, t.ahead))
+    if now - t.watched < t.watch { return }
+    t.ahead = std.num.max(t.ahead - std.u64.saturating_sub(t.fewest, FRAME) / 2, FEWEST_AHEAD)
+    t.watch_again(now)
+}
+
+priv fn Timing.watch_again(mut t: Timing, now: u64) {
+    t.watched = now
+    t.fewest = MOST_AHEAD
 }
 
 /// As important as Android's own threads for sound.
@@ -517,14 +547,14 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
         c.release(r)
 
         let is_silent = volume == 0.0 && next == 0.0
-        let was_late = locked(line) { =>
-            if timing.full && is_silent { return false }
-            let empty = ahead_of(line, clock, i) == 0
+        let left = locked(line) { =>
+            if timing.full && is_silent { return there }
+            let left = ahead_of(line, clock, i)
             add_rendered(line, clock, i, to, FRAME, volume, next)
-            empty
+            left
         }
         volume = next
-        if was_late && !is_silent && !closing { timing.ran_out(host.clock_time(clock)) }
+        if left == 0 && !is_silent && !closing { timing.ran_out(host.clock_time(clock)) } else { timing.ease(now, left) }
         if works { count += 1 }
         if count == LONG_ENOUGH || closing {
             let gaps_now = gaps(line) ?? gaps_before + timing.late.to_u64()

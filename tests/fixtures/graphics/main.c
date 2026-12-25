@@ -1,5 +1,5 @@
-// The GPU interface in gfx.h: arguments, pictures, fences, four threads at once on 4 KB stacks, and
-// a refused shader. Returns 0, or the number of the first test that failed.
+// The GPU interface in gfx.h: arguments, pictures, fences, four threads at once on 4 KB stacks, a
+// refused shader and a refused target. Returns 0, or the number of the first test that failed.
 //
 // With 1 or 2 as the host's argument it does what an app must survive, for tests/scene.py: 1 shows a
 // picture and then sleeps for ever, and 2 goes on showing pictures until another thread crashes.
@@ -28,10 +28,10 @@ static struct gfx_texture target_of(struct area *a) {
     return (struct gfx_texture){.at = a->target, .format = GFX_RGBA8, .width = SIDE, .height = SIDE, .layers = 1, .levels = 1, .layout = 2};
 }
 
-// Draws the right half of the target in a shade of grey, and answers the fence. State is shared by
-// all lists, so each sets everything.
-static NOINLINE u64 paint(struct area *a, u32 shade) {
-    u64 list = bogo_gfx_begin(), bad = list == GFX_FAILED;
+// Draws the right half of the target in a shade of grey. State is shared by all lists, so each sets
+// everything.
+static NOINLINE u64 add_picture(u64 list, struct area *a, u32 shade) {
+    u64 bad = 0;
     float v = (float)shade / 255.0f, box[8] = {0, -1, 1, 2, v, v, v, 1};
     for (u32 i = 0; i < 8; i++) a->box[i] = box[i];
     bad |= GFX(targets, list, .color_count = 1, .colors = {target_of(a)});
@@ -43,8 +43,18 @@ static NOINLINE u64 paint(struct area *a, u32 shade) {
     bad |= GFX(uniform, list, .at = a->box, .size = 32, .stage = GFX_VERTEX, .slot = 1);
     bad |= gfx_use_program(list, program);
     bad |= GFX(clear_color, list, .color = {0, 0, 0, 1});
-    bad |= GFX(draw, list, .shape = GFX_TRIANGLES, .count = 6, .instances = 1);
-    bad |= GFX(read_texture, list, .texture = target_of(a), .to = a->result, .stride = SIDE * 4);
+    return bad | GFX(draw, list, .shape = GFX_TRIANGLES, .count = 6, .instances = 1);
+}
+
+static NOINLINE u64 add_result(u64 list, struct area *a) {
+    return GFX(read_texture, list, .texture = target_of(a), .to = a->result, .stride = SIDE * 4);
+}
+
+// Answers the fence.
+static u64 paint(struct area *a, u32 shade) {
+    u64 list = bogo_gfx_begin(), bad = list == GFX_FAILED;
+    bad |= add_picture(list, a, shade);
+    bad |= add_result(list, a);
     return bad ? GFX_FAILED : bogo_gfx_submit(list);
 }
 
@@ -131,6 +141,25 @@ static int refused_shader(void) {
     return draws();
 }
 
+// What was meant for it is left out, however much that is, and the pictures before and after it are whole.
+static int refused_target(void) {
+    u64 list = bogo_gfx_begin();
+    CHECK(list != GFX_FAILED);
+    CHECK(add_picture(list, &areas[0], 120) == 0);
+    // One texture can't be two targets.
+    CHECK(GFX(targets, list, .color_count = 2, .colors = {target_of(&areas[0]), target_of(&areas[0])}) == 0);
+    CHECK(GFX(clear_color, list, .color = {1, 1, 1, 1}) == 0);
+    for (u32 i = 0; i < 20; i++) CHECK(GFX(draw, list, .shape = GFX_TRIANGLES, .count = 6, .instances = 1) == 0);
+    CHECK(add_picture(list, &areas[1], 150) == 0);
+    // Only now, to see whether anything landed in the first one later.
+    CHECK(add_result(list, &areas[0]) == 0 && add_result(list, &areas[1]) == 0);
+    u64 fence = bogo_gfx_submit(list);
+    CHECK(fence != GFX_FAILED && bogo_gfx_wait(fence, 60 * SECOND) == 0);
+    CHECK(is_painted(&areas[0], 120));
+    CHECK(is_painted(&areas[1], 150));
+    return 1;
+}
+
 static void show(void) {
     struct gfx_texture t = target_of(&areas[0]);
     paint(&areas[0], 200);
@@ -165,7 +194,7 @@ HIDDEN int fixture_entry(void) {
     }
     if (bogo_gfx_memory(areas, sizeof areas) != 0 || bogo_gfx_memory(corners, sizeof corners) != 0) return 1;
     if (bogo_host_argument() != 0) return be_difficult(bogo_host_argument());
-    int (*const tests[])(void) = {bad_arguments, draws, presents, many_threads, refused_shader};
+    int (*const tests[])(void) = {bad_arguments, draws, presents, many_threads, refused_shader, refused_target};
     for (u32 i = 0; i < sizeof tests / sizeof tests[0]; i++) if (!tests[i]()) return (int)i + 2;
     return 0;
 }

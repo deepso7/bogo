@@ -198,6 +198,12 @@ fn Gpu.do_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 /// Ends the render pass, if there is one, after clears no draw came after.
 fn Gpu.leave_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.do_clears()?
+    g.end_pass()
+}
+
+/// Ends the render pass, if there is one, for a draw that opens it again. Clears go on waiting for that:
+/// done now, they would take a pass of their own, whose result the next has to load.
+fn Gpu.end_pass(mut g: Gpu) needs { Native, Tiling } {
     if g.state.drawing {
         g.end_query()
         g.d.f.cmd_end_render_pass(g.commands())
@@ -480,13 +486,20 @@ priv fn Gpu.find_image_texels(mut g: Gpu, stage: Stage, slot: ImageSlot) -> Texe
     TexelsFound { buffer: g.buffer(t.span)?, span: t.span, format, binding: slot.binding, image: true, written: slot.written }
 }
 
+/// A shader that looks at a target must see it cleared.
+priv fn Gpu.end_pass_to_use(mut g: Gpu, t: Texture) needs { Native, Tiling } fails { Error } {
+    let target = g.state.depth is .Some(d) && d.texture.span()?.overlaps(t.span()?)
+    for c in g.state.colors { target = target || c.texture.span()?.overlaps(t.span()?) }
+    if target { g.leave_pass()? } else { g.end_pass() }
+}
+
 priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled needs { Native, Tiling } fails { Error } {
     let t = g.bound_texture(stage, slot)?
     let range_ = sampled_range(t.view_, slot) catch { Error { problem, .. } => { fail bad("slot ${slot.slot} of the $stage shader: $problem") } }
     let k = g.image(t.view_.texture)?
     let how = g.state.use_of(k, SAMPLED)
     if !g.images[k].is_ready(range_, how) || how.writes && !g.state.drawing {
-        g.leave_pass()?
+        g.end_pass_to_use(t.view_.texture)?
         g.use_image(g.commands(), k, range_, how)
     }
     g.images[k].used = g.submission
@@ -505,7 +518,7 @@ priv fn Gpu.find_image(mut g: Gpu, stage: Stage, slot: ImageSlot) -> ImageFound 
     let k = g.storage_image(t)?
     let next = if slot.written { STORED } else { LOADED }
     if slot.written || !g.images[k].is_ready(range_, next) {
-        g.leave_pass()?
+        g.end_pass_to_use(t)?
         g.use_image(g.commands(), k, range_, next)
     }
     if slot.written { g.mark_ahead(k) }

@@ -22,21 +22,31 @@ priv enum Twist {
     // Just past the far plane, for one corner or because `w` is just less, and where the depth or `w` may be off:
     // a sum or a product that doesn't fit a float, an operation without the mark, one that isn't correctly
     // rounded, and floats that a GPU may take for 0 or that aren't numbers.
+    // With a uniform added to the position, from the guest's memory or a constant, or written by a copy or a shader
+    // earlier in the list, or put there by the guest after a list that used another.
+    UniformStill, UniformConstant, UniformCopied, UniformComputed, UniformLater
+    // The same, but then it moves the triangle, or puts it just past the far plane.
+    UniformMoves, UniformCopiedMoves, UniformComputedMoves, UniformLaterMoves, UniformPast
+    // Values that aren't plain floats, a range that ends before what the shader reads, and a row that only the GPU
+    // knows. The bits of the first are those of a small whole number.
+    UniformDenormal, UniformInfinite, UniformNotANumber, UniformShort, UniformRow
     PastFar, CornerPastFar, LessW, SumOff, FarSumOff, ProductOff, WOff, Unmarked, UnmarkedZero, Fused, Divided, Denormal, DenormalInput, Infinite, NotANumber
 }
 
 /// Whether the move is skipped.
 priv fn Twist.is_covered(t: Twist) -> bool {
     t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .AddsToOther | .FirstLevel | .SecondLevel
-    | .OnFar | .OnNear | .BelowZero | .Difference
+    | .OnFar | .OnNear | .BelowZero | .Difference | .UniformStill | .UniformConstant | .UniformCopied | .UniformComputed | .UniformLater
 }
 
-priv const ALL_TWISTS: [Twist; 71] = [
+priv const ALL_TWISTS: [Twist; 86] = [
     .None, .Indexed, .WideIndices, .Base, .Doubled, .UpsideDown, .CullsBack, .OtherBuffer, .Counted, .NoAlpha, .GuestVertices, .LaterVertices
     .Shifted, .Slanted, .Small, .Culled, .TooNear, .TooFar, .Behind, .Blended, .Masked, .Scissored, .SmallViewport, .DepthTested, .StencilTested
     .Discards, .BranchDiscards, .WritesBuffer, .Instances, .TwoTriangles, .Strip, .Uniform, .Branches, .PerInstance, .ShortFormat
     .ReadsTarget, .VerticesInTarget, .GpuVertices, .GpuIndices, .TwoTargets, .FirstLevel, .SecondLevel, .SecondLevelScissored, .SecondLayer, .Mirrored, .ClippedAway, .CopyLands, .ShaderWrites, .SharesDepth, .WritesInBranch, .WritesOne, .AddsToOther
     .OnFar, .OnNear, .BelowZero, .Difference, .PastFar, .CornerPastFar, .LessW, .SumOff, .FarSumOff, .ProductOff, .WOff, .Unmarked, .UnmarkedZero, .Fused, .Divided, .Denormal, .DenormalInput, .Infinite, .NotANumber
+    .UniformStill, .UniformConstant, .UniformCopied, .UniformComputed, .UniformLater, .UniformMoves, .UniformCopiedMoves, .UniformComputedMoves, .UniformLaterMoves, .UniformPast
+    .UniformDenormal, .UniformInfinite, .UniformNotANumber, .UniformShort, .UniformRow
 ]
 
 priv const INDICES: u64 = VERTICES + 0x1000
@@ -81,6 +91,57 @@ priv fn Twist.sums(t: Twist) -> Option<[u32; 3]> {
         .DenormalInput | .Infinite | .NotANumber => [0, one, one]
         _ => return .None
     })
+}
+
+/// The four words of the uniform a shader adds to the position, or none.
+priv fn Twist.added(t: Twist) -> Option<[u32; 4]> {
+    let z: u32 = match t {
+        .UniformStill | .UniformConstant | .UniformCopied | .UniformComputed | .UniformLater | .UniformShort | .UniformRow => 0
+        .UniformMoves | .UniformCopiedMoves | .UniformComputedMoves | .UniformLaterMoves => return .Some([0x3D80_0000, 0, 0, 0])
+        // Added to 1, this gives the next float.
+        .UniformPast => 0x3400_0000
+        .UniformDenormal => 3
+        .UniformInfinite => 0xFF80_0000
+        .UniformNotANumber => 0x7FC0_0000
+        _ => return .None
+    }
+    .Some([0, 0, z, 0])
+}
+
+/// Adds the second row of uniform 2 to the position, or the row that the first one names. Another row goes to the
+/// fragment shader, which doesn't use it.
+fn adding_vertex(named: bool) -> Shader {
+    let w = Writer.new(0)
+    let (place, more) = (w.read(0), w.read(1))
+    let (f, of, u) = (w.m.f32_type(), w.vec4(), w.m.u32_type())
+    let block = w.m.words_block_type(4)
+    let id = w.m.global(.Uniform, block)
+    w.place(id, 5)
+    w.s.uniforms.push(UniformSlot { slot: 2, binding: 5, bytes: 64 })
+    let pointer = w.m.pointer_type(.Uniform, u)
+    let zero = w.m.u32(0)
+    let row = w.m.u32(1)
+    if named {
+        let at = w.m.op(.AccessChain, pointer, [id, zero, zero, zero])
+        row = w.m.op(.Load, u, [at])
+    }
+    let sums: Vec<spirv.Id> = []
+    for k in 0..4u32 {
+        let part = w.m.u32(k)
+        let at = w.m.op(.AccessChain, pointer, [id, zero, row, part])
+        let bits = w.m.op(.Load, u, [at])
+        let by = w.m.op(.Bitcast, f, [bits])
+        let from = w.m.extract(f, place, k)
+        let sum = w.m.op(.FAdd, f, [from, by])
+        w.m.decorate(sum, .NoContraction)
+        sums.push(sum)
+    }
+    let result = w.m.op(.CompositeConstruct, of, sums)
+    let last = w.uniform(9, 6, 4, 3)
+    w.position(result)
+    w.write(0, more)
+    w.write(1, last)
+    w.finish(.Vertex)
 }
 
 /// Leaves x and y as they are.
@@ -201,7 +262,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .Doubled => doubling_vertex()
         .Uniform => moving_vertex()
         .Branches => branching_vertex()
-        _ => if t.sums() is .Some(by) { calculating_vertex(t, by) } else { plain_vertex() }
+        _ => if t.sums() is .Some(by) { calculating_vertex(t, by) } else if t.added().is_some() { adding_vertex(t is .UniformRow) } else { plain_vertex() }
     }
     let fragment = match t {
         .Discards => leaving_fragment(false)
@@ -238,7 +299,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
             out
         }
         .TwoTriangles | .Strip => box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0])
-        _ => if t.sums().is_some() { large(0.0, 0.0, 1.0, 1.0, 1.0) } else { large() }
+        _ => if t.sums().is_some() || t.added().is_some() { large(0.0, 0.0, 1.0, 1.0, 1.0) } else { large() }
     }
     b.write(VERTICES, vertices)
     if t is .Base { b.write(VERTICES + 32, large()) }
@@ -350,6 +411,34 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .Strip => .Draw { shape: .TriangleStrip, first: 0, count: 4, instances: 1, first_instance: 0 }
         _ => draw(0, 3)
     })
+    if t.added() is .Some(row) {
+        // The last command is the draw. What it reads comes from here, or from a place that a copy or a shader fills,
+        // which has something else first: a large shift, or none.
+        let last = commands.pop() ?? draw(0, 3)
+        let right = words([1, 0, 0, 0, row[0], row[1], row[2], row[3], 0, 0, 0, 0, 0, 0, 0, 0])
+        let wrong = words([1, 0, 0, 0, if row[0] == 0 { 0x3E80_0000u32 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        let written = t is .UniformCopied | .UniformCopiedMoves | .UniformComputed | .UniformComputedMoves | .UniformLater | .UniformLaterMoves
+        b.write(SOURCE + 0x800, right)
+        b.write(UNIFORMS + 0x1000, if written { wrong } else { right })
+        // The shader that adds something to each word adds 0.
+        b.write(UNIFORMS + 0x2000, words([0, 0, 0, 0, 16]))
+        let span = Span { at: UNIFORMS + 0x1000, bytes: if t is .UniformShort { 24 } else { 64 } }
+        commands.push(if t is .UniformConstant { .SetConstants { stage: .Vertex, slot: 2, bytes: right.clone() } } else { .SetUniform { stage: .Vertex, slot: 2, span } })
+        commands.push(.SetUniform { stage: .Vertex, slot: 9, span: Span { at: UNIFORMS + 0x1000, bytes: 64 } })
+        if t is .UniformCopied | .UniformCopiedMoves { commands.push(.CopyBuffer { from: Span { at: SOURCE + 0x800, bytes: 64 }, to: UNIFORMS + 0x1000 }) }
+        if t is .UniformComputed | .UniformComputedMoves {
+            commands.push(.SetComputeProgram(add_))
+            add(mut commands, add_to(SOURCE + 0x800, UNIFORMS + 0x1000, 64, UNIFORMS + 0x2000))
+        }
+        if t is .UniformLater | .UniformLaterMoves {
+            // One that nobody has waited for draws with the other values.
+            add(mut commands, [.SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .None }, draw(0, 3), .SetTargets { colors: [Slice { texture: to }], depth: .None }])
+            b.g.submit(commands)?
+            b.write(UNIFORMS + 0x1000, right)
+            commands = []
+        }
+        commands.push(last)
+    }
     if t is .Counted { add(mut commands, [.StopCounting, .WriteCount { at: COPY }]) }
     let before = b.g.work()
     b.g.submit(commands)?
@@ -421,7 +510,7 @@ priv fn with_decoration(words: [u32], more: [u32]) -> Vec<u32> {
 test "a vertex shader that gives more than a position proves nothing" {
     let place: [Known; 4] = [.Exact(0), .Exact(0), .Exact(0), .Exact(0x3F80_0000)]
     let plain = plain_vertex().words
-    assert can_follow(plain) && position_from(plain, [(0, place)])[3] is .Exact(_)
+    assert can_follow(plain) && position_from(plain, [(0, place)], [])[3] is .Exact(_)
     // A block with a layer, a viewport's number, clip distances, or anything else that is built in.
     for builtin in [0u32, 3, 4, 9, 10] { assert !can_follow(with_decoration(plain, [72 | 5 << 16, 1, 0, 11, builtin])) }
     // Other things about a block don't matter.
@@ -438,7 +527,7 @@ test "a vertex shader that gives more than a position proves nothing" {
         w.m.decorate(out, .BuiltIn, .Some(9999))
         w.m.act(.Store, [out, one])
         let words = [if n == 9999 { builtin } else { n } for n in w.finish(.Vertex).words]
-        assert "$builtin ${position_from(words, [(0, place)])[3] is .Exact(_)}" == "$builtin ${builtin == 1}"
+        assert "$builtin ${position_from(words, [(0, place)], [])[3] is .Exact(_)}" == "$builtin ${builtin == 1}"
     }
 }
 
@@ -457,7 +546,7 @@ test "a calculated zero is known as a number, not by its bits" {
     let zeros: [Twist; 2] = [.OnNear, .BelowZero]
     let one = Known.Exact(0x3F80_0000)
     for t in zeros {
-        let z = position_from(calculating_vertex(t, t.sums() ?? [0; 3]).words, [(0, [one, one, one, one])])[2]
+        let z = position_from(calculating_vertex(t, t.sums() ?? [0; 3]).words, [(0, [one, one, one, one])], [])[2]
         assert "$t ${z is .Exact(_)} ${z.float() == .Some((0.0, 0.0))}" == "$t false true"
     }
 }
@@ -467,6 +556,56 @@ test "a float that a GPU may take for 0 isn't exact, even if the result fits" {
     let (_, normal) = product(.Exact(0x0080_0002), large_, true).float() ?? (0.0, 1.0)
     let (_, denormal) = product(.Exact(0x0040_0000), large_, true).float() ?? (0.0, 0.0)
     assert normal == 0.0 && denormal > 0.0
+}
+
+test "a uniform is a number only if every GPU takes it for the same" {
+    for bits in [0u32, 0x8000_0000, 0x0080_0000, 0x3F80_0000, 0xBF80_0000, 0x7F7F_FFFF, 0xFF7F_FFFF] { assert "$bits ${plain_float(bits) is .Exact(_)}" == "$bits true" }
+    for bits in [1u32, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7F80_0001, 0x7FC0_0000, 0xFFFF_FFFF] { assert "$bits ${plain_float(bits) is .Nothing}" == "$bits true" }
+}
+
+test "a proof is about the copies of uniforms that it read" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let program = b.g.add_program(adding_vertex(false), .Some(color_fragment()))?
+        b.write(VERTICES, large())
+        b.write(UNIFORMS, [0u8; 64])
+        let bound = Command.SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS, bytes: 64 } }
+        // Only a target with something newer in its memory has anything to give up.
+        b.g.submit([.SetTargets { colors: [Slice { texture: older() }], depth: .None }, .ClearColor { target: 0, value: BLACK }, .Signal(1)])?
+        let commands = setup(target(), program, 96)
+        add(mut commands, [.SetScissor(whole()), bound.clone(), .SetUniform { stage: .Vertex, slot: 9, span: Span { at: UNIFORMS, bytes: 64 } }])
+        b.g.submit(commands)?
+        // From here on it's as inside a list.
+        b.g.begin()?
+        let few = Few { first: 0, base: 0, indexed: false, restart: false, shape: .Triangles }
+        b.g.few = .Some(few)
+        // As a draw does first.
+        let _ = b.g.buffer(Span { at: VERTICES, bytes: 96 })?
+        assert b.g.covered_targets(program, [])? == [0] && b.g.has_same_copies()
+        // In the same submission, but the guest may have written.
+        b.g.touch(Span { at: UNIFORMS, bytes: 64 })
+        assert !b.g.has_same_copies()
+        assert b.g.covered_targets(program, [])? == [0] && b.g.has_same_copies()
+        b.g.end()?
+        b.g.begin()?
+        assert !b.g.has_same_copies()
+        // Not even if the next submission has its copy at the same place.
+        for n in 0..b.g.read_copies.len() {
+            let place = b.g.bound_place(.Vertex, b.g.read_copies[n].slot)?
+            b.g.read_copies[n].buffer = place.buffer
+            b.g.read_copies[n].offset = place.offset
+        }
+        assert !b.g.has_same_copies()
+        b.g.end()?
+        // One of several levels is given up too early for that.
+        let two = Texture { layout: .Tiled(0), levels: 2, ..target() }
+        b.g.submit([.SetTargets { colors: [Slice { texture: two }], depth: .None }, bound])?
+        b.g.begin()?
+        b.g.few = .Some(few)
+        assert b.g.covered_targets(program, [])?.is_empty()
+        b.g.end()?
+        b.close()?
+    } }
 }
 
 test "an extended instruction with a variable's number still lets a position be followed" {
@@ -491,7 +630,7 @@ test "an extended instruction with a variable's number still lets a position be 
             k += (words[k] >> 16).to_u64()
         }
         assert found == 1
-        assert "$given ${position_from(words, [(0, place)])[3] is .Exact(_)}" == "$given ${!given}"
+        assert "$given ${position_from(words, [(0, place)], [])[3] is .Exact(_)}" == "$given ${!given}"
     }
 }
 

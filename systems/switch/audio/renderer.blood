@@ -452,6 +452,9 @@ struct Timing {
     came_back: u32
     returned: u64
     lasting: u64
+    /// Frames made while the program was paused, and after how many returns that was.
+    made_paused: u64
+    paused_after: u32
     /// The lead for that time, once the sound ran out in it.
     on_return: u64
     /// Pauses since that was last looked at, and the longest lead that was needed after them and after those
@@ -469,7 +472,7 @@ struct Timing {
 }
 
 fn new_timing(now: u64, turns: u32) -> Timing {
-    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, late_silent: 0, was_dry: false, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0, came_back: host.returns_at(turns), returned: 0, lasting: 0, on_return: 0, returns: 0, has_learned: false, return_needed: 0, return_needed_before: 0, frame: 1, gap_frame: 0, gap_ns: 0 }
+    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, late_silent: 0, was_dry: false, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0, came_back: host.returns_at(turns), returned: 0, lasting: 0, made_paused: 0, paused_after: 0, on_return: 0, returns: 0, has_learned: false, return_needed: 0, return_needed_before: 0, frame: 1, gap_frame: 0, gap_ns: 0 }
     t.fill(now)
     t
 }
@@ -503,6 +506,20 @@ fn Timing.begin(mut t: Timing, now: u64, there: u64, done: u64) {
     t.due = due_after(t.due, now, there, t.ahead)
 }
 
+/// Whether a frame that is due may be made, when `host.turns` is `turns`. While the program is paused, its
+/// clock stands still, so what is overdue stays so. No more than one lead is made in a pause, or the voices
+/// would move on without the program. The rest follows when it is back.
+fn Timing.may_make(mut t: Timing, turns: u32) -> bool {
+    if host.runs_at(turns) { return true }
+    if t.made_paused == 0 || t.paused_after != host.returns_at(turns) {
+        t.paused_after = host.returns_at(turns)
+        t.made_paused = 0
+    }
+    if t.made_paused >= t.ahead / FRAME { return false }
+    t.made_paused += 1
+    true
+}
+
 /// What a frame found when it came.
 @derive(Copy)
 struct Look {
@@ -531,9 +548,9 @@ fn Timing.learn(mut t: Timing, l: Look) {
     if l.before != l.after || !host.runs_at(l.after) {
         // Paused, or for a part of the time. The next frame that surely isn't sees that the program is back.
         t.was_dry = false
-        if l.left != 0 || t.filling { return }
+        if l.left != 0 || l.silent || t.filling { return }
         // While it was paused all the time, nobody heard that.
-        if l.before != l.after && !l.silent { t.late += 1 }
+        if l.before != l.after { t.late += 1 }
         t.fill(l.now)
         return
     }
@@ -650,6 +667,10 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
         let now = host.clock_time(clock)
         if !closing && now < timing.due {
             host.sleep_on(clock, timing.due - now)
+            continue
+        }
+        if !closing && !timing.may_make(host.turns(clock)) {
+            host.wait_while_paused(clock)
             continue
         }
         let (there, done) = locked(line, { => (ahead_of(line, clock, i), played(line, clock)) })

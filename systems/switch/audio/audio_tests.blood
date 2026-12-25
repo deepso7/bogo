@@ -406,6 +406,74 @@ test "wherever pauses begin and end around a look, it learns only from one witho
     } }
 }
 
+/// What the machine does with the sound while the program is paused: takes nothing, takes all of it before each
+/// look, or takes all of it whenever a lead was just built, so that another one could begin.
+priv enum Taking { Nothing, All, Worst }
+
+/// How many frames are made in a long pause that begins now. The program's clock stands still, so that only
+/// what is overdue is made.
+priv fn Scene.made_in_pause(mut s: Scene, taking: Taking) -> u64 {
+    let made: u64 = 0
+    s.turns += 2
+    while made < 10_000 && s.now >= s.t.due && s.t.may_make(s.turns) {
+        s.t.begin(s.now, s.there, s.done)
+        let takes = match taking {
+            .Nothing => false
+            .All => true
+            .Worst => !s.t.filling
+        }
+        if takes {
+            s.done += s.there
+            s.there = 0
+        }
+        s.t.learn(Look { left: s.there, silent: s.mute, before: s.turns, after: s.turns, now: s.now, paused: s.now })
+        s.there += FRAME
+        made += 1
+    }
+    s.turns += 2
+    s.paused = s.now
+    made
+}
+
+test "each pause has a lead of its own to make" {
+    let t = new_timing(0, 0)
+    // The clock's number is odd while it changes. 1 to 3 belong to the first pause, 5 to 7 to the second.
+    for turns in [1u32, 2, 3, 5, 6, 7] { if turns % 4 == 1 { for _ in 0..FEWEST_AHEAD / FRAME { assert t.may_make(turns) } } else { assert !t.may_make(turns) } }
+    for _ in 0..100u64 { assert t.may_make(8) }
+}
+
+test "in a pause no more than one lead is made, and none is built for silence" {
+    let second: u64 = 1_000_000_000
+    for mute in [false, true] {
+        for ahead in [FEWEST_AHEAD, 2400, MOST_AHEAD] {
+            for overdue in [0u64, 200_000_000] {
+                for taking in [Taking.Nothing, .All, .Worst] {
+                    for is_empty in [false, true] {
+                        let s = new_scene()
+                        let _ = s.run(5 * second, 192, 4_000_000, false)
+                        s.mute = mute
+                        s.t.ahead = ahead
+                        s.t.filling = false
+                        s.there = if is_empty { 0 } else { ahead }
+                        s.t.due = s.now - overdue
+                        // Twice, because each pause has its own lead.
+                        for _ in 0..2u64 {
+                            let made = s.made_in_pause(taking)
+                            assert made <= ahead / FRAME
+                            // The one that was due.
+                            if mute && overdue == 0 { assert made <= 1 }
+                        }
+                        // What it still lacks follows, what is too much goes, and then the clock sets the pace again.
+                        s.mute = false
+                        let _ = s.run(5 * second, 192, 4_000_000, false)
+                        assert is_steady(s.run(5 * second, 192, 4_000_000, false), 5) && !s.t.filling && s.there >= FRAME
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "pauses in silence don't make it forget what others needed" {
     let second: u64 = 1_000_000_000
     let s = new_scene()

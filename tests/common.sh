@@ -394,31 +394,47 @@ test_pictures() {
     echo "$output" | sed -n "s/^scene: microseconds for \(.*\) \([0-9]*\) 0$/$1: \2 us for \1/p; s/^graphics: \(.* programs ready\)/$1: \1/p"
 }
 
-# kill_PLACE SECONDS NUMBER: kills `start NUMBER` while it saves again and again, and leaves its output in $output.
+# kill_PLACE SECONDS NUMBER: kills `start NUMBER` that long after it said that a first save is stored, while it saves
+# again and again, and leaves its output in $output.
 kill_qemu() {
-    limit="-s KILL $1"
-    start_qemu start "$2"
-    limit=600
+    (cd "$WORK/files" && eval "$empty_save")
+    (in_qemu start "$2") >"$WORK/killed.txt" &
+    running=$!
+    wait_for_save cat "$WORK/killed.txt" && sleep "$1"
+    # What `timeout` runs, for it can't pass this signal on.
+    pkill -KILL -P "$running" || true
+    wait "$running" 2>/dev/null || true
+    output=$(cat "$WORK/killed.txt")
 }
 
 kill_app() {
     open_app start "$2"
-    # Android needs a moment to start an app at all.
-    sleep "$1" && sleep 1
-    "$ADB" shell am force-stop "$app"
-    output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V)
+    wait_for_save audio_log && sleep "$1"
+    "$ADB" shell am force-stop "$app" </dev/null
+    output=$(audio_log)
 }
 
-# Whenever the program is killed, its save must be whole and hold at least what it was told is stored. $2 is the
-# number of the program that saves, and $3 of the one that checks. $4 is what the save is called here.
+# However slow the machine is, but not for ever. $@ prints what the program has said so far.
+wait_for_save() {
+    for _ in $(seq 600); do
+        case $("$@") in *"stored 0"*) return ;; *"result: "* | *"bogo: "*) return 1 ;; esac
+        sleep 0.1
+    done
+    return 1
+}
+
+# Whenever the program is killed, its save must be whole and hold at least what it was told is stored. None
+# of the kills may go unchecked. $2 is the number of the program that saves, and $3 of the one that checks. $4 is
+# what the save is called here.
 test_killed_save() {
     checked=0 bad=0
-    for seconds in 1.1 1.23 1.37 1.42 1.58 1.61 1.75 1.89 1.94 2.07; do
-        keep_save=
+    for seconds in 0 0.03 0.07 0.12 0.18 0.31 0.45 0.59 0.74 0.97; do
+        keep_save= checked=$((checked + 1))
         "kill_$1" "$seconds" "$2"
         stored=$(echo "$output" | sed -n 's/^stored 0*\([0-9]\)/\1/p' | tail -n 1)
-        [ -n "$stored" ] || continue
-        checked=$((checked + 1)) keep_save=true
+        case $output in *"result: "*) stored= ;; esac
+        [ -n "$stored" ] || { bad=$((bad + 1)); fail "$1: a killed program's $4" "the program stored nothing, or ended by itself: $output"; continue; }
+        keep_save=true
         expect "$1" start "$3" 0 '*found *result: returned 0' || { bad=$((bad + 1)); continue; }
         found=$(echo "$output" | sed -n 's/^found 0*\([0-9]\)/\1/p')
         [ "$found" -ge "$stored" ] || { bad=$((bad + 1)); fail "$1: a killed program's $4" "number $stored was stored, and $found was found"; }
@@ -428,7 +444,6 @@ test_killed_save() {
     checked=$((checked + 1))
     expect "$1" start "$3" 0 '*found *result: returned 0' || bad=$((bad + 1))
     keep_save=
-    [ "$checked" -ge 5 ] || fail "$1: a killed program's $4" "only $checked programs had saved anything before they were killed"
     echo "$1: $bad of $checked times the $4 was wrong after the program was killed"
 }
 

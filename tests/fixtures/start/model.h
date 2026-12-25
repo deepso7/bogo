@@ -118,6 +118,49 @@ static int one_step(const char *const *names, u8 *mounted) {
     return !mounted[which] || same_save(name);
 }
 
+// Each way to change a save, as the only one since a commit. Without another commit the next mount undoes it.
+static int one_change(u32 what) {
+    u64 file;
+    u32 flush = 1, kind;
+    s64 size;
+    char bytes[4];
+    unmount("device");
+    CHECK(mount_device_save("device") == 0);
+    // The last two write to a file that was open before the commit.
+    int before = what >= 8;
+    if (what >= 6) CHECK(open_file(&file, "device:/a", READ | WRITE | APPEND) == 0);
+    if (before) CHECK(commit("device") == 0);
+    CHECK(what != 0 || create_file("device:/b", 1) == 0);
+    CHECK(what != 1 || create_folder("device:/y") == 0);
+    CHECK(what != 2 || delete_file("device:/a") == 0);
+    CHECK(what != 3 || delete_all("device:/x") == 0);
+    CHECK(what != 4 || clean_folder("device:/x") == 0);
+    CHECK(what != 5 || rename_file("device:/a", "device:/b") == 0);
+    CHECK((what != 6 && what != 8) || write_file(file, 0, "wxyz", 4, &flush) == 0);
+    CHECK((what != 7 && what != 9) || set_file_size(file, 2) == 0);
+    if (what >= 6) close_file(file);
+    for (int i = 0; i < 2; i++) {
+        unmount("device");
+        CHECK(mount_device_save("device") == 0 && open_file(&file, "device:/a", READ) == 0 && file_size(&size, file) == 0 && size == 3);
+        CHECK(read_whole(file, 0, bytes, 3) == 0 && equal(bytes, "abc", 3));
+        close_file(file);
+        CHECK(entry_type(&kind, "device:/x/a") == 0 && entry_type(&kind, "device:/b") == NOT_FOUND && entry_type(&kind, "device:/y") == NOT_FOUND);
+    }
+    return 1;
+}
+static int each_change(void) {
+    u64 file;
+    u32 flush = 1;
+    CHECK(mount_device_save("device") == 0 && clean_folder("device:/") == 0 && create_folder("device:/x") == 0);
+    CHECK(create_file("device:/x/a", 1) == 0 && create_file("device:/a", 3) == 0 && open_file(&file, "device:/a", WRITE) == 0);
+    CHECK(write_file(file, 0, "abc", 3, &flush) == 0);
+    close_file(file);
+    CHECK(commit("device") == 0);
+    for (u32 what = 0; what < 10; what++) CHECK(one_change(what));
+    unmount("device");
+    return 1;
+}
+
 static int random_work(u32 steps) {
     static const char *const names[] = {"device", "other"};
     u8 mounted[2] = {0, 0};

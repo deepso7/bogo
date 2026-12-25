@@ -54,7 +54,7 @@ void set_rectangle(struct values *v, const char *name, s32 a, s32 b, s32 c, s32 
 }
 void set_number(struct values *v, const char *name, s32 value) { set_rectangle(v, name, value, 0, 0, 0); }
 int find_number(const struct values *v, const char *name, s32 *value) {
-    for (u32 i = 0; i < v->count; i++) if (same(v->all[i].name, name)) { *value = v->all[i].v[0]; return 1; }
+    for (u32 i = 0; i < v->count; i++) if (same(v->all[i].name, name)) { *value = v->all[i].v[0], linger(&counts.slow_find); return 1; }
     return 0;
 }
 

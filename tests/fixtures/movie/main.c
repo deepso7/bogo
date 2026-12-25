@@ -367,10 +367,12 @@ static void fetch(void *unused) {
 static void do_flush(void *unused) { (void)unused, flush(&theirs), add_to(&users_done, 1); }
 static void do_stop(void *unused) { (void)unused, stop(&theirs), add_to(&users_done, 1); }
 static void do_start(void *unused) { (void)unused, answer = start(&theirs), add_to(&users_done, 1); }
+static struct values sizes[2];
+static void do_configure(void *which) { configure(&theirs, which), add_to(&users_done, 1); }
 static u64 helpers[2][16];
-static void help(int i, void (*f)(void *)) {
+static void help(int i, void (*f)(void *), void *argument) {
     static u8 stacks[2][0x4000] __attribute__((aligned(0x1000)));
-    create_thread(helpers[i], f, 0, stacks[i], sizeof stacks[i], 16), start_thread(helpers[i]);
+    create_thread(helpers[i], f, argument, stacks[i], sizeof stacks[i], 16), start_thread(helpers[i]);
 }
 static int helped(u32 count) {
     for (int i = 0; i < 5000 && load(&users_done) < count; i++) rest();
@@ -389,11 +391,26 @@ static int worst_times(void) {
     s32 n;
     struct counts *c = sdk_counts();
     users_done = 0;
+    // One thread asks for another size while a second one is between its width and its height. Neither gets a mix.
+    CHECK(open(&d, &vp9, 0));
+    theirs = d, memset(sizes, 0, sizeof sizes);
+    set_number(&sizes[0], "width", 64), set_number(&sizes[0], "height", 32);
+    set_number(&sizes[1], "width", 128), set_number(&sizes[1], "height", 96);
+    c->slow_find = 100, help(0, do_configure, &sizes[0]);
+    CHECK(inside());
+    c->slow_find = 0;
+    CHECK(configure(&d, &sizes[1]) == 0 && helped(1));
+    static struct values now;
+    s32 width = 0, height = 0;
+    memset(&now, 0, sizeof now);
+    CHECK(output_format(&d, &now) == 0 && find_number(&now, "width", &width) && find_number(&now, "height", &height));
+    CHECK(width == 64 && height == 32);
+    destroy(&d);
     // The decoder goes while a picture is fetched. Nobody is in the middle of a call afterwards.
     CHECK(open(&d, &vp9, 1) && start(&d) == 0);
     for (int i = 0; i < 6; i++) CHECK(input(&d, &n) && fill(&d, &vp9, i, n, 0));
     CHECK(output(&d, &vp9, 0, 0, &held));
-    theirs = d, c->slow_data = 100, help(0, fetch);
+    theirs = d, c->slow_data = 100, help(0, fetch, 0);
     CHECK(inside());
     destroy(&d);
     CHECK(load(&c->inside) == 0);
@@ -403,18 +420,18 @@ static int worst_times(void) {
     CHECK(open(&d, &vp9, 1));
     theirs = d, c->slow_signal = 100;
     CHECK(start(&d) == 0 && inside());
-    help(0, do_stop);
+    help(0, do_stop, 0);
     for (int i = 0; i < 20; i++) rest();
-    help(1, do_start);
+    help(1, do_start, 0);
     CHECK(helped(2) && answer == 0);
     c->slow_signal = 0;
     CHECK(play(&d, &vp9, 0, 12, 0, 1) && stop(&d) == 0);
     // And while a flush waits, and then the decoder goes.
     c->slow_signal = 100;
     CHECK(start(&d) == 0 && inside());
-    help(0, do_flush);
+    help(0, do_flush, 0);
     for (int i = 0; i < 20; i++) rest();
-    help(1, do_start);
+    help(1, do_start, 0);
     for (int i = 0; i < 20; i++) rest();
     destroy(&d);
     CHECK(load(&c->inside) == 0);

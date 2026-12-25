@@ -13,8 +13,9 @@ enum { H264 = 1, VP8 = 2, VP9 = 3, VORBIS = 5, PCM = 1, NV12 = 4, IN_MEMORY = 1,
 enum { NO_DECODER = 0x1000, BAD = 0x100b, NO_OUTPUT = 0x100e, NO_INPUT = 0x1011 };
 
 // `threads` and `memory` are what is in use. `passed` are the calls that reached the library's own decoder.
-// The last three: how many milliseconds a signal and a buffer's `data` take, and how many calls are in the middle.
-struct counts { u32 threads, strangers, memory, passed; u32 slow_signal, slow_data, inside; };
+// The last four: how many milliseconds a signal, a buffer's `data` and finding a number take, and how many calls
+// are in the middle.
+struct counts { u32 threads, strangers, memory, passed; u32 slow_signal, slow_data, slow_find, inside; };
 EXPORT struct counts *sdk_counts(void);
 
 SDK(void, set_event, "_ZN2nn2os11SignalEventEPNS0_9EventTypeE", struct event *);

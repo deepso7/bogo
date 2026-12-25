@@ -104,6 +104,26 @@ priv fn Spot.fits(s: Spot, to: Spot) -> bool {
 
 // What the commands should do.
 
+/// The memory of all that the GPU writes in a step, and perhaps some more.
+priv fn Step.makes(s: Step) -> Vec<Span> needs { Tiling } fails { Error } {
+    let (spots, words): (Vec<Spot>, Vec<u64>) = match s {
+        .Clear { to, .. } | .Paint { to, .. } | .Sample { to, .. } | .Texel { to, .. } | .Attribute { to, .. } | .Mix { to, .. } | .Store { to, .. } => ([to], [])
+        .ToTexture { to, .. } | .Copy { to, .. } | .Resolve { to, .. } | .When { to, .. } => ([to], [])
+        .Stamp { to, into, .. } => ([to, into], [])
+        .Tally { to, at, .. } => ([to], [at])
+        .Pair { one, two, .. } => ([one, two], [])
+        .PairAndWords { one, two, at, to, .. } => ([one, two], [at, to])
+        .NoteSamples { at, .. } | .Announce { at, .. } => ([], [at])
+        .ResolveSamples => ([Spot { n: 4 }], [])
+        .ClearDepth { to, .. } => return [common_textures()[to.n].span()?, common_depth().span()?]
+        .Add { to, .. } | .FromTexture { to, .. } | .Move { to, .. } => return [Span { at: COMMON + to, bytes: COMMON_BYTES - to }]
+        .Samples { .. } | .Update { .. } | .Read(_) | .Send | .Guest { .. } => ([], [])
+    }
+    let out = [common_textures()[n.n].span()? for n in spots]
+    for at in words { out.push(Span { at: COMMON + at, bytes: 4 }) }
+    out
+}
+
 /// The bytes of the shared memory, or of a copy of it, and the colours in `common_samples`.
 priv struct Model { bytes: Vec<u8>, samples: Vec<u32> }
 
@@ -513,8 +533,8 @@ priv fn Dice.area(mut d: Dice, size: (u32, u32)) -> Area {
 priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails { Error } {
     let out: Vec<Step> = []
     let bound = Spot { n: 0 }
-    // A condition doesn't wait for these.
-    let announced: Vec<Span> = []
+    // What the GPU made since all of it was last in guest memory. Conditions don't wait for that.
+    let made: Vec<Span> = []
     while out.len() < count {
         // Mostly the same target, so that what else happens to its memory does so while it's bound.
         if d.roll(3) == 0 {
@@ -525,7 +545,7 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
         let (one, two) = (d.spot(), d.spot())
         let (at, to) = (d.roll(COMMON_BYTES / 4 - 256) * 4, d.roll(COMMON_BYTES / 4 - 256) * 4)
         let bytes = 4 + d.roll(256) * 4
-        let kind = d.roll(34)
+        let kind = d.roll(36)
         let next: Option<Step> = match kind {
             0 | 1 | 2 => .Some(.Clear { to: bound, area, value })
             3 => {
@@ -579,18 +599,21 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
             }
             29 => .Some(if d.roll(2) == 0 { .Samples { area: d.area((16, 16)), value } } else { .NoteSamples { area: d.area((16, 16)), at: (if d.roll(2) == 0 { at } else { 0x2800 + at / 4 }) / 256 * 256, value } })
             30 => .Some(.ResolveSamples)
-            31 | 32 => {
-                // Often two next to each other in an image, which are the same after a clear.
-                let from = common_textures()[one.n].span()?
+            31 | 32 | 33 | 34 => {
+                // Often two next to each other, or where there are several samples, of which guest memory gets nothing.
+                let from = if d.roll(4) == 0 { common_samples().span()? } else { common_textures()[one.n].span()? }
                 let a = (from.at - COMMON + d.roll(from.bytes)) / 8 * 8
-                let b = if d.roll(3) == 0 { to / 8 * 8 } else { a + 8 }
+                let b = if d.roll(4) == 0 { a } else if d.roll(3) == 0 || a + 16 > COMMON_BYTES { to / 8 * 8 } else { a + 8 }
                 let same = d.roll(2) == 0
-                if announced.any({ s => s.overlaps(Span { at: a, bytes: 8 }) || s.overlaps(Span { at: b, bytes: 8 }) }) { .None } else { .Some(.When { a, b, same, to: bound, area, value }) }
+                if made.any({ s => s.overlaps(Span { at: COMMON + a, bytes: 8 }) || s.overlaps(Span { at: COMMON + b, bytes: 8 }) }) { .None } else { .Some(.When { a, b, same, to: bound, area, value }) }
             }
             _ => .Some(.Read(if d.roll(6) == 0 { Spot { n: ONLY_READ } } else { one }))
         }
-        if next is .Some(.Announce { at: there, .. }) { announced.push(Span { at: there, bytes: 4 }) }
-        if next is .Some(s) { out.push(s) }
+        if next is .Some(s) {
+            out.push(s)
+            if s is .Guest { .. } { made.clear() }
+            for span in s.makes()? { made.push(span) }
+        }
     }
     // Everything is looked at in the end.
     out.push(.Guest { at: 0, bytes: 4, value: 0 })
@@ -795,5 +818,15 @@ test "copying from an idle texture to a new one in the same memory" {
         b.g.submit([.CopyTexture { from: Slice { texture: from }, from_area: Area { width: 32, height: 16 }, to: Slice { texture: to }, to_area: Area { width: 32, height: 16 }, filter: .Nearest, mirror: (false, false) }])?
         assert b.g.read(Slice { texture: to })?[..2048].eq(made_up(COMMON_BYTES, 1)[..2048])
         b.close()?
+    } }
+}
+
+test "several samples outlast a condition on a number in their memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let steps: Vec<Step> = [.Samples { area: Area { width: 16, height: 16 }, value: 0x1122_3344 }, .When { a: 0x2900, b: 0x2900, same: true, to: Spot { n: 0 }, area: Area { width: 4, height: 4 }, value: 7 }]
+        for _ in 0..620 { steps.push(.Send) }
+        add_steps(mut steps, [.Read(Spot { n: ONLY_READ }), .ResolveSamples, .Read(Spot { n: 4 })])
+        let result = first_wrong(steps, 30_000_000_000)?
+        assert (if result is .Some(w) { w.1 } else { "" }) == ""
     } }
 }

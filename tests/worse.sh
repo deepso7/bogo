@@ -20,9 +20,10 @@ cp pkg/gfx/{random_tests,shaders_tests}.blood "$work/there/pkg/gfx/"
 grep -rq "patience:" "$work/there/pkg/gfx/gpu.blood" || sed -i '/b\.g\.patience = patience/d' "$work/there/pkg/gfx/random_tests.blood"
 
 # The tests leave a file for each seed: "right", or the step and what was wrong. The first runs a whole list.
-# The second runs its first step, then the first two and so on, to find the step, also if that crashes.
+# The second is for lists that ended the test. It runs the first step, then the first two and so on, to find the
+# step that does. The last shows that a side works at all.
 for side in here there; do
-    mkdir "$work/$side.whole" "$work/$side.steps"
+    mkdir "$work/$side.whole" "$work/$side.steps" "$work/$side.works"
     cat >> "$work/$side/pkg/gfx/random_tests.blood" <<T
 
 priv fn say_of(kind: str, seed: u64, what: str) needs { std.sys.Fs } {
@@ -53,35 +54,37 @@ test "one seed step by step" (seed: u64) {
         say_of("steps", seed, "right\n")
     } }
 }
+
+test "this side works" {
+    provide { C, std.Unsafe, std.sys.Host } { provide { vk.Calls, Stacked } {
+        if first_wrong([.Read(Spot { n: 0 }), .Guest { at: 0, bytes: 4, value: 0 }], 30_000_000_000)? is .None { say_of("works", 0, "yes\n") }
+    } }
+}
 T
 done
 
-# run SIDE TEST SEEDS: whether the test itself ran, however it ended.
+didnt_run() {
+    echo "The test didn't run on the side of $1:" >&2
+    tail -40 "$work/$1.log" >&2
+    exit 3
+}
+
+# run SIDE TEST [SEEDS]: runs a test, which may end in any way, but must have started.
 run() {
-    (cd "$work/$1" && BLOOD_NO_VERDICT_CACHE=1 blood test pkg/gfx -k "$2" --engine native --release --seeds "$3") > "$work/$1.log" 2>&1 || true
-    if ! grep -q "picked=1 executed=1 .*refused=0" "$work/$1.log"; then
-        echo "The test didn't run on the side of $1:" >&2
-        tail -40 "$work/$1.log" >&2
-        exit 3
-    fi
+    (cd "$work/$1" && BLOOD_NO_VERDICT_CACHE=1 blood test pkg/gfx -k "$2" --engine native --release ${3:+--seeds "$3"}) > "$work/$1.log" 2>&1 || true
+    grep -q "picked=1 executed=1 .*refused=0" "$work/$1.log" || didnt_run "$1"
 }
 
 for side in here there; do
+    run "$side" "this side works"
+    [ -e "$work/$side.works/0" ] || didnt_run "$side"
     at=$first
     while [ "$at" -lt $((first + seeds)) ]; do
         run "$side" "one seed at once" "$at:$((first + seeds - at))"
         while [ -e "$work/$side.whole/$at" ] && [ "$at" -lt $((first + seeds)) ]; do at=$((at + 1)); done
-        if [ "$at" -lt $((first + seeds)) ]; then
-            echo "$at" >> "$work/$side.ended"
-            at=$((at + 1))
-        fi
+        # What is missing now ended the test.
+        at=$((at + 1))
     done
-    # Crashes are part of what is compared, but not if there is nothing else.
-    if [ -z "$(ls "$work/$side.whole")" ]; then
-        echo "No list came to its end on the side of $side:" >&2
-        tail -40 "$work/$side.log" >&2
-        exit 3
-    fi
 done
 
 # state SIDE SEED: right, wrong or ended.
@@ -89,6 +92,13 @@ state() {
     if [ ! -e "$work/$1.whole/$2" ]; then echo ended
     elif [ "$(head -1 "$work/$1.whole/$2")" = right ]; then echo right
     else echo wrong; fi
+}
+
+# step SIDE SEED STATE: the step and what was wrong, or nothing if a list that ended the test doesn't do so again.
+step() {
+    if [ "$3" = wrong ]; then head -1 "$work/$1.whole/$2"; return; fi
+    run "$1" "one seed step by step" "$2:1"
+    grep -m1 "ended the test" "$work/$1.steps/$2" || true
 }
 
 right=0 better=0 same=0 worse=0 unknown=0 ended=0
@@ -102,11 +112,11 @@ for ((k = first; k < first + seeds; k++)); do
         echo "seed $k is wrong only here: $(cat "$work/here.whole/$k" 2>/dev/null || echo "the test ended")"
     else
         # Wrong on both sides: the one that is wrong at an earlier step is worse.
-        for side in here there; do run "$side" "one seed step by step" "$k:1"; done
-        x=$(head -1 "$work/here.steps/$k") y=$(head -1 "$work/there.steps/$k")
-        if [ "$x" = right ] || [ "$y" = right ]; then
+        x=$(step here $k "$a")
+        y=$(step there $k "$b")
+        if [ -z "$x" ] || [ -z "$y" ]; then
             unknown=$((unknown + 1))
-            echo "seed $k can't be told, as it's right step by step: here $x; there $y"
+            echo "seed $k can't be told, as step by step the test doesn't end: here $a ${x:-?}; there $b ${y:-?}"
         elif [ "${x%% *}" -lt "${y%% *}" ]; then
             worse=$((worse + 1))
             echo "seed $k is wrong earlier here: step $x; there step $y"

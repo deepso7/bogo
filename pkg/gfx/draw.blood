@@ -189,6 +189,8 @@ priv fn State.has_clears(s: State) -> bool {
     s.clear_depth.is_some() || s.clear_stencil.is_some()
 }
 
+fn Gpu.clears_wait(g: Gpu) -> bool { !g.state.drawing && g.state.has_clears() }
+
 /// Whether a clear that waits is for something in a range.
 priv fn State.clears_in(s: State, span: Span) -> bool needs { Tiling } fails { Error } {
     for k in 0..s.colors.len() { if s.clear_colors[k].is_some() && s.colors[k].texture.span()?.overlaps(span) { return true } }
@@ -198,13 +200,13 @@ priv fn State.clears_in(s: State, span: Span) -> bool needs { Tiling } fails { E
 /// Does the clears that wait if one is for something in a range. Nothing shows that the memory of a target
 /// is old until its clear is recorded, so this comes before any look at the range.
 fn Gpu.clear_before(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
-    if g.state.drawing || !g.state.has_clears() { return }
+    if !g.clears_wait() { return }
     if g.state.clears_in(span)? { g.do_clears()? }
 }
 
 /// The same for everything a draw uses besides its targets.
 priv fn Gpu.clear_before_draw(mut g: Gpu, program: u32, stages: [Stage], reads: [Access]) needs { Native, Tiling } fails { Error } {
-    if g.state.drawing || !g.state.has_clears() { return }
+    if !g.clears_wait() { return }
     let spans = [r.span for r in reads]
     for stage in stages {
         let s = stage.set_index()
@@ -227,7 +229,7 @@ priv fn Gpu.clear_before_draw(mut g: Gpu, program: u32, stages: [Stage], reads: 
 
 /// Does the clears that still wait for a pass.
 fn Gpu.do_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
-    if g.state.drawing || !g.state.has_clears() { return }
+    if !g.clears_wait() { return }
     // If this can't be done, it can't be done later either.
     try { g.enter_pass()? } catch {
         e => {
@@ -325,8 +327,9 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     g.state.shape = shape
     g.state.restart = restart
     g.state.indexed = indices.is_some()
-    // What it writes, the next draw may have to wait for.
-    g.state.ready = !g.programs[program].writes
+    // What it writes, the next draw may have to wait for. If its target became newer than something, that may be
+    // what the next draw looks at, even if it's the same one.
+    g.state.ready = !g.programs[program].writes && g.moment == moment
 }
 
 /// Brings everything a draw uses up to date, and opens the pass. Only the stages in `new` have other textures,

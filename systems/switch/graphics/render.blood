@@ -79,12 +79,29 @@ fn render(g: Graphics) needs { Drawing } {
     let _ = change(g, { s => Shared { state, floats, ..s } })
     let _ = host.C.cond_broadcast(g.progress)
     if r.gpu.is_empty() { return }
-    while true {
+    while shared_of(g).quit == 0 {
         let job = take_job(g, !r.waiting.is_empty())
         r.follow_window(job.is_none())
         if job is .Some(j) { r.run(j) }
         r.pass_fences()
     }
+    for old in move std.mem.take(mut r.gpu) {
+        if screen_of(g) is .Some(screen) { screen.leave(mut old) }
+        old.close()
+    }
+    let _ = change(g, { s => Shared { state: STATE_ENDED, ..s } })
+    let _ = host.C.cond_broadcast(g.progress)
+}
+
+/// Ends the render thread and closes the GPU, if they ever started. Nothing may be sent or waited for after
+/// this. The apps don't need it, because they end with `_exit`. A process that ends any other way does: the
+/// destructors of Vulkan's layers and drivers run then, and crash a thread that still draws.
+fn end_drawing(g: Graphics) needs { host.C, std.Unsafe } {
+    let _ = change(g, { s => Shared { quit: 1, ..s } })
+    let _ = host.C.cond_signal(g.work)
+    let _ = host.C.mutex_lock(g.lock)
+    let _ = wait_until(g, .None, { s => s.state != STATE_READY && s.state != STATE_OPENING })
+    let _ = host.C.mutex_unlock(g.lock)
 }
 
 /// Says something once.

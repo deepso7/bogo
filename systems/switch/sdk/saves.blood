@@ -108,15 +108,15 @@ priv const GONE: str = ".new.gone"
 /// everything that is whole stays as it is for another try, and a program can still get the last commit from there.
 fn Save.settle(s: Save) -> Settled needs { host.Disk, host.Native } {
     let m = s.recall()
-    let lines: Vec<str> = []
-    let settled = s.settle_with(mut m, mut lines)
+    let removed: Vec<str> = []
+    let settled = s.settle_with(mut m, mut removed)
     s.remember(m)
-    if s.host != 0 { for l in lines { host.say(host.at<host.Host>(s.host).read(), l) } }
+    if s.host != 0 { for l in s.damage(removed, settled) { host.say(host.at<host.Host>(s.host).read(), l) } }
     settled
 }
 
-/// `lines` gets what belongs in the log.
-priv fn Save.settle_with(s: Save, mut m: Memory, mut lines: Vec<str>) -> Settled needs { host.Disk } {
+/// `removed` gets the names of the torn copies that are gone.
+priv fn Save.settle_with(s: Save, mut m: Memory, mut removed: Vec<str>) -> Settled needs { host.Disk } {
     let r = s.beside
     // First, for they may take the room that anything else needs.
     s.tidy()
@@ -125,8 +125,7 @@ priv fn Save.settle_with(s: Save, mut m: Memory, mut lines: Vec<str>) -> Settled
     let torn: Vec<str> = []
     let found = s.last(copies, mut torn)
     // Whatever else happens. They may take the room that the program needs to start.
-    let left: Vec<str> = []
-    for name in torn { if s.drop(name) { lines.push(s.damage(name, found)) } else { left.push(name.clone()) } }
+    for name in torn { if s.drop(name) { removed.push(name.clone()) } }
     let last = match found {
         .Found(name, _) => name.clone()
         other => return other.clone()
@@ -142,7 +141,7 @@ priv fn Save.settle_with(s: Save, mut m: Memory, mut lines: Vec<str>) -> Settled
         if name == last { continue }
         if name != s.name { others = true }
         let dropped = s.drop(name)
-        if dropped && left.contains(name) { lines.push(s.damage(name, found)) }
+        if dropped && torn.contains(name) && !removed.contains(name) { removed.push(name.clone()) }
         gone = dropped && gone
     }
     // Without its number it is older than any other copy. So those must be gone for good.
@@ -150,18 +149,20 @@ priv fn Save.settle_with(s: Save, mut m: Memory, mut lines: Vec<str>) -> Settled
     if last == s.name || r.rename([last.clone()], [s.name.clone()]) { .Found(s.name.clone(), kept) } else { .Found(last, kept) }
 }
 
-/// What the log says once the torn copy `name` is removed. A `save` with nothing in it may never have been a commit.
-priv fn Save.damage(s: Save, name: str, found: Settled) -> str needs { host.Disk } {
-    let inside: Option<Vec<str>> = match found {
-        .Found(last, _) => if last == s.name { s.beside.names([last.clone()]) } else { .Some([last.clone()]) }
+/// What the log says of the torn copies in `removed`, once it is clear what is left. It says no more than that: the
+/// save may be a link that only others than the SDK open.
+priv fn Save.damage(s: Save, removed: [str], settled: Settled) -> Vec<str> needs { host.Disk } {
+    if removed.is_empty() { return [] }
+    let inside: Option<Vec<str>> = match settled {
+        .Found(last, _) => s.beside.names([last.clone()])
         .Unknown => .None
-        _ => .Some([])
+        _ => s.beside.names([s.name.clone()])
     }
     let now = match inside {
-        .Some(names) => if names.is_empty() { "There is nothing older, so the save starts empty." } else { "The last one before it that is whole is used instead." }
-        .None => "The other copies can't be read right now, so it isn't known yet which one is used."
+        .Some(names) => if names.is_empty() { "The save is empty now." } else { "The last whole one before it is the save now." }
+        .None => if settled == .Missing { "There is no older one that is whole." } else { "The others can't be read right now, so it isn't known yet what the save is." }
     }
-    "warning: a stored copy of the save was damaged and has been removed ($name). The power probably went while it was being stored. $now"
+    ["warning: a stored copy of the save was damaged and has been removed ($name). The power probably went while it was being stored. $now" for name in removed]
 }
 
 /// Whether a program that asks has a save.
@@ -247,27 +248,32 @@ pub fn recover_save(path: str, makes: bool, mut lines: Vec<str>) -> str needs { 
 }
 
 /// What to say if that is nothing.
-priv const NOT_IN_PLACE: str = "warning: the last commit of the save can't be put in its place. The SDK's functions still look for it, but nothing else gets a folder for saves this time: is the storage full, or can't it be read?"
+priv const NOT_IN_PLACE: str = "warning: the save can't be put in its place. The SDK's functions still look for it, but nothing else gets a folder for saves this time: is the storage full, or can't it be read?"
 
 fn recover(path: str, makes: bool, mut lines: Vec<str>) -> str needs { host.C, host.Disk, host.Entry, std.Unsafe } {
     if path.is_empty() { return "" }
     // One thing that can't be read once is no reason to hide the save for the whole run.
-    try_recover(path, makes, mut lines) ?? try_recover(path, makes, mut lines) ?? ""
+    let (removed, said): (Vec<str>, Vec<str>) = ([], [])
+    let folder = try_recover(path, makes, mut removed, mut said) ?? try_recover(path, makes, mut removed, mut said) ?? ""
+    for l in said { lines.push(l.clone()) }
+    folder
 }
 
-/// `.None` if something can't be read.
-priv fn try_recover(path: str, makes: bool, mut lines: Vec<str>) -> Option<str> needs { host.C, host.Disk, host.Entry, std.Unsafe } {
+/// `.None` if something can't be read. `removed` is what all tries removed, and `said` what the last one knows of it.
+priv fn try_recover(path: str, makes: bool, mut removed: Vec<str>, mut said: Vec<str>) -> Option<str> needs { host.C, host.Disk, host.Entry, std.Unsafe } {
     let root = host.try_root(beside(path))
     if !root.exists() { return if root.is_missing() { .Some(path.clone()) } else { .None } }
     let s = save_in(root, path, 0)
     let m = NOTHING_KNOWN
-    let in_place: Option<bool> = match s.settle_with(mut m, mut lines) {
+    let settled = s.settle_with(mut m, mut removed)
+    let in_place: Option<bool> = match settled {
         .InPlace => .Some(true)
         .Found(name, _) => .Some(name == s.name)
         // If something else has the name, such as a link, they open that.
         .Missing => .Some(!makes || root.make_folder([s.name.clone()]) || (s.copies() ?? [""]).is_empty())
         .Unknown => .None
     }
+    said = s.damage(removed, settled)
     root.close()
     .Some(if in_place? { path.clone() } else { "" })
 }

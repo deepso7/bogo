@@ -184,7 +184,10 @@ priv const RED: u32 = 0xFF00_00FF
 priv const BLUE: u32 = 0xFFFF_0000
 
 priv fn add_box(r: Rig) -> u32 needs { host.C, std.Unsafe } fails { host.Error } {
-    let (vertex, fragment) = (bytes_of(BOX_VERTEX), bytes_of(BOX_FRAGMENT))
+    add_code(r, bytes_of(BOX_VERTEX), bytes_of(BOX_FRAGMENT))?
+}
+
+priv fn add_code(r: Rig, vertex: [u8], fragment: [u8]) -> u32 needs { host.C, std.Unsafe } fails { host.Error } {
     let at = host.allocate(MAX_SHADER_BYTES)?
     let _ = host.C.copy_in(at, vertex)
     let _ = host.C.copy_in(at + 0x1000, fragment)
@@ -484,12 +487,12 @@ test "a draw that fails doesn't stop the others" {
 
 test "commands that were left out are counted by what was wrong" {
     let counts: Vec<(str, u64)> = []
-    for _ in 0..57 { count_in(mut counts, "Dispatch: no texture") }
-    count_in(mut counts, "Draw: no program")
-    count_in(mut counts, "Dispatch: no texture")
+    for _ in 0..57 { count_in(mut counts, "Dispatch: no texture", 1) }
+    count_in(mut counts, "Draw: no program", 1)
+    count_in(mut counts, "Dispatch: no texture", 1)
     assert left_out_line(counts, 150) == "graphics: left out in 150 pictures: 58 x Dispatch: no texture; 1 x Draw: no program"
     // However many kinds there are, the line stays short and nothing is lost.
-    for k in 0..100u64 { count_in(mut counts, "kind $k") }
+    for k in 0..100u64 { count_in(mut counts, "kind $k", 1) }
     let all: u64 = 0
     for c in counts { all += c.1 }
     assert counts.len() == MOST_KINDS + 1 && all == 159 && counts[MOST_KINDS] == ("something else", 94)
@@ -548,6 +551,14 @@ test "without targets nothing is drawn, and what comes after still is" {
             wait_done(r, mut render, fence)
             let (before, still, after) = (halves(r, EARLIER), halves(r, EARLIER + 0x4000), halves(r, RESULT))
             assert "$way $before $still $after" == "$way ${Option.Some((0xFF00_0000u32, RED))} ${Option.Some((0xFF00_0000u32, RED))} ${Option.Some((BLUE, RED))}"
+            // The game's own commands, each once, and nothing about what stands for the bad targets.
+            let want: Vec<(str, u64)> = [("ClearColor: there are no targets", 80), ("Draw: there are no targets", 80)]
+            if way != .NoTargets { want.push(("SetTargets: 16384 bytes at 4096 aren't in the guest's memory", 2)) }
+            if way is .FoundLate { want.push(("DrawIndexed: an indexed draw without an index buffer", 1)) }
+            let counted = [c.clone() for c in render.left_out]
+            for w in want { assert "$way ${counted.any({ c => c == w })} $counted" == "$way true $counted" }
+            assert "$way ${counted.len()}" == "$way ${want.len()}"
+            render.left_out.clear()
             assert render.gpu[0].messages() == ""
         }
     } }
@@ -573,7 +584,30 @@ test "a list that was given up doesn't leave the next one with older targets" {
         let fence = send_list(r.g, next) ?? 0
         run_next(mut render)
         wait_done(r, mut render, fence)
+        // Sixteen failed one by one. The other four and the targets were given up.
+        let line = left_out_line(render.left_out, 1)
+        assert line.contains("16 x DrawIndexed: ") && line.contains("5 x commands after 16 that failed")
         assert shared_of(r.g).done == fence && shows(r, RED) && render.gpu[0].messages() == ""
+    } }
+}
+
+test "draws and dispatches without a usable program are counted each time" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let bad = add_code(r, [1, 2, 3], [4, 5, 6])?
+        let _ = prepare(r.g, bad, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        let draw: gfx.Command = .Draw { shape: .Triangles, first: 0, count: 3, instances: 1, first_instance: 0 }
+        // Again in a second list, when it's known that the program is refused.
+        for _ in 0..2 {
+            assert render.resolve([.SetProgram(bad), draw.clone(), draw.clone(), .SetComputeProgram(77), .Dispatch([1, 1, 1])]).is_empty()
+        }
+        let counts = [c.clone() for c in render.left_out]
+        assert counts == [("Draw: shader program $bad can't be used", 4), ("Dispatch: there is no program 77", 2)]
+        let fresh = Renderer.new(r.g)
+        fresh.open()
+        assert fresh.resolve([draw.clone()]).is_empty() && fresh.left_out.view_of().eq([("Draw: no program is set", 1)])
     } }
 }
 

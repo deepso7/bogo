@@ -175,9 +175,7 @@ fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Dr
             r.warn(e.problem)
             return
         }
-        let why = "${name_of(rest[k])}: ${e.problem}"
-        count_in(mut r.left_out, why)
-        r.warn(why)
+        r.leave_out(rest[k], e.problem)
         // A list that doesn't pass the check hasn't run at all. Any other ran up to the failure.
         // Without its targets, what follows would draw over the ones from before.
         let sets_targets = rest[k] is .SetTargets { .. }
@@ -192,12 +190,29 @@ fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Dr
         } else { let _ = try rest.remove(at) }
         if tries + 1 == MAX_FAILURES {
             let last = commands[commands.len() - 1].clone()
+            // Without the last one, which still runs, and what stands for bad targets.
+            let given_up = rest.len() - (if sets_targets { 2u64 } else { 1u64 })
+            if given_up > 0 { count_in(mut r.left_out, "commands after $MAX_FAILURES that failed", given_up) }
             // The next list may count on targets from this one.
             let new_targets = rest.any({ c => c is .SetTargets { .. } })
             rest = if new_targets { [.SetTargets { colors: [], depth: .None }, last] } else { [last] }
             rest = r.with_targets(rest)
         }
     }
+}
+
+/// Says and counts that a command was left out.
+priv fn Renderer.leave_out(mut r: Renderer, c: gfx.Command, problem: str) needs { host.Native } {
+    let why = "${name_of(c)}: $problem"
+    count_in(mut r.left_out, why, 1)
+    r.warn(why)
+}
+
+/// Counts a draw or dispatch without a program that can be used. Why it can't was said when that was found.
+priv fn Renderer.miss_program(mut r: Renderer, c: gfx.Command, program: Option<u32>) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    let problem = if program is .Some(n) { if prepared_program(r.g, n).is_some() { "shader program $n can't be used" } else { "there is no program $n" } } else { "no program is set" }
+    count_in(mut r.left_out, "${name_of(c)}: $problem", 1)
 }
 
 /// The commands without the draws and clears that have no targets. Programs may set none: a console then runs the
@@ -210,7 +225,7 @@ priv fn Renderer.with_targets(mut r: Renderer, commands: [gfx.Command]) -> Vec<g
             .SetTargets { colors, depth } => { some = !colors.is_empty() || depth.is_some() }
             .ClearColor { .. } | .ClearDepth { .. } | .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => {
                 if !some {
-                    r.warn("${name_of(c)}: there are no targets, so it was left out")
+                    r.leave_out(c, "there are no targets")
                     continue
                 }
             }
@@ -275,7 +290,7 @@ fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
 // Programs
 
 /// Replaces the guest's programs with pkg/gfx's, and leaves out draws whose program can't be used.
-priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx.Command> needs { Drawing } {
+fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx.Command> needs { Drawing } {
     let out: Vec<gfx.Command> = []
     for c in commands {
         match c {
@@ -287,7 +302,7 @@ priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx
                 if r.draws.bound is .Some(n) {
                     if before != r.draws.bound { out.push(.SetProgram(n)) }
                     out.push(c.clone())
-                }
+                } else { r.miss_program(c, r.draws.program) }
             }
             .Dispatch(_) | .DispatchIndirect { .. } => {
                 let before = r.dispatches.bound
@@ -295,7 +310,7 @@ priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx
                 if r.dispatches.bound is .Some(n) {
                     if before != r.dispatches.bound { out.push(.SetComputeProgram(n)) }
                     out.push(c.clone())
-                }
+                } else { r.miss_program(c, r.dispatches.program) }
             }
             _ => {
                 r.remember(c)
@@ -515,15 +530,15 @@ priv fn gfx_since(a: gfx.Times, b: gfx.Times) -> gfx.Times {
     gfx.Times { recording: a.recording - b.recording, submission: a.submission - b.submission, waiting: a.waiting - b.waiting, behind: a.behind - b.behind, showing: a.showing - b.showing }
 }
 
-/// One more of a kind. Past a few kinds, the rest count together.
-fn count_in(mut counts: Vec<(str, u64)>, what: str) {
+/// `n` more of a kind. Past a few kinds, the rest count together.
+fn count_in(mut counts: Vec<(str, u64)>, what: str, n: u64) {
     for k in 0..counts.len() {
         if counts[k].0 == what || k == MOST_KINDS {
-            counts[k].1 += 1
+            counts[k].1 += n
             return
         }
     }
-    counts.push((if counts.len() < MOST_KINDS { what.clone() } else { "something else" }, 1))
+    counts.push((if counts.len() < MOST_KINDS { what.clone() } else { "something else" }, n))
 }
 
 /// A warning is only said once, but this each time, as it matters how often a picture lacks something.

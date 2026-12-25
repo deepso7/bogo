@@ -9,6 +9,7 @@ Lets a program draw. Its calls become commands for `pkg/gfx`, and its Maxwell sh
 | `lists.blood` | Command lists, jobs and fences in memory that all threads share |
 | `programs.blood` | The thread that translates shaders as soon as the program hands them over |
 | `translate.blood` | One translation, and its file in the cache |
+| `capture.blood` | What each pass of a chosen picture left in its targets, for errors that only one GPU has. Off unless a file asks for it |
 | `render.blood` | The thread that owns the GPU: runs lists, shows pictures, starts over after a lost device |
 | `system.blood` | Starting, the C functions the program calls, and what the app calls |
 

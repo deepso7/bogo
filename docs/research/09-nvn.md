@@ -166,6 +166,7 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
 13. **`CPU_NO_ACCESS` is a promise worth using.** Pools with it hold that game's targets and most of its textures. Without looking for changes there, a picture needs 25 MB compared instead of 228.
 14. **Clears can hang on a render condition.** The game clears a target only if something drew there since the last clear: the program writes one number, a timestamp report puts 0 in the other. A timestamp report's count is 0, not the time.
 15. **Depth first, then colour where the depth is equal.** The two passes use different vertex shaders, so both must work out exactly the same position. Vulkan only promises that for positions marked `Invariant`. Software drivers do it anyway, so only a real GPU shows that the mark is missing: hardly anything of the scene is left.
+16. **One wrong pixel position can empty a whole scene.** The pass that puts that game's 3D picture on screen has no texture coordinates of its own: it takes them from the pixel's position, and looks colours up in a small volume that was drawn the same way, eight slices at once. If the position reads as 0, the screen is one plain colour, though the scene itself is fine. `tests/fixtures/nvn` checks this, and vertex numbers modulo 4, on the device's own driver.
 
 ## What can be tested without a game
 

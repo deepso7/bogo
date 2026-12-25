@@ -1,0 +1,411 @@
+namespace switch.movies
+
+// Frames
+
+test "the first bytes of a packet say whether a decoder can begin there, and how large the pictures are" {
+    // Made by hand from the specification: marker 2, profile 0, no old frame, a key frame that shows, sync, BT.709, 1920 by 1080.
+    let key: [u8; 10] = [0x82, 0x49, 0x83, 0x42, 0x40, 0x77, 0xF0, 0x43, 0x70, 0x00]
+    assert frame_of(VP9, key, 0) == Frame { key: true, shows: true, width: 1920, height: 1080 }
+    // Another frame, one that isn't for showing, and the same at the end of a packet of several.
+    assert frame_of(VP9, [0x86, 0], 0) == Frame { key: false, shows: true, width: 0, height: 0 }
+    assert !frame_of(VP9, [0x84, 0], 0).shows && frame_of(VP9, [0x84, 0], 0xC1).shows
+    assert frame_of(VP9, [0x88], 0) == Frame { key: false, shows: true, width: 0, height: 0 }
+    assert frame_of(VP8, [0x10, 0, 0, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x41], 0) == Frame { key: true, shows: true, width: 640, height: 360 }
+    assert !frame_of(VP8, [0x01, 0, 0], 0).shows && !frame_of(VP8, [0x11, 0, 0], 0).key
+    // Damage is no trap.
+    for n in 0..10u64 {
+        let _ = frame_of(VP9, key[0..n], 0)
+        let _ = frame_of(VP8, key[0..n], 0)
+    }
+}
+
+// Pictures
+
+/// A picture of 4 by 4 in a larger one, with padding of 99: brightness counts up from 1, blue from 101 and
+/// red from 201.
+priv fn painted(p: Picture, luma: u64, blue: u64, red: u64, stride: u64, colour_stride: u64, step: u64) -> Picture needs { host.C, std.Unsafe } {
+    let at = host.allocate(0x1000) catch { host.Error { .. } => return p }
+    let b = host.at<u8>(at)
+    for i in 0..p.size { b.write_at(i, 99) }
+    for y in 0..4u64 { for x in 0..4u64 { b.write_at(luma + y * stride + x, (y * 4 + x + 1).to_u8()) } }
+    for y in 0..2u64 { for x in 0..2u64 {
+        b.write_at(blue + y * colour_stride + x * step, (101 + y * 2 + x).to_u8())
+        b.write_at(red + y * colour_stride + x * step, (201 + y * 2 + x).to_u8())
+    } }
+    Picture { at, ..p }
+}
+
+priv fn packed(p: Picture) -> Vec<u8> needs { host.C, std.Unsafe } fails { host.Error } {
+    let to = host.allocate(0x1000)?
+    let l = layout_of(p)?
+    copy_picture(l, p.at, to)
+    host.read_bytes(to, packed_size(l.width, l.height))
+}
+
+priv const PACKED: [u8; 24] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 101, 201, 102, 202, 103, 203, 104, 204]
+
+test "pictures of every layout come out the same" {
+    provide { host.C, std.Unsafe } {
+        // Pairs of colours, without and with padding, and with only a part to show.
+        let tight = Picture { size: 24, format: 21, width: 4, height: 4, ..NO_PICTURE }
+        assert packed(painted(tight, 0, 16, 17, 4, 4, 2))? == PACKED
+        let padded = Picture { size: 10 * 9, format: 21, width: 4, height: 4, stride: 10, slice: 6, right: 3, bottom: 3, ..NO_PICTURE }
+        assert packed(painted(padded, 0, 60, 61, 10, 10, 2))? == PACKED
+        let cut = Picture { size: 16 * 18, format: 21, width: 10, height: 10, stride: 16, slice: 12, left: 2, top: 4, right: 5, bottom: 7, ..NO_PICTURE }
+        assert packed(painted(cut, 4 * 16 + 2, 12 * 16 + 2 * 16 + 2, 12 * 16 + 2 * 16 + 3, 16, 16, 2))? == PACKED
+        // A plane for each colour.
+        let planar = Picture { size: 12 * 9, format: 19, width: 4, height: 4, stride: 12, slice: 6, right: 3, bottom: 3, ..NO_PICTURE }
+        assert packed(painted(planar, 0, 72, 72 + 18, 12, 6, 1))? == PACKED
+        // Android's own record of the planes counts more than the format: here red comes first, in a maker's own order.
+        let planes: [u32; 26] = [1, 3, 8, 8, 8, 8, 64, 1, 16, 1, 1, 257, 2, 32, 2, 2, 256, 2, 32, 2, 2, 0, 0, 0, 0, 0]
+        let own = Picture { size: 0x200, format: 0x7FA3_0C04, width: 8, height: 8, right: 3, bottom: 3, planes, ..NO_PICTURE }
+        assert packed(painted(own, 64, 257, 256, 16, 32, 2))? == PACKED
+        // The padding after the last row may be missing.
+        assert packed(painted(Picture { size: 10 * 7 + 4, ..padded }, 0, 60, 61, 10, 10, 2))? == PACKED
+    }
+}
+
+priv fn problem_with(p: Picture) -> str {
+    try {
+        let _ = layout_of(p)?
+        "none"
+    } catch { host.Error { problem } => problem }
+}
+
+test "a picture that bogo can't read is named" {
+    let good = Picture { size: 10 * 9, format: 21, width: 4, height: 4, stride: 10, slice: 6, ..NO_PICTURE }
+    assert problem_with(good) == "none"
+    assert problem_with(Picture { format: 54, ..good }) == "its colour format is 0x36, which bogo doesn't know"
+    assert problem_with(Picture { size: 60, ..good }).contains("would need 74 bytes, and there are 60")
+    assert problem_with(Picture { stride: 3, ..good }).contains("rows of 3 bytes")
+    assert problem_with(Picture { slice: 3, ..good }).contains("3 rows")
+    assert problem_with(Picture { left: 5, right: 4, bottom: 4, ..good }) != "none"
+    assert problem_with(Picture { right: 0xFFFF_FFFF, bottom: 0xFFFF_FFFF, ..good }) != "none"
+    assert problem_with(Picture { width: 0, height: 0, ..good }) != "none"
+    // Planes of 10 bits aren't taken for planes of 8, and planes that lie outside aren't read.
+    let planes: [u32; 26] = [1, 3, 8, 8, 8, 8, 0, 1, 10, 1, 1, 0xFFFF_FFF0, 2, 10, 2, 2, 61, 2, 10, 2, 2, 0, 0, 0, 0, 0]
+    assert problem_with(Picture { planes, ..good }) != "none"
+    planes[4] = 10
+    assert problem_with(Picture { planes, format: 54, ..good }).contains("0x36")
+}
+
+test "colours are numbered as the library does" {
+    assert [colour_of(Picture { standard, range, ..NO_PICTURE }, 640, 360) for (standard, range) in [(4u32, 2u32), (4, 1), (2, 0), (1, 2), (1, 1), (6, 2)]] == [0, 1, 0, 2, 3, 4]
+    // A stream that doesn't say.
+    assert [colour_of(NO_PICTURE, w, h) for (w, h) in [(720u64, 480u64), (480, 720), (720, 481), (1920, 1080), (3840, 2160)]] == [0, 0, 2, 2, 4]
+}
+
+// Buffers
+
+test "inputs go round, and none comes after the end" {
+    let s = NEW_STATE
+    assert s.take_input(0) is .None
+    s.started = 1
+    assert s.take_input(0) == .Some((0, 3)) && s.take_input(0) == .Some((1, 2))
+    assert s.send(1, 0, 10, 7, 0) == SUCCESS && s.send(0, 4, 20, 8, 0) == SUCCESS
+    assert s.next_input() == .Some(1)
+    // Twice, one that the program never got, and too long.
+    assert s.send(1, 0, 10, 7, 0) == BAD_ARGUMENT && s.send(3, 0, 1, 0, 0) == BAD_ARGUMENT && s.send(9, 0, 1, 0, 0) == BAD_ARGUMENT
+    assert s.take_input(0) == .Some((2, 1)) && s.send(2, 1, INPUT_BYTES, 0, 0) == BAD_ARGUMENT
+    s.input_done(1)
+    assert s.news == NEWS_INPUT && s.next_input() == .Some(0)
+    // The end, with a whole buffer that isn't meant.
+    s.news = 0
+    assert s.take_input(0) == .Some((3, 1)) && s.send(2, 0, INPUT_BYTES, -1, END) == SUCCESS && s.inputs[2].size == 0
+    assert s.take_input(0) is .None
+    // Another end is taken and goes nowhere.
+    assert s.send(3, 0, 0, 0, END) == SUCCESS && s.next_input() == .Some(0)
+    s.input_done(0)
+    s.input_done(2)
+    assert s.news == 0 && s.next_input() is .None && s.take_input(0) is .None
+    s.clear(5)
+    assert s.take_input(5) is .Some(_)
+}
+
+test "an input that a flush took back can still be sent, and isn't given out twice" {
+    let s = State { started: 1, ..NEW_STATE }
+    for n in 0..INPUTS { assert s.take_input(0) == .Some((n, INPUTS - 1 - n)) }
+    s.clear(1000)
+    assert s.take_input(2000) is .None && s.input_at == 1000 + TAKEN_NS
+    assert s.send(2, 0, 1, 0, 0) == SUCCESS && s.next_input() == .Some(2) && s.send(2, 0, 1, 0, 0) == BAD_ARGUMENT
+    assert s.take_input(1000 + TAKEN_NS) == .Some((0, 2))
+}
+
+test "outputs wait in order, and only the program's own are released" {
+    let s = State { started: 1, ..NEW_STATE }
+    for n in 0..OUTPUTS {
+        assert s.free_output() == .Some(n)
+        s.output_done(n, Output { time: n.to_i64(), ..NO_OUTPUT })
+    }
+    assert s.free_output() is .None && s.news == NEWS_OUTPUT
+    s.release(0)
+    assert s.free_output() is .None
+    assert s.take_output() == .Some((0, 15)) && s.take_output() == .Some((1, 14)) && s.outputs_ahead() == 16
+    s.release(1)
+    s.release(1)
+    s.release(99)
+    assert s.free_output() == .Some(1)
+    s.clear(0)
+    assert s.take_output() is .None && s.outputs_ahead() == 0
+}
+
+// The decoder's thread, with a machine that is made up
+
+/// It gives a picture once three packets wait, or the end does, and has room for five.
+@repr(C) @derive(Copy)
+priv struct Fake {
+    opened: u64
+    closed: u64
+    given: u64
+    count: u64
+    /// `take` answers so many times before the decoder is lost, and `open` fails so many times. 0 for never.
+    lost_after: u64
+    refuses: u64
+    taken: u64
+    format: u32
+    unused: u32
+    packets: [Packet; 8]
+}
+
+priv const NO_PACKET: Packet = Packet { at: 0, size: 0, time: 0, flags: 0, unused: 0 }
+
+@c_fn("bogo_movie_test_open")
+priv fn fake_open(at: u64, request: u64, _c: u64) -> u64 {
+    provide { std.Unsafe } {
+        let f = host.at<Fake>(at).read()
+        if f.refuses != 0 {
+            host.at<Fake>(at).write(Fake { refuses: f.refuses - 1, ..f })
+            host.at<Request>(request).write(Request { error: -5, ..host.at<Request>(request).read() })
+            return 0
+        }
+        host.at<Fake>(at).write(Fake { opened: f.opened + 1, count: 0, ..f })
+    }
+    at
+}
+
+@c_fn("bogo_movie_test_put")
+priv fn fake_put(at: u64, packet: u64, _c: u64) -> u64 {
+    provide { std.Unsafe } {
+        let f = host.at<Fake>(at).read()
+        if f.count == 5 { return NOT_YET }
+        f.packets[f.count] = host.at<Packet>(packet).read()
+        // The first byte after the header tells the pictures apart.
+        f.packets[f.count].unused = if f.packets[f.count].size > 10 { host.at<u8>(f.packets[f.count].at + 10).read().to_u32() } else { 0 }
+        f.count += 1
+        host.at<Fake>(at).write(f)
+    }
+    TAKEN
+}
+
+@c_fn("bogo_movie_test_take")
+priv fn fake_take(at: u64, picture: u64, wait: u64) -> u64 {
+    provide { host.C, std.Unsafe } {
+        let f = host.at<Fake>(at).read()
+        let ends = f.count != 0 && f.packets[f.count - 1].flags & END != 0
+        if f.count < 3 && !ends {
+            if wait != 0 { let _ = host.C.nanosleep(host.timespec(200_000), 0) }
+            return NOT_YET
+        }
+        f.taken += 1
+        if f.taken == f.lost_after {
+            host.at<Fake>(at).write(f)
+            return LOST
+        }
+        let p = f.packets[0]
+        for i in 1..f.count { f.packets[i - 1] = f.packets[i] }
+        f.count -= 1
+        host.at<Fake>(at).write(f)
+        // 4 by 2 pixels in rows of 8.
+        let pixels = at + 0x800
+        let _ = host.C.set(pixels, p.unused.to_i32(), 24)
+        host.at<Picture>(picture).write(Picture { at: if p.size == 0 { 0 } else { pixels }, size: if p.size == 0 { 0 } else { 24 }, time: p.time, flags: p.flags, format: f.format, width: 4, height: 2, stride: 8, ..NO_PICTURE })
+    }
+    TAKEN
+}
+
+@c_fn("bogo_movie_test_give")
+priv fn fake_give(at: u64, _b: u64, _c: u64) -> u64 {
+    provide { std.Unsafe } { host.at<Fake>(at).write(Fake { given: host.at<Fake>(at).read().given + 1, ..host.at<Fake>(at).read() }) }
+    0
+}
+
+@c_fn("bogo_movie_test_flush")
+priv fn fake_flush(at: u64, _b: u64, _c: u64) -> u64 {
+    provide { std.Unsafe } { host.at<Fake>(at).write(Fake { count: 0, ..host.at<Fake>(at).read() }) }
+    TAKEN
+}
+
+@c_fn("bogo_movie_test_close")
+priv fn fake_close(at: u64, _b: u64, _c: u64) -> u64 {
+    provide { std.Unsafe } { host.at<Fake>(at).write(Fake { closed: host.at<Fake>(at).read().closed + 1, count: 0, ..host.at<Fake>(at).read() }) }
+    0
+}
+
+priv shareable extern service Fakes {
+    @c_symbol("bogo_movie_test_open") fn open() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_movie_test_put") fn put() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_movie_test_take") fn take() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_movie_test_give") fn give() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_movie_test_flush") fn flush() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_movie_test_close") fn close() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_movie_decode") fn decode() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+bundle Testing = { host.Native, host.Entry, Fakes }
+
+/// A decoder that runs, with `fake` for a machine.
+priv fn begin(fake: Fake) -> Known needs { Testing } fails { host.Error } {
+    let at = host.allocate(0x4000)?
+    host.at<Fake>(at).write(fake)
+    let known = host.allocate(0x4000)?
+    let _ = host.C.mutex_init(known + 0x400, 0)
+    let conditions = host.new_conditions(3)?
+    let k = Known {
+        decoders: Decoders { data: at, open: Fakes.open().raw(), put: Fakes.put().raw(), take: Fakes.take().raw(), give: Fakes.give().raw(), flush: Fakes.flush().raw(), close: Fakes.close().raw() }
+        kind: VP9, unused: 0, host: host.new_host(host.Options { functions: [] })?, lock: known + 0x400, state: known + 0x800, work: conditions, rest: conditions + host.CONDITION_SIZE, news: conditions + host.CONDITION_SIZE * 2
+        shared: host.allocate(SHARED_INPUTS + INPUTS * INPUT_BYTES)?, kept: host.allocate(KEPT_BYTES)?, scratch: known + 0x2000
+    }
+    host.at<Known>(known).write(k)
+    host.at<State>(k.state).write(State { started: 1, must_open: 1, width: 4, height: 2, ..NEW_STATE })
+    let id: u64 = 0
+    assert host.C.pthread_create(mut id, 0, Fakes.decode(), known) == 0
+    k
+}
+
+priv fn fake_of(k: Known) -> Fake needs { std.Unsafe } { host.at<Fake>(k.decoders.data).read() }
+
+/// Tries for up to five seconds.
+priv fn soon(k: Known, f: |mut State| -> bool) -> bool needs { host.C, std.Unsafe } {
+    for _ in 0..5000u64 {
+        if k.with_state({ s => f(mut s) }) { return true }
+        let _ = host.C.nanosleep(host.timespec(1_000_000), 0)
+    }
+    false
+}
+
+/// Sends packet `n`, a key frame every ten.
+priv fn send_packet(k: Known, n: u64) -> bool needs { host.C, std.Unsafe } {
+    soon(k, { s =>
+        let .Some(it) = s.take_input(host.monotonic()) else { return false }
+        let to = k.shared + SHARED_INPUTS + it.0 * INPUT_BYTES
+        let _ = host.C.copy_in(to, if n % 10 == 0 { [0x82u8, 0x49, 0x83, 0x42, 0x40, 0x00, 0x30, 0x00, 0x10, 0x00, (n + 1).to_u8(), 0] } else { [0x86u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, (n + 1).to_u8(), 0] })
+        s.send(it.0, 0, 12, (n * 100).to_i64(), 0) == SUCCESS
+    }) && wake(k)
+}
+
+priv fn send_end(k: Known, n: u64) -> bool needs { host.C, std.Unsafe } {
+    soon(k, { s =>
+        let .Some(it) = s.take_input(host.monotonic()) else { return false }
+        s.send(it.0, 0, 0, (n * 100).to_i64(), END) == SUCCESS
+    }) && wake(k)
+}
+
+priv fn wake(k: Known) -> bool needs { host.C } { host.C.cond_signal(k.work) == 0 }
+
+/// Takes the next output and answers what it holds: its time, its flags, and the first byte.
+priv fn next(k: Known, release: bool) -> Option<(i64, u32, u8)> needs { host.C, std.Unsafe } {
+    let out: Option<(i64, u32, u8)> = .None
+    let _ = soon(k, { s =>
+        let .Some(it) = s.take_output() else { return false }
+        let o = s.outputs[it.0]
+        out = .Some((o.time, o.flags, if o.width == 0 { 0 } else { host.at<u8>(o.at).read() }))
+        if release { s.release(it.0) }
+        true
+    })
+    let _ = wake(k)
+    out
+}
+
+priv fn end(k: Known) -> bool needs { host.C, std.Unsafe } {
+    k.with_state({ s => s.quit = 1 })
+    let _ = wake(k)
+    soon(k, { s => s.gone != 0 }) && fake_of(k).opened == fake_of(k).closed
+}
+
+test "a movie comes out whole and in order, and then its end alone" {
+    provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
+        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        for n in 0..12u64 { assert send_packet(k, n) }
+        for n in 0..10u64 { assert next(k, true) == .Some((n.to_i64() * 100, 0, (n + 1).to_u8())) }
+        assert k.with_state({ s => s.news }) & NEWS_FORMAT != 0
+        assert send_end(k, 12)
+        assert next(k, true) == .Some((1000, 0, 11)) && next(k, true) == .Some((1100, 0, 12)) && next(k, true) == .Some((1200, END, 0))
+        assert fake_of(k).given == 13 && end(k)
+    } }
+}
+
+test "a program that holds every picture stops the decoder, and each one it gives back lets it go on" {
+    provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
+        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        // 16 outputs, 5 in the machine's decoder and 4 inputs.
+        for n in 0..25u64 { assert send_packet(k, n) }
+        assert soon(k, { s => s.outputs_ahead() == 16 })
+        let _ = host.C.nanosleep(host.timespec(20_000_000), 0)
+        assert k.with_state({ s => s.take_input(host.monotonic()) }) is .None
+        for n in 0..16u64 { assert next(k, false) == .Some((n.to_i64() * 100, 0, (n + 1).to_u8())) }
+        k.with_state({ s => s.release(3) })
+        let _ = wake(k)
+        assert next(k, false) == .Some((1600, 0, 17)) && send_packet(k, 25)
+        // The end while everything is held.
+        k.with_state({ s => for n in 0..OUTPUTS { s.release(n) } })
+        assert send_end(k, 26)
+        for n in 17..26u64 { assert next(k, false) == .Some((n.to_i64() * 100, 0, (n + 1).to_u8())) }
+        assert next(k, false) == .Some((2600, END, 0)) && end(k)
+    } }
+}
+
+test "after a decoder is lost another goes on, and no picture is missing or comes twice" {
+    provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
+        for lost in [1u64, 2, 7, 9] {
+            let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: lost, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+            for n in 0..9u64 {
+                assert send_packet(k, n)
+                if n >= 2 { assert next(k, true) == .Some(((n - 2).to_i64() * 100, 0, (n - 1).to_u8())) }
+            }
+            assert send_end(k, 9)
+            for n in 7..9u64 { assert next(k, true) == .Some((n.to_i64() * 100, 0, (n + 1).to_u8())) }
+            assert next(k, true) == .Some((900, END, 0)) && fake_of(k).opened == 2 && end(k)
+        }
+    } }
+}
+
+test "a decoder that can't start or can't be read is said to have failed" {
+    provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
+        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 1, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        assert soon(k, { s => s.failed != 0 && s.last_error == 0x1000 && s.news & NEWS_ERROR != 0 && s.must_open == 0 }) && end(k)
+        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 54, unused: 0, packets: [NO_PACKET; 8] })?
+        for n in 0..3u64 { assert send_packet(k, n) }
+        assert soon(k, { s => s.failed != 0 && s.outputs_ahead() == 0 }) && end(k)
+    } }
+}
+
+test "a flush drops what was sent, and stopping closes the machine's decoder" {
+    provide { host.C, std.Unsafe, host.Entry, Fakes } { provide { host.Call } {
+        let k = begin(Fake { opened: 0, closed: 0, given: 0, count: 0, lost_after: 0, refuses: 0, taken: 0, format: 21, unused: 0, packets: [NO_PACKET; 8] })?
+        for round in 0..20u64 {
+            for n in 0..4 + round % 4 { assert send_packet(k, n) }
+            at_rest(k, { s =>
+                s.clear(0)
+                s.must_flush = 1
+            })
+            for n in 20..23u64 { assert send_packet(k, n) }
+            assert next(k, true) == .Some((2000, 0, 21))
+            at_rest(k, { s =>
+                s.clear(0)
+                s.must_flush = 1
+            })
+        }
+        at_rest(k, { s =>
+            s.clear(0)
+            s.started = 0
+            s.must_close = 1
+        })
+        assert soon(k, { s => s.must_close == 0 }) && fake_of(k).closed == 1
+        k.with_state({ s =>
+            s.started = 1
+            s.must_open = 1
+        })
+        for n in 0..3u64 { assert send_packet(k, n) }
+        assert next(k, true) == .Some((0, 0, 1)) && end(k) && fake_of(k).opened == 2
+    } }
+}

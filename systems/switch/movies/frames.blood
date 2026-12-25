@@ -1,0 +1,65 @@
+/// What the first bytes of a packet say, for VP8 and VP9.
+namespace switch.movies
+
+@derive(Copy, Eq, Show)
+struct Frame {
+    /// A decoder can begin here.
+    key: bool
+    /// A picture comes out of it. Some packets only hold what later ones refer to.
+    shows: bool
+    /// Only a key frame says it. 0 if this one doesn't.
+    width: u32
+    height: u32
+}
+
+priv const NO_FRAME: Frame = Frame { key: false, shows: true, width: 0, height: 0 }
+
+/// So many bytes of a packet are enough for `frame_of`.
+const FRAME_START: u64 = 16
+
+/// `start` is up to `FRAME_START` bytes of the packet, and `last` its last byte.
+fn frame_of(kind: u32, start: [u8], last: u8) -> Frame { if kind == VP8 { vp8_frame(start) } else { vp9_frame(start, last) } }
+
+/// RFC 6386, section 9.1.
+priv fn vp8_frame(b: [u8]) -> Frame {
+    if b.len() < 3 { return NO_FRAME }
+    let shows = b[0] & 0x10 != 0
+    if b[0] & 1 != 0 || b.len() < 10 || b[3] != 0x9D || b[4] != 0x01 || b[5] != 0x2A { return Frame { shows, ..NO_FRAME } }
+    Frame { key: true, shows, width: vp8_side(b, 6), height: vp8_side(b, 8) }
+}
+
+priv fn vp8_side(b: [u8], n: u64) -> u32 { (b[n].to_u32() | b[n + 1].to_u32() << 8) & 0x3FFF }
+
+/// The next `count` bits from `place`, and zeros after the end.
+priv fn bits(b: [u8], mut place: u64, count: u64) -> u32 {
+    let out: u32 = 0
+    for _ in 0..count {
+        let byte = if place / 8 < b.len() { b[place / 8].to_u32() } else { 0 }
+        out = out << 1 | (byte >> (7 - (place % 8).to_u32())) & 1
+        place += 1
+    }
+    out
+}
+
+/// The uncompressed header of the VP9 specification, section 6.2.
+priv fn vp9_frame(b: [u8], last: u8) -> Frame {
+    let place: u64 = 0
+    if bits(b, mut place, 2) != 2 { return NO_FRAME }
+    let low = bits(b, mut place, 1)
+    let profile = bits(b, mut place, 1) << 1 | low
+    if profile == 3 { let _ = bits(b, mut place, 1) }
+    // It shows a frame that is there already.
+    if bits(b, mut place, 1) != 0 { return NO_FRAME }
+    let key = bits(b, mut place, 1) == 0
+    // Several frames in one packet, of which the last is for showing, end with a list of their sizes.
+    let shows = bits(b, mut place, 1) != 0 || last & 0xE0 == 0xC0
+    let _ = bits(b, mut place, 1)
+    if !key || bits(b, mut place, 24) != 0x49_8342 { return Frame { shows, ..NO_FRAME } }
+    if profile >= 2 { let _ = bits(b, mut place, 1) }
+    if bits(b, mut place, 3) != 7 {
+        let _ = bits(b, mut place, 1)
+        if profile % 2 == 1 { let _ = bits(b, mut place, 3) }
+    } else if profile % 2 == 1 { let _ = bits(b, mut place, 1) }
+    let width = bits(b, mut place, 16) + 1
+    Frame { key, shows, width, height: bits(b, mut place, 16) + 1 }
+}

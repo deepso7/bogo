@@ -1,0 +1,720 @@
+/// The records of the package, and what the program's calls do. See README.md.
+///
+/// How the library works with its decoder, and what programs get wrong, is from nxnative
+/// (dm/host/hle_movie.c and docs/reference/movies.md), see NOTICE.
+namespace switch.movies
+
+/// The functions of one program, by the address of their records.
+@repr(C) @derive(Copy)
+pub struct Movies { address: u64 }
+
+/// What doesn't change once the program runs.
+@repr(C) @derive(Copy)
+priv struct Fixed {
+    decoders: Decoders
+    /// Guards the list of decoders.
+    lock: u64
+    list: u64
+    host: u64
+    /// Where the program can call `signal_events`, and the machine the decoder's thread.
+    signals: u64
+    decode: u64
+    /// Where the program has each of `THEIRS`, or 0, and the library each of `CALLS`.
+    theirs: [u64; 14]
+    originals: [u64; 24]
+}
+
+/// One of the program's decoders, by the address of the library's object. Its records stay when it goes, for
+/// the next one.
+@repr(C) @derive(Copy)
+priv struct Decoder {
+    object: u64
+    kind: u32
+    unused: u32
+    known: u64
+    /// The program's: the list of its events, and what was in it when it passed that.
+    events: u64
+    first: [u64; 4]
+    /// The program's memory for the thread that signals.
+    thread_memory: u64
+}
+
+priv const MOST_DECODERS: u64 = 8
+
+// `Decoder.kind`
+priv const EMPTY: u32 = 0
+priv const OPEN: u32 = 1
+/// It is being destroyed.
+priv const CLOSING: u32 = 3
+/// The program destroyed it. A late call must not reach the library, which never made the object.
+priv const DESTROYED: u32 = 2
+
+/// The start of `Known.shared`.
+@repr(C) @derive(Copy)
+struct Shared { width: i32, height: i32 }
+
+priv const SHARED_NAMES: u64 = 0x100
+/// Where the inputs begin.
+const SHARED_INPUTS: u64 = 0x4000
+priv const SHARED_BYTES: u64 = SHARED_INPUTS + INPUTS * INPUT_BYTES
+
+/// What we call in the program: the library's own functions for its records, and the SDK's.
+priv const THEIRS: [str; 14] = [
+    "_ZN5movie6Buffer8SetRangeEii"
+    "_ZN5movie6Buffer18SetDataAndCapacityEPvm"
+    "_ZNK5movie6Buffer4DataEv"
+    "_ZNK5movie6Buffer8CapacityEv"
+    "_ZN5movie9MediaData8SetInt32EPKci"
+    "_ZN5movie9MediaData7SetRectEPKciiii"
+    "_ZNK5movie9MediaData9FindInt32EPKcPi"
+    "_ZN2nn2os11SignalEventEPNS0_9EventTypeE"
+    "_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi"
+    "_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE"
+    "_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE"
+    "_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE"
+    "_Znwm"
+    "_ZdlPv"
+]
+priv const SET_RANGE: u64 = 0
+priv const SET_DATA: u64 = 1
+priv const DATA: u64 = 2
+priv const CAPACITY: u64 = 3
+priv const SET_NUMBER: u64 = 4
+priv const SET_RECTANGLE: u64 = 5
+priv const FIND_NUMBER: u64 = 6
+priv const SIGNAL_EVENT: u64 = 7
+priv const CREATE_THREAD: u64 = 8
+priv const START_THREAD: u64 = 9
+priv const WAIT_THREAD: u64 = 10
+priv const DESTROY_THREAD: u64 = 11
+priv const NEW: u64 = 12
+priv const DELETE: u64 = 13
+
+// Which function is which. A `match` answers each, so a name without an answer doesn't compile.
+
+@derive(Copy)
+priv enum MovieCall {
+    Create, Destroy, Configure, Events, Start, Stop, Reset, Flush, TakeInput, InputBuffer, Send
+    TakeOutput, OutputBuffer, OutputBufferAndFormat, Format, BufferFormat, BufferSize, Release, LastError
+}
+
+/// `movie::Decoder`, the class that programs use, only passes its calls on to this one, through the
+/// library's table of its own functions. So this is where a decoder can be ours or the library's.
+priv const CALLS: [(str, MovieCall); 19] = [
+    ("_ZN5movie11DecoderImplC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", .Create)
+    ("_ZN5movie11DecoderImplD1Ev", .Destroy)
+    ("_ZN5movie11DecoderImpl9ConfigureEPNS_9MediaDataE", .Configure)
+    ("_ZN5movie11DecoderImpl20RegisterClientEventsEPNS_13DecoderEventsE", .Events)
+    ("_ZN5movie11DecoderImpl5StartEv", .Start)
+    ("_ZN5movie11DecoderImpl4StopEv", .Stop)
+    ("_ZN5movie11DecoderImpl5ResetEv", .Reset)
+    ("_ZN5movie11DecoderImpl5FlushEv", .Flush)
+    ("_ZN5movie11DecoderImpl23AcquireInputBufferIndexEPiS1_", .TakeInput)
+    ("_ZN5movie11DecoderImpl14GetInputBufferEiPNS_6BufferE", .InputBuffer)
+    ("_ZN5movie11DecoderImpl24SendInputBufferForDecodeEiiilj", .Send)
+    ("_ZN5movie11DecoderImpl24AcquireOutputBufferIndexEPiPlPjS1_", .TakeOutput)
+    ("_ZN5movie11DecoderImpl15GetOutputBufferEiPNS_6BufferE", .OutputBuffer)
+    ("_ZN5movie11DecoderImpl15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE", .OutputBufferAndFormat)
+    ("_ZN5movie11DecoderImpl15GetOutputFormatEPNS_9MediaDataE", .Format)
+    ("_ZN5movie11DecoderImpl21GetOutputBufferFormatEiPNS_9MediaDataE", .BufferFormat)
+    ("_ZN5movie11DecoderImpl19GetOutputBufferSizeEPiS1_", .BufferSize)
+    ("_ZN5movie11DecoderImpl24ReleaseOutputBufferIndexEi", .Release)
+    ("_ZN5movie11DecoderImpl12GetLastErrorEv", .LastError)
+]
+
+priv const SIGNALS: str = "bogo_movie_signals"
+
+/// Prepares the records.
+pub fn new_movies(decoders: Decoders) -> Movies needs { host.C, std.Unsafe } fails { host.Error } {
+    // The low bits of the address say which function was called; see `functions`.
+    let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
+    let _ = host.C.mutex_init(page + 0x800, 0)
+    host.at<Fixed>(page).write(Fixed { decoders, lock: page + 0x800, list: page + 0x1000, host: 0, signals: 0, decode: 0, theirs: [0; 14], originals: [0; 24] })
+    Movies { address: page }
+}
+
+/// What the program can call. `call` and `signals` are the addresses of `bogo_movie_call` and
+/// `bogo_movie_signals`.
+pub fn functions(m: Movies, call: u64, signals: u64) -> Vec<host.Function> {
+    let out: Vec<host.Function> = []
+    for n in 0..CALLS.len() { out.push(host.Function { name: CALLS[n].0.clone(), address: call, data: m.address + n, redirects: true, own_links: true }) }
+    out.push(host.Function { name: SIGNALS, address: signals, data: m.address + CALLS.len(), by_address: true })
+    out
+}
+
+/// Finds what the program's libraries can do, once it is loaded. Call it before the program runs. `decode`
+/// is the address of `bogo_movie_decode`.
+pub fn connect(m: Movies, p: host.Program, decode: u64) needs { host.C, std.Unsafe } {
+    let f = host.at<Fixed>(m.address).read()
+    for i in 0..THEIRS.len() { f.theirs[i] = p.exports.lookup(THEIRS[i]) ?? 0 }
+    for i in 0..CALLS.len() { f.originals[i] = p.exports.lookup(CALLS[i].0) ?? 0 }
+    f.host = p.host
+    f.signals = host.address_of(host.at<host.Host>(p.host).read(), SIGNALS)
+    f.decode = decode
+    host.at<Fixed>(m.address).write(f)
+}
+
+/// A call by the program. `x` is the address of its registers.
+@derive(Copy)
+priv struct Call { f: Fixed, guest: u64, host: host.Host, x: u64, function: u64 }
+
+priv fn call_at(ctx: u64, guest: u64, data: u64) -> Call needs { std.Unsafe } {
+    let address = host.align_down(data, image.HOST_PAGE)
+    Call { f: host.at<Fixed>(address).read(), guest, host: host.host_of(guest), x: ctx, function: data - address }
+}
+
+/// `data` is the address of the `Fixed`, plus the function's place in `CALLS`.
+@c_fn("bogo_movie_call")
+priv fn call(ctx: u64, guest: u64, data: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let c = call_at(ctx, guest, data)
+        let answer = if CALLS[c.function].1 is .Create { c.create() } else {
+            let d = c.decoder()
+            if d.kind == OPEN { c.answer(d) } else if d.kind == DESTROYED { FAILED } else { c.pass() }
+        }
+        host.at<u64>(ctx).write(answer)
+    } }
+}
+
+priv fn Call.answer(c: Call, d: Decoder) -> u64 needs { host.Native } {
+    let k = host.at<Known>(d.known).read()
+    match CALLS[c.function].1 {
+        .Create => FAILED
+        .Destroy => c.destroy(d, k)
+        .Configure => c.configure(k)
+        .Events => c.register(d)
+        .Start => c.start(k)
+        .Stop => c.stop(k, true)
+        .Reset => c.stop(k, false)
+        .Flush => c.flush(k)
+        .TakeInput => c.take_input(k)
+        .InputBuffer => c.input_buffer(k)
+        .Send => c.send(k)
+        .TakeOutput => c.take_output(k)
+        .OutputBuffer => c.output_buffer(k)
+        .OutputBufferAndFormat => {
+            if c.arg(2) == 0 && c.arg(3) == 0 { return BAD_ARGUMENT }
+            let result = c.buffer_format(k, c.arg(3))
+            if result != SUCCESS { result } else { c.output_buffer(k) }
+        }
+        .Format => c.format(k)
+        .BufferFormat => c.buffer_format(k, c.arg(2))
+        .BufferSize => c.buffer_size(k)
+        .Release => c.release(k)
+        .LastError => k.with_state({ s => s.last_error.to_u64() })
+    }
+}
+
+// What the functions share
+
+priv fn Call.arg(c: Call, n: u64) -> u64 needs { std.Unsafe } { host.at<u64>(c.x).read_at(n) }
+priv fn Call.arg32(c: Call, n: u64) -> u32 needs { std.Unsafe } { (c.arg(n) & 0xFFFF_FFFF).to_u32() }
+priv fn Call.say(c: Call, text: str) needs { host.Native } { host.say(c.host, "movies: $text") }
+
+/// Answers whether the program itself could write there.
+priv fn Call.put<T: std.Copy>(c: Call, at: u64, move value: T) -> bool needs { host.Native } {
+    if at % std.mem.align_of<T>() != 0 || !host.can_write(c.guest, at, std.mem.size_of<T>()) { return false }
+    host.at<T>(at).write(move value)
+    true
+}
+
+/// Calls function `which` of `THEIRS`, which must be there. Doesn't return if the program ends the
+/// thread, so the caller must hold no lock.
+priv fn Call.theirs(c: Call, which: u64, arguments: [u64]) -> u64 needs { host.Native } {
+    host.call_guest(c.guest, host.at<image.Context>(c.x).read(), c.f.theirs[which], arguments)
+}
+
+/// Has the library answer itself.
+priv fn Call.pass(c: Call) -> u64 needs { host.Native } {
+    let arguments: [u64; 8] = host.at<[u64; 8]>(c.x).read()
+    host.call_guest(c.guest, host.at<image.Context>(c.x).read(), c.f.originals[c.function], arguments)
+}
+
+/// Only for a short while: no call to the program inside.
+priv fn Call.with_list<T>(c: Call, f: |mut [Decoder; 8]| -> T) -> T needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(c.f.lock)
+    let all = host.at<[Decoder; 8]>(c.f.list)
+    let list = all.read()
+    let out = f(mut list)
+    all.write(list)
+    let _ = host.C.mutex_unlock(c.f.lock)
+    out
+}
+
+priv const NO_DECODER: Decoder = Decoder { object: 0, kind: 0, unused: 0, known: 0, events: 0, first: [0; 4], thread_memory: 0 }
+
+/// The decoder that the call is about. One of the library's own isn't in the list.
+priv fn Call.decoder(c: Call) -> Decoder needs { host.C, std.Unsafe } {
+    let object = c.arg(0)
+    c.with_list { list =>
+        for d in list { if d.object == object && d.kind != EMPTY { return d } }
+        NO_DECODER
+    }
+}
+
+priv fn Call.change(c: Call, object: u64, f: Decoder -> Decoder) needs { host.C, std.Unsafe } {
+    c.with_list({ list => for i in 0..MOST_DECODERS { if list[i].object == object && list[i].kind != EMPTY { list[i] = f(list[i]) } } })
+}
+
+/// Has the decoder's thread stand still, changes the state, and lets it go on. Afterwards no event is being
+/// signalled either.
+priv fn at_rest(k: Known, f: |mut State| -> ()) needs { host.C, std.Unsafe } {
+    let state = host.at<State>(k.state)
+    let _ = host.C.mutex_lock(k.lock)
+    state.write(State { hold: state.read().hold + 1, news: 0, ..state.read() })
+    while state.read().busy != 0 || state.read().signalling != 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
+    let s = state.read()
+    s.hold -= 1
+    f(mut s)
+    state.write(s)
+    let _ = host.C.cond_signal(k.work)
+    let _ = host.C.mutex_unlock(k.lock)
+}
+
+// Making a decoder
+
+priv const NV12: u32 = 4
+/// The program gets the pictures in memory, rather than in a texture.
+priv const IN_MEMORY: u32 = 1
+
+/// `(object, type, output format, mode, priority)`
+priv fn Call.create(c: Call) -> u64 needs { host.Native } {
+    let (object, kind) = (c.arg(0), c.arg32(1))
+    c.with_list({ list => for i in 0..MOST_DECODERS { if list[i].object == object { list[i] = Decoder { known: list[i].known, ..NO_DECODER } } } })
+    // Its decoders for sound work on the main processor.
+    if kind == 0 || kind > VP9 { return c.pass() }
+    let why = if kind != VP8 && kind != VP9 { "H.264 isn't supported yet" }
+        else if c.arg32(2) != NV12 || c.arg32(3) != IN_MEMORY { "video that goes into a texture (format ${c.arg32(2)}, mode ${c.arg32(3)}) isn't supported yet" }
+        else { c.make(object, kind) }
+    if !why.is_empty() {
+        c.say("the program's own library decodes this video, and will want the Switch's hardware for it: $why")
+        return c.pass()
+    }
+    object
+}
+
+/// Answers what went wrong, or "".
+priv fn Call.make(c: Call, object: u64, kind: u32) -> str needs { host.Native } {
+    let missing = std.text.join([host.readable_name(THEIRS[i]) for i in 0..THEIRS.len() if c.f.theirs[i] == 0], ", ")
+    if !missing.is_empty() { return "it lacks $missing" }
+    let found: Option<u64> = .None
+    c.with_list({ list =>
+        for i in 0..MOST_DECODERS {
+            if found is .Some(_) || list[i].kind == OPEN { continue }
+            list[i] = Decoder { object, kind: DESTROYED, known: list[i].known, ..NO_DECODER }
+            found = .Some(i)
+        }
+    })
+    let .Some(n) = found else { return "bogo has room for $MOST_DECODERS decoders" }
+    let known = c.with_list({ list => list[n].known })
+    if known == 0 { known = host.allocate(image.HOST_PAGE) ?? return "there is no memory for it" }
+    let why = c.prepare(known, kind)
+    let memory: u64 = 0
+    if why.is_empty() { why = c.start_threads(known, mut memory) }
+    // Without one the library's own is used, and must get the calls.
+    c.with_list({ list => list[n] = if why.is_empty() { Decoder { object, kind: OPEN, known, thread_memory: memory, ..NO_DECODER } } else { Decoder { known, ..NO_DECODER } } })
+    why
+}
+
+// Where things are in a decoder's records.
+priv const KNOWN_LOCK: u64 = 0x400
+priv const KNOWN_ATTRIBUTES: u64 = 0x480
+priv const KNOWN_STATE: u64 = 0x800
+priv const KNOWN_SCRATCH: u64 = 0x2000
+
+priv fn Call.prepare(c: Call, known: u64, kind: u32) -> str needs { host.Native } {
+    let before = host.at<Known>(known).read()
+    let conditions = before.work
+    if conditions == 0 {
+        let _ = host.C.mutex_init(known + KNOWN_LOCK, 0)
+        conditions = host.new_conditions(3) ?? return "there is no memory for it"
+    }
+    let shared = host.allocate(SHARED_BYTES) ?? return "there is no memory for its packets"
+    let kept = host.allocate(KEPT_BYTES) catch { _ => {
+        let _ = host.C.munmap(shared, SHARED_BYTES)
+        return "there is no memory for its packets"
+    } }
+    let k = Known {
+        decoders: c.f.decoders, kind, unused: 0, host: c.f.host, lock: known + KNOWN_LOCK, state: known + KNOWN_STATE
+        work: conditions, rest: conditions + host.CONDITION_SIZE, news: conditions + host.CONDITION_SIZE * 2, shared, kept, scratch: known + KNOWN_SCRATCH
+    }
+    host.at<Known>(known).write(k)
+    k.with_state({ s => s = NEW_STATE })
+    for i in 0..NAMES.len() { let _ = host.C.copy_in(shared + SHARED_NAMES + i * NAME_ROOM, std.bytes.of_str(NAMES[i])) }
+    if host.share(c.host, shared, SHARED_BYTES, true) { return "" }
+    free_memory(k)
+    "the program can't be given memory for its packets"
+}
+
+priv fn free_memory(k: Known) needs { host.C, std.Unsafe } {
+    let _ = host.C.munmap(k.shared, SHARED_BYTES)
+    let _ = host.C.munmap(k.kept, KEPT_BYTES)
+    let all = k.with_state { s =>
+        let before = s.outputs
+        for n in 0..OUTPUTS { s.outputs[n] = NO_OUTPUT }
+        before
+    }
+    for o in all { if o.at != 0 { let _ = host.C.munmap(o.at, o.room) } }
+}
+
+// The memory of the thread that signals, in the program's heap: its stack, and then its record.
+priv const STACK_BYTES: u64 = 0x1_0000
+priv const THREAD_BYTES: u64 = STACK_BYTES + 0x1000
+
+/// Signals for the decoder's thread, which isn't the program's: the SDK asks which thread takes its locks.
+priv fn Call.start_threads(c: Call, known: u64, mut memory: u64) -> str needs { host.Native } {
+    let k = host.at<Known>(known).read()
+    memory = c.theirs(NEW, [THREAD_BYTES + image.GUEST_PAGE])
+    let stack = image.align_up(memory, image.GUEST_PAGE)
+    let thread = stack + STACK_BYTES
+    // The program's own number, or the one in the middle.
+    let priority = if c.arg32(4) < 32 { c.arg(4) & 0xFFFF_FFFF } else { 16 }
+    let result = if memory == 0 || !host.can_write(c.guest, memory, THREAD_BYTES + image.GUEST_PAGE) { FAILED } else {
+        let _ = host.C.set(memory, 0, THREAD_BYTES + image.GUEST_PAGE)
+        c.theirs(CREATE_THREAD, [thread, c.f.signals, known, stack, STACK_BYTES, priority]) & 0xFFFF_FFFF
+    }
+    if result != SUCCESS {
+        if memory != 0 { let _ = c.theirs(DELETE, [memory]) }
+        c.unshare(k)
+        return "its thread can't be made, ${host.hex(result)}"
+    }
+    let _ = c.theirs(START_THREAD, [thread])
+    let id: u64 = 0
+    let attributes = known + KNOWN_ATTRIBUTES
+    let _ = host.C.attr_init(attributes)
+    let _ = host.C.attr_set_detached(attributes, 1)
+    if host.C.pthread_create(mut id, attributes, std.ffi.CFn.from_raw(c.f.decode), known) == 0 { return "" }
+    k.with_state({ s => s.gone = 1 })
+    c.end_threads(k, memory)
+    c.unshare(k)
+    "its thread can't be made"
+}
+
+/// Waits until both threads are gone, the decoder's with the machine's decoder.
+priv fn Call.end_threads(c: Call, k: Known, memory: u64) needs { host.Native } {
+    at_rest(k, { s =>
+        s.started = 0
+        s.quit = 1
+    })
+    let _ = host.C.cond_broadcast(k.news)
+    let state = host.at<State>(k.state)
+    let _ = host.C.mutex_lock(k.lock)
+    while state.read().gone == 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
+    let _ = host.C.mutex_unlock(k.lock)
+    let thread = image.align_up(memory, image.GUEST_PAGE) + STACK_BYTES
+    let _ = c.theirs(WAIT_THREAD, [thread])
+    let _ = c.theirs(DESTROY_THREAD, [thread])
+    let _ = c.theirs(DELETE, [memory])
+}
+
+priv fn Call.unshare(c: Call, k: Known) needs { host.Native } {
+    if host.share(c.host, k.shared, SHARED_BYTES, false) { free_memory(k) }
+}
+
+priv fn Call.destroy(c: Call, d: Decoder, k: Known) -> u64 needs { host.Native } {
+    // Only one of two threads that destroy it goes on.
+    let first = c.with_list { list =>
+        for i in 0..MOST_DECODERS {
+            if list[i].object != d.object || list[i].kind != OPEN { continue }
+            // Nobody else may have the place before everything is gone.
+            list[i].kind = CLOSING
+            return true
+        }
+        false
+    }
+    if !first { return d.object }
+    c.end_threads(k, d.thread_memory)
+    c.unshare(k)
+    c.change(d.object, { d => Decoder { kind: DESTROYED, ..d } })
+    d.object
+}
+
+// Settings
+
+/// The names of what a format says, which the library compares as text.
+priv const NAMES: [str; 14] = [
+    "width", "height", "crop", "stride", "slice-height", "nv12-y-stride", "nv12-y-offset", "nv12-uv-offset", "nv12-uv-stride", "nv12-width", "nv12-height", "nv12-colorspace"
+    "crop-width", "crop-height"
+]
+priv const NAME_ROOM: u64 = 32
+priv const NAME_CROP: u64 = 2
+
+priv fn name_at(k: Known, n: u64) -> u64 { k.shared + SHARED_NAMES + n * NAME_ROOM }
+
+priv fn Call.configure(c: Call, k: Known) -> u64 needs { host.Native } {
+    if c.arg(1) == 0 { return BAD_ARGUMENT }
+    let size = host.at<Shared>(k.shared)
+    size.write(Shared { width: 0, height: 0 })
+    let _ = c.theirs(FIND_NUMBER, [c.arg(1), name_at(k, 0), k.shared])
+    let _ = c.theirs(FIND_NUMBER, [c.arg(1), name_at(k, 1), k.shared + 4])
+    let found = size.read()
+    if found.width <= 0 || found.height <= 0 || found.width > 8192 || found.height > 8192 { return SUCCESS }
+    at_rest(k, { s =>
+        s.width = found.width.to_u32()
+        s.height = found.height.to_u32()
+        s.formatted = 0
+        s.colour = colour_of(NO_PICTURE, s.width.to_u64(), s.height.to_u64())
+    })
+    SUCCESS
+}
+
+/// The library keeps only the address of the list, and reads it whenever it signals. Some programs fill it
+/// after they pass it, and others overwrite it later.
+priv fn Call.register(c: Call, d: Decoder) -> u64 needs { host.Native } {
+    let events = c.arg(1)
+    let first: [u64; 4] = [0; 4]
+    for i in 0..4u64 { first[i] = event_at(c, events, i) }
+    c.change(d.object, { d => Decoder { events, first, ..d } })
+    SUCCESS
+}
+
+/// The least an event object can take.
+priv const EVENT_BYTES: u64 = 0x28
+
+/// The event at place `i` of the program's list, or 0 if it isn't one that can be signalled.
+priv fn event_at(c: Call, events: u64, i: u64) -> u64 needs { host.Native } {
+    if events == 0 || events % 8 != 0 || events >= host.ADDRESS_END || !host.can_read(c.guest, events + i * 8, 8) { return 0 }
+    let event = host.at<u64>(events + i * 8).read()
+    if event == 0 || event % 8 != 0 || !host.can_write(c.guest, event, EVENT_BYTES) { 0 } else { event }
+}
+
+// Starting and stopping
+
+/// So long after a start the program hears that it can send packets. On a Switch another thread says it
+/// a little later too, and some programs only wait for the event after the start. From nxnative.
+priv const START_NS: u64 = 2_000_000
+
+priv fn Call.start(c: Call, k: Known) -> u64 needs { host.Native } {
+    if k.decoders.open == 0 {
+        host.stop(c.host, c.x, "the program plays a movie, and this machine has no video decoder for it: ${kind_name(k.kind)}")
+        return FAILED
+    }
+    let state = host.at<State>(k.state)
+    let now = host.monotonic()
+    let _ = host.C.mutex_lock(k.lock)
+    state.write(State { must_open: 1, started: 1, failed: 0, news: NEWS_INPUT, not_before: now + START_NS, ..state.read() })
+    let _ = host.C.cond_signal(k.work)
+    while state.read().must_open != 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
+    let failed = state.read().failed != 0
+    let _ = host.C.mutex_unlock(k.lock)
+    let _ = host.C.cond_signal(k.news)
+    if failed { FAILED } else { SUCCESS }
+}
+
+/// Afterwards no event comes any more: some programs destroy theirs at once.
+priv fn Call.stop(c: Call, k: Known, remember: bool) -> u64 needs { host.Native } {
+    let now = host.monotonic()
+    at_rest(k, { s =>
+        s.clear(now)
+        s.started = 0
+        s.failed = 0
+        s.must_open = 0
+        s.must_close = 1
+        if !remember { s.formatted = 0 }
+    })
+    SUCCESS
+}
+
+/// As with Android's decoders, nothing is announced until the program sends something or starts again.
+priv fn Call.flush(c: Call, k: Known) -> u64 needs { host.Native } {
+    let now = host.monotonic()
+    at_rest(k, { s =>
+        s.clear(now)
+        s.must_flush = 1
+    })
+    SUCCESS
+}
+
+// Packets
+
+priv fn Call.take_input(c: Call, k: Known) -> u64 needs { host.Native } {
+    if !c.put<i32>(c.arg(1), -1) || !c.put<i32>(c.arg(2), 0) { return BAD_ARGUMENT }
+    let now = host.monotonic()
+    let later = false
+    let found = k.with_state { s =>
+        let found = s.take_input(now)
+        later = found is .None && s.input_at != 0
+        found
+    }
+    if later { let _ = host.C.cond_signal(k.news) }
+    let .Some(it) = found else { return NO_INPUT_YET }
+    let _ = c.put<i32>(c.arg(1), it.0.to_i32())
+    let _ = c.put<i32>(c.arg(2), it.1.to_i32())
+    SUCCESS
+}
+
+priv fn Call.input_buffer(c: Call, k: Known) -> u64 needs { host.Native } {
+    let (n, buffer) = (c.arg32(1).to_u64(), c.arg(2))
+    if n >= INPUTS || buffer == 0 { return BAD_ARGUMENT }
+    let _ = c.theirs(SET_DATA, [buffer, k.shared + SHARED_INPUTS + n * INPUT_BYTES, INPUT_BYTES])
+    let _ = c.theirs(SET_RANGE, [buffer, 0, INPUT_BYTES])
+    SUCCESS
+}
+
+/// `(object, index, offset, size, microseconds, flags)`
+priv fn Call.send(c: Call, k: Known) -> u64 needs { host.Native } {
+    let (n, offset, size, flags) = (c.arg32(1).to_u64(), c.arg32(2).to_u64(), c.arg32(3).to_u64(), c.arg32(5))
+    let time = host.at<i64>(c.x).read_at(4)
+    let frame = Frame { key: false, shows: false, width: 0, height: 0 }
+    if n < INPUTS && size > 0 && size <= INPUT_BYTES && offset <= INPUT_BYTES - size && k.with_state({ s => s.width }) == 0 {
+        frame = frame_of(k.kind, host.read_bytes(k.shared + SHARED_INPUTS + n * INPUT_BYTES + offset, std.num.min(size, FRAME_START)), 0)
+    }
+    let result = k.with_state { s =>
+        let result = s.send(n, offset, size, time, flags)
+        if result == SUCCESS && s.width == 0 {
+            s.width = frame.width
+            s.height = frame.height
+        }
+        result
+    }
+    let _ = host.C.cond_signal(k.work)
+    result
+}
+
+// Pictures
+
+priv fn Call.take_output(c: Call, k: Known) -> u64 needs { host.Native } {
+    if !c.put<i32>(c.arg(1), -1) || !c.put<i64>(c.arg(2), 0) || !c.put<u32>(c.arg(3), 0) || !c.put<i32>(c.arg(4), 0) { return BAD_ARGUMENT }
+    let o = NO_OUTPUT
+    let found = k.with_state { s =>
+        let found = s.take_output()
+        if found is .Some(it) { o = s.outputs[it.0] }
+        found
+    }
+    let .Some(it) = found else { return NO_OUTPUT_YET }
+    let _ = c.put<i32>(c.arg(1), it.0.to_i32())
+    let _ = c.put<i64>(c.arg(2), o.time)
+    let _ = c.put<u32>(c.arg(3), o.flags)
+    let _ = c.put<i32>(c.arg(4), it.1.to_i32())
+    SUCCESS
+}
+
+/// Copies the picture into the memory that the program's `movie::Buffer` has.
+priv fn Call.output_buffer(c: Call, k: Known) -> u64 needs { host.Native } {
+    let (n, buffer) = (c.arg32(1).to_u64(), c.arg(2))
+    if n >= OUTPUTS || buffer == 0 { return BAD_ARGUMENT }
+    // From the start: some programs pass one that they have read up to its end.
+    let _ = c.theirs(SET_RANGE, [buffer, 0, 0])
+    let (to, room) = (c.theirs(DATA, [buffer]), c.theirs(CAPACITY, [buffer]))
+    // While it is copied, neither a flush nor the decoder may take the output away.
+    let problem: u64 = SUCCESS
+    let size: u64 = 0
+    let need: u64 = 0
+    let can: u64 = 0
+    let o = k.with_state({ s => s.outputs[n] })
+    if o.width != 0 {
+        need = packed_size(o.width.to_u64(), o.height.to_u64())
+        if to != 0 && room >= need && host.can_write(c.guest, to, need) { can = need }
+    }
+    k.with_state({ s =>
+        let now = s.outputs[n]
+        // An output without a picture is empty.
+        if now.width == 0 || now.at == 0 { return }
+        if now.width != o.width || now.height != o.height || can == 0 { problem = BAD_ARGUMENT } else {
+            let _ = host.C.copy(to, now.at, can)
+            size = can
+        }
+    })
+    if problem != SUCCESS {
+        c.say("a picture of $need bytes doesn't fit the program's $room at ${host.hex(to)}")
+        return problem
+    }
+    let _ = c.theirs(SET_RANGE, [buffer, 0, size])
+    SUCCESS
+}
+
+priv fn Call.release(c: Call, k: Known) -> u64 needs { host.Native } {
+    let n = c.arg32(1).to_u64()
+    if n >= OUTPUTS { return BAD_ARGUMENT }
+    k.with_state({ s => s.release(n) })
+    let _ = host.C.cond_signal(k.work)
+    SUCCESS
+}
+
+priv fn Call.format(c: Call, k: Known) -> u64 needs { host.Native } {
+    if c.arg(1) == 0 { return BAD_ARGUMENT }
+    let s = k.with_state({ s => (s.width, s.height, s.colour) })
+    c.write_format(k, c.arg(1), s.0, s.1, s.2)
+    SUCCESS
+}
+
+priv fn Call.buffer_format(c: Call, k: Known, to: u64) -> u64 needs { host.Native } {
+    let n = c.arg32(1).to_u64()
+    if to == 0 || n >= OUTPUTS { return BAD_ARGUMENT }
+    let s = k.with_state { s =>
+        let o = s.outputs[n]
+        if o.width == 0 { (s.width, s.height, s.colour) } else { (o.width, o.height, o.colour) }
+    }
+    c.write_format(k, to, s.0, s.1, s.2)
+    SUCCESS
+}
+
+/// What the library says of a picture in memory: its rows have no padding, and the crop is all of it.
+priv fn Call.write_format(c: Call, k: Known, to: u64, width: u32, height: u32, colour: u32) needs { host.Native } {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let values: [u64; 14] = [w, h, 0, w, h, w, 0, w * h, w, w, h, colour.to_u64(), w, h]
+    for i in 0..NAMES.len() {
+        if i == NAME_CROP { let _ = c.theirs(SET_RECTANGLE, [to, name_at(k, i), 0, 0, std.u64.saturating_sub(w, 1), std.u64.saturating_sub(h, 1)]) }
+        else { let _ = c.theirs(SET_NUMBER, [to, name_at(k, i), values[i]]) }
+    }
+}
+
+priv fn Call.buffer_size(c: Call, k: Known) -> u64 needs { host.Native } {
+    let (width, height) = k.with_state({ s => if s.width == 0 { (1920u32, 1080u32) } else { (s.width, s.height) } })
+    let size = packed_size(width.to_u64(), height.to_u64())
+    if c.arg(1) == 0 || c.arg(2) == 0 || !c.put<u32>(c.arg(1), size.to_u32()) || !c.put<u32>(c.arg(2), IN_MEMORY) { return BAD_ARGUMENT }
+    SUCCESS
+}
+
+// Events
+
+/// Runs on a thread that the program's SDK made, for as long as the decoder lives. Its argument is the
+/// address of the `Known`.
+@c_fn("bogo_movie_signals")
+priv fn signal_events(ctx: u64, guest: u64, data: u64) {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let c = call_at(ctx, guest, data)
+        let known = c.arg(0)
+        let k = host.at<Known>(known).read()
+        while next_news(k) is .Some(news) {
+            let d = c.with_list { list =>
+                for d in list { if d.known == known { return d } }
+                NO_DECODER
+            }
+            // The format first, and an error last.
+            for i in [2u64, 0, 1, 3] {
+                if news >> i.to_u32() & 1 == 0 { continue }
+                let now = event_at(c, d.events, i)
+                let event = if now != 0 { now } else if d.first[i] != 0 && host.can_write(c.guest, d.first[i], EVENT_BYTES) { d.first[i] } else { 0 }
+                if event != 0 { let _ = c.theirs(SIGNAL_EVENT, [event]) }
+            }
+            k.with_state({ s => s.signalling = 0 })
+            let _ = host.C.cond_broadcast(k.rest)
+        }
+        host.at<u64>(ctx).write(0)
+    } }
+}
+
+/// Waits for something that the program should hear, and marks that it is being told. `.None` at the end.
+priv fn next_news(k: Known) -> Option<u32> needs { host.Native } {
+    let state = host.at<State>(k.state)
+    let _ = host.C.mutex_lock(k.lock)
+    let out: Option<u32> = .None
+    while state.read().quit == 0 && out is .None {
+        let s = state.read()
+        let now = host.monotonic()
+        if s.input_at != 0 && now >= s.input_at {
+            state.write(State { input_at: 0, news: s.news | NEWS_INPUT, ..s })
+            continue
+        }
+        if s.started != 0 && s.news != 0 && s.hold == 0 && now >= s.not_before {
+            state.write(State { news: 0, signalling: 1, ..s })
+            out = .Some(s.news)
+            continue
+        }
+        let until = if s.started != 0 && s.news != 0 && s.not_before > now { s.not_before } else { s.input_at }
+        let _ = if until == 0 { host.C.cond_wait(k.news, k.lock) } else { host.C.cond_timedwait(k.news, k.lock, host.timespec(until)) }
+    }
+    let _ = host.C.mutex_unlock(k.lock)
+    out
+}

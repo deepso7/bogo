@@ -7,6 +7,7 @@
 OBJECT(device, 0x3000);
 OBJECT(pool, 0x100);
 OBJECT(texture, 0x80);
+OBJECT(texture_view, 0x28);
 OBJECT(sampler, 0x30);
 OBJECT(table, 0x20);
 OBJECT(program, 112);
@@ -24,12 +25,13 @@ struct region { u32 x, y, layer, width, height, depth; };
 
 enum { ORIGIN_LOWER_LEFT, ORIGIN_UPPER_LEFT };
 enum { POOL_CPU_UNCACHED = 2, POOL_GPU_CACHED = 0x20 };
-enum { R8 = 1, RG32F = 0x16, RGB32F = 0x22, RGBA8 = 0x25, D32F = 0x34 };
+enum { R8 = 1, RG32F = 0x16, RGB32F = 0x22, RGBA8 = 0x25, D32F = 0x34, R11G11B10F = 0x3F };
+enum { TARGET_3D = 2 };
 enum { VERTEX, FRAGMENT };
 enum { TRIANGLES = 4 };
 enum { INDEX_SHORT = 1 };
-enum { NEAREST };
-enum { CLAMP_TO_EDGE = 7 };
+enum { NEAREST, LINEAR };
+enum { REPEAT = 1, CLAMP_TO_EDGE = 7 };
 enum { FACE_BACK = 2 };
 enum { OUT_OF_COMMAND_MEMORY, OUT_OF_CONTROL_MEMORY };
 enum { ALREADY_SIGNALED, CONDITION_SATISFIED };
@@ -58,12 +60,16 @@ typedef void memory_callback(commands *, int event, u64 at_least, void *data);
     F(void, TextureBuilderSetDevice, builder *, device *)                                          \
     F(void, TextureBuilderSetDefaults, builder *)                                                  \
     F(void, TextureBuilderSetSize2D, builder *, int, int)                                          \
+    F(void, TextureBuilderSetSize3D, builder *, int, int, int)                                     \
+    F(void, TextureBuilderSetTarget, builder *, int)                                               \
     F(void, TextureBuilderSetFormat, builder *, int)                                               \
     F(void, TextureBuilderSetStorage, builder *, pool *, u64)                                      \
     F(u64, TextureBuilderGetStorageSize, const builder *)                                          \
     F(u64, TextureBuilderGetStorageAlignment, const builder *)                                     \
     F(u8, TextureInitialize, texture *, const builder *)                                           \
     F(void, TextureWriteTexels, const texture *, const void *, const struct region *, const void *) \
+    F(void, TextureViewSetDefaults, texture_view *)                                                \
+    F(void, TextureViewSetLayers, texture_view *, int, int)                                        \
     F(void, SamplerBuilderSetDevice, builder *, device *)                                          \
     F(void, SamplerBuilderSetDefaults, builder *)                                                  \
     F(void, SamplerBuilderSetMinMagFilter, builder *, int, int)                                    \

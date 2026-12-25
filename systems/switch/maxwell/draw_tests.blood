@@ -209,6 +209,80 @@ test "corners come from a table by their number, and pixels know their place" {
     } }
 }
 
+priv fn over_8(r: u32) -> u64 { encode(.Fmul, .Float, [set(.Dst, r), set(.A, r), set(.Imm, 0x3E000)]) }
+
+/// `r = r / 8 + 1 / 16`
+priv fn middle_of_8(r: u32) -> u64 { encode(.Ffma, .Float, [set(.Dst, r), set(.A, r), set(.Imm, 0x3E000), set(.C, 61)]) }
+
+priv const SIXTEENTH: u32 = 0x3D80_0000
+
+/// For targets of 8 by 8 pixels. Each has the pixel's place in red and green, and its own number in blue.
+priv fn slices_at_once() -> Vec<u8> {
+    let code: Vec<u64> = [ipa(40, 0x70, 0), ipa(41, 0x74, 0), over_8(40), over_8(41)]
+    for k in 0..8u32 {
+        for r in [40u32, 41] { code.push(encode(.Mov, .Register, [set(.Dst, k * 4 + r - 40), set(.B, r)])) }
+        code.push(mov_imm(k * 4 + 2, ((k.to_f32() + 0.5) / 8.0).to_bits()))
+        code.push(mov_imm(k * 4 + 3, 0x3F80_0000))
+    }
+    code.push(encode(.Exit, .Register, []))
+    let header = fragment_header(0)
+    header[18] = 0xFFFF_FFFF
+    assemble(header, code)
+}
+
+/// The same, but a loop puts the colours in private memory first.
+priv fn slices_from_a_loop() -> Vec<u8> {
+    let code: Vec<u64> = [
+        ipa(40, 0x70, 0), ipa(41, 0x74, 0), over_8(40), over_8(41), mov_imm(61, SIXTEENTH), mov_imm(45, 0x3F80_0000), mov_imm(42, 0)
+        encode(.Shl, .Int, [set(.Dst, 43), set(.A, 42), set(.Imm, 4)])                        // 7: the loop
+        encode(.I2f, .Register, [set(.Dst, 44), set(.B, 42), set(.Size, 2)])
+        middle_of_8(44)
+        move_word(.StoreLocal, 40, 43, 0, 4, []), move_word(.StoreLocal, 41, 43, 4, 4, [])
+        move_word(.StoreLocal, 44, 43, 8, 4, []), move_word(.StoreLocal, 45, 43, 12, 4, [])
+        add_imm(42, 42, 1, [])
+        encode(.Isetp, .Int, [set(.P, 0), set(.Q, PT), set(.A, 42), set(.Imm, 8), set(.Compare, 1), set(.PredC, PT)])
+        jump(.Bra, 16, 7, [set(.Guard, 0)])
+    ]
+    for k in 0..32u32 { code.push(move_word(.LoadLocal, k, RZ, k * 4, 4, [])) }
+    code.push(encode(.Exit, .Register, []))
+    let header = fragment_header(0)
+    header[1] = 128
+    header[18] = 0xFFFF_FFFF
+    assemble(header, code)
+}
+
+/// One slice alone, with blue from uniform slot 0.
+priv fn one_slice() -> Vec<u8> {
+    assemble(fragment_header(0), [ipa(0, 0x70, 0), ipa(1, 0x74, 0), over_8(0), over_8(1), ldc(2, 3, 0), mov_imm(3, 0x3F80_0000), encode(.Exit, .Register, [])])
+}
+
+/// Shows a volume of 8 by 8 by 8 in texture slot 0: a slice in every 8 pixels to the right, and each
+/// repeats upwards.
+fn slices_side_by_side() -> Vec<u8> {
+    assemble(fragment_header(0), [
+        ipa(8, 0x70, 0), ipa(9, 0x74, 0), over_8(8), over_8(9), encode(.Mov, .Register, [set(.Dst, 10), set(.B, 8)]), to_whole(10)
+        encode(.I2f, .Register, [set(.Dst, 10), set(.B, 10), set(.Size, 2)])
+        mov_imm(61, SIXTEENTH), middle_of_8(10)
+        0xC0B8_0087_CFF7_0800, encode(.Exit, .Register, [])
+    ])
+}
+
+// `tests/fixtures/nvn` has these four programs too, and draws to all eight slices of a volume.
+test "eight colours at once, also from private memory filled in a loop" {
+    let scenes = [pair(whole_screen(), slices_at_once())?, pair(whole_screen(), slices_from_a_loop())?, pair(whole_screen(), one_slice())?]
+    scenes[2].banks = [(3, [0x3D80_0000, 0, 0, 0])]
+    assert scenes[1].fragment.outputs.len() == 8
+    assert translate(slices_side_by_side(), Options {})?.textures[0].view.shape is .Volume
+    provide { std.Unsafe, C } { provide { Call } {
+        // Only the first has a target here.
+        for image in draw(scenes) {
+            for y in 0..SIDE {
+                for x in 0..SIDE { assert pixel(image, x, y) == [(x.to_f32() + 0.5) / 8.0, (y.to_f32() + 0.5) / 8.0, 0.0625, 1.0] }
+            }
+        }
+    } }
+}
+
 /// Puts the pixel's X in r20 and Y in r21, as whole numbers.
 fn pixel_number() -> Vec<u64> {
     [ipa(20, 0x70, 0), ipa(21, 0x74, 0), to_whole(20), to_whole(21)]

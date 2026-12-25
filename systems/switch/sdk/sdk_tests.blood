@@ -34,12 +34,12 @@ test "every function has one name and an answer of its own" {
 // Saves
 
 /// Runs `f` with a new save and its path.
-priv fn with_new_save(f: |Save, str| -> ()) needs { host.C, host.Entry, std.Unsafe, std.sys.Env, std.sys.Fs } fails { host.Error, std.sys.IoError } {
+priv fn with_new_save(f: |Save, str| -> ()) needs { host.C, host.Disk, host.Entry, std.Unsafe, std.sys.Env, std.sys.Fs } fails { host.Error, std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("bogo-saves")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let path = temp.path().clone()
     let r = host.open_root(path)?
-    f(Save { beside: r, name: "save" }, "$path/save")
+    f(Save { beside: r, name: "save", loose: host.allocate(8)? }, "$path/save")
     r.close()
 }
 
@@ -51,16 +51,16 @@ priv fn fill_folder(path: str, text: str) needs { std.sys.Fs } {
 priv fn text_in(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$path/file") ?? "" }
 
 /// Nothing is left but the save and the working copy.
-priv fn is_tidy(s: Save) -> bool needs { host.C, std.Unsafe } { [i.name.clone() for i in s.beside.list([]) ?? []] == ["save", "save.work"] }
+priv fn is_tidy(s: Save) -> bool needs { host.Disk } { [i.name.clone() for i in s.beside.list([]) ?? []] == ["save", "save.work"] }
 
 test "only what is committed stays" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
         with_new_save({ s, save =>
             assert s.begin() && s.beside.list(s.work()) == .Some([])
             fill_folder("$save.work", "one")
             assert s.begin() && s.beside.list(s.work()) == .Some([])
             fill_folder("$save.work", "one")
-            assert s.commit() && s.settle() == .Safe && text_in(save) == "one"
+            assert s.commit() && s.settle() == .Found("save", .Safe) && text_in(save) == "one"
             fill_folder("$save.work", "two")
             assert s.begin() && text_in("$save.work") == "one" && is_tidy(s)
         })?
@@ -68,7 +68,7 @@ test "only what is committed stays" {
 }
 
 test "a commit that stopped anywhere leaves the old save or the new one" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
         // The folders that are there when the process dies, and which of the two saves counts.
         for (folders, expected) in [
             ([("", "old"), (".old", "older")], "old")
@@ -89,7 +89,7 @@ test "a commit that stopped anywhere leaves the old save or the new one" {
 }
 
 test "a commit that can't be stored keeps the last one" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
         with_new_save({ s, save =>
             assert s.begin()
             fill_folder("$save.work", "one")
@@ -102,12 +102,12 @@ test "a commit that can't be stored keeps the last one" {
 }
 
 test "a commit that fails changes neither the last one nor the working copy" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host, std.mem.Arena } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host, std.mem.Arena } {
         let blocked = std.ffi.CStr.from_str("closed") ?? return assert false
         with_new_save({ s, save =>
             assert s.begin()
             fill_folder("$save.work", "one")
-            assert s.commit() && s.settle() == .Safe && s.begin()
+            assert s.commit() && s.settle() == .Found("save", .Safe) && s.begin()
             // Nobody can read what is in this folder, so a copy would lose it.
             assert host.C.mkdirat(s.beside.descriptor, blocked, 0o300) == 0 && s.beside.rename(["closed"], ["save.work", "closed"])
             for _ in 0..3 { assert !s.commit() && text_in(save) == "one" && text_in("$save.work") == "one" }
@@ -117,39 +117,39 @@ test "a commit that fails changes neither the last one nor the working copy" {
 }
 
 test "a program gets the last commit even if it can't be put in its place" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
         with_new_save({ s, save =>
             // A file that no folder can replace.
-            assert s.begin() && s.beside.make_file(["save.next"], 0)
+            assert s.begin() && s.beside.remove(["save"]) && s.beside.make_file(["save"], 0)
             for text in ["one", "two", "three"] {
                 let _ = s.beside.remove_all(["save.work", "file"])
                 std.sys.Fs.write("$save.work/file", std.bytes.of_str(text)) catch { _ => assert false }
-                assert s.commit() && s.settle() == .Refused && s.begin() && text_in("$save.work") == text && text_in(save) == ""
+                assert s.commit() && s.settle() == .Found((s.copies() ?? [])[0].clone(), .Safe) && s.begin() && text_in("$save.work") == text && s.beside.look(["save"]) == .File(0)
             }
-            assert (s.new_ones() ?? []).len() <= 2 && s.beside.remove(["save.next"])
+            assert (s.copies() ?? []).len() == 1 && s.exists() && s.beside.remove(["save"])
             assert s.begin() && text_in(save) == "three" && text_in("$save.work") == "three" && is_tidy(s)
         })?
     }
 }
 
 test "a commit that can't be read right now is no broken one" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host, std.mem.Arena } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host, std.mem.Arena } {
         let closed = std.ffi.CStr.from_str("closed") ?? return assert false
         with_new_save({ s, save =>
             assert s.begin()
             fill_folder("$save.work", "one")
             assert s.commit()
-            let name = (s.new_ones() ?? [])[0].clone()
+            let name = (s.copies() ?? [])[0].clone()
             assert host.C.mkdirat(s.beside.descriptor, closed, 0o300) == 0 && s.beside.rename(["closed"], [name.clone(), "closed"])
             // It stays, and nobody gets the empty save from before it.
-            assert !s.recover() && !s.begin() && s.new_ones() == .Some([name.clone()])
+            assert s.settle() == .Unknown && !s.begin() && s.exists() && s.copies() == .Some([name.clone(), "save"])
             assert s.beside.remove([name, "closed"]) && s.begin() && text_in("$save.work") == "one" && is_tidy(s)
         })?
     }
 }
 
 test "a commit that never reached the disk whole is told from one that did" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
         for (left, expected) in [("two", "two"), ("tw", "one"), ("tvo", "one"), ("", "one")] {
             with_new_save({ s, save =>
                 assert s.begin()
@@ -160,15 +160,15 @@ test "a commit that never reached the disk whole is told from one that did" {
                 assert s.commit() && text_in(save) == "one"
                 // The process died while the second was on its way.
                 fill_folder("$save.part", "tw")
-                std.sys.Fs.write("$save${(s.new_ones() ?? [])[0].replace("save", "")}/file", std.bytes.of_str(left)) catch { _ => assert false }
-                assert s.recover() && text_in(save) == expected && is_tidy(s)
+                std.sys.Fs.write("$save${(s.copies() ?? [])[0].replace("save", "")}/file", std.bytes.of_str(left)) catch { _ => assert false }
+                assert s.begin() && text_in(save) == expected && text_in("$save.work") == expected && is_tidy(s)
             })?
         }
     }
 }
 
 test "of commits that the disk refused, the newest whole one counts" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
         for (spoil, expected) in [("", "three"), ("three", "two")] {
             // Several texts, because the digest in the name mustn't decide the order.
             for tail in ["", "a", "b", "c", "d", "e"] {
@@ -180,7 +180,7 @@ test "of commits that the disk refused, the newest whole one counts" {
                         fill_folder("$save.work", "$text$tail")
                         assert s.commit()
                         // Out of sight of the next commit's `settle`.
-                        let name = (s.new_ones() ?? [])[0].clone()
+                        let name = (s.copies() ?? [])[0].clone()
                         assert s.beside.rename([name.clone()], ["hidden${names.len()}"])
                         names.push(name)
                     }
@@ -189,7 +189,7 @@ test "of commits that the disk refused, the newest whole one counts" {
                         assert s.beside.rename(["hidden$n"], ["save.new.${hex16(n + 14)}.$digest"])
                         if spoil == ["one", "two", "three"][n] { std.sys.Fs.write("$save.new.${hex16(n + 14)}.$digest/file", b"thr") catch { _ => assert false } }
                     }
-                    assert s.next_number(s.new_ones() ?? []) == 17
+                    assert (s.numbered((s.copies() ?? [])[0]) ?? (0, 0)).0 == 16
                     recover_save(save)
                     let _ = s.beside.remove_all(s.work())
                     assert text_in(save) == "$expected$tail" && (s.beside.list([]) ?? []).len() == 1
@@ -200,7 +200,7 @@ test "of commits that the disk refused, the newest whole one counts" {
 }
 
 test "what a run left is finished before the next one looks" {
-    provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
         with_new_save({ s, save =>
             assert s.begin()
             fill_folder("$save.work", "one")
@@ -214,6 +214,29 @@ test "what a run left is finished before the next one looks" {
 }
 
 // The rest
+
+test "a program hears of its save whatever a commit is doing" {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host, std.tasks.PoolTasks } { provide { host.Call } {
+        let temp = std.r#test.TempDir.with_prefix("bogo-saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let sdk = new_sdk(Options { rom: "", save: "${temp.path()}/save" })?
+        let c = Call { s: fixed_at(sdk.address), guest: 0, host: host.at<host.Host>(host.allocate(std.mem.size_of<host.Host>())?).read(), x: 0, function: 0 }
+        assert !c.save_exists() && c.open_save()
+        let missed = scope {
+            let asks = fork {
+                let missed: u64 = 0
+                for _ in 0..3000u64 { if !c.save_exists() { missed += 1 } }
+                missed
+            }
+            for _ in 0..300u64 {
+                assert c.settled() { c.save().commit() }
+                assert c.settled() { c.save().settle() } == .Found("save", .Safe)
+            }
+            std.tasks.Task.join_ok(move asks)
+        }
+        assert missed == 0
+    } }
+}
 
 test "news about the focus comes once, and only when it is wanted" {
     let a = after_focus(after_focus(Applet { wants_resume: 1, focus_mode: 1, ..NEW_APPLET }, false), true)

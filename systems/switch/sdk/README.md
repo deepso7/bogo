@@ -59,17 +59,28 @@ What is promised once `Commit` has answered that it worked:
 | The device loses its power or Android itself crashes | That commit, or the one before it if this one wasn't on the disk yet. Never an older one, a damaged one, or files of both |
 | The disk refuses to store it, which the log says | Kept as long as Android runs, and tried again at the next commit or start. Losing the power can then cost every commit since the disk began to refuse |
 
-Why a loss of power can't do worse:
+Why nothing can do worse. These hold after every single step, whatever fails or stops:
 
-- `save` is only replaced as a whole folder, never changed. The old one stays until the disk has the new one's files, its name and the exchange.
-- A commit that was cut off doesn't match the digest in its name, and is removed.
-- A commit first puts the one before it on the disk, so two are never in danger at once.
+- A copy of the save is the folder `save`, or one with a number. It is never changed, and only `save.part`, once it is complete, becomes one.
+- The last commit is the newest copy that is whole: the highest number first, then `save`. One that was cut off doesn't match the digest in its name. If a copy can't be read, no older one is taken for it: the mount fails, and the next try looks again.
+- A copy is confirmed once `fsync` has worked for its files, and then for the folder that has its name. Until then nothing older is removed or renamed. So there is always a confirmed copy, except of a save that never had one.
+- When the last commit is confirmed, the others are removed, and then it is renamed to `save`. If another one had a number, the disk has to confirm their removal before that, since `save` counts as the oldest.
 
-**What that rests on:** the disk keeps what `fsync` said is kept, and names in a folder change in order or when the folder is synced. ext4 does; f2fs is meant to but wasn't tested.
+| What is there | The last commit | Confirmed |
+|---|---|---|
+| `save` | `save` | `save` |
+| `save`, a number | The number, if it is whole | `save`; the number once `settle` has said so |
+| `save` or none, several numbers: the disk refused for a while | The highest that is whole | At least one of them, or `save` |
+| A number: stopped just before the rename | The number | The number |
+| `save.next`, `save.old`: from an older bogo | In this order: a number, `save.next`, `save`, `save.old` | As that version left them. They are only read, and go at the next commit |
 
-**How it was tested:** the unit tests make every folder state that a commit can stop in, with files cut short or changed. Also, an emulator (ext4) was killed 12 times while a program saved. Every save was whole; one was the commit before the newest, and one run had not saved yet. A killed emulator loses what Android hadn't written, but not what a real disk may still have in its own memory. No device has had its power cut.
+While the disk refuses, a commit removes the one before it if this process made that one and the disk never confirmed it, or the storage would fill up. A disk that always refuses keeps one more copy for each start.
 
-A thread, "bogo saves", puts the new save on the disk with `fsync` and then in its place: `save.next`, `save`. If the next commit comes first, it does that itself. The old way did all of it on the thread that asked. In the app on the emulator, five commits a second of two files of 64 KB and an empty one:
+**What that rests on:** the disk keeps what `fsync` said is kept. Names in a folder may change in any order until then.
+
+**How it was tested:** `saves_tests.blood` runs all of this on a disk that is made up. At every call for it the program is killed, the call fails once or all calls like it do, and the power goes, with every combination of what the disk may have kept. It starts from every state that this bogo or an older one leaves, and goes on from what it finds. The test looks at the first states only; raise `MOST` there after a change of `saves.blood`. Real programs were killed too, in qemu and in the app. No device has had its power cut.
+
+A thread, "bogo saves", puts the new save on the disk with `fsync` and then in its place, `save`. If the next commit comes first, it does that itself. The old way did all of it on the thread that asked. In the app on the emulator, five commits a second of two files of 64 KB and an empty one:
 
 | | The thread that asked, middle and worst | The disk |
 |---|---|---|
@@ -80,7 +91,7 @@ Commits without a pause between them take 11 ms instead of 6, because each waits
 
 Before, a commit was on the disk when `Commit` answered; now the loss of power can cost the newest one. The log says how long the program waited, and the report how long the disk took.
 
-The step from `save` to `save.next` has a moment without a `save`, so `recover_save` must run before anyone looks whether there is one.
+Between the removal of the others and the rename there is no `save` for a moment. `IsSaveDataExisting` waits for that, and `recover_save` finishes it at the start. If the disk refuses even then, the SDK still finds the commit under its number.
 
 ## Sound
 

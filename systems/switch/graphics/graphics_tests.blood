@@ -38,7 +38,7 @@ priv const SIDE: u32 = 64
 priv struct Rig { system: System, g: Graphics, memory: u64, guest: u64, lent: u64 }
 
 /// Stands in for the program's system, which lends each byte only once. `data` is the address of how
-/// many it lent, and of memory that it doesn't lend.
+/// many it lent, and of memory that it doesn't lend until it was given back.
 @c_fn("bogo_graphics_test_lend")
 priv fn count_lent(data: u64, at: u64, size: u64) -> u64 {
     provide { std.Unsafe } {
@@ -50,14 +50,62 @@ priv fn count_lent(data: u64, at: u64, size: u64) -> u64 {
 }
 
 @c_fn("bogo_graphics_test_give_back")
-priv fn count_back(data: u64, _at: u64, size: u64) -> u64 {
-    provide { std.Unsafe } { host.at<u64>(data).write(host.at<u64>(data).read() - size) }
+priv fn count_back(data: u64, at: u64, size: u64) -> u64 {
+    provide { std.Unsafe } {
+        let lent = host.at<u64>(data)
+        lent.write(lent.read() - size)
+        if lent.read_at(1) >= at && lent.read_at(1) < at + size { lent.write_at(1, 0) }
+    }
     1
+}
+
+/// A thread of the program that adds a range or removes it. `result` is 1 or 2 once it has: whether it
+/// was refused.
+@repr(C) @derive(Copy)
+priv struct Other { g: Graphics, guest: u64, range: Range, adds: u64, result: u64 = 0 }
+
+@c_fn("bogo_graphics_test_other")
+priv fn other(at: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let o = host.at<Other>(at).read()
+        let good = true
+        if o.adds != 0 { good = add_range(o.g, o.guest, o.range) } else { remove_range(o.g, o.guest, o.range) }
+        let _ = change(o.g, { s =>
+            host.at<Other>(at).write(Other { result: if good { 1 } else { 2 }, ..o })
+            s
+        })
+    } }
+    0
+}
+
+priv fn start_other(r: Rig, range: Range, adds: bool) -> u64 needs { host.C, std.Unsafe, TestSystem } fails { host.Error } {
+    let at = host.allocate(std.mem.size_of<Other>())?
+    host.at<Other>(at).write(Other { g: r.g, guest: r.guest, range, adds: if adds { 1 } else { 0 } })
+    let id: u64 = 0
+    assert host.C.pthread_create(mut id, 0, TestSystem.other(), at) == 0
+    at
+}
+
+priv fn result_of(r: Rig, other: u64) -> u64 needs { host.C, std.Unsafe } {
+    let _ = shared_of(r.g)
+    host.at<Other>(other).read().result
+}
+
+/// Gives other threads time to get as far as they can.
+priv fn rest() needs { host.C } { let _ = host.C.nanosleep(host.timespec(100_000_000), 0) }
+
+/// Every range there is now.
+priv fn all_ranges(g: Graphics) -> Vec<Range> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let all: Vec<Range> = [host.at<Range>(g.ranges).read_at(k) for k in 0..host.at<Shared>(g.shared).read().range_count.to_u64()]
+    let _ = host.C.mutex_unlock(g.lock)
+    all
 }
 
 shareable extern service TestSystem {
     @c_symbol("bogo_graphics_test_lend") fn lend() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_graphics_test_give_back") fn give_back() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_graphics_test_other") fn other() -> std.ffi.CFn<fn(u64) -> u64>
 }
 
 /// Graphics with some memory. Its threads don't run until `start`.
@@ -285,6 +333,71 @@ test "memory is lent once, however many ranges share it, until the last one goes
     } }
 }
 
+priv fn has_range(r: Rig, range: Range) -> bool needs { host.C, std.Unsafe } { all_ranges(r.g).any({ k => k.at == range.at && k.bytes == range.bytes }) }
+
+/// Fills the queue, which nobody empties yet.
+priv fn fill_queue(g: Graphics) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    while host.at<Shared>(g.shared).read().jobs_added - host.at<Shared>(g.shared).read().jobs_taken < MAX_JOBS { let _ = add_job(g, CHANGED_MEMORY) }
+    let _ = host.C.mutex_unlock(g.lock)
+}
+
+test "whoever finds memory in the ranges finds its job in the queue too, also when that was full" {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        let at = image.align_up(host.allocate(0x8000)?, 0x1000)
+        let whole = pages(at, 0, 6)
+        for adds in [true, false] {
+            fill_queue(r.g)
+            // The middle stays in use, so two parts go.
+            let thread = start_other(r, whole, adds)?
+            rest()
+            assert has_range(r, whole) != adds && result_of(r, thread) == 0
+            let jobs: Vec<Job> = []
+            let start = host.monotonic()
+            while result_of(r, thread) == 0 && host.monotonic() - start < 20_000_000_000 {
+                let had = has_range(r, whole)
+                if take_job(r.g, true) is .Some(j) {
+                    if j.list == NEW_MEMORY || j.list == OLD_MEMORY { jobs.push(j) }
+                    reached(r.g, j.fence)
+                }
+                // Once it's seen, the job is there: taken already, or still to come.
+                if adds && had { assert !jobs.is_empty() || shared_of(r.g).jobs_added > shared_of(r.g).jobs_taken }
+            }
+            assert result_of(r, thread) == 1 && has_range(r, whole) == adds
+            while shared_of(r.g).jobs_added > shared_of(r.g).jobs_taken { if take_job(r.g, true) is .Some(j) && (j.list == NEW_MEMORY || j.list == OLD_MEMORY) { jobs.push(j) } }
+            if adds { assert jobs[jobs.len() - 1].range.at == at && add_range(r.g, r.guest, pages(at, 2, 1)) } else {
+                assert [(j.range.at - at, j.range.bytes) for j in jobs] == [(0u64, 0x2000u64), (0x3000, 0x3000)]
+            }
+        }
+    } }
+}
+
+test "memory can be added again while another thread still waits to get it back" {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        let range = pages(image.align_up(host.allocate(0x8000)?, 0x1000), 0, 2)
+        assert add_range(r.g, r.guest, range)
+        host.at<u64>(r.lent).write_at(1, range.at)
+        let leaves = start_other(r, range, false)?
+        rest()
+        let comes = start_other(r, range, true)?
+        rest()
+        assert result_of(r, leaves) == 0 && result_of(r, comes) == 0
+        let kinds: Vec<u64> = []
+        let start = host.monotonic()
+        while (result_of(r, leaves) == 0 || result_of(r, comes) == 0) && host.monotonic() - start < 20_000_000_000 {
+            if take_job(r.g, true) is .Some(j) {
+                kinds.push(j.list)
+                reached(r.g, j.fence)
+            }
+        }
+        while shared_of(r.g).jobs_added > shared_of(r.g).jobs_taken { if take_job(r.g, true) is .Some(j) { kinds.push(j.list) } }
+        // The first two are for the memory of the rig and this one.
+        assert result_of(r, comes) == 1 && kinds == [NEW_MEMORY, NEW_MEMORY, OLD_MEMORY, NEW_MEMORY] && lent_now(r) == range.bytes
+    } }
+}
+
 test "a program gets its memory back with what was drawn, and can use it for something else" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
         let r = rig("")?
@@ -394,6 +507,43 @@ test "after losing the GPU, state and programs are there again" {
         run_next(mut render)
         render.pass_fences()
         assert shared_of(r.g).done == after
+    } }
+}
+
+priv fn send_copy(r: Rig, from: u64, to: u64) -> u64 needs { host.C, std.Unsafe } {
+    let w = new_list(r.system) ?? { return 0 }
+    w.add(.CopyBuffer { from: gfx.Span { at: from, bytes: 16 }, to })
+    w.send(r.system) ?? 0
+}
+
+test "losing the GPU doesn't overtake jobs that wait" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let more = image.align_up(host.allocate(0x8000)?, 0x1000)
+        let lost = send_copy(r, r.memory + BOX, r.memory + RESULT)
+        let range = pages(more, 0, 2)
+        assert add_range(r.g, r.guest, range)
+        host.at<u64>(r.memory + BOX).write(77)
+        let uses = send_copy(r, r.memory + BOX, range.at)
+        let leaves = start_other(r, range, false)?
+        rest()
+        run_next(mut render)
+        render.recover()
+        // The memory isn't there yet for the new GPU, and nobody gets it back.
+        assert shared_of(r.g).done == lost && !render.gpu[0].known_memory().any({ m => m.at <= range.at && m.end() > range.at })
+        rest()
+        assert result_of(r, leaves) == 0
+        for _ in 0..2u32 { run_next(mut render) }
+        wait_done(r, mut render, uses)
+        assert host.at<u64>(range.at).read() == 77 && result_of(r, leaves) == 0
+        run_next(mut render)
+        wait_done(r, mut render, uses + 1)
+        rest()
+        assert result_of(r, leaves) == 1 && !render.gpu[0].known_memory().any({ m => m.at <= range.at && m.end() > range.at })
+        // What couldn't be taken back from the last one isn't given to the next.
+        render.recover(pages(r.memory, 0, 1))
+        assert !render.gpu[0].known_memory().any({ m => m.at <= r.memory && m.end() > r.memory }) && render.gpu[0].known_memory().len() > 0
     } }
 }
 

@@ -191,7 +191,7 @@ priv fn Renderer.remove_memory(mut r: Renderer, m: Range) needs { Drawing } {
         failed = true
     } }
     // The program will get the memory back, so what is left of it here must go.
-    if failed || r.gpu[0].is_lost() { r.recover() }
+    if failed || r.gpu[0].is_lost() { r.recover(m) }
 }
 
 fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
@@ -453,7 +453,14 @@ priv fn Renderer.save_pipelines(mut r: Renderer) needs { Drawing } {
 
 /// Starts over with a new device. Pictures that only the GPU had are gone, and the lists that were
 /// under way count as done.
-fn Renderer.recover(mut r: Renderer) needs { Drawing } {
+///
+/// Jobs that still wait in the queue aren't touched: they run next, in their order. So the new device
+/// gets the memory the last one knew, without `gone`, and not what `ranges` has by now. For the same
+/// reason only the fences of jobs that were taken are reached. Behind a later one, somebody may be
+/// waiting to do something else with memory that a waiting list uses.
+fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
+    let last = if r.waiting.is_empty() { 0 } else { r.waiting[r.waiting.len() - 1] }
+    let known = if r.gpu.is_empty() { [] } else { r.gpu[0].known_memory() }
     r.losses += 1
     say(r.g, "warning: graphics: the GPU stopped working, starting it again")
     for old in move std.mem.take(mut r.gpu) {
@@ -466,11 +473,13 @@ fn Renderer.recover(mut r: Renderer) needs { Drawing } {
     r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {
         r.open()
-        for m in all_ranges(r.g) {
-            r.add_memory(m)
-            if m.quiet != 0 { r.look_at_promises(m) }
+        for m in known {
+            r.add_memory(Range { at: m.at, bytes: m.bytes })
+            r.look_at_promises(Range { at: m.at, bytes: m.bytes })
         }
+        // Nothing has used it yet, so there is nothing to wait for or to fail.
+        if gone.bytes > 0 && !r.gpu.is_empty() { let _ = try r.gpu[0].remove_memory(gfx.Span { at: gone.at, bytes: gone.bytes }) }
         r.submit([s.1.clone() for s in r.state])
     }
-    reached(r.g, shared_of(r.g).fence)
+    if last != 0 { reached(r.g, last) }
 }

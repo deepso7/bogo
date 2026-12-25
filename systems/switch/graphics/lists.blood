@@ -60,6 +60,9 @@ struct Shared {
     height: u32
     /// What `float_bits` says of the GPU.
     floats: u32
+    /// Calls of `remove_range` that are under way, and how many have ended.
+    leaving: u32
+    left: u64
 }
 
 priv const MAX_LISTS: u64 = 32
@@ -298,24 +301,44 @@ priv const POLL_NS: u64 = 500_000
 // `ranges` has every range the program gave, and two may share memory. The render thread and the
 // system only hear of memory that nobody gave before, and of memory that nobody needs any more.
 
+//
+// A change of `ranges` and the jobs that say so are one step under the lock. Whoever finds memory in
+// `ranges` may send a list right away, so the job for the memory must already be ahead of it. That is why
+// both functions wait for room first, and only look at `ranges` after it.
+
+/// The most jobs that one step adds.
+priv const STEP_JOBS: u64 = 2
+
+/// Waits, holding the lock, until a step doesn't have to wait.
+priv fn wait_for_room(g: Graphics) needs { host.C, std.Unsafe } { let _ = wait_until(g, .None, { s => s.jobs_added - s.jobs_taken <= MAX_JOBS - STEP_JOBS }) }
+
 /// Lets the GPU use memory in every list sent from now on, until `remove_range` for the same range.
 /// `guest` lends it. False if the system refuses, or if there are too many ranges.
 fn add_range(g: Graphics, guest: u64, r: Range) -> bool needs { host.Native } {
     let _ = host.C.mutex_lock(g.lock)
-    let count = host.at<Shared>(g.shared).read().range_count.to_u64()
-    let lent: Vec<Range> = []
-    let good = count < MAX_RANGES && r.bytes <= std.u64.MAX - r.at
-    if good {
+    let good = false
+    while r.bytes <= std.u64.MAX - r.at {
+        wait_for_room(g)
+        let s = host.at<Shared>(g.shared).read()
+        if s.range_count.to_u64() >= MAX_RANGES { break }
+        let lent: Vec<Range> = []
+        good = true
         for p in uncovered(g, r) {
             if good && host.lend(guest, p.at, p.bytes) { lent.push(p) } else { good = false }
         }
+        if good {
+            host.at<Range>(g.ranges).write_at(s.range_count.to_u64(), r)
+            host.at<Shared>(g.shared).write(Shared { range_count: s.range_count + 1, ..s })
+            // One job however many parts are new: the renderer may hear of the others again.
+            if !lent.is_empty() { let _ = add_job(g, NEW_MEMORY, NO_PICTURE, false, r) }
+            if concerns_quiet(g, r) { let _ = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
+            break
+        }
+        for p in lent { host.give_back(guest, p.at, p.bytes) }
+        // Memory that `remove_range` is still waiting for can't be lent again until it was given back.
+        if s.leaving == 0 { break }
+        let _ = wait_until(g, .None, { now => now.left != s.left })
     }
-    if good {
-        host.at<Range>(g.ranges).write_at(count, r)
-        host.at<Shared>(g.shared).write(Shared { range_count: count.to_u32() + 1, ..host.at<Shared>(g.shared).read() })
-        for p in lent { let _ = add_job(g, NEW_MEMORY, NO_PICTURE, false, p) }
-        if concerns_quiet(g, r) { let _ = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
-    } else { for p in lent { host.give_back(guest, p.at, p.bytes) } }
     let _ = host.C.mutex_unlock(g.lock)
     good
 }
@@ -324,21 +347,42 @@ fn add_range(g: Graphics, guest: u64, r: Range) -> bool needs { host.Native } {
 /// memory has all of its results.
 fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
     let _ = host.C.mutex_lock(g.lock)
-    let ranges = host.at<Range>(g.ranges)
-    let count = host.at<Shared>(g.shared).read().range_count.to_u64()
-    let k: u64 = 0
-    while k < count && (ranges.read_at(k).at != r.at || ranges.read_at(k).bytes != r.bytes || ranges.read_at(k).quiet != r.quiet) { k += 1 }
-    if k < count {
+    let gone: Vec<Range> = []
+    let last: u64 = 0
+    // What of the range is still in `ranges`. One part goes in each step, from the front.
+    let rest = r
+    let before = host.at<Shared>(g.shared).read()
+    host.at<Shared>(g.shared).write(Shared { leaving: before.leaving + 1, ..before })
+    loop {
+        wait_for_room(g)
+        let ranges = host.at<Range>(g.ranges)
+        let s = host.at<Shared>(g.shared).read()
+        let count = s.range_count.to_u64()
+        let k: u64 = 0
+        while k < count && (ranges.read_at(k).at != rest.at || ranges.read_at(k).bytes != rest.bytes || ranges.read_at(k).quiet != rest.quiet) { k += 1 }
+        if k == count { break }
         ranges.write_at(k, ranges.read_at(count - 1))
-        host.at<Shared>(g.shared).write(Shared { range_count: count.to_u32() - 1, ..host.at<Shared>(g.shared).read() })
-        let parts = uncovered(g, r)
-        let last: u64 = 0
-        for p in parts { last = add_job(g, OLD_MEMORY, NO_PICTURE, false, p) }
-        if concerns_quiet(g, r) { last = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
-        let _ = wait_until(g, .None, { s => s.done >= last })
-        for p in parts { host.give_back(guest, p.at, p.bytes) }
+        host.at<Shared>(g.shared).write(Shared { range_count: s.range_count - 1, ..s })
+        let parts = uncovered(g, rest)
+        if !parts.is_empty() {
+            last = add_job(g, OLD_MEMORY, NO_PICTURE, false, parts[0])
+            gone.push(parts[0])
+        }
+        if parts.len() < 2 {
+            if concerns_quiet(g, r) { last = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
+            break
+        }
+        let end = parts[0].at + parts[0].bytes
+        rest = Range { at: end, bytes: rest.at + rest.bytes - end, quiet: rest.quiet }
+        ranges.write_at(count - 1, rest)
+        host.at<Shared>(g.shared).write(Shared { range_count: s.range_count, ..host.at<Shared>(g.shared).read() })
     }
+    let _ = wait_until(g, .None, { s => s.done >= last })
+    for p in gone { host.give_back(guest, p.at, p.bytes) }
+    let after = host.at<Shared>(g.shared).read()
+    host.at<Shared>(g.shared).write(Shared { leaving: after.leaving - 1, left: after.left + 1, ..after })
     let _ = host.C.mutex_unlock(g.lock)
+    let _ = host.C.cond_broadcast(g.progress)
 }
 
 /// The parts of a range that are in none of `ranges`. The caller holds the lock.
@@ -389,12 +433,4 @@ fn quiet_parts(g: Graphics, r: Range) -> Vec<Range> needs { host.C, std.Unsafe }
     }
     let _ = host.C.mutex_unlock(g.lock)
     out
-}
-
-/// Every range there is now.
-fn all_ranges(g: Graphics) -> Vec<Range> needs { host.C, std.Unsafe } {
-    let _ = host.C.mutex_lock(g.lock)
-    let all: Vec<Range> = [host.at<Range>(g.ranges).read_at(k) for k in 0..host.at<Shared>(g.shared).read().range_count.to_u64()]
-    let _ = host.C.mutex_unlock(g.lock)
-    all
 }

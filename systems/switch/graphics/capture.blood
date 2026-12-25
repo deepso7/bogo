@@ -1,0 +1,126 @@
+/// Pictures of how a picture is made, for finding errors that only one GPU has: what each pass left
+/// in its targets, and the commands. Off unless `capture` in the cache's folder has a file `when` as
+/// the render thread starts. That holds the seconds to wait, from the first picture on, once for each
+/// picture to capture, such as `20 60`.
+///
+/// A capture leaves `N.txt` with the commands, and `N-PASS-TARGET.raw` with a line of text (width,
+/// height, format) and the rows. They are the program's own pictures: nothing for a bug report.
+namespace switch.graphics
+
+struct Capture {
+    folder: str = ""
+    /// The seconds still to come.
+    times: Vec<u64> = []
+    /// When the first picture was shown, or 0.
+    start: u64 = 0
+    /// The picture being captured, or 0, and its next pass.
+    picture: u64 = 0
+    pass: u32 = 0
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    colors: Vec<gfx.Slice> = []
+    /// Guest memory of our own, for what the GPU hands over.
+    buffer: u64 = 0
+}
+
+priv const MOST_BYTES: u64 = 0x200_0000
+/// How much of a buffer is worth writing down.
+priv const SOME_BYTES: u64 = 0x2000
+
+fn Capture.of(cache: str) -> Capture needs { std.sys.Fs } {
+    let out = Capture { text: std.bytes.Bytes.new() }
+    if cache.is_empty() { return out }
+    let words = std.text.from_utf8(std.sys.Fs.read("$cache/capture/when") ?? { return out }) ?? { return out }
+    out.folder = "$cache/capture"
+    for w in words.trim().split(" ") {
+        let n: Option<u64> = try std.num.parse_u64(w)
+        if n is .Some(n) { out.times.push(n) }
+    }
+    out
+}
+
+/// After each picture: ends one capture and starts the next if it's time.
+fn Renderer.follow_capture(mut r: Renderer) needs { Drawing } {
+    if r.capture.folder.is_empty() { return }
+    if r.capture.picture != 0 {
+        let text = r.capture.text.clone()
+        let _ = try std.sys.Fs.write_atomic("${r.capture.folder}/${r.capture.picture}.txt", text.into_vec())
+        say(r.g, "graphics: captured ${r.capture.pass} passes")
+        r.capture.text = std.bytes.Bytes.new()
+        r.capture.picture = 0
+        r.capture.pass = 0
+    }
+    let now = host.monotonic()
+    if r.capture.start == 0 { r.capture.start = now }
+    if r.capture.times.is_empty() || now - r.capture.start < r.capture.times[0] * 1_000_000_000 { return }
+    r.capture.picture = r.capture.times[0] + 1
+    let _ = try r.capture.times.remove(0)
+}
+
+/// Runs commands pass by pass and keeps what each leaves.
+fn Renderer.submit_captured(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
+    let piece: Vec<gfx.Command> = []
+    r.capture.text.push_str("list\n")
+    for c in commands {
+        if c is .SetTargets { colors, .. } {
+            r.end_pass(piece)
+            piece = []
+            r.capture.colors = colors.clone()
+        }
+        r.write_down(c)
+        piece.push(c.clone())
+    }
+    r.end_pass(piece)
+}
+
+priv fn Renderer.write_down(mut r: Renderer, c: gfx.Command) needs { Drawing } {
+    match c {
+        .Update { at, bytes } => { r.capture.text.push_str("Update ${host.hex(at)} ${digits(bytes)}\n") }
+        .SetConstants { stage, slot, bytes } => { r.capture.text.push_str("SetConstants $stage $slot ${digits(bytes)}\n") }
+        _ => { r.capture.text.push_str("$c\n") }
+    }
+    let span = match c {
+        .SetVertexBuffer { span, .. } | .SetIndexBuffer { span, .. } | .SetUniform { span, .. } | .SetStorage { span, .. } => span
+        _ => return
+    }
+    if span.at == 0 { return }
+    r.capture.text.push_str("  ${digits(host.read_bytes(span.at, std.num.min(span.bytes, SOME_BYTES)))}\n")
+}
+
+/// Two hex digits for each byte, in their order.
+priv fn digits(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { for n in [b >> 4, b & 15] { out.push_byte(if n < 10 { 48 + n } else { 87 + n }) } }
+    std.text.from_utf8(out.into_vec()) ?? ""
+}
+
+priv fn Renderer.end_pass(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
+    r.submit_whole(commands)
+    if !commands.any({ c => c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } | .ClearColor { .. } }) { return }
+    if !r.has_capture_memory() { return }
+    for k in 0..r.capture.colors.len() {
+        let from = r.capture.colors[k]
+        let (width, height) = (std.num.max(from.texture.width >> from.level, 1), std.num.max(from.texture.height >> from.level, 1))
+        let stride = width * from.texture.format.storage().bytes
+        let bytes = stride.to_u64() * height.to_u64()
+        // Samples can't be copied one by one.
+        if bytes > MOST_BYTES || from.texture.samples > 1 || r.gpu.is_empty() { continue }
+        r.submit_whole([.CopyFromTexture { from, area: gfx.Area { width, height }, to: gfx.Pixels { at: r.capture.buffer, stride } }])
+        if r.gpu.is_empty() { return }
+        let _ = try r.gpu[0].wait_all()
+        let out = std.bytes.Bytes.new()
+        out.push_str("$width $height ${from.texture.format}\n")
+        out.push_bytes(host.read_bytes(r.capture.buffer, bytes))
+        r.capture.text.push_str("pass ${r.capture.pass} target $k\n")
+        let _ = try std.sys.Fs.write_atomic("${r.capture.folder}/${r.capture.picture}-${r.capture.pass}-$k.raw", out.into_vec())
+    }
+    r.capture.pass += 1
+}
+
+priv fn Renderer.has_capture_memory(mut r: Renderer) -> bool needs { Drawing } {
+    if r.capture.buffer != 0 { return true }
+    if r.gpu.is_empty() { return false }
+    let at = image.align_up(host.allocate(MOST_BYTES + 0x1_0000) ?? { return false }, 0x1_0000)
+    if (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at, bytes: MOST_BYTES }, host: at })).is_err() { return false }
+    r.capture.buffer = at
+    true
+}

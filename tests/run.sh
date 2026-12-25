@@ -17,17 +17,20 @@ limit=600
 start_qemu() {
     (cd "$WORK/files" && eval "${keep_save:-$empty_save}")
     status=0
+    output=$(in_qemu "$1" "$2") || status=$?
+}
+
+# Takes the place of the shell it runs in.
+in_qemu() {
     # Only the app has pictures, input and sound, which scene3d doesn't use while it checks itself.
     lenient=
     case $1 in scene3d | vulkan | load) lenient=--lenient ;; esac
-    output=$(
-        if [ -n "$VULKAN" ]; then
-            export QEMU_SET_ENV="LD_LIBRARY_PATH=$VULKAN/usr/lib/aarch64-linux-gnu" VK_LOADER_LAYERS_DISABLE="~implicit~"
-            export VK_DRIVER_FILES="$VULKAN/usr/share/vulkan/icd.d/lvp_icd.json" VK_LAYER_PATH="$VULKAN/usr/share/vulkan/explicit_layer.d" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
-        fi
-        timeout $limit "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
-            --rom "$WORK/files/rom" --save "$WORK/files/save" --cache "$WORK/files/cache" --argument "$2" --report "$WORK/files/report.txt" $lenient 2>&1
-    ) || status=$?
+    if [ -n "$VULKAN" ]; then
+        export QEMU_SET_ENV="LD_LIBRARY_PATH=$VULKAN/usr/lib/aarch64-linux-gnu" VK_LOADER_LAYERS_DISABLE="~implicit~"
+        export VK_DRIVER_FILES="$VULKAN/usr/share/vulkan/icd.d/lvp_icd.json" VK_LAYER_PATH="$VULKAN/usr/share/vulkan/explicit_layer.d" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+    fi
+    exec timeout $limit "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
+        --rom "$WORK/files/rom" --save "$WORK/files/save" --cache "$WORK/files/cache" --argument "$2" --report "$WORK/files/report.txt" $lenient 2>&1
 }
 
 # Only `bogo run` has --lenient, so this is tested here.

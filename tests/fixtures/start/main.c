@@ -45,6 +45,11 @@ EXPORT void nnMain(void) {
     if (what == 7 || what == 8) { time_big_save(what == 8); return; }
     if (what == 9) { fill(); return; }
     if (what == 10) { check_filled(); return; }
+    if (what >= 100) {
+        dice += what * 0x9e3779b97f4a7c15ul;
+        if (get_ready() == 0 && random_work(3000)) call_print((u64)"worked well\n", 12, 0, 0);
+        return;
+    }
     if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && one_mount_for_each_call() && random_work(3000) && applet_and_pad() && sound() && rarer() && online_library() && others() && newer()) call_print((u64)"started well\n", 13, 0, 0);
 }
 

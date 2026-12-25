@@ -12,7 +12,16 @@ struct counts *sdk_counts(void) { return &counts; }
 
 #include "os.h"
 
-void set_event(struct event *e) { add_to(&e->times, 1); }
+// Holds a call in the middle, so that others come at a bad time.
+static void linger(u32 *milliseconds) {
+    u32 n = load(milliseconds);
+    if (n == 0) return;
+    add_to(&counts.inside, 1);
+    call_sleep(n * MILLISECOND, 0, 0, 0);
+    add_to(&counts.inside, (u32)-1);
+}
+
+void set_event(struct event *e) { linger(&counts.slow_signal), add_to(&e->times, 1); }
 
 // Blocks of one size, which are enough here. What is freed is spoiled.
 #define BLOCK 0x18000ul
@@ -32,7 +41,7 @@ void delete_memory(void *at) {
 
 void buffer_set(struct buffer *b, void *data, u64 capacity) { *b = (struct buffer){data, capacity, 0, 0}; }
 void buffer_range(struct buffer *b, s32 offset, s32 size) { b->offset = offset, b->size = size; }
-void *buffer_data(const struct buffer *b) { return b->data + b->offset; }
+void *buffer_data(const struct buffer *b) { linger(&counts.slow_data); return b->data + b->offset; }
 u64 buffer_capacity(const struct buffer *b) { return b->capacity; }
 
 static int same(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
@@ -45,7 +54,7 @@ void set_rectangle(struct values *v, const char *name, s32 a, s32 b, s32 c, s32 
 }
 void set_number(struct values *v, const char *name, s32 value) { set_rectangle(v, name, value, 0, 0, 0); }
 int find_number(const struct values *v, const char *name, s32 *value) {
-    for (u32 i = 0; i < v->count; i++) if (same(v->all[i].name, name)) { *value = v->all[i].v[0]; return 1; }
+    for (u32 i = 0; i < v->count; i++) if (same(v->all[i].name, name)) { *value = v->all[i].v[0], linger(&counts.slow_find); return 1; }
     return 0;
 }
 

@@ -9,7 +9,7 @@ pub struct Decoders {
     pub data: u64
     /// `(data, request, _) -> decoder`, or 0 with `Request.error`.
     pub open: u64
-    /// `(decoder, packet, microseconds) -> TAKEN`, `NOT_YET` if there is no room within that time, or `LOST`.
+    /// `(decoder, packet, microseconds) -> TAKEN`, `NOT_YET` if there is no room within that time, `TOO_LARGE`, or `LOST`.
     pub put: u64
     /// `(decoder, picture, microseconds) -> TAKEN`, `NOT_YET` after waiting that long, or `LOST`.
     pub take: u64
@@ -27,6 +27,8 @@ pub const NOT_YET: u64 = 0
 pub const TAKEN: u64 = 1
 /// It doesn't work any more, or the system took it for another app. A new one may do.
 pub const LOST: u64 = 2
+/// It takes no packet of this size, and another one of its kind wouldn't either.
+pub const TOO_LARGE: u64 = 3
 
 /// What a program may ask for, by the library's number.
 pub const VP8: u32 = 2
@@ -59,12 +61,14 @@ struct Known {
     host: u64
     /// Guards the `State`.
     lock: u64
+    /// Held for the whole of a call that starts, stops, flushes or sets up, so that each one finishes.
+    turn: u64
     state: u64
     /// Wakes the decoder's thread; those who wait for it; and the thread that signals.
     work: u64
     rest: u64
     news: u64
-    /// Memory that the program can use too: `Shared`, and then the inputs.
+    /// Memory that the program can use too: names, a `Shared` for each thread, and then the inputs.
     shared: u64
     /// The packets since the last key frame.
     kept: u64
@@ -101,6 +105,8 @@ priv struct Work {
     skip: u64
     /// How often one was lost without a new picture since.
     losses: u64
+    /// Not to try another one before.
+    open_at: u64
     layout: Option<Layout>
     numbers: Numbers
 }
@@ -111,7 +117,7 @@ priv struct Numbers { packets: u64, pictures: u64, copying: u64, longest: u64, l
 priv const NO_NUMBERS: Numbers = Numbers { packets: 0, pictures: 0, copying: 0, longest: 0, late: 0, bytes: 0, began: 0 }
 
 priv fn new_work() -> Work {
-    Work { codec: 0, full: false, fed: false, ending: 0, end_due: false, kept: 0, replay: 0, unkept: false, due: 0, before: 0, since: 0, skip: 0, losses: 0, layout: .None, numbers: NO_NUMBERS }
+    Work { codec: 0, full: false, fed: false, ending: 0, end_due: false, kept: 0, replay: 0, unkept: false, due: 0, before: 0, since: 0, skip: 0, losses: 0, open_at: 0, layout: .None, numbers: NO_NUMBERS }
 }
 
 /// Changes the state, or only looks at it. Nothing inside may wait or call the program.
@@ -143,8 +149,9 @@ priv fn run(k: Known) needs { host.Native } {
     let _ = host.C.mutex_lock(k.lock)
     while state.read().quit == 0 {
         let s = state.read()
-        if s.hold != 0 || !has_work(s, w) {
-            let _ = host.C.cond_wait(k.work, k.lock)
+        let until = if s.hold != 0 { NEVER } else { work_at(k, s, w, host.monotonic()) }
+        if until != 0 {
+            let _ = if until == NEVER { host.C.cond_wait(k.work, k.lock) } else { host.C.cond_timedwait(k.work, k.lock, host.timespec(until)) }
             continue
         }
         state.write(State { busy: 1, ..s })
@@ -165,14 +172,24 @@ priv fn run(k: Known) needs { host.Native } {
 
 priv fn has_packet(s: State, w: Work) -> bool { w.replay < w.kept || s.next_input() is .Some(_) }
 
-priv fn has_work(s: State, w: Work) -> bool {
-    if s.must_close != 0 || s.must_flush != 0 || s.must_open != 0 { return true }
-    if s.started == 0 || s.failed != 0 { return false }
-    let room = s.free_output() is .Some(_)
-    if w.end_due && room { return true }
-    if w.codec == 0 { return has_packet(s, w) }
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// When there is something to do: 0 for now, and `NEVER` until somebody says so. This is the only place where the
+/// thread waits long, so that who wants it at rest never has to.
+priv fn work_at(k: Known, s: State, w: Work, now: u64) -> u64 needs { host.Native } {
+    if s.must_close != 0 || s.must_flush != 0 || s.must_open != 0 { return 0 }
+    if s.started == 0 || s.failed != 0 { return NEVER }
+    let room = s.free_output(now) is .Some(_)
+    let free_at = if s.free_at() == 0 { NEVER } else { s.free_at() }
+    if w.end_due { return if room { 0 } else { free_at } }
+    if w.codec == 0 {
+        if !has_packet(s, w) { return NEVER }
+        // Android would take another one away as well.
+        if host.is_paused(host.at<host.Host>(k.host).read().clock) { return now + PAUSE_NS }
+        return if now < w.open_at { w.open_at } else { 0 }
+    }
     let can_take = room || w.skip > 0
-    has_packet(s, w) && (!w.full || can_take) || w.fed && can_take
+    if has_packet(s, w) && (!w.full || can_take) || w.fed && can_take { 0 } else if w.fed || has_packet(s, w) { free_at } else { NEVER }
 }
 
 /// How long to wait for a picture when there is nothing else to do.
@@ -192,6 +209,7 @@ priv fn step(k: Known, mut w: Work, s: State) needs { host.Native } {
         if w.codec != 0 && host.Call.call(k.decoders.flush, w.codec, 0, 0) == LOST {
             drop_codec(k, mut w)
             w.losses += 1
+            w.open_at = host.monotonic() + PAUSE_NS
         }
         forget(mut w)
         k.with_state({ s => s.must_flush = 0 })
@@ -205,7 +223,7 @@ priv fn step(k: Known, mut w: Work, s: State) needs { host.Native } {
     }
     if w.end_due {
         let due = k.with_state { s =>
-            if s.free_output() is .Some(n) {
+            if s.free_output(host.monotonic()) is .Some(n) {
                 s.output_done(n, Output { flags: END, time: w.ending, width: 0, height: 0, ..s.outputs[n] })
                 true
             } else { false }
@@ -277,20 +295,13 @@ fn kind_name(kind: u32) -> str { if kind == VP8 { "VP8" } else { "VP9" } }
 priv const MOST_LOSSES: u64 = 20
 priv const PAUSE_NS: u64 = 100_000_000
 
-/// Opens another decoder after one was lost, when the app is in front again. The first one is opened here
-/// too if the program didn't say how large the pictures are, because then only the first packet does.
+/// Opens another decoder after one was lost. The first one is opened here too if the program didn't say how large
+/// the pictures are, because then only the first packet does.
 priv fn open_again(k: Known, mut w: Work, s: State) needs { host.Native } {
-    host.wait_while_paused(host.at<host.Host>(k.host).read().clock)
-    if w.losses > 0 {
-        if w.unkept {
-            fail_decoder(k, "the decoder was lost too long after a key frame")
-            return
-        }
-        let _ = host.C.nanosleep(host.timespec(PAUSE_NS), 0)
-    }
     let why = try_open(k, mut w, s)
     if why.is_empty() { return }
     w.losses += 1
+    w.open_at = host.monotonic() + PAUSE_NS
     if w.losses == 1 || w.losses > MOST_LOSSES { fail_decoder(k, why) }
 }
 
@@ -304,6 +315,12 @@ priv fn drop_codec(k: Known, mut w: Work) needs { host.Call } {
 priv fn lose(k: Known, mut w: Work) needs { host.Native } {
     drop_codec(k, mut w)
     w.losses += 1
+    w.open_at = host.monotonic() + PAUSE_NS
+    // At once: there may never be another packet.
+    if w.unkept {
+        fail_decoder(k, "the decoder was lost too long after a key frame")
+        return
+    }
     if w.losses > MOST_LOSSES {
         fail_decoder(k, "the decoder failed again and again")
         return
@@ -368,6 +385,10 @@ priv fn feed(k: Known, mut w: Work, s: State) -> bool needs { host.Native } {
         lose(k, mut w)
         return false
     }
+    if answer == TOO_LARGE {
+        fail_decoder(k, "the decoder takes no packet of ${p.size} bytes")
+        return false
+    }
     w.full = answer != TAKEN
     if w.full { return false }
     w.fed = true
@@ -388,7 +409,8 @@ priv fn keep(k: Known, mut w: Work, p: Packet, key: bool) needs { host.C, std.Un
         w.unkept = false
         w.before = w.due
         w.since = 0
-    } else if w.kept == 0 { w.unkept = true }
+        // An end alone holds nothing that another decoder would lack.
+    } else if w.kept == 0 && (p.size != 0 || p.flags & END == 0) { w.unkept = true }
     let size = KEPT_HEAD + image.align_up(p.size, 8)
     if w.kept + size > KEPT_BYTES { w.unkept = true }
     if !w.unkept {
@@ -406,7 +428,7 @@ priv fn keep(k: Known, mut w: Work, p: Packet, key: bool) needs { host.C, std.Un
 /// Takes one picture, if there is one within `wait` microseconds.
 priv fn take(k: Known, mut w: Work, wait: u64) needs { host.Native } {
     let place = k.with_state { s =>
-        let n = s.free_output()
+        let n = s.free_output(host.monotonic())
         if n is .Some(n) { s.outputs[n].place = FILLING }
         n
     }
@@ -452,11 +474,11 @@ priv fn show(k: Known, mut w: Work, p: Picture, place: Option<u64>) -> bool need
     }
     let o = k.with_state({ s => s.outputs[n] })
     let need = packed_size(l.width, l.height)
-    if o.room < need + 1 {
-        // The program may ask for this output although it doesn't have it.
+    if o.room < need {
+        // So that nobody unmaps it twice if there is no memory for a larger one.
         k.with_state({ s => s.outputs[n] = Output { place: FILLING, order: s.outputs[n].order, ..NO_OUTPUT } })
         if o.at != 0 { let _ = host.C.munmap(o.at, o.room) }
-        let room = image.align_up(need + 1, image.HOST_PAGE)
+        let room = image.align_up(need, image.HOST_PAGE)
         o.at = host.allocate(room) catch { host.Error { problem } => {
             fail_decoder(k, problem)
             return false
@@ -478,7 +500,8 @@ priv fn show(k: Known, mut w: Work, p: Picture, place: Option<u64>) -> bool need
         s.width = l.width.to_u32()
         s.height = l.height.to_u32()
         s.colour = colour
-        s.output_done(n, Output { flags: p.flags & ~END, time: p.time, at: o.at, room: o.room, width: s.width, height: s.height, colour, ..s.outputs[n] })
+        // Android's decoders mark key frames and more, each in its own way. On a Switch a picture has no flag.
+        s.output_done(n, Output { flags: 0, time: p.time, at: o.at, room: o.room, width: s.width, height: s.height, colour, ..s.outputs[n] })
         none_left
     }
     if late && w.numbers.pictures > OUTPUTS { w.numbers.late += 1 }

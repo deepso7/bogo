@@ -76,10 +76,10 @@ priv fn media_open(_data: u64, request: u64, _c: u64) -> u64 {
             for i in 0..std.num.min(text.len(), 63) { r.name[i] = text[i] }
             Media.free_name(codec, name)
         }
-        // A decoder makes several inputs of this size. A key frame takes far less than a byte for each pixel.
+        // For the size of its inputs Android has only this hint. The program was told that packets may be so large.
         let f = Media.new_format()
         Media.set_text(f, c"mime", mime)
-        for (key, value) in [(c"width", r.width.to_i32()), (c"height", r.height.to_i32()), (c"max-input-size", std.num.clamp(r.width * r.height, 0x10_0000, r.packet).to_i32()), (c"color-format", FLEXIBLE), (c"priority", 0)] { Media.set_number(f, key, value) }
+        for (key, value) in [(c"width", r.width.to_i32()), (c"height", r.height.to_i32()), (c"max-input-size", r.packet.to_i32()), (c"color-format", FLEXIBLE), (c"priority", 0)] { Media.set_number(f, key, value) }
         r.error = Media.configure(codec, f, 0, 0, 0)
         let _ = Media.delete_format(f)
         if r.error == 0 { r.error = Media.start(codec) }
@@ -103,7 +103,8 @@ priv fn media_put(decoder: u64, packet: u64, wait: u64) -> u64 {
         if index < 0 { return if index == TRY_AGAIN { switch.movies.NOT_YET } else { switch.movies.LOST } }
         let room: u64 = 0
         let to = Media.input(codec, index.to_u64(), mut room)
-        if to == 0 || room < p.size { return switch.movies.LOST }
+        if to == 0 { return switch.movies.LOST }
+        if room < p.size { return switch.movies.TOO_LARGE }
         if p.size != 0 { let _ = host.C.copy(to, p.at, p.size) }
         // The program's times may be anything, and come back as they were.
         let time = host.at<u64>(packet + 16).read()
@@ -131,9 +132,9 @@ priv fn media_take(decoder: u64, picture: u64, wait: u64) -> u64 {
             if m.size > 0 && at == 0 { return switch.movies.LOST }
             if m.size > 0 && m.format.format == 0 && m.format.width == 0 { read_format(decoder) }
             let f = host.at<OpenDecoder>(decoder).read().format
-            // What follows the picture belongs to the buffer as well: some count only a part.
-            let size = if m.size > 0 && room > m.offset.to_u64() { room - m.offset.to_u64() } else { 0 }
-            host.at<switch.movies.Picture>(picture).write(switch.movies.Picture { at: at + m.offset.to_u64(), size, index: index.to_u64(), time: m.time, flags: m.flags, ..f })
+            // NdkMediaCodec.h: up to API 35 `offset` is wrong and `getOutputBuffer` has it in the address already, and only
+            // this size is the picture's. After that the offset is 0.
+            host.at<switch.movies.Picture>(picture).write(switch.movies.Picture { at, size: std.num.max(m.size, 0).to_u64(), index: index.to_u64(), time: m.time, flags: m.flags, ..f })
             return switch.movies.TAKEN
         }
         switch.movies.NOT_YET

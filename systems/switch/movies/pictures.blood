@@ -66,11 +66,15 @@ fn layout_of(p: Picture) -> Layout fails { host.Error } {
         width: right - left, height: bottom - top, luma: planes.luma + top * planes.luma_stride + left
         blue: planes.blue + top / 2 * planes.colour_stride + left / 2 * planes.colour_step, red: planes.red + top / 2 * planes.colour_stride + left / 2 * planes.colour_step, ..planes
     }
-    // Some leave out the padding after the last row.
-    let ends = [l.luma + (l.height - 1) * l.luma_stride + l.width, if l.height < 2 { 0 } else { std.num.max(l.blue, l.red) + (l.height / 2 - 1) * l.colour_stride + (l.width - 1) / 2 * l.colour_step + 1 }]
-    let end = std.num.max(ends[0], ends[1])
+    let end = end_of(l, l.width, l.height)
     if end > p.size { fail host.bad("a picture of ${l.width} by ${l.height} would need $end bytes, and there are ${p.size}") }
     l
+}
+
+/// Bytes up to the last pixel that is read. Some decoders leave out the padding after the last row.
+priv fn end_of(l: Layout, width: u64, height: u64) -> u64 {
+    let colours = if height < 2 { 0 } else { std.num.max(l.blue, l.red) + (height / 2 - 1) * l.colour_stride + (width - 1) / 2 * l.colour_step + 1 }
+    std.num.max(l.luma + (height - 1) * l.luma_stride + width, colours)
 }
 
 /// Its start, the bytes to the next pixel and to the next row, and how many pixels share one, across and down.
@@ -88,34 +92,41 @@ priv fn planes_of(p: Picture, right: u64, bottom: u64) -> Layout fails { host.Er
     }
     let stride = if p.stride == 0 { p.width.to_u64() } else { p.stride.to_u64() }
     let slice = if p.slice == 0 { p.height.to_u64() } else { p.slice.to_u64() }
-    if p.format != PLANAR && p.format != HALF_PLANAR { fail host.bad("its colour format is ${host.hex(p.format.to_u64())}, which bogo doesn't know") }
     if stride < right || slice < bottom || stride > 0x1_0000 || slice > 0x1_0000 { fail host.bad("it has rows of $stride bytes and $slice rows for a picture up to $right, $bottom") }
+    let l = plain_planes(p, stride, slice)?
+    // Some decoders add padding and don't say so. Then more bytes than this picture takes are the only sign.
+    for (missing, more, what) in [(p.stride, plain_planes(p, stride + 1, slice)?, "long its rows are"), (p.slice, plain_planes(p, stride, slice + 1)?, "many rows it has")] {
+        if missing == 0 && end_of(more, right, bottom) <= p.size { fail host.bad("the decoder doesn't say how $what, and ${p.size} bytes are more than a picture of ${p.width} by ${p.height} needs") }
+    }
+    l
+}
+
+/// Planes without a record of where they are.
+priv fn plain_planes(p: Picture, stride: u64, slice: u64) -> Layout fails { host.Error } {
+    let none = Layout { width: 0, height: 0, luma: 0, luma_stride: 0, blue: 0, red: 0, colour_stride: 0, colour_step: 0 }
+    if p.format != PLANAR && p.format != HALF_PLANAR { fail host.bad("its colour format is ${host.hex(p.format.to_u64())}, which bogo doesn't know") }
     let colours = stride * slice
     if p.format == HALF_PLANAR { return Layout { luma_stride: stride, blue: colours, red: colours + 1, colour_stride: stride, colour_step: 2, ..none } }
     let half = (stride + 1) / 2
     Layout { luma_stride: stride, blue: colours, red: colours + half * ((slice + 1) / 2), colour_stride: half, colour_step: 1, ..none }
 }
 
-/// Bytes of a picture as the program gets it.
+/// Bytes of a picture as the program gets it. The library makes every row as long as the picture is wide, also of
+/// the colours, and half as many of those, rounded down. So an odd width cuts the last pair, as on a Switch.
 fn packed_size(width: u64, height: u64) -> u64 { width * (height + height / 2) }
 
-/// Writes the picture at `from`, which has the layout `l`, to `to`. An odd width needs a byte more than
-/// `packed_size` there.
+/// Writes the picture at `from`, which has the layout `l`, to `to`: `packed_size` bytes.
 fn copy_picture(l: Layout, from: u64, to: u64) needs { host.C, std.Unsafe } {
     for y in 0..l.height { let _ = host.C.copy(to + y * l.width, from + l.luma + y * l.luma_stride, l.width) }
     let colours = to + l.width * l.height
-    let pairs = (l.width + 1) / 2
     for y in 0..l.height / 2 {
         let (row, blue, red) = (colours + y * l.width, from + l.blue + y * l.colour_stride, from + l.red + y * l.colour_stride)
         if l.colour_step == 2 && red == blue + 1 {
-            let _ = host.C.copy(row, blue, pairs * 2)
+            let _ = host.C.copy(row, blue, l.width)
             continue
         }
         let (out, b, r) = (host.at<u8>(row), host.at<u8>(blue), host.at<u8>(red))
-        for x in 0..pairs {
-            out.write_at(x * 2, b.read_at(x * l.colour_step))
-            out.write_at(x * 2 + 1, r.read_at(x * l.colour_step))
-        }
+        for x in 0..l.width { out.write_at(x, (if x % 2 == 0 { b } else { r }).read_at(x / 2 * l.colour_step)) }
     }
 }
 

@@ -36,7 +36,11 @@ Every five seconds of sound, and when a renderer closes, the report gets a line:
 
     sound: renderer 0 made 1000 frames of 5 ms in 0.4 ms each, longest 2.1, 0 late, 0 gaps, 15 ms ahead
 
-"Late" are frames that came after the sound had run out. "Gaps" are the times that the machine had nothing to play, whoever's fault it was.
+"Late" are frames that came after the sound had run out. "Gaps" are the times that the machine had nothing to play, whoever's fault it was. If the sound ran out in the first half second after a pause, the line goes on with the first time that it did:
+
+    , a gap until frame 1 after a pause, 21.3 ms after it
+
+Frame 1 means that the sound had run out before the renderer made anything, so no lead that is built after the pause could have helped.
 
 ## When the SDK can't do it
 

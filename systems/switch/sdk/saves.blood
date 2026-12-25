@@ -9,6 +9,9 @@
 /// Only a disk that loses its power could still lose them. So a thread puts them on the disk next,
 /// while the program goes on, and renames the folder to `save.next` and then to `save`. If the power
 /// goes before that, the digest tells that the new save isn't whole, and the one before still is.
+///
+/// If the disk refuses, everything stays where it is, and the program still gets the newest commit from there.
+/// Some storage can't tell whether anything is on the disk. There it goes on as if it were.
 namespace switch.sdk
 
 /// Where a save is: a name in an open folder.
@@ -28,52 +31,57 @@ fn Save.new_ones(s: Save) -> Option<Vec<str>> needs { host.C, std.Unsafe } {
     .Some(out)
 }
 
-/// Puts `save.next`, which is on the disk already, in the place of `save`. False if the disk refuses, or if
+/// Puts `save.next`, which is on the disk already, in the place of `save`. Refuses if the disk does, or if
 /// nobody can tell what is there: the only save must not pass for a missing one.
-priv fn Save.replace(s: Save) -> bool needs { host.C, std.Unsafe } {
+priv fn Save.replace(s: Save) -> host.Kept needs { host.C, std.Unsafe } {
     let r = s.beside
     let (next, now) = (r.look(s.place(".next")), r.look(s.place("")))
-    if next == .Unknown || now == .Unknown { return false }
+    if next == .Unknown || now == .Unknown { return .Refused }
     if next == .Folder {
         // A half-removed `.old` is of no use any more. `save` itself is, until `.next` takes its place.
-        if !r.remove_all(s.place(".old")) { return false }
-        if now == .Folder && !r.rename(s.place(""), s.place(".old")) { return false }
-        if !r.rename(s.place(".next"), s.place("")) { return false }
+        if !r.remove_all(s.place(".old")) { return .Refused }
+        if now == .Folder && !r.rename(s.place(""), s.place(".old")) { return .Refused }
+        if !r.rename(s.place(".next"), s.place("")) { return .Refused }
     }
     match r.look(s.place(".old")) {
-        .Nothing => return true
-        .Unknown => return false
+        .Nothing => return .Safe
+        .Unknown => return .Refused
         _ => {}
     }
     // No step here leads to this, but `.old` would be all there is.
-    if next != .Folder && now != .Folder { return r.rename(s.place(".old"), s.place("")) }
+    if next != .Folder && now != .Folder { return if r.rename(s.place(".old"), s.place("")) { .Safe } else { .Refused } }
     // Before `.old` loses its files: until then the disk may still call that one `save`.
-    r.keep_folder([]) && r.remove_all(s.place(".old"))
+    let kept = r.keep_folder([])
+    if kept == .Refused || !r.remove_all(s.place(".old")) { .Refused } else { kept }
 }
 
 /// Puts the last commit on the disk and in its place, if that hasn't happened yet. If the disk refuses,
-/// it answers false, and what there is stays for another try.
-fn Save.settle(s: Save) -> bool needs { host.C, std.Unsafe } {
+/// what there is stays for another try.
+fn Save.settle(s: Save) -> host.Kept needs { host.C, std.Unsafe } {
     let r = s.beside
-    if !s.replace() { return false }
-    let names = s.new_ones() ?? return false
-    if names.is_empty() { return true }
+    let kept = s.replace()
+    if kept == .Refused { return kept }
+    let names = s.new_ones() ?? return .Refused
+    if names.is_empty() { return kept }
     let newest = names[names.len() - 1].clone()
-    if !r.keep_all([newest.clone()]) { return false }
+    kept = kept.with(r.keep_all([newest.clone()]))
+    if kept == .Refused { return kept }
     if names.len() > 1 {
         // The older ones go once the newest is safe, and for good before it loses its number: the next
         // start would take one of them for a later commit.
-        if !r.keep_folder([]) { return false }
-        for n in 0..names.len() - 1 { if !r.remove_all([names[n].clone()]) { return false } }
-        if !r.keep_folder([]) { return false }
+        if r.keep_folder([]) == .Refused { return .Refused }
+        for n in 0..names.len() - 1 { if !r.remove_all([names[n].clone()]) { return .Refused } }
+        if r.keep_folder([]) == .Refused { return .Refused }
     }
-    if !r.rename([newest], s.place(".next")) { return false }
+    if !r.rename([newest], s.place(".next")) { return .Refused }
+    // Nothing is removed until `replace` has asked again.
     let _ = r.keep_folder([])
-    s.replace()
+    kept.with(s.replace())
 }
 
 /// The same for whatever the last run left. Call this before anything looks at the save. A commit that can't
-/// be read stays, and then this answers false: it may be the last one, and whole.
+/// be read stays, and then this answers false: it may be the last one, and whole. If only the disk refuses,
+/// `newest` finds the save where it is.
 fn Save.recover(s: Save) -> bool needs { host.C, std.Unsafe } {
     let r = s.beside
     for name in s.new_ones() ?? return false {
@@ -81,7 +89,25 @@ fn Save.recover(s: Save) -> bool needs { host.C, std.Unsafe } {
         if name.ends_with(".${hex16(found)}") { continue }
         if !r.remove_all([name.clone()]) { return false }
     }
-    s.settle() && r.remove_all(s.place(".part"))
+    let _ = s.settle()
+    let _ = r.remove_all(s.place(".part"))
+    true
+}
+
+/// Where the last commit is, once `recover` has looked at them. If there is none, that is a new, empty folder.
+/// `.None` if nobody can tell.
+priv fn Save.newest(s: Save) -> Option<Vec<str>> needs { host.C, std.Unsafe } {
+    let names = s.new_ones()?
+    if names.len() > 0 { return .Some([names[names.len() - 1].clone()]) }
+    for ending in [".next", "", ".old"] {
+        match s.beside.look(s.place(ending)) {
+            .Folder => return .Some(s.place(ending))
+            .Unknown => return .None
+            _ => {}
+        }
+    }
+    // This fails if there is something after all.
+    if s.beside.make_folder(s.place("")) { .Some(s.place("")) } else { .None }
 }
 
 /// Always as long, so that names are in the order of their numbers.
@@ -104,9 +130,8 @@ fn Save.next_number(s: Save, names: [str]) -> u64 {
 fn Save.begin(s: Save) -> bool needs { host.C, std.Unsafe } {
     let r = s.beside
     if !s.recover() { return false }
-    // This fails if there is a save after all.
-    if r.look(s.place("")) != .Folder && !r.make_folder(s.place("")) { return false }
-    r.remove_all(s.work()) && r.copy_all(s.place(""), s.work())
+    let last = s.newest() ?? return false
+    r.remove_all(s.work()) && r.copy_all(last, s.work())
 }
 
 /// Makes what the program wrote count. If this fails, the last commit still does. `settle` must follow
@@ -143,6 +168,7 @@ priv fn keep_saves(address: u64) -> u64 {
         // Not less than the program's threads get: one that commits again waits for this one.
         host.set_own_nice(0)
         let s = fixed_at(address)
+        let said = false
         while true {
             let _ = host.C.sem_wait(s.committed)
             let start = host.monotonic()
@@ -150,7 +176,11 @@ priv fn keep_saves(address: u64) -> u64 {
             let settled = save_in(host.at<host.Root>(s.files).read_at(1), host.read_c_text(s.save)).settle()
             let _ = host.C.mutex_unlock(s.settle_lock)
             let h = host.at<host.Host>(s.host).read()
-            if settled { host.note(h, "sdk: the save is on the disk after another ${host.milliseconds(host.monotonic() - start)} ms") } else {
+            if settled == .Unable && !said {
+                said = true
+                host.say(h, "warning: sdk: this storage can't tell whether a save is on the disk: if its power goes, the last one may be lost")
+            }
+            if settled != .Refused { host.note(h, "sdk: the save is on the disk after another ${host.milliseconds(host.monotonic() - start)} ms") } else {
                 host.say(h, "warning: sdk: the last save can't be put on the disk yet, and is tried again with the next one: is the storage full?")
             }
         }

@@ -301,22 +301,40 @@ priv fn Root.copy_file(r: Root, from: [str], to: [str], room: u64) -> bool needs
     copied
 }
 
-/// Puts everything below a folder on the disk. False if the disk refuses.
-pub fn Root.keep_all(r: Root, parts: [str]) -> bool needs { C, std.Unsafe } {
-    let items = r.list_whole(parts) ?? return false
-    for i in items {
-        let kept = if i.found == .Folder { r.keep_all(below(parts, i.name)) } else { r.keep_file(below(parts, i.name)) }
-        if !kept { return false }
+/// Whether something is on the disk. `Unable` is for storage that never can tell, where waiting for a better
+/// answer would be for ever. `Refused` is a real failure.
+@derive(Copy, Eq, Show)
+pub enum Kept { Safe, Unable, Refused }
+
+/// What holds for both.
+pub fn Kept.with(a: Kept, b: Kept) -> Kept { if a == .Refused || b == .Refused { .Refused } else if a == .Unable { a } else { b } }
+
+/// Whether `fsync` can't do it for this kind of thing at all, going by its error.
+priv fn why_not_kept(e: std.os.Errno) -> Kept {
+    match e.code {
+        // EINVAL, EOPNOTSUPP, ENOSYS, and EBADF and EACCES where it takes a descriptor for writing.
+        22 | 95 | 38 | 9 | 13 => .Unable
+        _ => .Refused
     }
-    r.keep_folder(parts)
 }
 
-priv fn Root.keep_file(r: Root, parts: [str]) -> bool needs { C } {
-    let file = r.open(parts, .Read)
-    if file < 0 { return false }
-    let kept = C.fsync(file) == 0
-    let _ = C.close(file)
-    kept
+/// Puts what an open file or folder holds on the disk, and closes it.
+priv fn keep_open(fd: i32) -> Kept needs { C } {
+    if fd < 0 { return .Refused }
+    let code = C.fsync(fd) catch { e => 0 - e.code }
+    let _ = C.close(fd)
+    if code < 0 { why_not_kept(std.os.Errno { code: 0 - code }) } else { .Safe }
+}
+
+/// Puts everything below a folder on the disk.
+pub fn Root.keep_all(r: Root, parts: [str]) -> Kept needs { C, std.Unsafe } {
+    let items = r.list_whole(parts) ?? return .Refused
+    let kept: Kept = .Safe
+    for i in items {
+        kept = kept.with(if i.found == .Folder { r.keep_all(below(parts, i.name)) } else { keep_open(r.open(below(parts, i.name), .Read)) })
+        if kept == .Refused { return kept }
+    }
+    kept.with(r.keep_folder(parts))
 }
 
 /// A number that stands for every name and byte below a folder. `.None` if something can't be read.
@@ -347,12 +365,5 @@ priv fn Root.digest_file(r: Root, parts: [str], path: str) -> Option<u64> needs 
     if n < 0 { .None } else { .Some(hash.finish()) }
 }
 
-/// Puts a folder's own list of names on the disk. Some file systems can't, and then answer that they
-/// did or that it makes no sense, so this only fails if the folder isn't there.
-pub fn Root.keep_folder(r: Root, parts: [str]) -> bool needs { C } {
-    let dir = r.open_folder(parts)
-    if dir < 0 { return false }
-    let _ = C.fsync(dir)
-    let _ = C.close(dir)
-    true
-}
+/// Puts a folder's own list of names on the disk.
+pub fn Root.keep_folder(r: Root, parts: [str]) -> Kept needs { C } { keep_open(r.open_folder(parts)) }

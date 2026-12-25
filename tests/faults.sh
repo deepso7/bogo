@@ -1,7 +1,8 @@
 #!/bin/bash
 # Starts a program on each state that a kill can leave its save in, while one call for a file fails: the Nth of
-# each thread, for every N. The program must find the newest commit or hear that something is wrong, and the
-# start after it must find the newest commit. run.sh calls this with WORK, QEMU and SYSROOT. Needs strace.
+# each thread, for every N, and then all of them. The program must find the newest commit or hear that something
+# is wrong, and the start after it must find the newest commit. If only `fsync` fails, the program must find it
+# at once, and go on saving from start to start. run.sh calls this with WORK, QEMU and SYSROOT. Needs strace.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 at=$WORK/faults
@@ -54,10 +55,42 @@ try_state() {
             echo "wrong: $state, $fault, call $n: found ${first:-nothing} and then ${then:-nothing}, not $newest"
         done
     done
+    # For good. Nothing but `fsync` may fail and still leave a save that can be read.
+    for fault in fsync:error={EINVAL,EOPNOTSUPP,EIO,ENOSPC} {openat,newfstatat}:error=EMFILE {getdents64,read,pread64,renameat,unlinkat}:error=EIO; do
+        fresh "$kept"
+        first=$(start 2 strace -f -qq -o "$at/calls" "${places[@]}" -e "trace=${fault%%:*}" -e "inject=$fault" | found)
+        faults=$((faults + 1)) then=$(start 2 | found)
+        case $fault in fsync*) ;; *) first=${first:-$newest} ;; esac
+        [ "$first" = "$newest" ] && [ "$then" = "$newest" ] && continue
+        echo "wrong: $state, $fault, always: found ${first:-nothing} and then ${then:-nothing}, not $newest"
+    done
     echo "faults $faults"
 }
 
+# try_storage ERROR: a big save on storage where every `fsync` answers that. Three programs save until they are
+# killed, and the next one goes on each time.
+try_storage() {
+    at=$at/$1 before=0
+    fresh && mkdir -p "$at/cache"
+    never=(strace -f -qq -o "$at/calls" -e trace=fsync -e "inject=fsync:error=$1")
+    for round in 1 2 3; do
+        (start 5 "${never[@]}" timeout -s KILL 600 >"$at/said") 2>/dev/null &
+        for i in $(seq 600); do [ "$(grep -c '^stored' "$at/said" 2>/dev/null)" -lt 2 ] || break; sleep 0.1; done
+        pkill -KILL -f "^$QEMU .*--save $at/files/save "
+        wait 2>/dev/null
+        stored=$(sed -n 's/^stored 0*\([0-9][0-9]*\)$/\1/p' "$at/said" | tail -n 1)
+        found=$(start 6 "${never[@]}" | found)
+        [ -n "$stored" ] && [ "$stored" -gt "$before" ] && [ "${found:-0}" -ge "$stored" ] || echo "wrong: storage with $1, round $round: stored ${stored:-nothing} after $before, and found ${found:-nothing}"
+        before=${found:-0}
+    done
+    found=$(start 6 | found)
+    [ "$found" = "$before" ] || echo "wrong: storage with $1 no more: found ${found:-nothing}, not $before"
+    echo "faults 3"
+}
+
 for kept in "$at"/states/*; do (try_state "$kept" >"$kept.txt") & done
+wait
+for error in EINVAL EIO; do (try_storage "$error" >"$at/states/$error.txt") & done
 wait
 cat "$at"/states/*.txt | grep '^wrong'
 wrong=$(cat "$at"/states/*.txt | grep -c '^wrong')

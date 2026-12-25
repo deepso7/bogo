@@ -1,5 +1,5 @@
-/// Stubs made while loading: for host functions in place of functions that a module has itself, and
-/// for host functions whose address the program may ask for.
+/// Stubs made while loading: for host functions in place of functions that a module has itself, for
+/// a module's links to its own functions, and for host functions whose address the program may ask for.
 ///
 /// Calls from other modules go through import stubs, which `bind` points at the host. But a module
 /// calls its own functions directly, so the function's first instruction becomes a jump to a stub
@@ -7,8 +7,9 @@
 /// replaces is only known when it loads.
 namespace host
 
-/// Offsets are from the module's base. `at` is where the module has the function, if it does.
-priv struct Replaced { at: Option<u64>, stub: u64, name: str, function: Bound }
+/// Offsets are from the module's base. `at` is where the module has the function, if the stub takes
+/// its place. `links` are the entries of the import table that get the stub's address.
+priv struct Replaced { at: Option<u64>, stub: u64, name: str, function: Bound, links: Vec<u64> }
 
 /// Bytes from one stub to the next; each has 11 instructions.
 priv const STUB_SIZE: u64 = 48
@@ -28,7 +29,7 @@ priv fn find_replaced(l: pack.Loadable, functions: [Function], mut notes: Vec<st
         let .Some(function) = wanted.lookup(s.name) else { continue }
         if !s.defined || !is_code(l, s.value) || place_of.contains(s.value) { continue }
         place_of.insert(s.value, out.len())
-        out.push(Replaced { at: .Some(s.value), stub: 0, name: s.name.clone(), function })
+        out.push(Replaced { at: .Some(s.value), stub: 0, name: s.name.clone(), function, links: [] })
     }
     let shared: Set<u64> = Set.new()
     for s in l.symbols {
@@ -37,8 +38,30 @@ priv fn find_replaced(l: pack.Loadable, functions: [Function], mut notes: Vec<st
         notes.push("${l.name} still uses its own ${out[n].name}, which is also ${s.name}")
     }
     let kept: Vec<Replaced> = []
-    for r in out { if r.at is .Some(at) && !shared.contains(at) { kept.push(Replaced { stub: first + kept.len() * STUB_SIZE, at: r.at, name: r.name.clone(), function: r.function }) } }
+    for r in out { if r.at is .Some(at) && !shared.contains(at) { kept.push(Replaced { stub: first + kept.len() * STUB_SIZE, at: r.at, name: r.name.clone(), function: r.function, links: [] }) } }
     kept
+}
+
+/// Adds stubs to `m` for its links to functions of its own that `functions` wants. Come after
+/// `find_replaced`, and before `add_by_address`.
+priv fn add_own_links(mut m: Placed, functions: [Function]) {
+    let wanted: Map<str, Bound> = Map.new()
+    for f in functions { if f.own_links && !f.overrides { wanted.insert(f.name.clone(), Bound { address: f.address, data: f.data }) } }
+    if wanted.is_empty() { return }
+    let place_of: Map<u32, u64> = Map.new()
+    let next = image.align_up(code_end(m), 16)
+    let found: Vec<Replaced> = []
+    for r in m.module.relocs {
+        if r.kind != .JumpSlot { continue }
+        let s = m.module.symbols[r.symbol]
+        if !s.defined { continue }
+        let function = wanted.lookup(s.name) ?? continue
+        if place_of.lookup(r.symbol) is .Some(n) { found[n].links.push(r.at); continue }
+        place_of.insert(r.symbol, found.len())
+        found.push(Replaced { at: .None, stub: next, name: s.name.clone(), function, links: [r.at] })
+        next += STUB_SIZE
+    }
+    for f in move found { m.replaced.push(move f) }
 }
 
 /// Adds stubs to `m`, any one of the modules, for the functions the program may ask for.
@@ -46,7 +69,7 @@ priv fn add_by_address(mut m: Placed, functions: [Function]) {
     let next = image.align_up(code_end(m), 16)
     for f in functions {
         if !f.by_address { continue }
-        m.replaced.push(Replaced { at: .None, stub: next, name: f.name.clone(), function: Bound { address: f.address, data: f.data } })
+        m.replaced.push(Replaced { at: .None, stub: next, name: f.name.clone(), function: Bound { address: f.address, data: f.data }, links: [] })
         next += STUB_SIZE
     }
 }
@@ -88,13 +111,14 @@ priv fn stub_words(l: pack.Loadable, stub: u64, number: u32) -> Vec<u32> fails {
     words
 }
 
-/// Writes the stubs and the jumps to them. The module is in memory and can still be written.
+/// Writes the stubs, and the jumps and links to them. The module is in memory and can still be written.
 priv fn write_replaced(m: Placed) needs { C } fails { Error } {
     let l = m.module
     for n in 0..m.replaced.len() {
         let r = m.replaced[n]
         try {
             put_words(m.base + r.stub, stub_words(l, r.stub, (l.imports.len() + n).to_u32())?)
+            for link in r.links { put_long(m.base + link, m.base + r.stub) }
             if r.at is .Some(at) { put_words(m.base + at, [a64.b(r.stub.to_i64() - at.to_i64())?]) }
         } catch { a64.OutOfRange { .. } => fail bad("${l.name} is too large to replace ${r.name}") }
     }

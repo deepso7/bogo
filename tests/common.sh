@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio"
+fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio movie"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -118,12 +118,12 @@ build_app() {
     # Clang's own runtime library and headers come from the NDK too: a distribution's clang has none
     # for Android.
     android_flags="--sysroot='$llvm/sysroot' -resource-dir='$(newest "$llvm/lib/clang")' --rtlib=compiler-rt --unwindlib=none"
-    write_compiler cc-android "$android_flags -landroid -laaudio"
+    write_compiler cc-android "$android_flags -landroid -laaudio -lmediandk"
     BLOOD_CC=$WORK/cc-android build android.main --target android-arm64 -o "$WORK/runner"
     # The same program again, linked as a library. Not with `--emit cdylib`: there Blood wraps each
     # function that C calls so that a failure inside returns 0, and the program would go on as if
     # nothing had happened. The wrapper also makes every system call slower.
-    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio"
+    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio -lmediandk"
     BLOOD_CC=$WORK/cc-app build android.main --target android-arm64 -o "$WORK/libbogo.so"
     build_apk
     check_symbols "$WORK/runner" "$WORK/libbogo.so"
@@ -480,6 +480,38 @@ check_lateness() {
     lead=$(echo "$1" | sed -n 's/^.*sound: renderer .* \([0-9]*\) ms ahead.*/\1/p' | tail -1)
     echo "app: late frames, and milliseconds ahead at the end $late ${lead:-none}"
     [ "${lead:-200}" -lt 200 ] || fail "app audio: the renderer was late until it was as far ahead as it can be" "$1"
+}
+
+# Movies through the machine's decoder, which only the app has. $2 is how often the app goes home.
+test_movie() {
+    if [ "$1" != app ]; then
+        expect "$1" movie 0 70 '*result: stopped: the program plays a movie, and this machine has no video decoder for it: VP9*' && echo "$1: a movie stopped the program, as there is no decoder"
+        return 0
+    fi
+    expect app movie 0 0 '*movie: all right*result: returned 0' || return 0
+    expect app movie 2 70 "*H.264 isn't supported yet*the Switch's own decoder was used*result: stopped: *" || true
+    expect app movie 3 70 "*a texture (format 4, mode 2) isn't supported yet*the Switch's own decoder was used*result: stopped: *" || true
+    open_app movie 1
+    going=yes
+    movie_goes_on 2 || going=
+    for i in $(seq "$2"); do
+        "$ADB" shell input keyevent KEYCODE_HOME </dev/null && sleep "1.$((i % 10))"
+        "$ADB" shell am start -n "$app/android.app.NativeActivity" </dev/null >/dev/null 2>&1
+        [ -n "$going" ] && movie_goes_on 2 || going=
+    done
+    "$ADB" shell input keyevent KEYCODE_BACK </dev/null && sleep 2
+    output=$(audio_log)
+    case $going$output in yes*"failed at line"*) fail "app movie: a picture was wrong or missing" "$output" ;; yes*"result: closed"*) echo "app: movies went on after $2 times in the background" ;; *) fail "app movie: it didn't go on, or the app didn't close" "$output" ;; esac
+}
+
+# Waits until the movies have played $1 more times.
+movie_goes_on() {
+    wanted=$(($(audio_log | grep -c '^movie: once more') + $1))
+    for _ in $(seq 60); do
+        [ "$(audio_log | grep -c '^movie: once more')" -lt "$wanted" ] || return 0
+        sleep 0.5
+    done
+    return 1
 }
 
 # The app's controller and its way to the background and back, as the program hears of them.

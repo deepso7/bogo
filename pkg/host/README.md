@@ -43,6 +43,8 @@ A host function is a `@c_fn` that takes the guest's registers, the address of it
 - A pointer checked once may be unmapped later. Copy what it points to at once, or `lend` the memory.
 - A callback may end the thread, and then `call_guest` doesn't return. Hold nothing that needs releasing.
 - `overrides` puts the function in place of a module's own, also for calls inside that module: the loader writes a branch at its first instruction. If the module has another name for the same code that isn't replaced too, only calls between modules change, and a line in the log says so.
+- `redirects` puts it in place of a module's own only for calls from other modules. The function doesn't change, and the host can call it at its address in `Program.exports`.
+- `own_links` does the same for calls that a module makes to its own function through its import table, as libraries often do for what they export. Direct calls can't be seen this way. The two can be combined.
 - `by_address` lets the program ask for the function by name. `address_of` answers code it can call.
 
 ## Time and pausing

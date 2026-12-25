@@ -1,0 +1,240 @@
+/// Which buffer has whom: the state of one decoder, and what each call does to it. Nothing here calls or
+/// waits.
+namespace switch.movies
+
+/// As many as the original, more or less. A player that holds every picture it is offered, as Animal
+/// Crossing's does, gets ahead of what it shows by this much, and its sound comes from what it read on the
+/// way: with 8, nxnative found, the sound runs dry and the movie stands still.
+const OUTPUTS: u64 = 16
+const INPUTS: u64 = 4
+/// What a packet can be at most.
+const INPUT_BYTES: u64 = 0x40_0000
+
+/// A flag of packets and pictures: Android's number for the end of the stream.
+pub const END: u32 = 4
+
+// Where a buffer is.
+priv const FREE: u32 = 0
+priv const HELD: u32 = 1
+/// An input that waits for the decoder, or an output that waits for the program.
+priv const QUEUED: u32 = 2
+/// An output that the decoder writes to.
+priv const FILLING: u32 = 3
+/// An output that the program had when it flushed or stopped. It can still read and release it.
+priv const LEFT: u32 = 4
+
+@repr(C) @derive(Copy)
+struct Input {
+    place: u32
+    flags: u32
+    offset: u32
+    size: u32
+    time: i64
+    order: u64
+    /// When a flush or a stop took it from the program; 0 otherwise.
+    taken: u64
+    /// The program may still send it, which counts as sent after the flush.
+    late: u32
+    unused: u32
+}
+
+@repr(C) @derive(Copy)
+struct Output {
+    place: u32
+    flags: u32
+    time: i64
+    order: u64
+    /// Its picture, as the program will get it, in memory that stays until the decoder goes.
+    at: u64
+    room: u64
+    width: u32
+    height: u32
+    colour: u32
+    unused: u32
+    /// When it was `LEFT`.
+    taken: u64
+}
+
+/// Guarded by the decoder's lock.
+@repr(C) @derive(Copy)
+struct State {
+    started: u32
+    /// The program sent the end: it gets no input before a flush.
+    ended: u32
+    failed: u32
+    last_error: u32
+    /// The picture's size, and its colours. From the program, the first key frame, and then the decoder.
+    width: u32
+    height: u32
+    colour: u32
+    /// The decoder has said what its pictures are.
+    formatted: u32
+    /// Bits of what the program hasn't been told yet, not before when, and when to tell it of input again.
+    news: u32
+    signalling: u32
+    not_before: u64
+    input_at: u64
+    // For the decoder's thread; see decoding.blood.
+    must_open: u32
+    must_close: u32
+    must_flush: u32
+    quit: u32
+    busy: u32
+    hold: u32
+    gone: u32
+    /// The log says that a picture didn't fit.
+    told: u32
+    count: u64
+    inputs: [Input; 4]
+    outputs: [Output; 16]
+}
+
+const NO_INPUT: Input = Input { place: 0, flags: 0, offset: 0, size: 0, time: 0, order: 0, taken: 0, late: 0, unused: 0 }
+const NO_OUTPUT: Output = Output { place: 0, flags: 0, time: 0, order: 0, at: 0, room: 0, width: 0, height: 0, colour: 0, unused: 0, taken: 0 }
+const NEW_STATE: State = State {
+    started: 0, ended: 0, failed: 0, last_error: 0, width: 0, height: 0, colour: 0, formatted: 0, news: 0, signalling: 0, not_before: 0, input_at: 0
+    must_open: 0, must_close: 0, must_flush: 0, quit: 0, busy: 0, hold: 0, gone: 0, told: 0, count: 0, inputs: [NO_INPUT; 4], outputs: [NO_OUTPUT; 16]
+}
+
+// Bits of `news`, by the place of the event in the program's list.
+const NEWS_INPUT: u32 = 1
+const NEWS_OUTPUT: u32 = 2
+const NEWS_FORMAT: u32 = 4
+const NEWS_ERROR: u32 = 8
+
+// Results of the library.
+const SUCCESS: u64 = 0
+const FAILED: u64 = 0x1000
+const BAD_ARGUMENT: u64 = 0x100B
+const NO_OUTPUT_YET: u64 = 0x100E
+const NO_INPUT_YET: u64 = 0x1011
+
+/// A program only gives an index, which doesn't say whether it means the buffer from before a flush or a new one
+/// with that index. So what it held isn't given out again for this long, unless it sends or releases it first:
+/// some programs flush with one thread while another is about to send, or reads its picture. From nxnative, for
+/// inputs. Later than this, an index means the new buffer.
+const TAKEN_NS: u64 = 250_000_000
+
+priv fn State.next_order(mut s: State) -> u64 {
+    s.count += 1
+    s.count
+}
+
+/// The output that has waited longest at `place`.
+priv fn State.oldest_output(s: State, place: u32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for n in 0..OUTPUTS { if s.outputs[n].place == place && (found is .None || found is .Some(f) && s.outputs[n].order < s.outputs[f].order) { found = .Some(n) } }
+    found
+}
+
+priv fn Input.is_ready(i: Input, now: u64) -> bool { i.place == FREE && (i.taken == 0 || now >= i.taken + TAKEN_NS) }
+
+/// Gives the program an input, and answers which and how many more there are.
+fn State.take_input(mut s: State, now: u64) -> Option<(u64, u64)> {
+    if s.started == 0 || s.ended != 0 || s.failed != 0 { return .None }
+    let found: Option<u64> = .None
+    for n in 0..INPUTS { if s.inputs[n].is_ready(now) && (found is .None || found is .Some(f) && s.inputs[n].order < s.inputs[f].order) { found = .Some(n) } }
+    let .Some(n) = found else {
+        // The program hears when the first that was taken back is there again.
+        for i in s.inputs { if i.place == FREE && (s.input_at == 0 || i.taken + TAKEN_NS < s.input_at) { s.input_at = i.taken + TAKEN_NS } }
+        return .None
+    }
+    s.inputs[n] = Input { place: HELD, ..NO_INPUT }
+    let left: u64 = 0
+    for i in s.inputs { if i.is_ready(now) { left += 1 } }
+    .Some((n, left))
+}
+
+/// Takes a packet from the program.
+fn State.send(mut s: State, n: u64, offset: u64, size: u64, time: i64, flags: u32) -> u64 {
+    if n >= INPUTS || offset > INPUT_BYTES || size > INPUT_BYTES - offset { return BAD_ARGUMENT }
+    let i = s.inputs[n]
+    if i.place != HELD && (i.place != FREE || i.late == 0) { return BAD_ARGUMENT }
+    let order = s.next_order()
+    if s.ended != 0 || s.failed != 0 {
+        // What follows the end goes nowhere, as with Android's decoders: some programs send the end once
+        // for each input they hold.
+        s.inputs[n] = Input { order, ..NO_INPUT }
+        return SUCCESS
+    }
+    // Some mark the end with the whole buffer, or a time before the start. There is nothing in it.
+    let empty = flags & END != 0 && (time < 0 || size >= INPUT_BYTES)
+    s.inputs[n] = Input { place: QUEUED, flags, offset: offset.to_u32(), size: if empty { 0 } else { size.to_u32() }, time, order, ..NO_INPUT }
+    if flags & END != 0 { s.ended = 1 }
+    SUCCESS
+}
+
+/// The packet that the decoder gets next.
+fn State.next_input(s: State) -> Option<u64> {
+    let found: Option<u64> = .None
+    for n in 0..INPUTS { if s.inputs[n].place == QUEUED && (found is .None || found is .Some(f) && s.inputs[n].order < s.inputs[f].order) { found = .Some(n) } }
+    found
+}
+
+fn State.input_done(mut s: State, n: u64) {
+    s.inputs[n] = Input { order: s.next_order(), ..NO_INPUT }
+    if s.ended == 0 { s.news |= NEWS_INPUT }
+}
+
+fn State.free_output(s: State, now: u64) -> Option<u64> {
+    if s.oldest_output(FREE) is .Some(n) { return .Some(n) }
+    let n = s.oldest_output(LEFT)?
+    if now >= s.outputs[n].taken + TAKEN_NS { .Some(n) } else { .None }
+}
+
+/// When there will be a free output even if the program does nothing, or 0.
+fn State.free_at(s: State) -> u64 {
+    let n = s.oldest_output(LEFT) ?? return 0
+    s.outputs[n].taken + TAKEN_NS
+}
+
+/// What tells the picture that the program has at `n` from every other one, if it has one.
+fn State.owned(s: State, n: u64) -> Option<u64> { if n < OUTPUTS && (s.outputs[n].place == HELD || s.outputs[n].place == LEFT) { .Some(s.outputs[n].order) } else { .None } }
+
+/// Has output `n` wait for the program. A size of 0 is for one without a picture.
+fn State.output_done(mut s: State, n: u64, o: Output) {
+    s.outputs[n] = Output { place: QUEUED, order: s.next_order(), ..o }
+    s.news |= NEWS_OUTPUT
+}
+
+/// Gives the program the next output, and answers which and how many more there are.
+fn State.take_output(mut s: State) -> Option<(u64, u64)> {
+    if s.started == 0 { return .None }
+    let n = s.oldest_output(QUEUED)?
+    s.outputs[n].place = HELD
+    .Some((n, s.count_outputs(QUEUED)))
+}
+
+fn State.count_outputs(s: State, place: u32) -> u64 {
+    let out: u64 = 0
+    for o in s.outputs { if o.place == place { out += 1 } }
+    out
+}
+
+/// How many the program has or could have.
+fn State.outputs_ahead(s: State) -> u64 { s.count_outputs(HELD) + s.count_outputs(QUEUED) }
+
+/// One that the program doesn't have is left alone: it may be in use again.
+fn State.release(mut s: State, n: u64) {
+    if s.owned(n) is .Some(_) { s.outputs[n] = Output { place: FREE, order: s.next_order(), ..s.outputs[n] } }
+}
+
+/// Takes back every buffer, and drops what the program hasn't been told. The decoder's thread must be at
+/// rest. If the decoder goes `on`, a packet can still come for an input that the program had.
+fn State.clear(mut s: State, now: u64, on: bool) {
+    for n in 0..INPUTS {
+        let i = s.inputs[n]
+        let held = i.place == HELD
+        s.inputs[n] = Input { order: s.next_order(), taken: if held { now } else { i.taken }, late: if on && (held || i.late != 0) { 1 } else { 0 }, ..NO_INPUT }
+    }
+    for n in 0..OUTPUTS {
+        match s.outputs[n].place {
+            HELD => s.outputs[n] = Output { place: LEFT, taken: now, ..s.outputs[n] }
+            LEFT => {}
+            _ => s.outputs[n].place = FREE
+        }
+    }
+    s.ended = 0
+    s.news = 0
+    s.input_at = 0
+}

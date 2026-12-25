@@ -1,0 +1,191 @@
+/// Android's video decoders, for `switch.movies`. Its thread is the only one that calls these. The pictures
+/// come in memory, not in a window, so that a lost window doesn't matter. Only the app has them: Android
+/// answers through Binder, and a program in the adb shell has no thread that would hear it.
+namespace android
+
+shareable extern service Media {
+    fn create(mime: std.ffi.CStr) -> u64 = "AMediaCodec_createDecoderByType"
+    fn delete(codec: u64) -> i32 = "AMediaCodec_delete"
+    fn configure(codec: u64, format: u64, window: u64, crypto: u64, flags: u32) -> i32 = "AMediaCodec_configure"
+    fn start(codec: u64) -> i32 = "AMediaCodec_start"
+    fn stop(codec: u64) -> i32 = "AMediaCodec_stop"
+    fn flush(codec: u64) -> i32 = "AMediaCodec_flush"
+    fn name(codec: u64, mut name: u64) -> i32 = "AMediaCodec_getName"
+    fn free_name(codec: u64, name: u64) = "AMediaCodec_releaseName"
+    fn free_input(codec: u64, wait: i64) -> i64 = "AMediaCodec_dequeueInputBuffer"
+    fn input(codec: u64, index: u64, mut size: u64) -> u64 = "AMediaCodec_getInputBuffer"
+    fn send(codec: u64, index: u64, offset: i64, size: u64, time: u64, flags: u32) -> i32 = "AMediaCodec_queueInputBuffer"
+    fn next_output(codec: u64, info: u64, wait: i64) -> i64 = "AMediaCodec_dequeueOutputBuffer"
+    fn output(codec: u64, index: u64, mut size: u64) -> u64 = "AMediaCodec_getOutputBuffer"
+    fn release(codec: u64, index: u64, show: bool) -> i32 = "AMediaCodec_releaseOutputBuffer"
+    fn output_format(codec: u64) -> u64 = "AMediaCodec_getOutputFormat"
+    fn new_format() -> u64 = "AMediaFormat_new"
+    fn delete_format(format: u64) -> i32 = "AMediaFormat_delete"
+    fn set_text(format: u64, key: std.ffi.CStr, value: std.ffi.CStr) = "AMediaFormat_setString"
+    fn set_number(format: u64, key: std.ffi.CStr, value: i32) = "AMediaFormat_setInt32"
+    fn number(format: u64, key: std.ffi.CStr, mut value: i32) -> bool = "AMediaFormat_getInt32"
+    fn rectangle(format: u64, key: std.ffi.CStr, mut left: i32, mut top: i32, mut right: i32, mut bottom: i32) -> bool = "AMediaFormat_getRect"
+    fn bytes(format: u64, key: std.ffi.CStr, mut at: u64, mut size: u64) -> bool = "AMediaFormat_getBuffer"
+}
+
+shareable extern service MediaCalls {
+    @c_symbol("bogo_media_open") fn open() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_media_put") fn put() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_media_take") fn take() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_media_give") fn give() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_media_flush") fn flush() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_media_close") fn close() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+}
+
+fn android_decoders() -> switch.movies.Decoders needs { MediaCalls } {
+    switch.movies.Decoders { data: 0, open: MediaCalls.open().raw(), put: MediaCalls.put().raw(), take: MediaCalls.take().raw(), give: MediaCalls.give().raw(), flush: MediaCalls.flush().raw(), close: MediaCalls.close().raw() }
+}
+
+/// An open decoder, at the start of a page of its own.
+@repr(C) @derive(Copy)
+priv struct OpenDecoder {
+    codec: u64
+    unused: u64
+    /// Android's `AMediaCodecBufferInfo`.
+    offset: i32
+    size: i32
+    time: i64
+    flags: u32
+    unused2: u32
+    /// What every picture has in common until the format changes.
+    format: switch.movies.Picture
+}
+
+priv const INFO: u64 = 16
+priv const TRY_AGAIN: i64 = -1
+priv const FORMAT_CHANGED: i64 = -2
+priv const BUFFERS_CHANGED: i64 = -3
+/// Android's `COLOR_FormatYUV420Flexible`: each decoder may choose, and then says what it chose.
+priv const FLEXIBLE: i32 = 0x7F42_0888
+
+@c_fn("bogo_media_open")
+priv fn media_open(_data: u64, request: u64, _c: u64) -> u64 {
+    provide { host.C, std.Unsafe, Media } {
+        let r = host.at<switch.movies.Request>(request).read()
+        let mime = if r.kind == switch.movies.VP8 { c"video/x-vnd.on2.vp8" } else { c"video/x-vnd.on2.vp9" }
+        let codec = Media.create(mime)
+        if codec == 0 { return 0 }
+        let name: u64 = 0
+        if Media.name(codec, mut name) == 0 && name != 0 {
+            let text = std.bytes.of_str(host.read_c_text(name))
+            for i in 0..std.num.min(text.len(), 63) { r.name[i] = text[i] }
+            Media.free_name(codec, name)
+        }
+        // For the size of its inputs Android has only this hint. The program was told that packets may be so large.
+        let f = Media.new_format()
+        Media.set_text(f, c"mime", mime)
+        for (key, value) in [(c"width", r.width.to_i32()), (c"height", r.height.to_i32()), (c"max-input-size", r.packet.to_i32()), (c"color-format", FLEXIBLE), (c"priority", 0)] { Media.set_number(f, key, value) }
+        r.error = Media.configure(codec, f, 0, 0, 0)
+        let _ = Media.delete_format(f)
+        if r.error == 0 { r.error = Media.start(codec) }
+        host.at<switch.movies.Request>(request).write(r)
+        let at = if r.error == 0 { host.allocate(image_page()) ?? 0 } else { 0 }
+        if at == 0 {
+            let _ = Media.delete(codec)
+            return 0
+        }
+        host.at<OpenDecoder>(at).write(OpenDecoder { codec, unused: 0, offset: 0, size: 0, time: 0, flags: 0, unused2: 0, format: switch.movies.NO_PICTURE })
+        at
+    }
+}
+
+@c_fn("bogo_media_put")
+priv fn media_put(decoder: u64, packet: u64, wait: u64) -> u64 {
+    provide { host.C, std.Unsafe, Media } {
+        let codec = host.at<u64>(decoder).read()
+        let p = host.at<switch.movies.Packet>(packet).read()
+        let index = Media.free_input(codec, wait.to_i64())
+        if index < 0 { return if index == TRY_AGAIN { switch.movies.NOT_YET } else { switch.movies.LOST } }
+        let room: u64 = 0
+        let to = Media.input(codec, index.to_u64(), mut room)
+        if to == 0 { return switch.movies.LOST }
+        if room < p.size { return switch.movies.TOO_LARGE }
+        if p.size != 0 { let _ = host.C.copy(to, p.at, p.size) }
+        // The program's times may be anything, and come back as they were.
+        let time = host.at<u64>(packet + 16).read()
+        if Media.send(codec, index.to_u64(), 0, p.size, time, p.flags & switch.movies.END) == 0 { switch.movies.TAKEN } else { switch.movies.LOST }
+    }
+}
+
+@c_fn("bogo_media_take")
+priv fn media_take(decoder: u64, picture: u64, wait: u64) -> u64 {
+    provide { host.C, std.Unsafe, Media } {
+        let codec = host.at<u64>(decoder).read()
+        // Once more after each change of the format, which counts as an answer of its own.
+        for _ in 0..4u64 {
+            let index = Media.next_output(codec, decoder + INFO, wait.to_i64())
+            if index == TRY_AGAIN { return switch.movies.NOT_YET }
+            if index == BUFFERS_CHANGED { continue }
+            if index == FORMAT_CHANGED {
+                read_format(decoder)
+                continue
+            }
+            if index < 0 { return switch.movies.LOST }
+            let m = host.at<OpenDecoder>(decoder).read()
+            let room: u64 = 0
+            let at = if m.size > 0 { Media.output(codec, index.to_u64(), mut room) } else { 0 }
+            if m.size > 0 && at == 0 { return switch.movies.LOST }
+            if m.size > 0 && m.format.format == 0 && m.format.width == 0 { read_format(decoder) }
+            let f = host.at<OpenDecoder>(decoder).read().format
+            // NdkMediaCodec.h: up to API 35 `offset` is wrong and `getOutputBuffer` has it in the address already, and only
+            // this size is the picture's. After that the offset is 0.
+            host.at<switch.movies.Picture>(picture).write(switch.movies.Picture { at, size: std.num.max(m.size, 0).to_u64(), index: index.to_u64(), time: m.time, flags: m.flags, ..f })
+            return switch.movies.TAKEN
+        }
+        switch.movies.NOT_YET
+    }
+}
+
+priv fn read_format(decoder: u64) needs { host.C, std.Unsafe, Media } {
+    let m = host.at<OpenDecoder>(decoder).read()
+    let f = Media.output_format(m.codec)
+    if f == 0 { return }
+    let p = switch.movies.Picture {
+        width: number_of(f, c"width"), height: number_of(f, c"height"), format: number_of(f, c"color-format"), stride: number_of(f, c"stride"), slice: number_of(f, c"slice-height")
+        standard: number_of(f, c"color-standard"), range: number_of(f, c"color-range"), ..switch.movies.NO_PICTURE
+    }
+    let (left, top, right, bottom) = (0i32, 0i32, 0i32, 0i32)
+    if Media.rectangle(f, c"crop", mut left, mut top, mut right, mut bottom) && left >= 0 && top >= 0 && right >= 0 && bottom >= 0 {
+        p.left = left.to_u32()
+        p.top = top.to_u32()
+        p.right = right.to_u32()
+        p.bottom = bottom.to_u32()
+    }
+    let (at, size): (u64, u64) = (0, 0)
+    if Media.bytes(f, c"image-data", mut at, mut size) && at != 0 && size >= 104 { for i in 0..26u64 { p.planes[i] = host.at<u32>(at).read_at(i) } }
+    let _ = Media.delete_format(f)
+    host.at<OpenDecoder>(decoder).write(OpenDecoder { format: p, ..host.at<OpenDecoder>(decoder).read() })
+}
+
+/// 0 if it isn't there, or makes no sense.
+priv fn number_of(format: u64, key: std.ffi.CStr) -> u32 needs { Media } {
+    let value: i32 = 0
+    if Media.number(format, key, mut value) && value > 0 { value.to_u32() } else { 0 }
+}
+
+@c_fn("bogo_media_give")
+priv fn media_give(decoder: u64, index: u64, _c: u64) -> u64 {
+    provide { std.Unsafe, Media } { let _ = Media.release(host.at<u64>(decoder).read(), index, false) }
+    0
+}
+
+@c_fn("bogo_media_flush")
+priv fn media_flush(decoder: u64, _b: u64, _c: u64) -> u64 {
+    provide { std.Unsafe, Media } { if Media.flush(host.at<u64>(decoder).read()) == 0 { switch.movies.TAKEN } else { switch.movies.LOST } }
+}
+
+@c_fn("bogo_media_close")
+priv fn media_close(decoder: u64, _b: u64, _c: u64) -> u64 {
+    provide { host.C, std.Unsafe, Media } {
+        let codec = host.at<u64>(decoder).read()
+        let _ = Media.stop(codec)
+        let _ = Media.delete(codec)
+        let _ = host.C.munmap(decoder, image_page())
+    }
+    0
+}

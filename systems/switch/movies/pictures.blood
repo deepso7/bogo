@@ -1,0 +1,148 @@
+/// Where a decoder leaves a picture, and how it gets into the form that the program reads: all rows of
+/// brightness, then rows of colour in pairs, both without padding.
+namespace switch.movies
+
+/// What a machine's decoder says about a picture. Nothing in it is to be trusted.
+@repr(C) @derive(Copy)
+pub struct Picture {
+    /// Where it is, how many bytes there are, and what `give` takes to have it back. No bytes: no picture.
+    pub at: u64
+    pub size: u64
+    pub index: u64
+    /// Microseconds, as they came with the packet.
+    pub time: i64
+    /// `END` for the last one.
+    pub flags: u32
+    /// Android's number for the order of its bytes, `COLOR_Format...`.
+    pub format: u32
+    /// The whole picture, and the part of it to show: the first and the last pixel. All 0 for all of it.
+    pub width: u32
+    pub height: u32
+    pub left: u32
+    pub top: u32
+    pub right: u32
+    pub bottom: u32
+    /// Bytes from one row to the next, and rows from the brightness to the colours. 0 if it doesn't say.
+    pub stride: u32
+    pub slice: u32
+    /// Android's numbers, `COLOR_STANDARD_...` and `COLOR_RANGE_...`. 0 if it doesn't say.
+    pub standard: u32
+    pub range: u32
+    /// Android's `MediaImage2`, which says exactly where each plane is, or zeros.
+    pub planes: [u32; 26]
+}
+
+pub const NO_PICTURE: Picture = Picture { at: 0, size: 0, index: 0, time: 0, flags: 0, format: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0, stride: 0, slice: 0, standard: 0, range: 0, planes: [0; 26] }
+
+priv const PLANAR: u32 = 19
+priv const HALF_PLANAR: u32 = 21
+
+/// Where the first pixel to show is in each plane, from the picture's start.
+@derive(Copy, Eq, Show)
+struct Layout {
+    width: u64
+    height: u64
+    luma: u64
+    luma_stride: u64
+    blue: u64
+    red: u64
+    colour_stride: u64
+    /// Bytes from one blue to the next.
+    colour_step: u64
+}
+
+/// The largest side a decoder may tell of.
+const MOST_SIDE: u64 = 8192
+
+/// Fails with what is wrong, for the log.
+fn layout_of(p: Picture) -> Layout fails { host.Error } {
+    let (left, top) = (p.left.to_u64(), p.top.to_u64())
+    let whole = p.right == 0 && p.bottom == 0
+    let right = if whole { p.width.to_u64() } else { p.right.to_u64() + 1 }
+    let bottom = if whole { p.height.to_u64() } else { p.bottom.to_u64() + 1 }
+    if left >= right || top >= bottom || right > MOST_SIDE || bottom > MOST_SIDE { fail host.bad("it shows $left, $top to $right, $bottom of a picture") }
+    let planes = planes_of(p, right, bottom)?
+    let l = Layout {
+        width: right - left, height: bottom - top, luma: planes.luma + top * planes.luma_stride + left
+        blue: planes.blue + top / 2 * planes.colour_stride + left / 2 * planes.colour_step, red: planes.red + top / 2 * planes.colour_stride + left / 2 * planes.colour_step, ..planes
+    }
+    let end = end_of(l, l.width, l.height)
+    if end > p.size { fail host.bad("a picture of ${l.width} by ${l.height} would need $end bytes, and there are ${p.size}") }
+    l
+}
+
+/// Bytes up to the last pixel that is read. Some decoders leave out the padding after the last row.
+priv fn end_of(l: Layout, width: u64, height: u64) -> u64 {
+    let colours = if height < 2 { 0 } else { std.num.max(l.blue, l.red) + (height / 2 - 1) * l.colour_stride + (width - 1) / 2 * l.colour_step + 1 }
+    std.num.max(l.luma + (height - 1) * l.luma_stride + width, colours)
+}
+
+/// Its start, the bytes to the next pixel and to the next row, and how many pixels share one, across and down.
+priv fn plane_at(p: Picture, n: u64) -> [u32; 5] { [p.planes[6 + n * 5], p.planes[7 + n * 5], p.planes[8 + n * 5], p.planes[9 + n * 5], p.planes[10 + n * 5]] }
+
+/// Where each plane starts.
+priv fn planes_of(p: Picture, right: u64, bottom: u64) -> Layout fails { host.Error } {
+    let none = Layout { width: 0, height: 0, luma: 0, luma_stride: 0, blue: 0, red: 0, colour_stride: 0, colour_step: 0 }
+    // The kind, three planes and 8 bits. The most reliable, as every maker's own order has such a record.
+    if p.planes[0] == 1 && p.planes[1] == 3 && p.planes[4] == 8 && p.planes[5] == 8 {
+        let (y, u, v) = (plane_at(p, 0), plane_at(p, 1), plane_at(p, 2))
+        let fits = y[1] == 1 && y[3] == 1 && y[4] == 1 && u[1] == v[1] && u[2] == v[2] && (u[1] == 1 || u[1] == 2) && u[3] == 2 && v[3] == 2 && u[4] == 2 && v[4] == 2
+        if !fits || y[2].to_u64() < right || y[2] > 0x1_0000 || u[2] > 0x1_0000 || u[2].to_u64() < (right + 1) / 2 * u[1].to_u64() { fail host.bad("its planes start at ${y[0]}, ${u[0]} and ${v[0]}, with rows of ${y[2]}, ${u[2]} and ${v[2]} bytes and steps of ${y[1]}, ${u[1]} and ${v[1]}, which bogo can't read") }
+        return Layout { luma: y[0].to_u64(), luma_stride: y[2].to_u64(), blue: u[0].to_u64(), red: v[0].to_u64(), colour_stride: u[2].to_u64(), colour_step: u[1].to_u64(), ..none }
+    }
+    let stride = if p.stride == 0 { p.width.to_u64() } else { p.stride.to_u64() }
+    let slice = if p.slice == 0 { p.height.to_u64() } else { p.slice.to_u64() }
+    if stride < right || slice < bottom || stride > 0x1_0000 || slice > 0x1_0000 { fail host.bad("it has rows of $stride bytes and $slice rows for a picture up to $right, $bottom") }
+    let l = plain_planes(p, stride, slice)?
+    // Some decoders add padding and don't say so. Then more bytes than this picture takes are the only sign.
+    for (missing, more, what) in [(p.stride, plain_planes(p, stride + 1, slice)?, "long its rows are"), (p.slice, plain_planes(p, stride, slice + 1)?, "many rows it has")] {
+        if missing == 0 && end_of(more, right, bottom) <= p.size { fail host.bad("the decoder doesn't say how $what, and ${p.size} bytes are more than a picture of ${p.width} by ${p.height} needs") }
+    }
+    l
+}
+
+/// Planes without a record of where they are.
+priv fn plain_planes(p: Picture, stride: u64, slice: u64) -> Layout fails { host.Error } {
+    let none = Layout { width: 0, height: 0, luma: 0, luma_stride: 0, blue: 0, red: 0, colour_stride: 0, colour_step: 0 }
+    if p.format != PLANAR && p.format != HALF_PLANAR { fail host.bad("its colour format is ${host.hex(p.format.to_u64())}, which bogo doesn't know") }
+    let colours = stride * slice
+    if p.format == HALF_PLANAR { return Layout { luma_stride: stride, blue: colours, red: colours + 1, colour_stride: stride, colour_step: 2, ..none } }
+    let half = (stride + 1) / 2
+    Layout { luma_stride: stride, blue: colours, red: colours + half * ((slice + 1) / 2), colour_stride: half, colour_step: 1, ..none }
+}
+
+/// Bytes of a picture as the program gets it. The library makes every row as long as the picture is wide, also of
+/// the colours, and half as many of those, rounded down. So an odd width cuts the last pair, as on a Switch.
+fn packed_size(width: u64, height: u64) -> u64 { width * (height + height / 2) }
+
+/// Writes the picture at `from`, which has the layout `l`, to `to`: `packed_size` bytes.
+fn copy_picture(l: Layout, from: u64, to: u64) needs { host.C, std.Unsafe } {
+    for y in 0..l.height { let _ = host.C.copy(to + y * l.width, from + l.luma + y * l.luma_stride, l.width) }
+    let colours = to + l.width * l.height
+    for y in 0..l.height / 2 {
+        let (row, blue, red) = (colours + y * l.width, from + l.blue + y * l.colour_stride, from + l.red + y * l.colour_stride)
+        if l.colour_step == 2 && red == blue + 1 {
+            let _ = host.C.copy(row, blue, l.width)
+            continue
+        }
+        let (out, b, r) = (host.at<u8>(row), host.at<u8>(blue), host.at<u8>(red))
+        for x in 0..l.width { out.write_at(x, (if x % 2 == 0 { b } else { r }).read_at(x / 2 * l.colour_step)) }
+    }
+}
+
+/// `nv12-colorspace` as this library numbers it: 0 for BT.601, 2 for BT.709, one more for the full range of
+/// brightness, and 4 for BT.2020. A stream that doesn't say gets what the library itself would guess from
+/// the size. SDK 4 counts from 1, but its decoders are made with a constructor that isn't ours.
+fn colour_of(p: Picture, width: u64, height: u64) -> u32 {
+    let full: u32 = if p.range == 1 { 1 } else { 0 }
+    match p.standard {
+        1 => 2 + full
+        2 | 4 => full
+        6 => 4
+        _ => {
+            if width >= 3840 || height >= 3840 || width * height > 0x5F_BDFF { return 4 }
+            let small = width <= 720 && height <= 480 || width <= 480 && height <= 720
+            (if small { 0u32 } else { 2 }) + full
+        }
+    }
+}

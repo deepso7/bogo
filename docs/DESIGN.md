@@ -46,6 +46,7 @@ Shared code may never depend on, name or special-case a system. A system may dep
 | `systems/switch/vulkan` | Vulkan for programs that bring the Switch's driver: passed on to the machine's, with a swapchain and pipeline cache of ours |
 | `systems/switch/sdk` | The functions of a program's own SDK that need a service: files, saves, controllers, sound, user, time, network. Replaced by name |
 | `systems/switch/audio` | The audio renderer and the Opus decoder, both done by the program's own SDK, and the line that mixes all sound |
+| `systems/switch/movies` | VP8 and VP9 for the SDK's movie library, done by the machine's decoder |
 | `systems/switch/nvn` | The Switch's own graphics library, answered by name on top of `systems/switch/graphics` |
 | `systems/switch/services` | Answers messages to the system's services, for homebrew that draws with the processor |
 | `systems/switch/kernel` | System calls, kernel objects, memory states, waiting rules, result codes, the counter and start-up |

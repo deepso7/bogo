@@ -3,13 +3,13 @@
 // sound, and fails loudly when it is asked for video, for which it would need a Switch.
 #define MEMORY_FUNCTIONS
 #include "startup.h"
+#define THREADS (&counts.threads)
+#define STRANGERS (&counts.strangers)
 #include "names.h"
 
 static struct counts counts;
 struct counts *sdk_counts(void) { return &counts; }
 
-#define THREADS (&counts.threads)
-#define STRANGERS (&counts.strangers)
 #include "os.h"
 
 void set_event(struct event *e) { add_to(&e->times, 1); }

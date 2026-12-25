@@ -44,10 +44,10 @@ priv const MOST_DECODERS: u64 = 8
 // `Decoder.kind`
 priv const EMPTY: u32 = 0
 priv const OPEN: u32 = 1
-/// It is being destroyed.
-priv const CLOSING: u32 = 3
 /// The program destroyed it. A late call must not reach the library, which never made the object.
 priv const DESTROYED: u32 = 2
+/// It is being made or destroyed, and nobody else may have its place.
+priv const CHANGING: u32 = 3
 
 /// The start of `Known.shared`.
 @repr(C) @derive(Copy)
@@ -170,7 +170,7 @@ priv fn call(ctx: u64, guest: u64, data: u64) {
         let c = call_at(ctx, guest, data)
         let answer = if CALLS[c.function].1 is .Create { c.create() } else {
             let d = c.decoder()
-            if d.kind == OPEN { c.answer(d) } else if d.kind == DESTROYED { FAILED } else { c.pass() }
+            if d.kind == OPEN { c.answer(d) } else if d.kind == EMPTY { c.pass() } else { FAILED }
         }
         host.at<u64>(ctx).write(answer)
     } }
@@ -261,13 +261,14 @@ priv fn Call.change(c: Call, object: u64, f: Decoder -> Decoder) needs { host.C,
 priv fn at_rest(k: Known, f: |mut State| -> ()) needs { host.C, std.Unsafe } {
     let state = host.at<State>(k.state)
     let _ = host.C.mutex_lock(k.lock)
-    state.write(State { hold: state.read().hold + 1, news: 0, ..state.read() })
+    state.write(State { hold: state.read().hold + 1, ..state.read() })
     while state.read().busy != 0 || state.read().signalling != 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
     let s = state.read()
     s.hold -= 1
     f(mut s)
     state.write(s)
     let _ = host.C.cond_signal(k.work)
+    let _ = host.C.cond_broadcast(k.news)
     let _ = host.C.mutex_unlock(k.lock)
 }
 
@@ -280,7 +281,10 @@ priv const IN_MEMORY: u32 = 1
 /// `(object, type, output format, mode, priority)`
 priv fn Call.create(c: Call) -> u64 needs { host.Native } {
     let (object, kind) = (c.arg(0), c.arg32(1))
-    c.with_list({ list => for i in 0..MOST_DECODERS { if list[i].object == object { list[i] = Decoder { known: list[i].known, ..NO_DECODER } } } })
+    // Memory that is used again without an end for what was there.
+    let before = c.decoder()
+    if before.kind == OPEN { let _ = c.destroy(before, host.at<Known>(before.known).read()) }
+    c.with_list({ list => for i in 0..MOST_DECODERS { if list[i].object == object && list[i].kind == DESTROYED { list[i] = Decoder { known: list[i].known, ..NO_DECODER } } } })
     // Its decoders for sound work on the main processor.
     if kind == 0 || kind > VP9 { return c.pass() }
     let why = if kind != VP8 && kind != VP9 { "H.264 isn't supported yet" }
@@ -299,10 +303,13 @@ priv fn Call.make(c: Call, object: u64, kind: u32) -> str needs { host.Native } 
     if !missing.is_empty() { return "it lacks $missing" }
     let found: Option<u64> = .None
     c.with_list({ list =>
-        for i in 0..MOST_DECODERS {
-            if found is .Some(_) || list[i].kind == OPEN { continue }
-            list[i] = Decoder { object, kind: DESTROYED, known: list[i].known, ..NO_DECODER }
-            found = .Some(i)
+        // A place that was never used first, to remember for long which ones are destroyed.
+        for wanted in [EMPTY, DESTROYED] {
+            for i in 0..MOST_DECODERS {
+                if found is .Some(_) || list[i].kind != wanted { continue }
+                list[i] = Decoder { object, kind: CHANGING, known: list[i].known, ..NO_DECODER }
+                found = .Some(i)
+            }
         }
     })
     let .Some(n) = found else { return "bogo has room for $MOST_DECODERS decoders" }
@@ -396,7 +403,6 @@ priv fn Call.end_threads(c: Call, k: Known, memory: u64) needs { host.Native } {
         s.started = 0
         s.quit = 1
     })
-    let _ = host.C.cond_broadcast(k.news)
     let state = host.at<State>(k.state)
     let _ = host.C.mutex_lock(k.lock)
     while state.read().gone == 0 { let _ = host.C.cond_wait(k.rest, k.lock) }
@@ -416,8 +422,7 @@ priv fn Call.destroy(c: Call, d: Decoder, k: Known) -> u64 needs { host.Native }
     let first = c.with_list { list =>
         for i in 0..MOST_DECODERS {
             if list[i].object != d.object || list[i].kind != OPEN { continue }
-            // Nobody else may have the place before everything is gone.
-            list[i].kind = CLOSING
+            list[i].kind = CHANGING
             return true
         }
         false
@@ -448,7 +453,7 @@ priv fn Call.configure(c: Call, k: Known) -> u64 needs { host.Native } {
     let _ = c.theirs(FIND_NUMBER, [c.arg(1), name_at(k, 0), k.shared])
     let _ = c.theirs(FIND_NUMBER, [c.arg(1), name_at(k, 1), k.shared + 4])
     let found = size.read()
-    if found.width <= 0 || found.height <= 0 || found.width > 8192 || found.height > 8192 { return SUCCESS }
+    if found.width <= 0 || found.height <= 0 || found.width.to_i64() > MOST_SIDE.to_i64() || found.height.to_i64() > MOST_SIDE.to_i64() { return SUCCESS }
     at_rest(k, { s =>
         s.width = found.width.to_u32()
         s.height = found.height.to_u32()
@@ -555,15 +560,16 @@ priv fn Call.input_buffer(c: Call, k: Known) -> u64 needs { host.Native } {
 priv fn Call.send(c: Call, k: Known) -> u64 needs { host.Native } {
     let (n, offset, size, flags) = (c.arg32(1).to_u64(), c.arg32(2).to_u64(), c.arg32(3).to_u64(), c.arg32(5))
     let time = host.at<i64>(c.x).read_at(4)
-    let frame = Frame { key: false, shows: false, width: 0, height: 0 }
-    if n < INPUTS && size > 0 && size <= INPUT_BYTES && offset <= INPUT_BYTES - size && k.with_state({ s => s.width }) == 0 {
-        frame = frame_of(k.kind, host.read_bytes(k.shared + SHARED_INPUTS + n * INPUT_BYTES + offset, std.num.min(size, FRAME_START)), 0)
-    }
     let result = k.with_state { s =>
+        // Another thread destroys it, and its memory with it.
+        if s.quit != 0 { return FAILED }
         let result = s.send(n, offset, size, time, flags)
-        if result == SUCCESS && s.width == 0 {
-            s.width = frame.width
-            s.height = frame.height
+        if result == SUCCESS && s.width == 0 && size > 0 {
+            let frame = frame_of(k.kind, host.read_bytes(k.shared + SHARED_INPUTS + n * INPUT_BYTES + offset, std.num.min(size, FRAME_START)), 0)
+            if frame.width.to_u64() <= MOST_SIDE && frame.height.to_u64() <= MOST_SIDE {
+                s.width = frame.width
+                s.height = frame.height
+            }
         }
         result
     }

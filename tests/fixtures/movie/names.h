@@ -28,6 +28,14 @@ SDK(void, set_number, "_ZN5movie9MediaData8SetInt32EPKci", struct values *, cons
 SDK(void, set_rectangle, "_ZN5movie9MediaData7SetRectEPKciiii", struct values *, const char *, s32, s32, s32, s32);
 SDK(int, find_number, "_ZNK5movie9MediaData9FindInt32EPKcPi", const struct values *, const char *, s32 *);
 
+// The thread's record is the stand-in's own, and smaller than this.
+#ifndef THREADS
+SDK(u32, create_thread, "_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi", u64 *, void (*)(void *), void *, void *, u64, s32);
+SDK(void, start_thread, "_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE", u64 *);
+SDK(void, wait_thread, "_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE", u64 *);
+SDK(void, destroy_thread, "_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE", u64 *);
+#endif
+
 // Each function of `movie::Decoder`, which programs use, and of `movie::DecoderImpl`, which does the work.
 #define FUNCTIONS(of, result)                                                                                         \
     of(result, configure, "9ConfigureEPNS_9MediaDataE", (void *d, const struct values *v), (d, v))                    \

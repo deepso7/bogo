@@ -218,10 +218,57 @@ static int again(void) {
         destroy(&d);
         CHECK(load(&c->threads) == 0 && load(&c->memory) == 0);
     }
+    // One whose memory is used again although nobody ended it.
+    CHECK(open(&d, &vp9, 1) && start(&d) == 0 && input(&d, &n) && fill(&d, &vp9, 0, n, 0));
+    void *there = d.implementation;
+    delete_memory(there);
+    CHECK(open(&d, &vp9, 1) && d.implementation == there && start(&d) == 0 && play(&d, &vp9, 0, 12, 0, 1));
+    destroy(&d);
+    CHECK(load(&c->threads) == 0 && load(&c->memory) == 0);
     for (int i = 0; i < 3; i++) CHECK(open(&several[i], &vp9, 1) && start(&several[i]) == 0);
     CHECK(load(&c->threads) == 3 && play(&several[1], &vp9, 0, 20, 0, 3) && play(&several[0], &vp9, 0, 5, 0, 1) && play(&several[2], &vp9, SECOND_KEY, 40, 0, 1));
     for (int i = 0; i < 3; i++) destroy(&several[i]);
     CHECK(load(&c->threads) == 0 && load(&c->memory) == 0);
+    return 1;
+}
+
+// One thread sends and takes what it can, whatever the other one does with the decoder meanwhile.
+static u32 finished;
+static void meddle(void *decoder) {
+    static u8 other[PICTURE];
+    s32 n, left, size;
+    s64 when;
+    u32 flags;
+    for (int i = 0; load(&finished) == 0; i++) {
+        struct buffer b;
+        if (take_input(decoder, &n, &left) == 0 && input_buffer(decoder, n, &b) == 0) {
+            const u8 *from = packet(&vp9, i % 40, &size);
+            memcpy(b.data, from, (u64)size), send(decoder, n, 0, size, i, i % 50 == 49 ? THE_END : 0);
+        }
+        // Outputs that it doesn't have, too.
+        if (take_output(decoder, &n, &when, &flags, &left) != 0) n = i % 16;
+        buffer_set(&b, other, PICTURE), output_buffer(decoder, n, &b), release(decoder, n);
+        if (i % 16 == 0) rest();
+    }
+}
+static int at_once(void) {
+    static u8 stack[0x4000] __attribute__((aligned(0x1000)));
+    static u64 thread[16];
+    struct decoder d;
+    CHECK(open(&d, &vp9, 0) && create_thread(thread, meddle, &d, stack, sizeof stack, 16) == 0);
+    start_thread(thread);
+    for (int i = 0; i < 60; i++) {
+        CHECK(start(&d) == 0);
+        for (int k = 0; k < i % 7; k++) rest();
+        CHECK(flush(&d) == 0);
+        for (int k = 0; k < i % 5; k++) rest();
+        if (i % 3 == 0) CHECK(stop(&d) == 0);
+    }
+    add_to(&finished, 1), wait_thread(thread), destroy_thread(thread);
+    // And then as if nothing had been.
+    CHECK(stop(&d) == 0 && start(&d) == 0 && play(&d, &vp9, 0, 40, 0, 2));
+    destroy(&d);
+    CHECK(load(&sdk_counts()->threads) == 0 && load(&sdk_counts()->memory) == 0 && load(&sdk_counts()->strangers) == 0);
     return 1;
 }
 
@@ -247,7 +294,7 @@ EXPORT void nnMain(void) {
         if (!whole(&vp9, 8, 1) || !whole(&vp8, 2, 1)) return;
         call_print((u64)"movie: once more\n", 17, 0, 0);
     }
-    if (sound() && whole(&vp9, 0, 1) && whole(&vp9, 11, 0) && whole(&vp8, 3, 1) && halfway() && flushes() && all_held() && wrong_use() && again() && sound())
+    if (sound() && whole(&vp9, 0, 1) && whole(&vp9, 11, 0) && whole(&vp8, 3, 1) && halfway() && flushes() && all_held() && wrong_use() && again() && at_once() && sound())
         call_print((u64)"movie: all right\n", 17, 0, 0);
 }
 

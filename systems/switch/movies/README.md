@@ -21,7 +21,7 @@ Decodes the video of `movie`, the library with which the Switch's programs play 
 - **Colours** are passed on as the stream says. If it doesn't, the program gets what the library itself would guess from the size.
 - **The end** comes as an output of its own without a picture, as some programs show nothing that has the flag.
 - **Events** are signalled by a thread that the program's SDK makes, since its locks ask which thread it is. After `Stop` and `Flush` return, no event from before comes any more.
-- **Lost decoders.** Android may take a decoder away, most of all from an app in the background. The packets since the last key frame are kept, up to 64 MB, so another decoder can catch up, and the pictures that the program had already are dropped.
+- **Lost decoders.** Android may take a decoder away, most of all from an app in the background. The packets since the last key frame are kept, up to 64 MB, so another decoder can catch up, and the pictures that the program had already are dropped. If it is lost just after a key frame, the few pictures from before it that weren't out yet are missing.
 - **Failure.** If no decoder starts, `Start` fails, and the log says why. If one fails later, the program gets its error event. On a machine without any decoder the program stops with a message. A movie is never skipped as if it had been played.
 
 When a decoder stops, the report says how many packets and pictures there were, and how long copying took. "The program had none left" isn't a fault by itself: a program that takes pictures at once never has any.

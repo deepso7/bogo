@@ -3,23 +3,28 @@
 /// again, and which answers never change.
 namespace host
 
-/// `TALLIES` for each thread. Only the thread writes there, apart from `take_tallies`.
+/// `TALLIES` for each thread. Only the thread writes there, and it never starts again: `take_tallies` keeps
+/// a copy of what it saw last and counts the difference. So neither needs a lock, and nothing is lost or
+/// comes twice.
 priv const TALLIES: u64 = 1024
 /// How far from its place an entry may be. A call that finds none isn't counted.
 priv const TALLY_STEPS: u64 = 32
 priv const TALLY_BYTES: u64 = MAX_THREADS * TALLIES * 48
+/// The copies are behind the tables.
+priv const ALL_TALLY_BYTES: u64 = TALLY_BYTES * 2
 
 /// One place in the program that calls one function. Unused if `pc` is 0.
 @repr(C) @derive(Copy)
 priv struct Tally {
     pc: u64
     caller: u64
-    /// `x0` after the call, the first time since the table was last written, and the last time.
+    /// `x0` after the call, the first time and the last time.
     first: u64
     last: u64
     code: u32
+    /// Goes on from 0 after 2^32.
     times: u32
-    /// How many times the answer was another than the time before.
+    /// How many times the answer was another than the time before. Goes on likewise.
     changes: u32
     unused: u32
 }
@@ -35,25 +40,26 @@ priv fn count_call(list: u64, pc: u64, caller: u64, code: u32, answer: u64) need
             return
         }
         if t.pc != pc || t.caller != caller { continue }
-        let changed = t.times > 0 && t.last != answer
-        table.write_at(n, Tally {
-            first: if t.times == 0 { answer } else { t.first }, last: answer
-            times: std.u32.saturating_add(t.times, 1), changes: std.u32.saturating_add(t.changes, if changed { 1 } else { 0 }), ..t
-        })
+        table.write_at(n, Tally { last: answer, times: std.u32.wrapping_add(t.times, 1), changes: std.u32.wrapping_add(t.changes, if t.last != answer { 1 } else { 0 }), ..t })
         return
     }
 }
 
-/// What was counted since the last time, and starts again. The thread goes on meanwhile, so a call
-/// may be missing.
-priv fn take_tallies(list: u64) -> Vec<Tally> needs { std.Unsafe } {
-    let table = at<Tally>(list)
+/// What was counted since the last time; `first` is then the answer before that, if there was one. The
+/// thread goes on meanwhile, so its newest call may only be in the next. `seen` is as large as `list`,
+/// and only the caller's.
+priv fn take_tallies(list: u64, seen: u64) -> Vec<Tally> needs { std.Unsafe } {
+    let (table, before) = (at<Tally>(list), at<Tally>(seen))
     let out: Vec<Tally> = []
     for n in 0..TALLIES {
         let t = table.read_at(n)
-        if t.times == 0 { continue }
-        out.push(t)
-        table.write_at(n, Tally { times: 0, changes: 0, ..t })
+        let old = before.read_at(n)
+        if t.pc == 0 || t.times == old.times { continue }
+        out.push(Tally {
+            first: if old.pc == 0 { t.first } else { old.last }
+            times: std.u32.wrapping_sub(t.times, old.times), changes: std.u32.wrapping_sub(t.changes, old.changes), ..t
+        })
+        before.write_at(n, t)
     }
     out
 }
@@ -62,7 +68,8 @@ priv fn take_tallies(list: u64) -> Vec<Tally> needs { std.Unsafe } {
 priv fn call_table(h: Host, pictures: u64) -> str needs { C, std.Unsafe } {
     let out = "calls during $pictures pictures:\n"
     for i in 0..MAX_THREADS {
-        let list = take_tallies(h.tallies + i * TALLIES * std.mem.size_of<Tally>())
+        let table = h.tallies + i * TALLIES * std.mem.size_of<Tally>()
+        let list = take_tallies(table, table + TALLY_BYTES)
         if list.is_empty() { continue }
         out.push("guest thread $i calls\n")
         for t in list {

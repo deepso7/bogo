@@ -74,8 +74,10 @@ try_storage() {
     fresh && mkdir -p "$at/cache"
     never=(strace -f -qq -o "$at/calls" -e trace=fsync -e "inject=fsync:error=$1")
     for round in 1 2 3; do
-        (start 5 "${never[@]}" timeout -s KILL 600 >"$at/said") 2>/dev/null &
-        for i in $(seq 600); do [ "$(grep -c '^stored' "$at/said" 2>/dev/null)" -lt 2 ] || break; sleep 0.1; done
+        : >"$at/said"
+        (start 5 "${never[@]}" timeout -s KILL 600 >>"$at/said") 2>/dev/null &
+        # A minute at most. A program that stored nothing by then is wrong, which is said below.
+        for i in $(seq 600); do [ "$(grep -c '^stored' "$at/said")" -lt 2 ] || break; sleep 0.1; done
         pkill -KILL -f "^$QEMU .*--save $at/files/save "
         wait 2>/dev/null
         stored=$(sed -n 's/^stored 0*\([0-9][0-9]*\)$/\1/p' "$at/said" | tail -n 1)

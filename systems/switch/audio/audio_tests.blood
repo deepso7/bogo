@@ -103,7 +103,7 @@ test "the clock sets the pace, and other sound that waits only slows it a little
 
 /// A renderer's thread and a machine, with a clock of their own.
 @derive(Copy)
-priv struct Scene { t: Timing, now: u64, there: u64, done: u64, silent: bool, taken_at: u64 }
+priv struct Scene { t: Timing, now: u64, there: u64, done: u64, silent: bool, taken_at: u64, behind: u64 }
 
 /// Lets `ns` pass, and answers how many frames were made. Making one takes 0.1 ms. Every `every` ns the
 /// machine takes up to `piece` frames of sound. `forgets` is one that never says that anything waits.
@@ -119,6 +119,7 @@ priv fn Scene.run(mut s: Scene, ns: u64, piece: u64, every: u64, forgets: bool) 
             let there = s.there
             let empty = there == 0
             if !dropped { s.there += FRAME }
+            s.t.look_back(s.now, s.behind)
             if empty && !dropped && !s.t.full { s.t.ran_out(s.now) } else { s.t.ease(s.now, there) }
             s.silent = s.t.full
             made += 1
@@ -132,7 +133,7 @@ priv fn Scene.run(mut s: Scene, ns: u64, piece: u64, every: u64, forgets: bool) 
     made
 }
 
-priv fn new_scene() -> Scene { Scene { t: new_timing(1_000_000_000), now: 1_000_000_000, there: 0, done: 0, silent: true, taken_at: 1_000_000_000 } }
+priv fn new_scene() -> Scene { Scene { t: new_timing(1_000_000_000, 0), now: 1_000_000_000, there: 0, done: 0, silent: true, taken_at: 1_000_000_000, behind: 0 } }
 
 /// About 200 frames a second, but for one lead that may be built.
 priv fn is_steady(made: u64, seconds: u64) -> bool { made >= seconds * 198 && made <= seconds * 202 + 45 }
@@ -165,7 +166,7 @@ test "a lead that was raised comes back down, without a gap" {
     let s = new_scene()
     let _ = s.run(10 * second, 192, 4_000_000, false)
     assert s.t.ahead == FEWEST_AHEAD
-    // Three pauses, each with a stall after it.
+    // It runs out three times.
     for _ in 0..3u64 {
         s.there = 0
         let _ = s.run(5 * second, 192, 4_000_000, false)
@@ -193,6 +194,35 @@ test "a machine that stalls now and then keeps the lead it needs" {
         // As few as when the lead never gets shorter, but it doesn't keep more than it needs.
         assert s.t.late == 3 && s.t.ahead >= 1920 && s.t.ahead < 2430
     }
+}
+
+test "a gap just after a pause doesn't change the lead, and one later does" {
+    let second: u64 = 1_000_000_000
+    let s = new_scene()
+    let _ = s.run(10 * second, 192, 4_000_000, false)
+    for k in 0..18u64 {
+        s.behind += 7 * second
+        let _ = s.run(second / 10, 192, 4_000_000, false)
+        // Two of them stall for 20 ms. From the first on there is a longer lead for half a second, which is
+        // enough for the other.
+        if k == 3 || k == 15 {
+            s.now += 20_000_000
+            let heard = std.num.min(s.there, 960)
+            s.there -= heard
+            s.done += heard
+            let _ = s.run(second / 10, 192, 4_000_000, false)
+        }
+        assert s.t.ahead == (if k < 3 { FEWEST_AHEAD } else { 1080 })
+        let _ = s.run(second / 2, 192, 4_000_000, false)
+        assert s.t.ahead == FEWEST_AHEAD
+        let _ = s.run(20 * second, 192, 4_000_000, false)
+    }
+    assert s.t.late == 1 && s.t.needed <= FEWEST_AHEAD
+    s.behind += second
+    let _ = s.run(6 * second / 10, 192, 4_000_000, false)
+    s.there = 0
+    let _ = s.run(second, 192, 4_000_000, false)
+    assert s.t.late == 2 && s.t.ahead == 1080 && s.t.needed >= 1080
 }
 
 test "a machine that never plays, or never says that anything waits, gets frames by the clock" {

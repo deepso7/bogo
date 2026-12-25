@@ -393,6 +393,11 @@ priv const MOST_AHEAD: u64 = 40 * FRAME
 /// is remembered for an hour at least: a gap is worse than some milliseconds of delay.
 priv const STRETCH_NS: u64 = 1_800_000_000_000
 
+/// So long after the program was paused, the sound may run out because everything starts again at once.
+/// That says nothing about the lead it needs while it runs, so a longer one lasts only as long, and is
+/// built at once after the next pause.
+priv const RETURN_NS: u64 = 500_000_000
+
 /// How long after a frame the next one is due, when the thread is `there` frames ahead and should be
 /// `ahead`. A device takes sound in larger pieces than a frame. Frames made as fast as it takes them would
 /// come several at once, and a program that adds sound with each would leave holes in it: Animal Crossing's
@@ -436,10 +441,17 @@ struct Timing {
     stretch: u64
     needed: u64
     needed_before: u64
+    /// How far the program's clock is behind the machine's, which changes with each pause. Then until when
+    /// it has just come back, and the lead to go on with after that, or 0 at any other time.
+    behind: u64
+    settled: u64
+    lasting: u64
+    /// The lead for that time, once the sound ran out in it.
+    on_return: u64
 }
 
-fn new_timing(now: u64) -> Timing {
-    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0 }
+fn new_timing(now: u64, behind: u64) -> Timing {
+    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0, behind, settled: 0, lasting: 0, on_return: 0 }
     t.fill(now)
     t
 }
@@ -473,19 +485,41 @@ fn Timing.begin(mut t: Timing, now: u64, there: u64, done: u64) {
     t.due = due_after(t.due, now, there, t.ahead)
 }
 
+/// Sees whether the program was paused since the last frame. Comes before `ran_out` and `ease`.
+fn Timing.look_back(mut t: Timing, now: u64, behind: u64) {
+    if behind != t.behind {
+        t.behind = behind
+        t.settled = now + RETURN_NS
+        if t.lasting == 0 { t.lasting = t.ahead }
+    } else if t.lasting != 0 && now >= t.settled {
+        t.ahead = t.lasting
+        t.lasting = 0
+    }
+}
+
 /// The sound had run out before the frame came.
 fn Timing.ran_out(mut t: Timing, now: u64) {
     if t.filling { return }
     t.late += 1
     t.ahead = std.num.min(t.ahead + t.ahead / 2, MOST_AHEAD)
     // How much would have been enough isn't known, so all of it counts as needed.
-    t.needed = std.num.max(t.needed, t.ahead)
+    if t.lasting == 0 { t.needed = std.num.max(t.needed, t.ahead) } else {
+        t.on_return = std.num.max(t.on_return, t.ahead)
+        t.ahead = t.on_return
+    }
     t.fill(now)
 }
 
 /// `left` frames were still there when the next ones came. What was used up of the lead was needed, and a
 /// frame more to be safe. A shorter lead drops nothing: the pace takes it back a tenth slower.
 fn Timing.ease(mut t: Timing, now: u64, left: u64) {
+    if t.lasting != 0 {
+        if t.ahead < t.on_return && !t.full {
+            t.ahead = t.on_return
+            t.fill(now)
+        }
+        return
+    }
     if !t.filling && !t.full { t.needed = std.num.max(t.needed, std.u64.saturating_sub(t.ahead, left) + FRAME) }
     if now - t.stretch < STRETCH_NS { return }
     t.ahead = std.num.clamp(std.num.max(t.needed, t.needed_before), FEWEST_AHEAD, t.ahead)
@@ -515,7 +549,7 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
     let count = 0u64
     let volume = 0.0f32
     let gaps_before = gaps(line) ?? 0
-    let timing = new_timing(host.clock_time(clock))
+    let timing = new_timing(host.clock_time(clock), host.machine_time(clock, 0))
     while true {
         let closing = host.Call.load(c.host.routines.load, r.own + OWN_CLOSING) != 0
         let now = host.clock_time(clock)
@@ -545,7 +579,9 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
             left
         }
         volume = next
-        if left == 0 && !is_silent && !closing { timing.ran_out(host.clock_time(clock)) } else { timing.ease(now, left) }
+        let made = host.clock_time(clock)
+        timing.look_back(made, host.machine_time(clock, 0))
+        if left == 0 && !is_silent && !closing { timing.ran_out(made) } else { timing.ease(made, left) }
         if works { count += 1 }
         if count == LONG_ENOUGH || closing {
             let gaps_now = gaps(line) ?? gaps_before + timing.late.to_u64()

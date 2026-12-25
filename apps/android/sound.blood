@@ -40,7 +40,9 @@ priv struct Sound {
     active: u32
     /// The stream's device went away.
     broken: u32
-    unused: u32
+    /// For so many more frames the device's gaps are those of its start. The sound thread sets it before
+    /// the stream starts, and then only the audio thread uses it.
+    settling: u32
     lock: u64
     condition: u64
     /// Guards `written` against two of the program's threads playing at once.
@@ -80,13 +82,14 @@ priv const SOUND_MUTED: u64 = 28
 priv const SOUND_BELL: u64 = 32
 priv const SOUND_STREAM: u64 = 40
 priv const SOUND_SILENT: u64 = 52
+priv const SOUND_SETTLING: u64 = SOUND_WANTED + 12
 /// Where `fade` is.
 priv const SOUND_FADE: u64 = SOUND_WANTED + 40
 priv const SOUND_LOCKS: u64 = 0x800
 priv const SOUND_FRAMES: u64 = 0x1000
 
 priv const NO_SOUND: Sound = Sound {
-    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, silent: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
+    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, silent: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, settling: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
 }
 
 shareable extern service Audio {
@@ -233,18 +236,29 @@ priv fn on_audio_data(stream: u64, sound: u64, to: u64, count: i32) -> i32 {
         if count > 0 { fill_device(sound, to, count.to_u64()) }
         let bell = host.at<u64>(sound + SOUND_BELL).read()
         if bell != 0 { let _ = host.C.sem_post(bell) }
-        grow_buffer(sound, stream)
+        if count > 0 && runs_short(sound, count.to_u32(), std.num.max(Audio.gaps(stream), 0).to_u32()) { grow_buffer(sound, stream) }
     } }
     0
+}
+
+/// Half a second. A device counts a gap for each pause, some time after it goes on.
+priv const SETTLING_FRAMES: u32 = 24_000
+
+/// Whether the device, which now has `gaps` in all, ran out while it played. `count` more frames go to it.
+priv fn runs_short(sound: u64, count: u32, gaps: u32) -> bool needs { std.Unsafe } {
+    let before = host.at<u32>(sound + SOUND_STREAM + 8)
+    let is_new = gaps != before.read()
+    before.write(gaps)
+    let settling = host.at<u32>(sound + SOUND_SETTLING)
+    let left = settling.read()
+    settling.write(std.u32.saturating_sub(left, count))
+    is_new && left == 0
 }
 
 /// Gives the device one more burst whenever it ran out, as Android advises: the shortest delay that
 /// this device manages without gaps.
 priv fn grow_buffer(sound: u64, stream: u64) needs { std.Unsafe, Audio } {
     let numbers = host.at<u32>(sound + SOUND_STREAM)
-    let gaps = std.num.max(Audio.gaps(stream), 0).to_u32()
-    if gaps == numbers.read_at(2) { return }
-    numbers.write_at(2, gaps)
     numbers.write_at(1, std.num.max(Audio.set_buffer(stream, (numbers.read_at(1) + numbers.read()).to_i32()), 0).to_u32())
 }
 
@@ -331,6 +345,7 @@ priv fn keep_stream(sound: u64) needs { host.Native, Audio } {
             continue
         }
         if stream == 0 { stream = open_stream(sound) }
+        host.at<u32>(sound + SOUND_SETTLING).write(SETTLING_FRAMES)
         if stream == 0 || Audio.start(stream) != 0 {
             // No device, or one that is just going away. Try again with a new stream, but not at once.
             if stream != 0 { let _ = Audio.close(stream) }

@@ -28,7 +28,7 @@
 
 ## In time
 
-The thread stays 15 ms ahead of what is heard. Each time a frame comes too late, it is half as many more, up to 200 ms. The clock sets the pace, one frame every 5 ms, and a tenth more or less keeps the distance. So a device that takes much at once doesn't make frames come several at once, and other sound that waits already doesn't hold them up. Frames that the thread missed because it woke late follow at once. If the machine takes nothing for a tenth of a second, frames are dropped until it does. They go by the clock then too: only a new lead, or what the thread missed, is ever made at once, and never more than 200 ms of it.
+The thread stays 15 ms ahead of what is heard. Each time a frame comes too late, it is half as many more, up to 200 ms. Every half hour it goes back to what the worst moment of the last two half hours needed and 5 ms more, but never below 15 ms. So a machine that stalls now and then keeps the lead that covers it. What runs out in the first half second after a pause makes it longer only until that half second is over, and again for the first half second after the next pauses. After 100 to 150 that needed less, it is only as long as they needed. Three things say nothing about the lead: frames of silence, a gap before the first frame after a pause, and a frame during which the program was paused, all the time or for a part of it. While it is paused, no more than one lead is made, and a silent renderer builds none, because the voices would move on without the program. The clock sets the pace, one frame every 5 ms, and a tenth more or less keeps the distance. So a device that takes much at once doesn't make frames come several at once, and other sound that waits already doesn't hold them up. Frames that the thread missed because it woke late follow at once. If the machine takes nothing for a tenth of a second, frames are dropped until it does. They go by the clock then too: only a new lead, or what the thread missed, is ever made at once, and never more than 200 ms of it.
 
 Starting, stopping and closing fade over one frame. The app fades too when it pauses or runs out.
 
@@ -36,7 +36,11 @@ Every five seconds of sound, and when a renderer closes, the report gets a line:
 
     sound: renderer 0 made 1000 frames of 5 ms in 0.4 ms each, longest 2.1, 0 late, 0 gaps, 15 ms ahead
 
-"Late" are frames that came after the sound had run out. "Gaps" are the times that the machine had nothing to play, whoever's fault it was.
+"Late" are frames that came after the sound had run out. "Gaps" are the times that the machine had nothing to play, whoever's fault it was. Those that nobody could hear, because the renderer was stopped or silent, aren't late, and are told apart: `0 late, 1 more in silence, 1 gaps`. Nor are those late that come while a new lead is being built. If the sound ran out in the first half second after a pause, or before the first frame after it, the line goes on with the first time that it did:
+
+    , a gap until frame 1 after a pause, 21.3 ms after it
+
+Frame 1 means that the sound had run out before the renderer made anything, so no lead that is built after the pause could have helped.
 
 ## When the SDK can't do it
 

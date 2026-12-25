@@ -152,7 +152,9 @@ priv fn Gpu.acquire(mut g: Gpu) -> Option<u32> needs { Native } fails { Error } 
         if g.window.chain == 0 { return .None }
         let start = g.now()
         let result = g.d.f.acquire_next_image_khr(g.d.at, g.window.chain, ACQUIRE_NS, g.slots[g.slot()].acquired, 0, out)
-        g.times.waiting += g.now() - start
+        let spent = g.now() - start
+        g.times.waiting += spent
+        g.times.showing += spent
         if result == vk.SUCCESS || result == vk.SUBOPTIMAL_KHR { return .Some(load(out)) }
         if result == vk.TIMEOUT || result == vk.NOT_READY { return .None }
         if result != vk.ERROR_OUT_OF_DATE_KHR {
@@ -167,24 +169,33 @@ priv fn Gpu.acquire(mut g: Gpu) -> Option<u32> needs { Native } fails { Error } 
 priv const ACQUIRE_NS: u64 = 1_000_000_000
 
 fn Gpu.present(mut g: Gpu, s: Slice, upside_down: bool) needs { Native, Tiling } fails { Error } {
-    if g.window.surface == 0 { return }
+    if g.window.surface == 0 {
+        g.mark_picture()
+        return
+    }
     let k = g.image(s.texture)?
     g.leave_pass()?
     // Work so far shouldn't wait for the window.
     g.flush()?
     let next = try { g.acquire()? } catch {
         e => {
+            g.mark_picture()
             // A window can go away between any two calls.
             if g.lost_window() { return }
             fail e
         }
     }
-    let .Some(n) = next else { return }
+    let .Some(n) = next else {
+        g.mark_picture()
+        return
+    }
     let commands = g.commands()
     let target = g.window.images[n]
     g.window_barrier(commands, target, vk.IMAGE_LAYOUT_UNDEFINED, COPIED_TO.layout)
     g.copy_to_window(commands, k, s, upside_down, target)
     g.window_barrier(commands, target, COPIED_TO.layout, vk.IMAGE_LAYOUT_PRESENT_SRC_KHR)
+    g.mark(commands, "copy to the window")
+    g.mark_picture()
     let drawn = g.window.drawn[n]
     g.end(drawn)?
     let info = g.d.scratch.put(vk.PresentInfoKHR {

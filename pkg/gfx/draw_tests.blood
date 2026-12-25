@@ -679,3 +679,78 @@ test "memory the guest doesn't write is only looked at after commands wrote it" 
         b.close()?
     } }
 }
+
+test "the GPU's time is told for each pass, and only if asked" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let (one, other) = (small(TARGET), small(TARGET + 4096))
+        let commands = [
+            Command.SetTargets { colors: [one], depth: .None }, .ClearColor { target: 0, value: BLACK }
+            .SetTargets { colors: [other], depth: .None }, .ClearColor { target: 0, value: BLACK }
+            .SetTargets { colors: [one], depth: .None }, .ClearColor { target: 0, value: BLACK }
+        ]
+        b.g.submit(commands)?
+        b.g.wait_all()?
+        assert b.g.take_timings().parts.is_empty()
+        if b.g.time_parts()? {
+            for _ in 0..5 { b.g.submit(commands)? }
+            b.g.mark_picture()
+            // The GPU isn't known to be done with it.
+            let early = b.g.take_timings()
+            assert early.pictures == 0 && early.parts.is_empty()
+            b.g.wait_all()?
+            let t = b.g.take_timings()
+            assert t.pictures == 1
+            let passes = [p.what.clone() for p in t.parts if p.what.starts_with("pass to ")]
+            // Within a picture, each time counts on.
+            assert passes.len() == 15
+            assert passes[0].contains("16x16") && !passes[0].contains("time") && passes[2] == "${passes[0]}, time 2"
+            let whole: u64 = 0
+            for p in t.parts { whole += p.ns }
+            assert whole == t.busy && t.busy > 0
+            assert b.g.take_timings().parts.is_empty()
+        }
+        b.close()?
+    } }
+}
+
+test "times add up when the GPU's clock starts again" {
+    let t = Timer.new()
+    let names = ["", "one", "other"]
+    // Within a submission, and to exactly 0.
+    t.add(names, [0xFFFF_FFF0, 0, 0x10], 32, 2.0)
+    // From 0, and long before the last one.
+    t.add(names, [0, 5, 6], 32, 2.0)
+    t.add(names, [std.u64.MAX, 1, 3], 64, 2.0)
+    assert t.so_far.pictures == 0 && t.so_far.parts.is_empty()
+    t.end_picture()
+    assert t.so_far.pictures == 1 && t.so_far.busy == 84
+    assert [(p.what.clone(), p.runs, p.ns) for p in t.so_far.parts] == [("one", 3u64, 46u64), ("other", 3, 38)]
+}
+
+test "pictures without a window end too, and what never ends isn't kept" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let one = small(TARGET)
+        let draw = [Command.SetTargets { colors: [one], depth: .None }, .ClearColor { target: 0, value: BLACK }]
+        if b.g.time_parts()? {
+            for _ in 0..3 { b.g.submit([draw[0].clone(), draw[1].clone(), .Present(one)])? }
+            b.g.wait_all()?
+            let t = b.g.take_timings()
+            assert t.pictures == 3 && t.busy > 0
+            assert [p.runs for p in t.parts if p.what.starts_with("pass to ")] == [3]
+            // As after a long time without a picture.
+            b.g.timer.marked = MOST_MARKS - 4
+            for _ in 0..20 { b.g.submit(draw)? }
+            b.g.wait_all()?
+            assert b.g.timer.unfinished.len() <= 4 && b.g.timer.seen.len() <= 4
+            // The rest of that picture isn't taken for a whole one, but the next is.
+            for n in 0..2u64 {
+                b.g.submit([draw[0].clone(), draw[1].clone(), .Present(one)])?
+                b.g.wait_all()?
+                assert b.g.take_timings().pictures == n && b.g.timer.unfinished.is_empty()
+            }
+        }
+        b.close()?
+    } }
+}

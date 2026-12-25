@@ -50,6 +50,7 @@ pub struct Gpu {
     window: Window
     times: Times
     work: Work
+    timer: Timer
 }
 
 /// Where the time of the thread that draws went since `open`, in nanoseconds.
@@ -61,6 +62,9 @@ pub struct Times {
     pub submission: u64 = 0
     /// Waiting for the GPU or the window, in any call.
     pub waiting: u64 = 0
+    /// How much of that was for an old submission to end, to start a new one, and for the window.
+    pub behind: u64 = 0
+    pub showing: u64 = 0
 }
 
 /// Memory in use, in bytes, and how many pipelines there are. The driver's own isn't known.
@@ -105,6 +109,8 @@ pub struct Work {
     pub returning: u64 = 0
     /// Images that took over what others left in their memory, on the GPU.
     pub moved: u64 = 0
+    /// What was read from those others for that.
+    pub gathered: u64 = 0
     pub buffers: u64 = 0
     pub uniforms: u64 = 0
     pub sets: u64 = 0
@@ -118,7 +124,7 @@ pub fn Work.since(a: Work, b: Work) -> Work {
     Work {
         submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
         compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
-        returned: a.returned - b.returned, returning: a.returning - b.returning, moved: a.moved - b.moved
+        returned: a.returned - b.returned, returning: a.returning - b.returning, moved: a.moved - b.moved, gathered: a.gathered - b.gathered
         buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
         pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
     }
@@ -135,7 +141,10 @@ fn Gpu.now(mut g: Gpu) -> u64 needs { C, std.Unsafe } {
 @derive(Copy)
 struct Place { buffer: u64, offset: u64, mapped: u64, room: u64 }
 
-priv const SLOTS: u64 = 3
+/// How many submissions may be under way. A picture takes about four, of which one has nearly all the
+/// work. With fewer than two pictures' worth, recording that one waits until the GPU is done with the
+/// last one, and then each rests while the other works.
+priv const SLOTS: u64 = 8
 priv const STREAM_BYTES: u64 = 0x40_0000
 priv const MEMORY_STEP: u64 = 4096
 priv const WAIT_NS: u64 = 30_000_000_000
@@ -212,7 +221,7 @@ pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
         images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, buffers: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
-        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}
+        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
         let slot = g.d.make_slot()?
@@ -489,6 +498,7 @@ pub fn Gpu.close(move g: Gpu) needs { Native } {
     for k in 0..g.buffers.len() { if g.buffers[k].live { g.retire_buffer(k) } }
     for s in g.samplers { g.d.f.destroy_sampler(g.d.at, s.1, 0) }
     g.close_pipelines()
+    g.close_marks()
     for k in 0..SLOTS { g.close_slot(k) }
     for b in [g.nothing, g.moves] {
         let .Some(n) = b else { continue }
@@ -521,7 +531,9 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.d.lost { fail bad("the GPU stopped working") }
     g.d.scratch.clear()
     let next = (g.submission + 1) % SLOTS
+    let waited = g.times.waiting
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
+    g.times.behind += g.times.waiting - waited
     g.submission += 1
     g.work.submissions += 1
     g.slots[next].submission = g.submission
@@ -536,6 +548,8 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     ok(g.d.f.begin_command_buffer(g.slots[next].uploads, info), "recording")?
     ok(g.d.f.begin_command_buffer(g.slots[next].commands, info), "recording")?
     for q in g.slots[next].queries { g.d.f.cmd_reset_query_pool(g.slots[next].uploads, q, 0, QUERIES_IN_POOL) }
+    g.start_marks()
+    g.mark(g.slots[next].commands, "uploads")
     g.uniforms.clear()
     g.sets.clear()
     g.state.forget_bound()
@@ -546,6 +560,7 @@ fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } 
     g.leave_pass()?
     let k = g.slot()
     if g.slots[k].uploading { g.upload_barrier(g.slots[k].uploads, false) }
+    g.mark(g.commands(), "after the last pass")
     ok(g.d.f.end_command_buffer(g.slots[k].uploads), "recording")?
     ok(g.d.f.end_command_buffer(g.slots[k].commands), "recording")?
     let waits: u32 = if shown == 0 { 0 } else { 1 }
@@ -584,6 +599,7 @@ fn Gpu.finish(mut g: Gpu, submission: u64) needs { Native, Tiling } fails { Erro
         if result == vk.TIMEOUT { g.d.lost = true }
         g.d.answer(result, "waiting for the GPU")?
         g.slots[k].running = false
+        g.read_marks(k)
         let landings = std.mem.take(mut g.slots[k].landings)
         for l in landings { g.land(l) }
         g.slots[k].signals.clear()

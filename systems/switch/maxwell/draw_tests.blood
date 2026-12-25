@@ -211,6 +211,9 @@ test "corners come from a table by their number, and pixels know their place" {
 
 priv fn over_8(r: u32) -> u64 { encode(.Fmul, .Float, [set(.Dst, r), set(.A, r), set(.Imm, 0x3E000)]) }
 
+/// The same, but takes denormals as 0.
+priv fn over_8_flushing(r: u32) -> u64 { encode(.Fmul, .Float, [set(.Dst, r), set(.A, r), set(.Imm, 0x3E000), set(.Ftz)]) }
+
 /// `r = r / 8 + 1 / 16`
 priv fn middle_of_8(r: u32) -> u64 { encode(.Ffma, .Float, [set(.Dst, r), set(.A, r), set(.Imm, 0x3E000), set(.C, 61)]) }
 
@@ -230,10 +233,11 @@ priv fn slices_at_once() -> Vec<u8> {
     assemble(header, code)
 }
 
-/// The same, but a loop puts the colours in private memory first.
+/// The same, but a loop puts the colours in private memory first, and the arithmetic takes denormals as 0.
+/// That makes the translator ask for `DenormFlushToZero`, with which one driver loses the pixel's place.
 priv fn slices_from_a_loop() -> Vec<u8> {
     let code: Vec<u64> = [
-        ipa(40, 0x70, 0), ipa(41, 0x74, 0), over_8(40), over_8(41), mov_imm(61, SIXTEENTH), mov_imm(45, 0x3F80_0000), mov_imm(42, 0)
+        ipa(40, 0x70, 0), ipa(41, 0x74, 0), over_8_flushing(40), over_8_flushing(41), mov_imm(61, SIXTEENTH), mov_imm(45, 0x3F80_0000), mov_imm(42, 0)
         encode(.Shl, .Int, [set(.Dst, 43), set(.A, 42), set(.Imm, 4)])                        // 7: the loop
         encode(.I2f, .Register, [set(.Dst, 44), set(.B, 42), set(.Size, 2)])
         middle_of_8(44)
@@ -272,6 +276,13 @@ test "eight colours at once, also from private memory filled in a loop" {
     let scenes = [pair(whole_screen(), slices_at_once())?, pair(whole_screen(), slices_from_a_loop())?, pair(whole_screen(), one_slice())?]
     scenes[2].banks = [(3, [0x3D80_0000, 0, 0, 0])]
     assert scenes[1].fragment.outputs.len() == 8
+    for can in [true, false] {
+        let s = translate(slices_from_a_loop(), Options { floats: FloatControls { flushes_denormals: can } })?
+        // `OpCapability DenormFlushToZero`
+        let asks = false
+        for k in 1..s.words.len() { asks = asks || s.words[k - 1] == 0x2_0011 && s.words[k] == 4465 }
+        assert asks == can
+    }
     assert translate(slices_side_by_side(), Options {})?.textures[0].view.shape is .Volume
     provide { std.Unsafe, C } { provide { Call } {
         // Only the first has a target here.

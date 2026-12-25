@@ -327,13 +327,14 @@ static u32 packed_sixteenths(u32 red, u32 green, u32 blue) {
 }
 
 // Fills the slices of a volume by drawing to them: one by one, all at once, and all at once with colours
-// that a loop put in private memory. Each time it reads them back, and then through a sampler. Every
-// step says how it went before the test fails, because this is for finding what only one GPU does.
+// that a loop put in private memory. The last shader takes denormals as 0: a driver that is asked for that
+// can lose the pixel's place. Each time it reads them back, and then through a sampler. Every step says
+// how it went before the test fails, because this is for finding what only one GPU does.
 static int draws_slices(void) {
     static const char *const drawn[3][2] = {
         {"nvn check: slices drawn one by one are right\n", "nvn check: slices drawn one by one are WRONG\n"},
         {"nvn check: slices drawn at once are right\n", "nvn check: slices drawn at once are WRONG\n"},
-        {"nvn check: slices from a loop are right\n", "nvn check: slices from a loop are WRONG\n"},
+        {"nvn check: slices from a loop that flushes denormals are right\n", "nvn check: slices from a loop that flushes denormals are WRONG\n"},
     };
     static const char *const sampled[2] = {"nvn check: and the volume is sampled right\n", "nvn check: and the volume is sampled WRONG\n"};
     const texture *screen[] = {&targets[0]}, *all[SLICES];

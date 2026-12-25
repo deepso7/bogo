@@ -9,7 +9,10 @@ pub struct Memory { pub span: Span, pub host: u64 }
 pub struct Gpu {
     d: Device
     heap: Heap
+    /// By address.
     memory: Vec<Memory>
+    /// The same ranges, for `piece_with`.
+    spans: Vec<Span>
     slots: Vec<Slot>
     /// The number of the submission being recorded, or of the last one.
     submission: u64
@@ -229,7 +232,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 /// Opens the GPU. `vk.Calls` must be provided inside the other services.
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
-        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
+        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, kept: [], counted: 0
         images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
@@ -261,6 +264,12 @@ pub fn Gpu.add_memory(mut g: Gpu, m: Memory) fails { Error } {
     }
     g.memory = [other for other in g.memory if !other.continues(m)]
     g.memory.push(whole)
+    g.sort_memory()
+}
+
+priv fn Gpu.sort_memory(mut g: Gpu) {
+    g.memory.sort_by_key({ m => m.span.at })
+    g.spans = [m.span for m in g.memory]
 }
 
 /// Whether both are parts of one range, without a gap between them.
@@ -296,8 +305,8 @@ fn Gpu.is_quiet(g: Gpu, span: Span) -> bool {
     false
 }
 
-/// The guest memory that commands may use.
-pub fn Gpu.known_memory(g: Gpu) -> Vec<Span> { [m.span for m in g.memory] }
+/// The guest memory that commands may use, by address.
+pub fn Gpu.known_memory(g: Gpu) -> Vec<Span> { g.spans.clone() }
 
 /// Takes back guest memory, or as much of a range as there is. Everything the GPU did to it is then in
 /// guest memory, for which this waits if the GPU ever used the range. What commands had set from it is
@@ -326,6 +335,7 @@ pub fn Gpu.remove_memory(mut g: Gpu, span: Span) needs { Native, Tiling } fails 
         if to < m.span.end() { rest.push(Memory { span: Span { at: to, bytes: m.span.end() - to }, host: m.host + (to - m.span.at) }) }
     }
     g.memory = rest
+    g.sort_memory()
 }
 
 /// Whether there is a copy of anything in a range, or something on its way there.
@@ -385,8 +395,7 @@ pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fail
 }
 
 priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
-    let spans = [m.span for m in g.memory]
-    check(commands, spans)?
+    check(commands, g.spans)?
     g.round += 1
     g.moment += 1
     g.begin()?
@@ -490,8 +499,7 @@ pub fn Gpu.wait_all(mut g: Gpu) needs { Native, Tiling } fails { Error } { g.fin
 
 /// Reads a texture back: rows of format blocks without gaps, as the GPU has them.
 pub fn Gpu.read(mut g: Gpu, slice: Slice) -> Vec<u8> needs { Native, Tiling } fails { Error } {
-    let spans = [m.span for m in g.memory]
-    check([.Present(slice)], spans)?
+    check([.Present(slice)], g.spans)?
     g.round += 1
     g.moment += 1
     g.begin()?
@@ -671,8 +679,8 @@ fn Gpu.stream(mut g: Gpu, bytes: u64, align: u64) -> Place needs { Native } fail
 
 /// Where the host sees a guest address that `check` accepted.
 fn Gpu.host(g: Gpu, at: u64) -> u64 {
-    for m in g.memory { if at >= m.span.at && at < m.span.end() { return m.host + (at - m.span.at) } }
-    0
+    let .Some(k) = piece_with(g.spans, Span { at, bytes: 1 }) else { return 0 }
+    g.memory[k].host + (at - g.memory[k].span.at)
 }
 
 /// Makes guest memory in a range hold everything the GPU did to it before now, except as the image

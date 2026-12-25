@@ -437,6 +437,45 @@ test "a draw that only has another target or shape than the one before" {
     } }
 }
 
+priv fn stripe(k: u64) -> Command { .SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS + k * 256, bytes: 16 } } }
+priv fn look(t: Texture) -> Command { .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: t }, sampler: Sampler {} } }
+priv fn all_of(c: [u8; 4]) -> Vec<u8> { [c[k % 4] for k in 0..4096u64] }
+
+test "draws in one pass that each change only one thing" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(texture_fragment()))?
+        let (red, green, blue, white): ([u8; 4], [u8; 4], [u8; 4], [u8; 4]) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4])
+        // An eighth of the target at the left edge, and the one after it.
+        b.write(VERTICES, box(-1.0, -1.0, -0.75, 1.0, 0.0, [0.5; 4]))
+        b.write(VERTICES + 4096, box(-0.75, -1.0, -0.5, 1.0, 0.0, [0.5; 4]))
+        for k in 0..8u64 { b.write(UNIFORMS + k * 256, floats([k.to_f32() * 0.25, 0.0, 0.0, 0.0])) }
+        let (first, second) = (target(PICTURE), target(PICTURE + 4096))
+        b.write(PICTURE, all_of(red))
+        b.write(PICTURE + 4096, all_of(green))
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .ClearColor { target: 0, value: BLACK }
+            look(first), stripe(0), draw(0, 6)
+            // Only the uniform, then only the texture and the uniform, and the same again.
+            stripe(1), draw(0, 6), look(second), stripe(2), draw(0, 6), look(second), stripe(3), draw(0, 6)
+            // Only the vertices.
+            .SetVertexBuffer { index: 0, span: Span { at: VERTICES + 4096, bytes: 192 } }, draw(0, 6)
+            // New contents for the bound texture, which nothing sets again.
+            .Update { at: PICTURE + 4096, bytes: all_of(blue) }, stripe(4), draw(0, 6)
+            // The other one is drawn to and then is the texture that was set before.
+            look(first), .SetTargets { colors: [Slice { texture: first }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, stripe(5), draw(0, 6), look(second), stripe(6), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        let want = [red, red, green, green, green, blue, white, blue]
+        for x in 0..SIDE { assert pixel(image, x, 9) == want[x / 4] }
+        assert b.g.work().refused == 0
+        b.close()?
+    } }
+}
+
 test "the highest index starts over in lists too" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         for without in [false, true] {

@@ -204,6 +204,7 @@ fn Gpu.leave_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     }
     g.state.drawing = false
     g.state.ready = false
+    g.state.prepared = .None
 }
 
 // Draws and dispatches.
@@ -234,13 +235,24 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     if program >= g.programs.len() || g.programs[program].pipeline != 0 { fail bad("there is no program $program") }
     let stages: Vec<Stage> = if g.programs[program].shaders.len() > 1 { [.Vertex, .Fragment] } else { [.Vertex] }
 
-    let reads = g.vertex_reads(indices.is_some(), records)?
-    g.bring_up_to_date(program, stages, reads, true)?
-    g.share_targets(program, stages)?
-    let found = [g.find_slots(program, s)? for s in stages]
-    g.put_resources_in_order(found, reads)?
-    g.enter_pass()?
-    g.check_feedback(found)?
+    // Most draws only have other uniforms or vertices than the last one. If getting those ready turns out
+    // to change more, everything is looked at after all.
+    let quick = same && records is .None && g.state.drawing && g.state.prepared == .Some(program) && g.state.prepared_at == g.moment && !g.programs[program].writes
+    let news = g.state.news
+    let moment = g.moment
+    let new = [s for s in stages if news.resources[s.index()]]
+    let found: Vec<Found> = []
+    if quick {
+        let passes = g.work.passes
+        let reads = if news.vertices { g.vertex_reads(indices.is_some(), .None)? } else { [] }
+        found = g.get_ready(program, stages, new, reads, new.len() > 0 || !g.state.steady)?
+        quick = g.moment == moment && g.work.passes == passes
+    }
+    if !quick {
+        news = News { vertices: true, uniforms: [true; 3], resources: [true; 3] }
+        new = stages.clone()
+        found = g.get_ready(program, stages, new, g.vertex_reads(indices.is_some(), records)?, true)?
+    }
 
     let commands = g.commands()
     if !g.state.steady || !same {
@@ -252,13 +264,29 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
         g.set_dynamic(commands)
         g.state.steady = true
     }
-    g.bind_vertices(commands, indices.is_some())?
-    for k in 0..stages.len() { g.bind_set(commands, program, stages[k], found[k])? }
+    if news.vertices { g.bind_vertices(commands, indices.is_some())? }
+    for k in 0..new.len() { g.bind_set(commands, program, new[k], found[k])? }
+    for s in stages { if news.uniforms[s.index()] && !news.resources[s.index()] { g.move_uniforms(commands, program, s)? } }
+    g.state.news = News {}
+    g.state.prepared = .Some(program)
+    g.state.prepared_at = moment
     g.state.shape = shape
     g.state.restart = restart
     g.state.indexed = indices.is_some()
     // What it writes, the next draw may have to wait for.
     g.state.ready = !g.programs[program].writes
+}
+
+/// Brings everything a draw uses up to date, and opens the pass. Only the stages in `new` have other textures,
+/// images or storage buffers than before; answers theirs. `shares` says whether to look for targets among them.
+priv fn Gpu.get_ready(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], reads: [Access], shares: bool) -> Vec<Found> needs { Native, Tiling } fails { Error } {
+    g.bring_up_to_date(program, stages, new, reads, true)?
+    if shares { g.share_targets(program, stages)? }
+    let found = [g.find_slots(program, s)? for s in new]
+    g.put_resources_in_order(found, reads)?
+    g.enter_pass()?
+    g.check_feedback(found)?
+    found
 }
 
 /// `count` records of `bytes` each, `stride` apart.
@@ -295,7 +323,7 @@ priv fn Gpu.prepare_compute(mut g: Gpu, records: Option<Span>) needs { Native, T
     let program = g.state.compute ?? { fail bad("a dispatch without a program") }
     if program >= g.programs.len() || g.programs[program].pipeline == 0 { fail bad("there is no compute program $program") }
     let reads: Vec<Access> = if records is .Some(span) { [Access { span, ..INDIRECT_READS }] } else { [] }
-    g.bring_up_to_date(program, [.Compute], reads, false)?
+    g.bring_up_to_date(program, [.Compute], [.Compute], reads, false)?
     g.leave_pass()?
     let found = [g.find_slots(program, .Compute)?]
     g.put_resources_in_order(found, reads)?
@@ -331,13 +359,14 @@ priv fn Gpu.vertex_reads(g: Gpu, indexed: bool, records: Option<Span>) -> Vec<Ac
 }
 
 /// Bringing memory up to date can end the render pass or the whole submission, so it comes first, for
-/// everything the draw or dispatch uses. After that nothing can.
-priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], reads: [Access], draws: bool) needs { Native, Tiling } fails { Error } {
+/// everything the draw or dispatch uses. After that nothing can. Stages not in `new` only have other uniforms.
+priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], reads: [Access], draws: bool) needs { Native, Tiling } fails { Error } {
     let before = g.submission
     // Again if that started a new submission, where everything must be looked at anew.
     for _ in 0..3 {
         for r in reads { let _ = g.buffer(r.span)? }
-        for s in stages { g.refresh_slots(program, s)? }
+        for s in stages { g.refresh_uniforms(program, s)? }
+        for s in new { g.refresh_slots(program, s)? }
         if draws && !g.state.drawing {
             for k in 0..g.state.colors.len() { let _ = g.image(g.state.colors[k].texture, g.state.clear_colors[k].is_some())? }
             if g.state.depth is .Some(d) { let _ = g.image(d.texture, g.state.clears_depth(d))? }
@@ -347,13 +376,17 @@ priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], reads: [
     }
 }
 
-priv fn Gpu.refresh_slots(mut g: Gpu, program: u32, stage: Stage) needs { Native, Tiling } fails { Error } {
+priv fn Gpu.refresh_uniforms(mut g: Gpu, program: u32, stage: Stage) needs { Native, Tiling } fails { Error } {
     let s = stage.set_index()
     for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
         let slot = g.programs[program].shaders[s].shader.uniforms[n].slot
         if g.state.has_constants(stage, slot) { continue }
         g.settle(g.bound_uniform(stage, slot)?, .None)?
     }
+}
+
+priv fn Gpu.refresh_slots(mut g: Gpu, program: u32, stage: Stage) needs { Native, Tiling } fails { Error } {
+    let s = stage.set_index()
     for n in 0..g.programs[program].shaders[s].shader.storage.len() {
         let slot = g.programs[program].shaders[s].shader.storage[n].slot
         let _ = g.buffer(g.bound_storage(stage, slot)?)?
@@ -707,11 +740,13 @@ priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, foun
     let writes: Vec<vk.WriteDescriptorSet> = []
     // Everything in the set, and what isn't in it.
     let key: Vec<u64> = [layout]
+    let buffers: Vec<u64> = []
     let offsets: Vec<u32> = []
     for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
         let r = g.programs[program].shaders[s].shader.uniforms[n]
         let place = g.bound_place(stage, r)?
         let fixed = if moves { 0 } else { place.offset }
+        buffers.push(place.buffer)
         if moves { offsets.push(place.offset.to_u32()) }
         writes.push(g.d.buffer_write(r.binding, uniform_kind(moves), place.buffer, fixed, r.bytes.to_u64()))
         for v in [place.buffer, fixed] { key.push(v) }
@@ -749,10 +784,28 @@ priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, foun
         g.d.f.update_descriptor_sets(g.d.at, writes.len().to_u32(), g.d.scratch.list(writes), 0, 0)
         g.sets.insert(move key, set_)
     }
-    let bound = Bound { layout: g.programs[program].layout, set_, offsets: move offsets }
+    g.bind_bound(commands, stage, Bound { layout: g.programs[program].layout, set_, buffers: move buffers, offsets: move offsets })
+}
+
+/// Binds what a shader uses when only its uniforms changed since `bind_set`.
+priv fn Gpu.move_uniforms(mut g: Gpu, commands: u64, program: u32, stage: Stage) needs { Native, Tiling } fails { Error } {
+    let s = stage.set_index()
+    let next = g.state.sets[stage.index()].clone()
+    next.offsets.clear()
+    let same = g.programs[program].shaders[s].moves
+    for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
+        let place = g.bound_place(stage, g.programs[program].shaders[s].shader.uniforms[n])?
+        same = same && next.buffers[n] == place.buffer
+        next.offsets.push(place.offset.to_u32())
+    }
+    if same { g.bind_bound(commands, stage, move next) } else { g.bind_set(commands, program, stage, g.find_slots(program, stage)?)? }
+}
+
+priv fn Gpu.bind_bound(mut g: Gpu, commands: u64, stage: Stage, move bound: Bound) needs { Native } {
     if g.state.sets[stage.index()] == bound { return }
+    let s = stage.set_index()
     let point = if stage is .Compute { vk.PIPELINE_BIND_POINT_COMPUTE } else { vk.PIPELINE_BIND_POINT_GRAPHICS }
-    g.d.f.cmd_bind_descriptor_sets(commands, point, bound.layout, s.to_u32(), 1, g.d.scratch.list([set_]), bound.offsets.len().to_u32(), g.d.scratch.list(bound.offsets))
+    g.d.f.cmd_bind_descriptor_sets(commands, point, bound.layout, s.to_u32(), 1, g.d.scratch.list([bound.set_]), bound.offsets.len().to_u32(), g.d.scratch.list(bound.offsets))
     g.state.sets[stage.index()] = move bound
 }
 

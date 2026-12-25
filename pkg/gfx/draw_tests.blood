@@ -437,6 +437,45 @@ test "a draw that only has another target or shape than the one before" {
     } }
 }
 
+priv fn stripe(k: u64) -> Command { .SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS + k * 256, bytes: 16 } } }
+priv fn look(t: Texture) -> Command { .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: t }, sampler: Sampler {} } }
+priv fn all_of(c: [u8; 4]) -> Vec<u8> { [c[k % 4] for k in 0..4096u64] }
+
+test "draws in one pass that each change only one thing" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(texture_fragment()))?
+        let (red, green, blue, white): ([u8; 4], [u8; 4], [u8; 4], [u8; 4]) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4])
+        // An eighth of the target at the left edge, and the one after it.
+        b.write(VERTICES, box(-1.0, -1.0, -0.75, 1.0, 0.0, [0.5; 4]))
+        b.write(VERTICES + 4096, box(-0.75, -1.0, -0.5, 1.0, 0.0, [0.5; 4]))
+        for k in 0..8u64 { b.write(UNIFORMS + k * 256, floats([k.to_f32() * 0.25, 0.0, 0.0, 0.0])) }
+        let (first, second) = (target(PICTURE), target(PICTURE + 4096))
+        b.write(PICTURE, all_of(red))
+        b.write(PICTURE + 4096, all_of(green))
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .ClearColor { target: 0, value: BLACK }
+            look(first), stripe(0), draw(0, 6)
+            // Only the uniform, then only the texture and the uniform, and the same again.
+            stripe(1), draw(0, 6), look(second), stripe(2), draw(0, 6), look(second), stripe(3), draw(0, 6)
+            // Only the vertices.
+            .SetVertexBuffer { index: 0, span: Span { at: VERTICES + 4096, bytes: 192 } }, draw(0, 6)
+            // New contents for the bound texture, which nothing sets again.
+            .Update { at: PICTURE + 4096, bytes: all_of(blue) }, stripe(4), draw(0, 6)
+            // The other one is drawn to and then is the texture that was set before.
+            look(first), .SetTargets { colors: [Slice { texture: first }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, stripe(5), draw(0, 6), look(second), stripe(6), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        let want = [red, red, green, green, green, blue, white, blue]
+        for x in 0..SIDE { assert pixel(image, x, 9) == want[x / 4] }
+        assert b.g.work().refused == 0
+        b.close()?
+    } }
+}
+
 test "the highest index starts over in lists too" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         for without in [false, true] {
@@ -551,6 +590,93 @@ test "a condition leaves draws and clears out, and numbers are announced in orde
         let wrong = try b.g.submit([.SetCondition(.Some(Condition { a: RESULT + 4, b: RESULT, same: true }))])
         assert wrong is .Err(_)
         b.close()?
+    } }
+}
+
+/// The same colour everywhere, with uniform 3 in guest memory and constants for the place. Then `write` changes
+/// that memory, and another draw comes after `between`. Answers the pixel it leaves.
+priv fn drawn_after(write: [Command], between: [Command]) -> [u8; 4] needs { Native, Tiling } fails { Error } {
+    let b = Bench.open()?
+    let p = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+    b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0; 4]))
+    b.write(UNIFORMS, floats([9.0, 9.0, 9.0, 9.0, 1.0, 0.0, 0.0, 1.0]))
+    // Green, for copies.
+    b.write(PICTURE, floats([0.0, 1.0, 0.0, 1.0]))
+    let commands = setup(target(), p, 192)
+    add(mut commands, [.SetUniform { stage: .Fragment, slot: 3, span: Span { at: UNIFORMS, bytes: 32 } }, move_(0.0), draw(0, 6)])
+    // A pass whose targets are known, so that the draw after next finds everything as it was.
+    add(mut commands, [draw(0, 6), draw(0, 6)])
+    add(mut commands, write)
+    add(mut commands, between)
+    commands.push(draw(0, 6))
+    b.g.submit(commands)?
+    let out = pixel(b.g.read(Slice { texture: target() })?, 9, 9)
+    b.close()?
+    out
+}
+
+test "a draw sees what was written to its uniforms after the draw before" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let one: u32 = 0x3F80_0000
+        let row = Span { at: PICTURE, bytes: 16 }
+        let picture = Texture { at: PICTURE, format: .Rgba32Float, width: 1, height: 1, layout: .Linear { stride: 256 } }
+        let writes: Vec<(str, Vec<Command>, [u8; 4])> = [
+            ("announced", [.Announce { at: UNIFORMS + 20, value: one, adds: false }], [255, 255, 0, 255])
+            ("added", [.Announce { at: UNIFORMS + 24, value: one, adds: true }], [255, 0, 255, 255])
+            ("counted", [.WriteCount { at: UNIFORMS + 16 }], [0, 0, 0, 255])
+            ("copied", [.CopyBuffer { from: row, to: UNIFORMS + 16 }], [0, 255, 0, 255])
+            ("updated", [.Update { at: UNIFORMS + 20, bytes: floats([1.0]) }], [255, 255, 0, 255])
+            ("from a texture", [.CopyFromTexture { from: Slice { texture: picture }, area: Area { width: 1, height: 1 }, to: Pixels { at: UNIFORMS + 16, stride: 16 } }], [0, 255, 0, 255])
+        ]
+        let between: Vec<(str, Vec<Command>)> = [
+            ("nothing", []), ("the same uniform", [.SetUniform { stage: .Fragment, slot: 3, span: Span { at: UNIFORMS, bytes: 32 } }])
+            ("the other stage's", [move_(0.0)]), ("the same program", [.SetProgram(0)])
+        ]
+        let wrong: Vec<str> = []
+        for w in writes {
+            for x in between {
+                let got = drawn_after(w.1, x.1)?
+                if got != w.2 { wrong.push("${w.0}, then ${x.0}") }
+            }
+        }
+        assert wrong == []
+    } }
+}
+
+test "a draw sees what was announced in its vertices, indices and texture after the draw before" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let wrong: Vec<str> = []
+        for what in ["vertices", "indices", "texture"] {
+            for again in [false, true] {
+                let b = Bench.open()?
+                let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+                // Nothing on the right half, until its corners or the indices of them change.
+                b.write(VERTICES, picture_box())
+                b.write(VERTICES + 0x800, if what == "indices" { [0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0] } else { [0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 5, 0] })
+                if what == "vertices" { for corner in [1u64, 4, 5] { b.write(VERTICES + corner * 32, floats([-1.0])) } }
+                let bound: Vec<Command> = [
+                    .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 192 } }, .SetIndexBuffer { span: Span { at: VERTICES + 0x800, bytes: 12 }, wide: false }
+                    .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: Texture { width: 1, height: 1, ..target(PICTURE) } }, sampler: Sampler {} }
+                ]
+                let one: Command = .DrawIndexed { shape: .Triangles, first: 0, count: 6, base: 0, instances: 1, first_instance: 0, restart: false }
+                b.write(PICTURE, [0, 0, 255, 255])
+                let commands = setup(target(), p, 192)
+                add(mut commands, bound)
+                add(mut commands, [.ClearColor { target: 0, value: BLACK }, one.clone(), one.clone(), one.clone()])
+                match what {
+                    "vertices" => { for corner in [1u64, 4, 5] { commands.push(.Announce { at: VERTICES + corner * 32, value: 0x3F80_0000, adds: false }) } }
+                    "indices" => { for k in [(0u64, 0x1_0000u32), (8, 0x5_0001)] { commands.push(.Announce { at: VERTICES + 0x800 + k.0, value: k.1, adds: false }) } }
+                    _ => { commands.push(.Announce { at: PICTURE, value: 0xFF00_FF00, adds: false }) }
+                }
+                if again { add(mut commands, bound) }
+                commands.push(one)
+                b.g.submit(commands)?
+                let got = pixel(b.g.read(Slice { texture: target() })?, 30, 9)
+                if got != (if what == "texture" { [0u8, 255, 0, 255] } else { [0u8, 0, 255, 255] }) { wrong.push("$what${if again { ", set again" } else { "" }}") }
+                b.close()?
+            }
+        }
+        assert wrong == []
     } }
 }
 

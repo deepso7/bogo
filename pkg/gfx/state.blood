@@ -12,11 +12,23 @@ priv struct BoundImage { stage: Stage, slot: u32, view_: View }
 @derive(Copy)
 priv struct BoundTexels { stage: Stage, slot: u32, span: Span, format: Format, image: bool }
 
-/// A descriptor set as it was bound.
+/// A descriptor set as it was bound, with the buffers and places of its uniforms.
 @derive(Eq)
-struct Bound { layout: u64, set_: u64, offsets: Vec<u32> }
+struct Bound { layout: u64, set_: u64, buffers: Vec<u64>, offsets: Vec<u32> }
 
-priv fn unbound() -> [Bound; 3] { [Bound { layout: 0, set_: 0, offsets: [] }, Bound { layout: 0, set_: 0, offsets: [] }, Bound { layout: 0, set_: 0, offsets: [] }] }
+priv fn nothing_bound() -> Bound { Bound { layout: 0, set_: 0, buffers: [], offsets: [] } }
+priv fn unbound() -> [Bound; 3] { [nothing_bound(), nothing_bound(), nothing_bound()] }
+
+/// What was set since the last draw that got everything ready.
+@derive(Copy)
+struct News {
+    /// Vertex and index buffers, and how vertices are laid out.
+    vertices: bool = false
+    /// By `Stage.index`.
+    uniforms: [bool; 3] = [false; 3]
+    /// Textures, images and storage buffers.
+    resources: [bool; 3] = [false; 3]
+}
 
 struct State {
     colors: Vec<Slice>
@@ -51,6 +63,11 @@ struct State {
     ready: bool
     /// Whether the pipeline and dynamic state still hold, although a shader's resources changed.
     steady: bool
+    /// The program whose resources are ready in the open pass, except for what `news` says, and the moment
+    /// they were.
+    prepared: Option<u32>
+    prepared_at: u64
+    news: News
     shape: Shape
     restart: bool
     indexed: bool
@@ -74,7 +91,7 @@ fn State.new() -> State {
         colors: [], depth: .None, viewport: Viewport { width: 1.0, height: 1.0 }, scissor: Area { width: MAX_SIZE, height: MAX_SIZE }
         program: .None, compute: .None, attributes: [], streams: [], vertices: [Option<Span>.None for _ in 0..MAX_STREAMS]
         indices: .None, wide_indices: false, uniforms: [], constants: [], storage: [], textures: [], texels: [], images: [], raster: Raster {}, depth_state: Depth {}
-        blends: [], blend_constant: [0.0; 4], drawing: false, shared: [], ready: false, steady: false, shape: .Triangles, restart: false, indexed: false
+        blends: [], blend_constant: [0.0; 4], drawing: false, shared: [], ready: false, steady: false, prepared: .None, prepared_at: 0, news: News {}, shape: .Triangles, restart: false, indexed: false
         clear_colors: [.None; 8], clear_depth: .None, clear_stencil: .None, counting: false, query: .None, condition: .None, pipeline: 0
         compute_pipeline: 0, sets: unbound()
     }
@@ -84,6 +101,7 @@ fn State.new() -> State {
 fn State.forget_bound(mut s: State) {
     s.ready = false
     s.steady = false
+    s.prepared = .None
     s.pipeline = 0
     s.compute_pipeline = 0
     s.sets = unbound()
@@ -92,7 +110,7 @@ fn State.forget_bound(mut s: State) {
 /// After something else was bound for compute.
 fn State.forget_compute(mut s: State) {
     s.compute_pipeline = 0
-    s.sets[Stage.Compute.index()] = Bound { layout: 0, set_: 0, offsets: [] }
+    s.sets[Stage.Compute.index()] = nothing_bound()
 }
 
 /// Unsets everything in a range of guest memory that goes away.
@@ -112,6 +130,7 @@ fn State.forget(mut s: State, gone: Span) needs { Tiling } {
 priv fn Span.misses(gone: Span, t: Texture) -> bool needs { Tiling } { if (try t.span()) is .Ok(s) { !gone.overlaps(s) } else { false } }
 
 priv fn State.set_texels(mut s: State, new: BoundTexels) {
+    s.news.resources[new.stage.index()] = true
     for t in mut s.texels {
         if t.stage == new.stage && t.slot == new.slot && t.image == new.image {
             t = new
@@ -141,8 +160,37 @@ fn State.writes_depth(s: State) -> bool {
     d.on && d.write || d.stencil_on && (d.front.write_mask | d.back.write_mask) != 0
 }
 
+/// Whether something is set to what it already is. Programs do that a lot.
+priv fn State.has(s: State, c: Command) -> bool {
+    match c {
+        .SetViewport(v) => s.viewport == v
+        .SetScissor(a) => s.scissor == a
+        .SetProgram(p) => s.program == .Some(p)
+        .SetVertexLayout { attributes, streams } => s.attributes == attributes && s.streams == streams
+        .SetVertexBuffer { index, span } => s.vertices[index] == .Some(span)
+        .SetIndexBuffer { span, wide } => s.indices == .Some(span) && s.wide_indices == wide
+        .SetUniform { stage, slot, span } => {
+            for u in s.uniforms { if u.stage == stage && u.slot == slot { return u.span == span } }
+            false
+        }
+        .SetStorage { stage, slot, span } => {
+            for u in s.storage { if u.stage == stage && u.slot == slot { return u.span == span } }
+            false
+        }
+        .SetTexture { stage, slot, view_, sampler } => {
+            for t in s.textures { if t.stage == stage && t.slot == slot { return t.view_ == view_ && t.sampler == sampler } }
+            false
+        }
+        .SetRaster(r) => s.raster == r
+        .SetDepth(d) => s.depth_state == d
+        .SetBlend { targets, constant } => s.blends == targets && s.blend_constant == constant
+        _ => false
+    }
+}
+
 /// Commands that only change what later draws use.
 fn State.set(mut s: State, c: Command) {
+    if s.has(c) { return }
     s.ready = false
     if !(c is .SetUniform { .. } | .SetConstants { .. } | .SetStorage { .. } | .SetTexels { .. } | .SetImage { .. } | .SetImageTexels { .. } | .SetTexture { .. } | .SetVertexBuffer { .. } | .SetIndexBuffer { .. }) { s.steady = false }
     match c {
@@ -151,20 +199,27 @@ fn State.set(mut s: State, c: Command) {
         .SetProgram(p) => { s.program = .Some(p) }
         .SetComputeProgram(p) => { s.compute = .Some(p) }
         .SetVertexLayout { attributes, streams } => {
+            s.news.vertices = true
             s.attributes = attributes.clone()
             s.streams = streams.clone()
         }
-        .SetVertexBuffer { index, span } => { s.vertices[index] = .Some(span) }
+        .SetVertexBuffer { index, span } => {
+            s.news.vertices = true
+            s.vertices[index] = .Some(span)
+        }
         .SetIndexBuffer { span, wide } => {
+            s.news.vertices = true
             s.indices = .Some(span)
             s.wide_indices = wide
         }
         .SetConstants { stage, slot, bytes } => {
+            s.news.uniforms[stage.index()] = true
             s.uniforms = [u for u in s.uniforms if u.stage != stage || u.slot != slot]
             s.drop_constants(stage, slot)
             s.constants.push(BoundConstants { stage, slot, bytes: bytes.clone(), submission: 0, place: Place { buffer: 0, offset: 0, mapped: 0, room: 0 } })
         }
         .SetUniform { stage, slot, span } => {
+            s.news.uniforms[stage.index()] = true
             s.drop_constants(stage, slot)
             for u in mut s.uniforms {
                 if u.stage == stage && u.slot == slot {
@@ -175,6 +230,7 @@ fn State.set(mut s: State, c: Command) {
             s.uniforms.push(BoundUniform { stage, slot, span })
         }
         .SetStorage { stage, slot, span } => {
+            s.news.resources[stage.index()] = true
             for u in mut s.storage {
                 if u.stage == stage && u.slot == slot {
                     u.span = span
@@ -186,6 +242,7 @@ fn State.set(mut s: State, c: Command) {
         .SetTexels { stage, slot, span, format } => { s.set_texels(BoundTexels { stage, slot, span, format, image: false }) }
         .SetImageTexels { stage, slot, span, format } => { s.set_texels(BoundTexels { stage, slot, span, format, image: true }) }
         .SetImage { stage, slot, view_ } => {
+            s.news.resources[stage.index()] = true
             for t in mut s.images {
                 if t.stage == stage && t.slot == slot {
                     t.view_ = view_
@@ -195,6 +252,7 @@ fn State.set(mut s: State, c: Command) {
             s.images.push(BoundImage { stage, slot, view_ })
         }
         .SetTexture { stage, slot, view_, sampler } => {
+            s.news.resources[stage.index()] = true
             for t in mut s.textures {
                 if t.stage == stage && t.slot == slot {
                     t.view_ = view_

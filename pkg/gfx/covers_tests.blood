@@ -6,24 +6,26 @@ namespace gfx
 priv enum Twist {
     // Those that cover the target.
     None, Indexed, WideIndices, Base, Doubled, UpsideDown, CullsBack, OtherBuffer, Counted, NoAlpha, GuestVertices, LaterVertices
+    /// One of several levels; the memory of the others has something newer too.
+    FirstLevel, SecondLevel
     // Those that don't, or where it isn't sure.
     Shifted, Slanted, Small, Culled, TooNear, TooFar, Behind, Blended, Masked, Scissored, SmallViewport, DepthTested, StencilTested
     Discards, BranchDiscards, WritesBuffer, Instances, TwoTriangles, Strip, Uniform, Branches, PerInstance, ShortFormat
-    ReadsTarget, VerticesInTarget, GpuVertices, GpuIndices, TwoTargets, SecondLevel, SecondLayer, Mirrored, ClippedAway, CopyLands, ShaderWrites, SharesDepth, WritesInBranch
+    ReadsTarget, VerticesInTarget, GpuVertices, GpuIndices, TwoTargets, SecondLayer, SecondLevelScissored, Mirrored, ClippedAway, CopyLands, ShaderWrites, SharesDepth, WritesInBranch
     /// One of two targets is covered, but the shader doesn't write the other.
     WritesOne
 }
 
 /// Whether the move is skipped.
 priv fn Twist.is_covered(t: Twist) -> bool {
-    t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne
+    t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .FirstLevel | .SecondLevel
 }
 
-priv const ALL_TWISTS: [Twist; 49] = [
+priv const ALL_TWISTS: [Twist; 51] = [
     .None, .Indexed, .WideIndices, .Base, .Doubled, .UpsideDown, .CullsBack, .OtherBuffer, .Counted, .NoAlpha, .GuestVertices, .LaterVertices
     .Shifted, .Slanted, .Small, .Culled, .TooNear, .TooFar, .Behind, .Blended, .Masked, .Scissored, .SmallViewport, .DepthTested, .StencilTested
     .Discards, .BranchDiscards, .WritesBuffer, .Instances, .TwoTriangles, .Strip, .Uniform, .Branches, .PerInstance, .ShortFormat
-    .ReadsTarget, .VerticesInTarget, .GpuVertices, .GpuIndices, .TwoTargets, .SecondLevel, .SecondLayer, .Mirrored, .ClippedAway, .CopyLands, .ShaderWrites, .SharesDepth, .WritesInBranch, .WritesOne
+    .ReadsTarget, .VerticesInTarget, .GpuVertices, .GpuIndices, .TwoTargets, .FirstLevel, .SecondLevel, .SecondLevelScissored, .SecondLayer, .Mirrored, .ClippedAway, .CopyLands, .ShaderWrites, .SharesDepth, .WritesInBranch, .WritesOne
 ]
 
 priv const INDICES: u64 = VERTICES + 0x1000
@@ -101,6 +103,9 @@ priv fn branching_fragment() -> Shader {
 /// The target's memory as something else, which was drawn to before.
 priv fn older() -> Texture { target(TARGET, .R16Float) }
 
+/// In the memory of the second level, if there is one.
+priv fn below() -> Texture { Texture { height: 16, ..target(TARGET + 0x1000, .R16Float) } }
+
 priv fn whole_width(rows: u32) -> Area { Area { width: SIDE, height: rows } }
 
 /// What is in the target and in the older texture after the draw, and how many targets were covered.
@@ -146,7 +151,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
     b.write(SOURCE, large(one_pixel * 4.0, 0.0, 0.0, 1.0, 1.0))
     if t is .GpuIndices { b.write(SOURCE, [0, 0, 1, 0, 1, 0, 0, 0]) }
     let to = match t {
-        .SecondLevel => Texture { layout: .Tiled(0), levels: 2, ..target() }
+        .FirstLevel | .SecondLevel | .SecondLevelScissored => Texture { layout: .Tiled(0), levels: 2, ..target() }
         .SecondLayer => Texture { layout: .Tiled(0), layers: 2, ..target() }
         .NoAlpha => target(TARGET, .R11g11b10Float)
         _ => target()
@@ -164,7 +169,9 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
     let depth: Option<Slice> = if t is .DepthTested | .StencilTested { .Some(Slice { texture: target(DEPTH_TARGET, if t is .StencilTested { .D32FloatS8 } else { .D32Float }) }) } else { .None }
     if t is .StencilTested { depth = .Some(Slice { texture: Texture { at: DEPTH_TARGET, format: .D32FloatS8, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * 8 } } }) }
     if t is .SharesDepth { depth = .Some(Slice { texture: target(TARGET + 0x800, .D32Float) }) }
-    let colors: Vec<Slice> = [Slice { texture: to }]
+    let level: u32 = if t is .SecondLevel | .SecondLevelScissored { 1 } else { 0 }
+    let colors: Vec<Slice> = [Slice { texture: to, level }]
+    if to.levels > 1 { add(mut commands, [.SetTargets { colors: [Slice { texture: below() }], depth: .None }, .ClearColor { target: 0, value: color(0.0, 0.5, 0.0, 0.0) }]) }
     if t is .WritesOne {
         colors.push(Slice { texture: target(OTHER_TARGET) })
         add(mut commands, [.SetTargets { colors: [Slice { texture: target(OTHER_TARGET, .R16Float) }], depth: .None }, .ClearColor { target: 0, value: BLACK }])
@@ -196,6 +203,8 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .Blended => { commands.push(.SetBlend { targets: [Blend { on: true, target: .One }], constant: [0.0; 4] }) }
         .Masked => { commands.push(.SetBlend { targets: [Blend { write_mask: 7 }], constant: [0.0; 4] }) }
         .NoAlpha => { commands.push(.SetBlend { targets: [Blend { write_mask: 7 }], constant: [0.0; 4] }) }
+        .SecondLevel => { add(mut commands, [.SetViewport(Viewport { width: 16.0, height: 16.0 }), .SetScissor(Area { width: 16, height: 16 })]) }
+        .SecondLevelScissored => { add(mut commands, [.SetViewport(Viewport { width: 16.0, height: 16.0 }), .SetScissor(Area { width: 15, height: 16 })]) }
         .Scissored => { commands.push(.SetScissor(Area { width: 32, height: 31 })) }
         .SmallViewport | .ClippedAway => { commands.push(.SetViewport(Viewport { width: 31.0, height: 32.0 })) }
         .DepthTested => { add(mut commands, [.ClearDepth { depth: .Some(0.0), stencil: .None }, .SetDepth(Depth { on: true, compare: .Less })]) }
@@ -243,6 +252,10 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
     let before = b.g.work()
     b.g.submit(commands)?
     let out = b.g.read(Slice { texture: to })?
+    if to.levels > 1 {
+        out.append_copy(b.g.read(Slice { texture: to, level: 1 })?)
+        out.append_copy(b.g.read(Slice { texture: below() })?)
+    }
     if t is .Counted {
         b.g.wait_all()?
         assert word_at(b.read(COPY, 4), 0) == 1024

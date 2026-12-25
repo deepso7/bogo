@@ -118,7 +118,7 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if colors.len() == 0 && g.state.depth is .None { fail bad("there is no target to draw to") }
     // Finding the images can end the submission, so all of them come before anything is recorded.
     let images: Vec<u64> = []
-    for k in 0..colors.len() { images.push(g.image(colors[k].texture, g.state.clear_colors[k].is_some())?) }
+    for k in 0..colors.len() { images.push(g.image(colors[k].texture, g.state.clear_colors[k].is_some(), .Some(colors[k].level))?) }
     if g.state.depth is .Some(d) { images.push(g.image(d.texture, g.state.clears_depth(d))?) }
 
     let commands = g.commands()
@@ -345,7 +345,7 @@ priv fn Gpu.get_ready(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], r
     let found = [g.find_slots(program, s)? for s in new]
     g.put_resources_in_order(found, reads)?
     // For a target that the draw covers, a clear is as good as what is there.
-    for k in g.covered { g.state.clear_colors[k] = .Some([0; 4]) }
+    if !g.state.drawing { for k in g.covered { g.state.clear_colors[k] = .Some([0; 4]) } }
     g.work.covered += g.covered.len()
     g.enter_pass()?
     g.check_feedback(found)?
@@ -425,6 +425,7 @@ priv fn Gpu.vertex_reads(g: Gpu, indexed: bool, records: Option<Span>) -> Vec<Ac
 /// everything the draw or dispatch uses. After that nothing can. Stages not in `new` only have other uniforms.
 priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], reads: [Access], draws: bool) needs { Native, Tiling } fails { Error } {
     // Again if that changed what anything else may have, until all of it is ready at the same time.
+    let cleared: Vec<u64> = []
     for _ in 0..8 {
         let before = g.moment
         for r in reads { let _ = g.buffer(r.span)? }
@@ -434,11 +435,21 @@ priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [St
         if draws && !g.state.drawing {
             if g.few.is_some() && g.covering != .Move { g.covered = g.covered_targets(program, g.used_spans(program, stages, reads)?)? }
             for k in 0..g.state.colors.len() {
-                let t = g.state.colors[k].texture
-                if !g.covered.contains(k) { let _ = g.image(t, g.state.clear_colors[k].is_some())? } else { g.make_known(t)? }
+                let (t, level) = (g.state.colors[k].texture, g.state.colors[k].level)
+                if g.covered.contains(k) {
+                    if t.levels == 1 {
+                        g.make_known(t)?
+                        continue
+                    }
+                    // The other levels come now, and from then on this one has nothing until it's cleared.
+                    g.state.clear_colors[k] = .Some([0; 4])
+                    cleared.push(k)
+                }
+                let _ = g.image(t, g.state.clear_colors[k].is_some(), .Some(level))?
             }
             if g.state.depth is .Some(d) { let _ = g.image(d.texture, g.state.clears_depth(d))? }
         }
+        for k in cleared { if !g.covered.contains(k) { g.covered.push(k) } }
         if g.moment == before { return }
     }
     g.covered.clear()

@@ -504,3 +504,49 @@ test "important threads get a larger share, within what an app may ask for" {
     assert nice_for(DEFAULT_PRIORITY) == 0 && nice_for(28) == -8 && nice_for(59) == 7
     assert nice_for(0) == -10 && nice_for(LOWEST_PRIORITY) <= 19
 }
+
+/// A host thread that waits for `thread` of the kernel at `kernel`. `next` is what the wait answered, or
+/// `STILL_WAITS`.
+@repr(C) @derive(Copy)
+priv struct Waiter { h: host.Host, kernel: u64, ctx: u64, thread: u64, until: u64, next: u64 = STILL_WAITS }
+
+priv const STILL_WAITS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@c_fn("bogo_kernel_test_wait")
+priv fn wait_in_thread(at: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call, Records } {
+        let w = host.at<Waiter>(at).read()
+        let _ = host.C.mutex_lock(w.h.lock)
+        let next = wait_once(w.h, host.at<Fixed>(w.kernel).read(), w.kernel, w.ctx, w.thread, w.until)
+        host.at<Waiter>(at).write(Waiter { next, ..w })
+        let _ = host.C.mutex_unlock(w.h.lock)
+    } }
+    0
+}
+
+shareable extern service TestThread { @c_symbol("bogo_kernel_test_wait") fn wait() -> std.ffi.CFn<fn(u64) -> u64> }
+
+test "a wait that ends in a pause leaves the kernel to the others" {
+    provide { std.Unsafe, host.C, host.Entry, Entry, TestThread } { provide { host.Call } {
+        let r = rig()?
+        put(r, 8, 5)
+        let next = ask(mut r, 2, 0x34, [r.heap + 8, 2, 5, 1000]).next
+        assert next & 0xFF == BLOCK
+        let h = host.at<host.Host>(r.k.fixed.host).read()
+        let (kernel, ctx, at) = (host.allocate(std.mem.size_of<Kernel>())?, host.allocate(std.mem.size_of<image.Context>())?, host.allocate(std.mem.size_of<Waiter>())?)
+        host.at<Kernel>(kernel).write(r.k)
+        host.at<image.Context>(ctx).write(host.empty_context())
+        host.at<Waiter>(at).write(Waiter { h, kernel, ctx, thread: 2, until: next >> 8 })
+        host.pause(h.clock)
+        let id: u64 = 0
+        assert host.C.pthread_create(mut id, 0, TestThread.wait(), at) == 0
+        let _ = host.C.nanosleep(host.timespec(100_000_000), 0)
+        assert host.C.mutex_trylock(h.lock) == 0
+        assert host.at<Waiter>(at).read().next == STILL_WAITS
+        let _ = host.C.mutex_unlock(h.lock)
+        host.resume(h.clock)
+        for _ in 0..200u64 { if host.at<Waiter>(at).read().next == STILL_WAITS { let _ = host.C.nanosleep(host.timespec(10_000_000), 0) } }
+        let _ = host.C.mutex_lock(h.lock)
+        assert host.at<Waiter>(at).read().next == DONE && host.at<image.Context>(ctx).read().x[0] == TIMED_OUT.to_u64()
+    } }
+}

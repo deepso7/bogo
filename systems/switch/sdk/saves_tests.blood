@@ -394,19 +394,20 @@ priv fn Model.lose_parts(m: Model, l: Loss, part: u64) -> Model {
 
 @derive(Copy, Eq, Show)
 priv enum Act {
-    /// What an app does with the save before it starts a program, and what it may open then.
-    Recover
+    /// What a runner does with the save before it starts a program, and what it may open then. The app can do without
+    /// a folder there.
+    Recover, RecoverInApp
     Start
     /// Something new, the same again, or what was there before that.
     Commit, Again, Back
     Settle
 }
 
-priv const ACTS: [Act; 6] = [.Recover, .Start, .Commit, .Again, .Back, .Settle]
+priv const ACTS: [Act; 7] = [.Recover, .RecoverInApp, .Start, .Commit, .Again, .Back, .Settle]
 priv const PATH: str = "/somewhere/save"
 
 /// What can happen before a program has its save, and what then.
-priv fn Act.fits(a: Act, running: bool) -> bool { if a == .Start { true } else { running != (a == .Recover) } }
+priv fn Act.fits(a: Act, running: bool) -> bool { if a == .Start { true } else { running != (a is .Recover | .RecoverInApp) } }
 
 /// A disk and what is known about it. `last` is the commit that the program must get when it starts, but if it was
 /// killed while it made commit `tried`, that may be it too. No loss of the power may cost more than those after `sure`.
@@ -480,7 +481,7 @@ priv fn Search.first(mut s: Search, m: Model) -> Option<u64> needs { Searching }
     let key = m.plain_key(0)
     if s.starts.lookup(key) is .Some(known) { return if known == NEVER { .None } else { .Some(known) } }
     let d = m.again()
-    let place = on(mut d, NO_FAULT, NEVER) { => recover(PATH) }
+    let place = on(mut d, NO_FAULT, NEVER) { => recover(PATH, true) }
     let can = place.is_empty() || node_of(d.nodes[0].names, "save") is .Some(_)
     d = m.again()
     let began = can && on(mut d, NO_FAULT, NEVER) { => save_with(0).begin() }
@@ -589,7 +590,7 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
     let n = w.clone()
     n.trail.push(", $a")
     // An app does that in a new process.
-    if a == .Recover {
+    if a is .Recover | .RecoverInApp {
         n.memory = NOTHING_KNOWN
         n.synced = (false, false)
     }
@@ -613,8 +614,8 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
     let place = ""
     let done = on(mut n.m, fault, stop) { =>
         match a {
-            .Recover => {
-                place = recover(PATH)
+            .Recover | .RecoverInApp => {
+                place = recover(PATH, a == .Recover)
                 true
             }
             .Start => save.begin()
@@ -651,8 +652,9 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
         return calls
     }
     match a {
-        .Recover => {
+        .Recover | .RecoverInApp => {
             let got = n.in_place()
+            if a == .RecoverInApp && n.last == 0 && w.in_place() is .None && got is .Some(_) { s.complain(n, "a save that the program never made") }
             n.memory = NOTHING_KNOWN
             n.synced = (false, false)
             if place.is_empty() {
@@ -662,7 +664,7 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
             } else if got is .Some(g) && (g == n.last || n.tried != 0 && g == n.tried) {
                 n.last = g
                 n.tried = 0
-            } else if n.last != 0 || fault.count == 0 || n.m.nodes[0].names.any({ e => e.0.starts_with("save") }) { s.complain(n, "commit $got for those who open the save themselves") }
+            } else if n.last != 0 || a == .Recover && (fault.count == 0 || n.m.nodes[0].names.any({ e => e.0.starts_with("save") })) { s.complain(n, "commit $got for those who open the save themselves") }
         }
         .Start => {
             n.running = done
@@ -955,7 +957,7 @@ priv fn look(share: Share) -> Vec<str> needs { host.C, host.Entry, std.Unsafe, s
                 s.cramp(w, [.Settle, .Commit, .Start], [(.Commit, 6), (.Start, 4)], memory)
                 // There is nothing but a torn copy, and its one file fills the disk.
                 let empty = s.begin_with([torn(NEWER)], 0)
-                s.cramp(empty, [.Recover, .Start], [(.Recover, 1), (.Start, 1)], memory)
+                s.cramp(empty, [.Recover, .RecoverInApp, .Start], [(.Recover, 1), (.RecoverInApp, 1), (.Start, 1)], memory)
             }
             .Changing => {
                 let several: Vec<(Vec<Copy>, u64)> = [([NOW, NEW, NEWER], 5), ([OLD, NEXT], 3), ([NOW, NEW], 4)]
@@ -976,7 +978,7 @@ priv fn look(share: Share) -> Vec<str> needs { host.C, host.Entry, std.Unsafe, s
         }
         if share is .Old | .WithNew | .WithTorn | .Numbers {
             // Only the states themselves, not what a loss of the power made of them.
-            for w in s.queues[0].clone() { s.go_on(w, [.Recover, .Start], false, memory) }
+            for w in s.queues[0].clone() { s.go_on(w, [.Recover, .RecoverInApp, .Start], false, memory) }
         }
         std.sys.Stdio.eprintln("looked at $looked, ${[q.len() for q in s.queues]}, runs ${s.runs}, losses ${s.losses}, starts ${s.starts.len()}")
         for w in s.wrong { std.sys.Stdio.eprintln(w.clone()) }

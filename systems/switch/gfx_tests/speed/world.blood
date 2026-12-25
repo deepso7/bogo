@@ -1,0 +1,187 @@
+/// A picture with as much in it as a game's: a few passes with hundreds of draws each and many with one,
+/// hundreds of textures and vertex buffers, and materials that change every few draws.
+namespace gfx_tests.speed
+
+const DRAWS: u32 = 2000
+priv const PASSES: u32 = 60
+/// Passes with nearly all the draws.
+priv const LARGE: u32 = 4
+priv const MATERIALS: u32 = 80
+priv const TEXTURES_EACH: u32 = 8
+priv const PICTURES: u32 = MATERIALS * TEXTURES_EACH
+priv const MESHES: u32 = 150
+priv const VERTEX_SLOTS: u32 = 3
+
+const WORLD: u64 = 0x1_0000_0000
+priv const TARGETS: u64 = WORLD
+priv const PICTURES_AT: u64 = WORLD + 0x200_0000
+/// Two steps of buffers apart, so that each mesh has a buffer of its own.
+priv const MESHES_AT: u64 = WORLD + 0x400_0000
+priv const MESH_STEP: u64 = 0x2_0000
+priv const UNIFORMS_AT: u64 = WORLD + 0x600_0000
+const WORLD_BYTES: u64 = 0x800_0000
+
+/// Its vertex shader adds the first rows of its uniforms to the place, and the fragment shader adds up
+/// its textures and a uniform.
+priv fn add_program(mut g: gfx.Gpu, textures: u32) -> u32 needs { gfx.Native } fails { gfx.Error } {
+    let v = Writer.new(0)
+    let place = v.input(0)
+    for k in 0..VERTEX_SLOTS { place = v.sum(place, v.uniform(3 + k, k)) }
+    v.position(place)
+    v.output(0, place)
+    let f = Writer.new(1)
+    let at = f.input(0)
+    let color = f.uniform(3, 0)
+    for k in 0..textures { color = f.sum(color, f.sample(8 + k * 2, 1 + k, at)) }
+    f.output(0, color)
+    g.add_program(v.finish(.Vertex), .Some(f.finish(.Fragment)))?
+}
+
+priv fn side_target(k: u32) -> gfx.Texture { gfx.Texture { at: TARGETS + k.to_u64() * 0x4_0000, format: .Rgba8, width: 64, height: 64, layout: textures.block_linear(3) } }
+priv fn depth_target(k: u32) -> gfx.Texture { gfx.Texture { format: .D32Float, ..side_target(PASSES + k) } }
+priv fn picture(k: u32) -> gfx.Texture { gfx.Texture { at: PICTURES_AT + k.to_u64() * 0x4000, format: .Rgba8, width: 32, height: 32, levels: 4, layout: textures.block_linear(1) } }
+
+/// Opens the GPU with the world's programs and memory: also where the host has it, and the programs.
+fn world() -> (gfx.Gpu, u64, Vec<u32>) needs { gfx.Native } fails { gfx.Error, gfx_tests.Failed } {
+    let host = gfx.C.calloc(WORLD_BYTES, 1)
+    if host == 0 { fail gfx_tests.Failed { why: "no memory" } }
+    let g = gfx.Gpu.open(gfx.Options {})?
+    g.add_memory(gfx.Memory { span: gfx.Span { at: WORLD, bytes: WORLD_BYTES }, host })?
+    let programs: Vec<u32> = []
+    // Most textures aren't in shadow maps, which have one for holes.
+    for k in 0..8u32 { programs.push(add_program(mut g, if k == 0 { 1 } else { TEXTURES_EACH - k % 3 })?) }
+    (move g, host, move programs)
+}
+
+/// The commands of one picture. A `turn` apart, objects have moved: their uniforms are somewhere else.
+fn picture_of(programs: [u32], turn: u32) -> Vec<gfx.Command> {
+    let out: Vec<gfx.Command> = []
+    let number: u32 = 0
+    for pass in 0..PASSES {
+        out.push(.SetTargets { colors: [gfx.Slice { texture: side_target(pass) }], depth: if pass < LARGE { .Some(gfx.Slice { texture: depth_target(pass) }) } else { .None } })
+        out.push(.SetViewport(gfx.Viewport { y: 64.0, width: 64.0, height: -64.0 }))
+        out.push(.SetScissor(gfx.Area { width: 64, height: 64 }))
+        out.push(.ClearColor { target: 0, value: [0; 4] })
+        if pass < LARGE { out.push(.ClearDepth { depth: .Some(1.0), stencil: .None }) }
+        out.push(.SetDepth(gfx.Depth { on: pass < LARGE, write: pass < LARGE, compare: .LessEqual }))
+        out.push(.SetRaster(gfx.Raster { cull: .Back }))
+        out.push(.SetBlend { targets: [gfx.Blend {}], constant: [0.0; 4] })
+        let draws = if pass < LARGE { (DRAWS - (PASSES - LARGE)) / LARGE } else { 1 }
+        // What all of a pass has in common.
+        for stage in [gfx.Stage.Vertex, .Fragment] { out.push(uniform(stage, 3, 0, 1440)) }
+        for k in 0..draws {
+            object(mut out, programs, pass, k, number, turn)
+            number += 1
+        }
+        // The later passes read what the earlier ones drew.
+        if pass == LARGE { out.push(texture(8, side_target(0))) }
+    }
+    out.push(.Signal(1))
+    out
+}
+
+priv fn object(mut out: Vec<gfx.Command>, programs: [u32], pass: u32, k: u32, number: u32, turn: u32) {
+    // Six objects have the same material.
+    let material = (k / 6 + pass * 7) % MATERIALS
+    if k % 6 == 0 {
+        out.push(.SetProgram(programs[if pass == 0 { 0 } else { 1 + material % 7 }]))
+        out.push(.SetVertexLayout {
+            attributes: [gfx.Attribute { location: 0, format: .Rgb32Float }, gfx.Attribute { location: 1, buffer: 1, format: .Rgba8 }, gfx.Attribute { location: 2, buffer: 1, offset: 4, format: .Rg16Float }]
+            streams: [gfx.Stream { stride: 12 }, gfx.Stream { stride: 8 }]
+        })
+        for t in 0..(if pass == 0 { 1u32 } else { TEXTURES_EACH }) { out.push(texture(8 + t * 2, picture(material * TEXTURES_EACH + t))) }
+        out.push(uniform(.Fragment, 4, 0x1000 + material, 256))
+    }
+    let mesh = MESHES_AT + (number % MESHES).to_u64() * MESH_STEP
+    out.push(.SetVertexBuffer { index: 0, span: gfx.Span { at: mesh, bytes: 4096 } })
+    out.push(.SetVertexBuffer { index: 1, span: gfx.Span { at: mesh + 4096, bytes: 4096 } })
+    out.push(.SetIndexBuffer { span: gfx.Span { at: mesh + 8192, bytes: 1024 }, wide: false })
+    for slot in [4u32, 5] { out.push(uniform(.Vertex, slot, 0x2000 + (turn % 2 * DRAWS + number) * 2 + slot % 2, 256)) }
+    out.push(.DrawIndexed { shape: .Triangles, first: 0, count: 6, base: 0, instances: 1, first_instance: 0, restart: false })
+}
+
+priv fn uniform(stage: gfx.Stage, slot: u32, place: u32, bytes: u64) -> gfx.Command { .SetUniform { stage, slot, span: gfx.Span { at: UNIFORMS_AT + place.to_u64() * 256, bytes } } }
+
+priv fn texture(slot: u32, t: gfx.Texture) -> gfx.Command {
+    .SetTexture { stage: .Fragment, slot, view_: gfx.View { texture: t }, sampler: gfx.Sampler { shrink: .Linear, grow: .Linear, mix: .Linear } }
+}
+
+/// Writes the world's shaders.
+struct Writer { m: spirv.Module, s: gfx.Shader, set_: u32 }
+
+fn Writer.new(set_: u32) -> Writer { Writer { m: spirv.Module.new(), s: gfx.Shader { words: [] }, set_ } }
+
+fn Writer.vec4(mut w: Writer) -> spirv.Id {
+    let f = w.m.f32_type()
+    w.m.vector_type(f, 4)
+}
+
+fn Writer.sum(mut w: Writer, a: spirv.Id, b: spirv.Id) -> spirv.Id {
+    let of = w.vec4()
+    w.m.op(.FAdd, of, [a, b])
+}
+
+fn Writer.input(mut w: Writer, location: u32) -> spirv.Id {
+    let of = w.vec4()
+    let id = w.m.global(.Input, of)
+    w.m.decorate(id, .Location, .Some(location))
+    w.s.inputs.push(gfx.Port { location })
+    w.m.op(.Load, of, [id])
+}
+
+fn Writer.output(mut w: Writer, location: u32, value: spirv.Id) {
+    let of = w.vec4()
+    let id = w.m.global(.Output, of)
+    w.m.decorate(id, .Location, .Some(location))
+    w.s.outputs.push(gfx.Port { location })
+    w.m.act(.Store, [id, value])
+}
+
+fn Writer.position(mut w: Writer, value: spirv.Id) {
+    let of = w.vec4()
+    let id = w.m.global(.Output, of)
+    w.m.decorate(id, .BuiltIn, .Some(spirv.BuiltIn.Position.code()))
+    w.m.act(.Store, [id, value])
+}
+
+fn Writer.place(mut w: Writer, id: spirv.Id, binding: u32) {
+    w.m.decorate(id, .DescriptorSet, .Some(w.set_))
+    w.m.decorate(id, .Binding, .Some(binding))
+}
+
+/// The first row of a uniform buffer.
+fn Writer.uniform(mut w: Writer, slot: u32, binding: u32) -> spirv.Id {
+    let block = w.m.words_block_type(16)
+    let id = w.m.global(.Uniform, block)
+    w.place(id, binding)
+    w.s.uniforms.push(gfx.UniformSlot { slot, binding, bytes: 256 })
+    let u = w.m.u32_type()
+    let words = w.m.vector_type(u, 4)
+    let pointer = w.m.pointer_type(.Uniform, words)
+    let zero = w.m.u32(0)
+    let at = w.m.op(.AccessChain, pointer, [id, zero, zero])
+    let v = w.m.op(.Load, words, [at])
+    let of = w.vec4()
+    w.m.op(.Bitcast, of, [v])
+}
+
+fn Writer.sample(mut w: Writer, slot: u32, binding: u32, place: spirv.Id) -> spirv.Id {
+    let part = w.m.f32_type()
+    let image = w.m.texture_type(part, spirv.View { shape: .Plane }, false)
+    let of = w.m.sampled_type(image)
+    let id = w.m.global(.UniformConstant, of)
+    w.place(id, binding)
+    w.s.textures.push(gfx.TextureSlot { slot, binding })
+    let both = w.m.op(.Load, of, [id])
+    let zero = w.m.f32(0.0)
+    let color = w.vec4()
+    w.m.image_op(.ImageSampleExplicitLod, color, [both, place], spirv.Extra { level: .Some(zero) })
+}
+
+fn Writer.finish(move w: Writer, stage: spirv.Stage) -> gfx.Shader {
+    if stage is .Fragment { w.m.mode(.OriginUpperLeft, []) }
+    w.m.ret()
+    let s = w.s.clone()
+    s.words = w.m.finish(stage)
+    s
+}

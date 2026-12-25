@@ -126,6 +126,37 @@ test "a fragment shader counts pixels across draws and passes" {
     } }
 }
 
+test "without targets, draws and clears fail and the rest goes on" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let sums = b.g.add_compute(adding_compute())?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        b.write(SOURCE, squares(0))
+        b.write(UNIFORMS, words([3, 0, 0, 0, 100]))
+        b.g.submit(setup(target(), p, 192))?
+        // This clear waits for a draw that never comes, and is done all the same.
+        let none = Command.SetTargets { colors: [], depth: .None }
+        b.g.submit([.ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }, none.clone()])?
+        assert !b.g.has_targets()
+        let bad_ones: Vec<Command> = [draw(0, 6), .ClearColor { target: 0, value: BLACK }, .ClearDepth { depth: .Some(1.0), stencil: .None }]
+        for bad in bad_ones { assert (try b.g.submit([none.clone(), bad.clone()])).is_err() }
+        let commands: Vec<Command> = [.SetComputeProgram(sums)]
+        add(mut commands, add_to(SOURCE, COPY, 256, UNIFORMS))
+        add(mut commands, [
+            .CopyBuffer { from: Span { at: COPY, bytes: 256 }, to: RESULT }
+            .CopyFromTexture { from: Slice { texture: target() }, area: whole(), to: Pixels { at: PICTURE, stride: 128 } }, .Signal(1)
+        ])
+        b.g.submit(commands)?
+        b.g.wait(1)?
+        assert b.read(RESULT, 256) == squares(3) && pixel(b.read(PICTURE, 4096), 7, 7) == [255, 0, 0, 255]
+        b.g.submit([.SetTargets { colors: [Slice { texture: target() }], depth: .None }, draw(0, 6), .CopyFromTexture { from: Slice { texture: target() }, area: whole(), to: Pixels { at: PICTURE, stride: 128 } }, .Signal(2)])?
+        b.g.wait(2)?
+        assert pixel(b.read(PICTURE, 4096), 7, 7) == [0, 255, 0, 255]
+        b.close()?
+    } }
+}
+
 test "images that shaders write and read, then sampled, drawn to and copied" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?

@@ -184,7 +184,10 @@ priv const RED: u32 = 0xFF00_00FF
 priv const BLUE: u32 = 0xFFFF_0000
 
 priv fn add_box(r: Rig) -> u32 needs { host.C, std.Unsafe } fails { host.Error } {
-    let (vertex, fragment) = (bytes_of(BOX_VERTEX), bytes_of(BOX_FRAGMENT))
+    add_code(r, bytes_of(BOX_VERTEX), bytes_of(BOX_FRAGMENT))?
+}
+
+priv fn add_code(r: Rig, vertex: [u8], fragment: [u8]) -> u32 needs { host.C, std.Unsafe } fails { host.Error } {
     let at = host.allocate(MAX_SHADER_BYTES)?
     let _ = host.C.copy_in(at, vertex)
     let _ = host.C.copy_in(at + 0x1000, fragment)
@@ -477,7 +480,182 @@ test "a draw that fails doesn't stop the others" {
         wait_done(r, mut render, fence)
         assert shared_of(r.g).done == fence && shows(r, RED)
         assert render.said.contains("there is no program 77") && render.said.contains("SetVertexBuffer: 64 bytes at 4096 aren't in the guest's memory")
+        assert left_out_line(render.left_out, 1).contains("1 x SetVertexBuffer: 64 bytes at 4096 aren't in the guest's memory")
         assert render.gpu[0].messages() == ""
+    } }
+}
+
+test "commands that were left out are counted by what was wrong" {
+    let counts: Vec<(str, u64)> = []
+    for _ in 0..57 { count_in(mut counts, "Dispatch: no texture", 1) }
+    count_in(mut counts, "Draw: no program", 1)
+    count_in(mut counts, "Dispatch: no texture", 1)
+    assert left_out_line(counts, 150) == "graphics: left out in 150 pictures: 58 x Dispatch: no texture; 1 x Draw: no program"
+    // However many kinds there are, the line stays short and nothing is lost.
+    for k in 0..100u64 { count_in(mut counts, "kind $k", 1) }
+    let all: u64 = 0
+    for c in counts { all += c.1 }
+    assert counts.len() == MOST_KINDS + 1 && all == 159 && counts[MOST_KINDS] == ("something else", 94)
+}
+
+/// Two pictures: a clear and the box in the usual target, before and after something else in the same list. The
+/// first is read back to `EARLIER`, and the second to `RESULT`.
+priv const EARLIER: u64 = 0x7_0000
+
+/// What is where a picture was read back to: its left and right halves, or nothing if they aren't even.
+priv fn halves(r: Rig, at: u64) -> Option<(u32, u32)> needs { std.Unsafe } {
+    let pixels = host.at<u32>(r.memory + at)
+    let (left, right) = (pixels.read(), pixels.read_at(SIDE.to_u64() - 1))
+    for k in 0..SIDE.to_u64() * SIDE.to_u64() { if pixels.read_at(k) != (if k % SIDE.to_u64() < SIDE.to_u64() / 2 { left } else { right }) { return .None } }
+    .Some((left, right))
+}
+
+/// How a list goes on after its first picture.
+@derive(Copy, Eq, Show)
+priv enum Lost { OutsideMemory, NoTargets, FoundLate }
+
+test "without targets nothing is drawn, and what comes after still is" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let program = add_box(r)?
+        let _ = prepare(r.g, program, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        let ways: [Lost; 3] = [.OutsideMemory, .NoTargets, .FoundLate]
+        for way in ways {
+            let _ = host.C.set(r.memory + RESULT, 0, 0x1_8000)
+            put_box(r, RIGHT_HALF_RED)
+            let list = set_up(r, program)?
+            let one = DrawRecord { shape: 3, first: 0, count: 6, instances: 1, first_instance: 0 }
+            let read = ReadRecord { texture: target(r), to: r.memory + EARLIER, stride: SIDE * 4, unused: 0 }
+            assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [0.0, 0.0, 0.0, 1.0] }) && put(r.g, list, "draw", one) && put(r.g, list, "read_texture", read)
+            // A command that only fails when it runs, so that the list has run in part.
+            if way is .FoundLate { assert put(r.g, list, "draw_indexed", IndexedRecord { shape: 3, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: 0 }) }
+            let far = TextureRecord { at: 0x1000, ..target(r) }
+            let count: u32 = if way is .NoTargets { 0 } else { 1 }
+            assert put(r.g, list, "targets", TargetsRecord { color_count: count, has_depth: 0, colors: [far; 8], depth: far })
+            for _ in 0..40 { assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [1.0, 1.0, 1.0, 1.0] }) && put(r.g, list, "draw", one) }
+            // The same target as before still has its first picture, and then gets another.
+            assert put(r.g, list, "read_texture", ReadRecord { to: r.memory + EARLIER + 0x4000, ..read })
+            assert put(r.g, list, "targets", TargetsRecord { color_count: 1, has_depth: 0, colors: [target(r); 8], depth: target(r) })
+            assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [0.0, 0.0, 1.0, 1.0] }) && put(r.g, list, "draw", one)
+            assert put(r.g, list, "targets", TargetsRecord { color_count: count, has_depth: 0, colors: [far; 8], depth: far })
+            assert send_list(r.g, list).is_some()
+            run_next(mut render)
+            // The next list starts without targets.
+            let next = begin_list(r.g) ?? { fail host.bad("no list") }
+            for _ in 0..40 { assert put(r.g, next, "clear_color", ClearRecord { target: 0, color: [1.0, 1.0, 1.0, 1.0] }) && put(r.g, next, "draw", one) }
+            assert put(r.g, next, "read_texture", ReadRecord { to: r.memory + RESULT, ..read })
+            let fence = send_list(r.g, next) ?? 0
+            run_next(mut render)
+            wait_done(r, mut render, fence)
+            let (before, still, after) = (halves(r, EARLIER), halves(r, EARLIER + 0x4000), halves(r, RESULT))
+            assert "$way $before $still $after" == "$way ${Option.Some((0xFF00_0000u32, RED))} ${Option.Some((0xFF00_0000u32, RED))} ${Option.Some((BLUE, RED))}"
+            // The game's own commands, each once, and nothing about what stands for the bad targets.
+            let want: Vec<(str, u64)> = [("ClearColor: there are no targets", 80), ("Draw: there are no targets", 80)]
+            if way != .NoTargets { want.push(("SetTargets: 16384 bytes at 4096 aren't in the guest's memory", 2)) }
+            if way is .FoundLate { want.push(("DrawIndexed: an indexed draw without an index buffer", 1)) }
+            let counted = [c.clone() for c in render.left_out]
+            for w in want { assert "$way ${counted.any({ c => c == w })} $counted" == "$way true $counted" }
+            assert "$way ${counted.len()}" == "$way ${want.len()}"
+            render.left_out.clear()
+            assert render.gpu[0].messages() == ""
+        }
+    } }
+}
+
+/// The last targets of a list: the ones it started with, others, some outside of the guest's memory, or none.
+@derive(Copy, Eq, Show)
+priv enum Targets { Same, Other, Far, Empty }
+
+test "a list that is given up leaves the targets it would have had, or none" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let old = gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * 4 } } }
+        let other = gfx.Slice { texture: gfx.Texture { at: r.memory + EARLIER, ..old.texture } }
+        // One fails when it runs, and the other is refused before anything does.
+        let indexed: gfx.Command = .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: false }
+        let outside: gfx.Command = .SetVertexBuffer { index: 0, span: gfx.Span { at: 0x1000, bytes: 64 } }
+        let wrong: Vec<str> = []
+        for failing in [indexed.clone(), outside.clone()] {
+            for last in [gfx.Command.StopCounting, indexed.clone(), outside.clone()] {
+                let ways: [Targets; 4] = [.Same, .Other, .Far, .Empty]
+                for way in ways {
+                    // The older targets come from a list that ran, whatever happens to the next.
+                    for t in [other, old] { render.submit([.SetTargets { colors: [t], depth: .None }, .ClearColor { target: 0, value: [0; 4] }]) }
+                    let commands: Vec<gfx.Command> = []
+                    for _ in 0..20 { commands.push(failing.clone()) }
+                    let colors: Vec<gfx.Slice> = match way {
+                        .Same => [old]
+                        .Other => [other]
+                        .Far => [gfx.Slice { texture: gfx.Texture { at: 0x1000, ..old.texture } }]
+                        .Empty => []
+                    }
+                    commands.push(.SetTargets { colors, depth: .None })
+                    commands.push(last.clone())
+                    render.submit(commands)
+                    // The next list counts on them.
+                    render.submit([.ClearColor { target: 0, value: [0x3F80_0000; 4] }])
+                    let seen = [render.gpu[0].read(t)?[0] == 255 for t in [old, other]]
+                    if seen[0] != (way is .Same) || seen[1] != (way is .Other) { wrong.push("${name_of(failing)} ${name_of(last)} $way: $seen") }
+                }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert render.gpu[0].messages() == ""
+    } }
+}
+
+test "a list can be given up at its last command" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let good = gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * 4 } } }
+        let far = gfx.Slice { texture: gfx.Texture { at: 0x1000, ..good.texture } }
+        let start: gfx.Command = .SetTargets { colors: [good], depth: .None }
+        let indexed: gfx.Command = .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: false }
+        let outside: gfx.Command = .SetVertexBuffer { index: 0, span: gfx.Span { at: 0x1000, bytes: 64 } }
+        let none_after: gfx.Command = .SetTargets { colors: [far], depth: .None }
+        // Fifteen that fail and one more, some commands after them, how many are lost in all, and whether there are
+        // targets then. One without an index buffer fails when it runs, and after sixteen of those only the targets and
+        // the last command still run. What the check refuses is left out before, so it doesn't count as one of them.
+        let cases: Vec<(gfx.Command, gfx.Command, u64, u64, bool)> = [
+            (indexed.clone(), indexed.clone(), 0, 16, true), (outside.clone(), outside.clone(), 0, 16, true), (outside.clone(), none_after.clone(), 0, 16, false)
+            (indexed.clone(), indexed.clone(), 3, 18, true), (outside.clone(), none_after.clone(), 3, 16, false), (indexed.clone(), none_after.clone(), 0, 16, false)
+        ]
+        for c in cases {
+            let commands: Vec<gfx.Command> = [start.clone()]
+            for _ in 0..15 { commands.push(c.0.clone()) }
+            commands.push(c.1.clone())
+            for _ in 0..c.2 { commands.push(.StopCounting) }
+            render.submit(commands)
+            let all: u64 = 0
+            for l in render.left_out { all += l.1 }
+            assert "$all ${render.gpu[0].has_targets()} ${render.left_out}" == "${c.3} ${c.4} ${render.left_out}"
+            render.left_out.clear()
+        }
+        assert render.gpu[0].messages() == ""
+    } }
+}
+
+test "draws and dispatches without a usable program are counted each time" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let bad = add_code(r, [1, 2, 3], [4, 5, 6])?
+        let _ = prepare(r.g, bad, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        let draw: gfx.Command = .Draw { shape: .Triangles, first: 0, count: 3, instances: 1, first_instance: 0 }
+        // Again in a second list, when it's known that the program is refused.
+        for _ in 0..2 {
+            assert render.resolve([.SetProgram(bad), draw.clone(), draw.clone(), .SetComputeProgram(77), .Dispatch([1, 1, 1])]).is_empty()
+        }
+        let counts = [c.clone() for c in render.left_out]
+        assert counts == [("Draw: shader program $bad can't be used", 4), ("Dispatch: there is no program 77", 2)]
+        let fresh = Renderer.new(r.g)
+        fresh.open()
+        assert fresh.resolve([draw.clone()]).is_empty() && fresh.left_out.view_of().eq([("Draw: no program is set", 1)])
     } }
 }
 

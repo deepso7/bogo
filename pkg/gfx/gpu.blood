@@ -16,6 +16,9 @@ pub struct Gpu {
     slots: Vec<Slot>
     /// The number of the submission being recorded, or of the last one.
     submission: u64
+    /// When recording it started, and `PATIENCE_NS` except in tests.
+    started: u64
+    patience: u64
     /// What `read` waits for.
     kept: Vec<u8>
     /// The samples counted by finished submissions.
@@ -158,6 +161,9 @@ struct Place { buffer: u64, offset: u64, mapped: u64, room: u64 }
 /// work. With fewer than two pictures' worth, recording that one waits until the GPU is done with the
 /// last one, and then each rests while the other works.
 priv const SLOTS: u64 = 8
+/// How long to record before the GPU gets what there is, if it has nothing else to do. Sending costs some
+/// 0.1 ms on a phone.
+priv const PATIENCE_NS: u64 = 1_000_000
 priv const STREAM_BYTES: u64 = 0x40_0000
 priv const MEMORY_STEP: u64 = 4096
 priv const WAIT_NS: u64 = 30_000_000_000
@@ -232,7 +238,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 /// Opens the GPU. `vk.Calls` must be provided inside the other services.
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
-        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, kept: [], counted: 0
+        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
         images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
@@ -556,6 +562,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
     g.times.behind += g.times.waiting - waited
     g.submission += 1
+    g.started = g.now()
     g.moment += 1
     g.work.submissions += 1
     g.slots[next].submission = g.submission
@@ -605,6 +612,17 @@ fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } 
 fn Gpu.flush(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.end()?
     g.begin()?
+}
+
+/// Call this between two passes. Programs often wait for a whole list before they send the next, so the GPU
+/// would rest for as long as recording takes. It starts on the first passes instead, while the others are
+/// still recorded.
+fn Gpu.send_early(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if g.now() - g.started < g.patience { return }
+    // With one submission to go on with, it needn't be interrupted for more.
+    let busy: u64 = 0
+    for s in g.slots { if s.running && g.d.f.get_fence_status(g.d.at, s.fence) == vk.NOT_READY { busy += 1 } }
+    if busy <= 1 { g.flush()? }
 }
 
 /// Waits for a submission and those before it, and does what was left until then.

@@ -441,6 +441,41 @@ priv fn stripe(k: u64) -> Command { .SetUniform { stage: .Vertex, slot: 2, span:
 priv fn look(t: Texture) -> Command { .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: t }, sampler: Sampler {} } }
 priv fn all_of(c: [u8; 4]) -> Vec<u8> { [c[k % 4] for k in 0..4096u64] }
 
+test "a list goes to the GPU in parts while the rest is recorded" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let images: Vec<Vec<u8>> = []
+        for patience in [30_000_000_000u64, 0] {
+            let b = Bench.open()?
+            b.g.patience = patience
+            let flat = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+            let textured = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, box(-1.0, -1.0, -0.75, 1.0, 0.0, [0.0; 4]))
+            b.write(VERTICES + 4096, picture_box())
+            let middle = target(OTHER_TARGET)
+            let commands = setup(middle, flat, 192)
+            commands.push(.ClearColor { target: 0, value: BLACK })
+            // The two targets take turns, and each gets what the other had plus one more stripe.
+            for k in 0..8u32 {
+                let (to, from) = if k % 2 == 0 { (middle, target()) } else { (target(), middle) }
+                add(mut commands, [
+                    .SetTargets { colors: [Slice { texture: to }], depth: .None }, .SetProgram(textured), .SetVertexBuffer { index: 0, span: Span { at: VERTICES + 4096, bytes: 192 } }
+                    look(from), draw(0, 6), .SetProgram(flat), .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 192 } }
+                    move_(k.to_f32() * 0.25), paint(k.to_f32() / 7.0, 1.0), draw(0, 6)
+                ])
+            }
+            let before = b.g.work().submissions
+            b.g.submit(commands)?
+            let parts = b.g.work().submissions - before
+            assert if patience == 0 { parts > 1 } else { parts == 1 }
+            images.push(b.g.read(Slice { texture: target() })?)
+            b.close()?
+        }
+        for k in 0..8u32 { assert pixel(images[0], k * 4 + 1, 5) == [(k * 255 / 7).to_u8(), 255, 0, 255] || k * 255 % 7 != 0 }
+        assert pixel(images[0], 29, 5) == [255, 255, 0, 255]
+        assert images[0] == images[1]
+    } }
+}
+
 test "draws in one pass that each change only one thing" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?

@@ -7,13 +7,12 @@ namespace gfx
 
 priv const MARKS: u32 = 1024
 
-/// What the GPU did since the last `take_timings`, in nanoseconds.
+/// What the GPU did for the pictures it completed since the last `take_timings`, in nanoseconds.
 pub struct Timings {
     pub pictures: u64 = 0
-    /// From the start of the work to its end, without the gaps between submissions.
+    /// From the start of each submission's work to its end. What lies between submissions isn't known:
+    /// Vulkan doesn't promise that the clock runs on from one to the next.
     pub busy: u64 = 0
-    /// Between the end of one submission and the start of the next.
-    pub idle: u64 = 0
     /// In the order in which they first ran.
     pub parts: Vec<TimedPart> = []
 }
@@ -26,11 +25,13 @@ struct Timer {
     pools: Vec<u64> = []
     /// What ended at each mark of a slot.
     marks: Vec<Vec<str>> = []
+    /// Whether a slot's submission is the last of a picture.
+    ends: Vec<bool> = []
+    /// The parts of a picture whose last submission isn't done yet.
+    unfinished: Vec<(str, u64)> = []
     /// How often each part came in this picture, to tell passes with the same targets apart.
     seen: Map<str, u64>
     places: Map<str, u64>
-    /// When the last submission ended, in ticks, or 0.
-    last: u64 = 0
     so_far: Timings
 }
 
@@ -45,6 +46,7 @@ pub fn Gpu.time_parts(mut g: Gpu) -> bool needs { Native } fails { Error } {
         ok(g.d.f.create_query_pool(g.d.at, info, 0, out), "making a query pool")?
         g.timer.pools.push(load(out))
         g.timer.marks.push([])
+        g.timer.ends.push(false)
     }
     g.timer.on = true
     true
@@ -59,6 +61,7 @@ fn Gpu.start_marks(mut g: Gpu) needs { Native } {
     if !g.timer.on { return }
     let k = g.slot()
     g.timer.marks[k].clear()
+    g.timer.ends[k] = false
     g.d.f.cmd_reset_query_pool(g.slots[k].uploads, g.timer.pools[k], 0, MARKS)
     g.mark(g.slots[k].uploads, "")
 }
@@ -79,10 +82,12 @@ fn Gpu.mark(mut g: Gpu, commands: u64, what: str) needs { Native } {
     g.timer.marks[k].push(name)
 }
 
+/// Says that a picture ends with this submission.
 fn Gpu.mark_picture(mut g: Gpu) {
     if !g.timer.on { return }
     g.timer.seen = Map.new()
-    g.timer.so_far.pictures += 1
+    let k = g.slot()
+    g.timer.ends[k] = true
 }
 
 /// Adds up a submission that is done.
@@ -93,30 +98,32 @@ fn Gpu.read_marks(mut g: Gpu, k: u64) needs { Native } {
     let at = out.take(names.len() * 8)
     let result = g.d.f.get_query_pool_results(g.d.at, g.timer.pools[k], 0, names.len().to_u32(), names.len() * 8, at, 8, vk.QUERY_RESULT_64_BIT)
     if result != vk.SUCCESS { return }
-    let start: u64 = load(at)
-    // The GPU may take up a submission while the one before still runs.
-    if g.timer.last != 0 && start > g.timer.last { g.timer.so_far.idle += g.nanoseconds(start - g.timer.last) }
-    let now = std.num.max(start, g.timer.last)
-    for n in 1..names.len() {
-        let next: u64 = load(at + n * 8)
-        let ns = if next > now { g.nanoseconds(next - now) } else { 0 }
-        now = std.num.max(now, next)
-        g.timer.so_far.busy += ns
-        g.add_part(names[n], ns)
-    }
-    g.timer.last = now
+    let ticks: Vec<u64> = [load(at + n * 8) for n in 0..names.len()]
+    g.timer.add(names, ticks, g.d.time_bits, g.d.limits.timestamp_period.to_f64())
+    if g.timer.ends[k] { g.timer.end_picture() }
 }
 
-priv fn Gpu.nanoseconds(g: Gpu, ticks: u64) -> u64 { (ticks.to_f64() * g.d.limits.timestamp_period.to_f64()).to_u64() }
+/// Takes the marks of one submission, with a clock of so many bits and nanoseconds for a tick.
+fn Timer.add(mut t: Timer, names: [str], ticks: [u64], bits: u32, period: f64) {
+    for n in 1..names.len() { t.unfinished.push((names[n].clone(), (ticks_between(ticks[n - 1], ticks[n], bits).to_f64() * period).to_u64())) }
+}
 
-priv fn Gpu.add_part(mut g: Gpu, what: str, ns: u64) {
-    if g.timer.places.lookup(what) is .Some(n) {
-        g.timer.so_far.parts[n].runs += 1
-        g.timer.so_far.parts[n].ns += ns
-        return
+/// The clock starts again at 0 after its last bit.
+priv fn ticks_between(from: u64, to: u64, bits: u32) -> u64 { std.u64.wrapping_sub(to, from) & (std.u64.MAX >> (64 - bits)) }
+
+/// Counts a picture together with its parts.
+fn Timer.end_picture(mut t: Timer) {
+    t.so_far.pictures += 1
+    for (what, ns) in std.mem.take(mut t.unfinished) {
+        t.so_far.busy += ns
+        if t.places.lookup(what) is .Some(n) {
+            t.so_far.parts[n].runs += 1
+            t.so_far.parts[n].ns += ns
+            continue
+        }
+        t.places.insert(what.clone(), t.so_far.parts.len())
+        t.so_far.parts.push(TimedPart { what: what.clone(), runs: 1, ns })
     }
-    g.timer.places.insert(what.clone(), g.timer.so_far.parts.len())
-    g.timer.so_far.parts.push(TimedPart { what: what.clone(), runs: 1, ns })
 }
 
 fn Gpu.close_marks(mut g: Gpu) needs { Native } {

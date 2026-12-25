@@ -101,6 +101,21 @@ test "a commit that can't be stored keeps the last one" {
     }
 }
 
+test "a commit that fails changes neither the last one nor the working copy" {
+    provide { std.Unsafe, host.C, host.Entry, std.sys.Host, std.mem.Arena } {
+        let blocked = std.ffi.CStr.from_str("closed") ?? return assert false
+        with_new_save({ s, save =>
+            assert s.begin()
+            fill_folder("$save.work", "one")
+            assert s.commit() && s.settle() && s.begin()
+            // Nobody can read what is in this folder, so a copy would lose it.
+            assert host.C.mkdirat(s.beside.descriptor, blocked, 0o300) == 0 && s.beside.rename(["closed"], ["save.work", "closed"])
+            for _ in 0..3 { assert !s.commit() && text_in(save) == "one" && text_in("$save.work") == "one" }
+            assert s.beside.remove(["save.work", "closed"]) && s.commit() && s.begin() && text_in("$save.work") == "one" && is_tidy(s)
+        })?
+    }
+}
+
 test "a commit that never reached the disk whole is told from one that did" {
     provide { std.Unsafe, host.C, host.Entry, std.sys.Host } {
         for (left, expected) in [("two", "two"), ("tw", "one"), ("tvo", "one"), ("", "one")] {
@@ -113,7 +128,7 @@ test "a commit that never reached the disk whole is told from one that did" {
                 assert s.commit() && text_in(save) == "one"
                 // The process died while the second was on its way.
                 fill_folder("$save.part", "tw")
-                std.sys.Fs.write("$save${s.new_ones()[0].replace("save", "")}/file", std.bytes.of_str(left)) catch { _ => assert false }
+                std.sys.Fs.write("$save${(s.new_ones() ?? [])[0].replace("save", "")}/file", std.bytes.of_str(left)) catch { _ => assert false }
                 assert s.recover() && text_in(save) == expected && is_tidy(s)
             })?
         }
@@ -133,7 +148,7 @@ test "of commits that the disk refused, the newest whole one counts" {
                         fill_folder("$save.work", "$text$tail")
                         assert s.commit()
                         // Out of sight of the next commit's `settle`.
-                        let name = s.new_ones()[0].clone()
+                        let name = (s.new_ones() ?? [])[0].clone()
                         assert s.beside.rename([name.clone()], ["hidden${names.len()}"])
                         names.push(name)
                     }
@@ -142,7 +157,7 @@ test "of commits that the disk refused, the newest whole one counts" {
                         assert s.beside.rename(["hidden$n"], ["save.new.${hex16(n + 14)}.$digest"])
                         if spoil == ["one", "two", "three"][n] { std.sys.Fs.write("$save.new.${hex16(n + 14)}.$digest/file", b"thr") catch { _ => assert false } }
                     }
-                    assert s.next_number(s.new_ones()) == 17
+                    assert s.next_number(s.new_ones() ?? []) == 17
                     recover_save(save)
                     let _ = s.beside.remove_all(s.work())
                     assert text_in(save) == "$expected$tail" && (s.beside.list([]) ?? []).len() == 1

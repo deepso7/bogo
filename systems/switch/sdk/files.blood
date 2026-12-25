@@ -281,7 +281,7 @@ priv fn Call.open_save(c: Call) -> bool needs { host.Native, host.Entry } {
     if host.at<u32>(c.s.files + UNCHANGED).read() != 0 && c.count_open(READ | WRITE) == 0 && host.at<host.Root>(c.s.files).read_at(1).look(c.save().work()) == .Folder { return true }
     c.set_damaged(false)
     let ready = c.begin_save()
-    if !ready { c.log("warning: the save in $path can't be prepared: is the storage full?") }
+    if !ready { c.log("warning: the save in $path can't be prepared: is the storage full, or can't it be read?") }
     ready
 }
 
@@ -320,10 +320,12 @@ priv fn Call.set_unchanged(c: Call, on: bool) needs { std.Unsafe } { host.at<u32
 priv fn Call.save_exists(c: Call) -> bool needs { host.Native, host.Entry } {
     let path = host.read_c_text(c.s.save)
     if path.is_empty() { return false }
-    let root = c.open_folder(beside(path)) ?? return false
-    let found = root.look([std.path.file_name(path) ?? "save"])
-    root.close()
-    found == .Folder
+    // A program that hears of no save begins a new one, so it only does if there is none. The other two hold it
+    // while a commit takes its place.
+    ["", ".next", ".old"].any { ending =>
+        let found = host.look_outside("$path$ending")
+        found == .Folder || found == .Unknown
+    }
 }
 
 priv fn Call.unmount(c: Call) -> u64 needs { host.Native } {
@@ -425,9 +427,16 @@ priv fn Call.entry_type(c: Call) -> u64 needs { host.Native } {
     }
     match p.root.look(p.parts) {
         .Nothing => PATH_NOT_FOUND
+        .Unknown => c.cannot_look()
         .Folder => c.give(0, 0u32)
         .File(_) => c.give(0, 1u32)
     }
+}
+
+/// Not that nothing is there: a program could begin a new file in its place.
+priv fn Call.cannot_look(c: Call) -> u64 needs { host.Native } {
+    c.once("the system can't tell what is there: are too many files open?")
+    TOO_MANY_OPEN
 }
 
 /// Makes or removes the file or folder that register 0 names.
@@ -440,11 +449,14 @@ priv fn Call.change_entry(c: Call, what: FileCall) -> u64 needs { host.Native } 
     if p.is_top && !(what is .Clean) { return if what is .CreateFolder || what is .CreateFile { PATH_EXISTS } else { BAD_PATH } }
     c.with_change() {
         let found = p.root.look(p.parts)
+        if found == .Unknown { return c.cannot_look() }
         let is_file = found is .File(_)
         let makes = what is .CreateFile || what is .CreateFolder
         if makes {
             if found != .Nothing { return PATH_EXISTS }
-            if p.root.look(p.parts[..p.parts.len() - 1]) != .Folder { return PATH_NOT_FOUND }
+            let folder = p.root.look(p.parts[..p.parts.len() - 1])
+            if folder == .Unknown { return c.cannot_look() }
+            if folder != .Folder { return PATH_NOT_FOUND }
         } else if found == .Nothing || is_file != (what is .DeleteFile) { return PATH_NOT_FOUND }
         let done = match what {
             .CreateFile => {
@@ -489,8 +501,10 @@ priv fn Call.rename_entry(c: Call) -> u64 needs { host.Native } {
     if from.kind == ROM || to.kind == ROM { return READ_ONLY }
     if from.is_top || to.is_top { return BAD_PATH }
     c.with_change() {
-        if from.root.look(from.parts) == .Nothing || to.root.look(to.parts[..to.parts.len() - 1]) != .Folder { return PATH_NOT_FOUND }
-        if to.root.look(to.parts) != .Nothing { return PATH_EXISTS }
+        let (old, folder, new) = (from.root.look(from.parts), to.root.look(to.parts[..to.parts.len() - 1]), to.root.look(to.parts))
+        if old == .Unknown || folder == .Unknown || new == .Unknown { return c.cannot_look() }
+        if old == .Nothing || folder != .Folder { return PATH_NOT_FOUND }
+        if new != .Nothing { return PATH_EXISTS }
         // A folder can't go into itself; the program's mistake, not the disk's.
         if to.parts.len() > from.parts.len() && to.parts[..from.parts.len()] == from.parts[..] { return BAD_PATH }
         if from.root.rename(from.parts, to.parts) { SUCCESS } else { c.write_failed() }
@@ -524,9 +538,11 @@ priv fn Call.open_file(c: Call) -> u64 needs { host.Native } {
     if mode & (READ | WRITE) == 0 { return BAD_PATH }
     if p.kind == ROM && mode != READ { return READ_ONLY }
     if !host.can_write(c.guest, c.arg(0), 8) { return c.bad_pointer() }
-    if !(p.root.look(p.parts) is .File(_)) { return PATH_NOT_FOUND }
+    let found = p.root.look(p.parts)
+    if found == .Unknown { return c.cannot_look() }
+    if !(found is .File(_)) { return PATH_NOT_FOUND }
     let descriptor = p.root.open(p.parts, if mode & WRITE != 0 { .Change } else { .Read })
-    if descriptor < 0 { return PATH_NOT_FOUND }
+    if descriptor < 0 { return c.cannot_look() }
     let handle = c.locked() {
         for i in 0..MAX_OPEN {
             let old = c.open_at(i)
@@ -663,7 +679,9 @@ priv fn Call.open_list(c: Call) -> u64 needs { host.Native } {
     let what = c.arg32(2) & 3
     if what == 0 { return BAD_PATH }
     if !host.can_write(c.guest, c.arg(0), 8) { return c.bad_pointer() }
-    let items = p.root.list(p.parts) ?? return PATH_NOT_FOUND
+    let found = p.root.look(p.parts)
+    if found == .Nothing || found is .File(_) { return PATH_NOT_FOUND }
+    let items = p.root.list(p.parts) ?? return c.cannot_look()
     let wanted = [i.clone() for i in items if i.name.len() < ENTRY_NAME_BYTES && what & (if i.found == .Folder { FOLDERS } else { FILES }) != 0]
     let entries = host.allocate((wanted.len() + 1) * ENTRY_BYTES) ?? return TOO_MANY_OPEN
     for n in 0..wanted.len() { write_entry(entries + n * ENTRY_BYTES, wanted[n]) }

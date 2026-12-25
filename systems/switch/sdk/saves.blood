@@ -28,20 +28,27 @@ fn Save.new_ones(s: Save) -> Option<Vec<str>> needs { host.C, std.Unsafe } {
     .Some(out)
 }
 
-/// Puts `save.next`, which is on the disk already, in the place of `save`. False if the disk refuses.
+/// Puts `save.next`, which is on the disk already, in the place of `save`. False if the disk refuses, or if
+/// nobody can tell what is there: the only save must not pass for a missing one.
 priv fn Save.replace(s: Save) -> bool needs { host.C, std.Unsafe } {
     let r = s.beside
-    if r.look(s.place(".next")) == .Folder {
+    let (next, now) = (r.look(s.place(".next")), r.look(s.place("")))
+    if next == .Unknown || now == .Unknown { return false }
+    if next == .Folder {
         // A half-removed `.old` is of no use any more. `save` itself is, until `.next` takes its place.
         if !r.remove_all(s.place(".old")) { return false }
-        if r.look(s.place("")) == .Folder && !r.rename(s.place(""), s.place(".old")) { return false }
+        if now == .Folder && !r.rename(s.place(""), s.place(".old")) { return false }
         if !r.rename(s.place(".next"), s.place("")) { return false }
-        // Before `.old` loses its files: until then the disk may still call that one `save`.
-        let _ = r.keep_folder([])
+    }
+    match r.look(s.place(".old")) {
+        .Nothing => return true
+        .Unknown => return false
+        _ => {}
     }
     // No step here leads to this, but `.old` would be all there is.
-    if r.look(s.place("")) != .Folder && r.look(s.place(".old")) == .Folder { return r.rename(s.place(".old"), s.place("")) }
-    r.remove_all(s.place(".old"))
+    if next != .Folder && now != .Folder { return r.rename(s.place(".old"), s.place("")) }
+    // Before `.old` loses its files: until then the disk may still call that one `save`.
+    r.keep_folder([]) && r.remove_all(s.place(".old"))
 }
 
 /// Puts the last commit on the disk and in its place, if that hasn't happened yet. If the disk refuses,
@@ -56,20 +63,22 @@ fn Save.settle(s: Save) -> bool needs { host.C, std.Unsafe } {
     if names.len() > 1 {
         // The older ones go once the newest is safe, and for good before it loses its number: the next
         // start would take one of them for a later commit.
-        let _ = r.keep_folder([])
+        if !r.keep_folder([]) { return false }
         for n in 0..names.len() - 1 { if !r.remove_all([names[n].clone()]) { return false } }
-        let _ = r.keep_folder([])
+        if !r.keep_folder([]) { return false }
     }
     if !r.rename([newest], s.place(".next")) { return false }
     let _ = r.keep_folder([])
     s.replace()
 }
 
-/// The same for whatever the last run left. Call this before anything looks at the save.
+/// The same for whatever the last run left. Call this before anything looks at the save. A commit that can't
+/// be read stays, and then this answers false: it may be the last one, and whole.
 fn Save.recover(s: Save) -> bool needs { host.C, std.Unsafe } {
     let r = s.beside
     for name in s.new_ones() ?? return false {
-        if r.digest([name.clone()]) is .Some(d) && name.ends_with(".${hex16(d)}") { continue }
+        let found = r.digest([name.clone()]) ?? return false
+        if name.ends_with(".${hex16(found)}") { continue }
         if !r.remove_all([name.clone()]) { return false }
     }
     s.settle() && r.remove_all(s.place(".part"))
@@ -95,6 +104,7 @@ fn Save.next_number(s: Save, names: [str]) -> u64 {
 fn Save.begin(s: Save) -> bool needs { host.C, std.Unsafe } {
     let r = s.beside
     if !s.recover() { return false }
+    // This fails if there is a save after all.
     if r.look(s.place("")) != .Folder && !r.make_folder(s.place("")) { return false }
     r.remove_all(s.work()) && r.copy_all(s.place(""), s.work())
 }

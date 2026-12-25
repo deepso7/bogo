@@ -1,8 +1,8 @@
 /// Files below a folder. A path is a list of names, and each step opens one of them and never follows
 /// a link, so no name and no link can lead out of the folder.
 ///
-/// Nothing here says why something failed: the C library's `errno` has another name on each system.
-/// Whoever needs to know looks first, with `look`.
+/// What isn't there is never mixed up with what can't be looked at, such as when open files run out:
+/// whoever took the second for the first would make something new in its place.
 namespace host
 
 /// An open folder. The descriptor is -1 when there is none.
@@ -13,6 +13,8 @@ pub struct Root { descriptor: i32, arm: u32 }
 pub enum Found {
     /// Also for a link, or anything else that is neither a file nor a folder.
     Nothing
+    /// Something may be there, but the system can't tell right now.
+    Unknown
     /// With its size.
     File(u64)
     Folder
@@ -39,6 +41,18 @@ priv const AT_NO_LINK: i32 = 0x100
 priv const FOLDER_MODE: u32 = 0x1F8
 priv const FILE_MODE: u32 = 0x1B0
 
+/// Instead of a descriptor: nothing is there, or nobody can tell.
+priv const GONE: i32 = -1
+priv const UNKNOWN: i32 = -2
+
+priv fn why(e: std.os.Errno) -> i32 {
+    match e.code {
+        // No such name, a file or a link on the way, a name longer than any can be.
+        2 | 20 | 40 | 36 => GONE
+        _ => UNKNOWN
+    }
+}
+
 /// Flags that differ between machines: (only a folder, not through a link).
 priv fn path_flags(arm: bool) -> (i32, i32) { if arm { (0x4000, 0x8000) } else { (0x1_0000, 0x2_0000) } }
 
@@ -54,24 +68,24 @@ pub fn Root.exists(r: Root) -> bool { r.descriptor >= 0 }
 pub fn Root.close(r: Root) needs { C } { if r.exists() { let _ = C.close(r.descriptor) } }
 
 priv fn open_at(dir: i32, name: str, flags: i32) -> i32 needs { C } {
-    with_name(name) { path => C.openat(dir, path, flags | O_CLOEXEC, FILE_MODE) }
+    with_name(name) { path => C.try_openat(dir, path, flags | O_CLOEXEC, FILE_MODE) catch { e => why(e) } }
 }
 
-/// -1 for a name with a zero byte in it.
+/// `GONE` for a name with a zero byte in it.
 priv fn with_name(name: str, f: std.ffi.CStr -> i32) -> i32 {
     provide { std.mem.Arena } {
-        let path = std.ffi.CStr.from_str(name) ?? return -1
+        let path = std.ffi.CStr.from_str(name) ?? return GONE
         f(path)
     }
 }
 
-/// A descriptor of the folder that `parts` names, or -1. The caller closes it.
+/// A descriptor of the folder that `parts` names, `GONE` or `UNKNOWN`. The caller closes it.
 priv fn Root.open_folder(r: Root, parts: [str]) -> i32 needs { C } {
     let (only_folder, no_link) = path_flags(r.arm != 0)
-    if !r.exists() { return -1 }
+    if !r.exists() { return GONE }
     let dir = open_at(r.descriptor, ".", only_folder)
     for p in parts {
-        if dir < 0 { return -1 }
+        if dir < 0 { return dir }
         let next = open_at(dir, p, only_folder | no_link)
         let _ = C.close(dir)
         dir = next
@@ -79,18 +93,18 @@ priv fn Root.open_folder(r: Root, parts: [str]) -> i32 needs { C } {
     dir
 }
 
-/// Calls `f` with the folder that holds the last of `parts`, and that name. -1 if there is no such
-/// folder.
+/// Calls `f` with the folder that holds the last of `parts`, and that name. `GONE` or
+/// `UNKNOWN` if it can't be opened.
 priv fn Root.beside(r: Root, parts: [str], f: |i32, std.ffi.CStr| -> i32) -> i32 needs { C } {
-    if parts.len() == 0 { return -1 }
+    if parts.len() == 0 { return GONE }
     let dir = r.open_folder(parts[..parts.len() - 1])
-    if dir < 0 { return -1 }
+    if dir < 0 { return dir }
     let out = with_name(parts[parts.len() - 1]) { name => f(dir, name) }
     let _ = C.close(dir)
     out
 }
 
-/// A descriptor of a file, or -1. `Replace` makes the file if it isn't there and empties it if it is.
+/// A descriptor of a file, or less than 0. `Replace` makes the file if it isn't there and empties it if it is.
 pub fn Root.open(r: Root, parts: [str], use: Use) -> i32 needs { C } {
     let flags = path_flags(r.arm != 0).1 | O_CLOEXEC | match use {
         .Read => 0
@@ -109,9 +123,20 @@ pub fn Root.open(r: Root, parts: [str], use: Use) -> i32 needs { C } {
 /// What is there. The folder itself for no parts.
 pub fn Root.look(r: Root, parts: [str]) -> Found needs { C } {
     if parts.len() == 0 { return if r.exists() { .Folder } else { .Nothing } }
-    let found: Found = .Nothing
-    let _ = r.beside(parts) { dir, name =>
+    let found: Found = .Unknown
+    let code = r.beside(parts) { dir, name =>
         found = look_at(dir, name, r.arm != 0)
+        0
+    }
+    if code == GONE { .Nothing } else { found }
+}
+
+/// What is at a path of the system's own. This works without a descriptor to spare.
+pub fn look_outside(path: str) -> Found needs { C, Entry, std.Unsafe } {
+    let arm = is_arm64()
+    let found: Found = .Nothing
+    let _ = with_name(path) { name =>
+        found = look_at(AT_CWD, name, arm)
         0
     }
     found
@@ -120,7 +145,9 @@ pub fn Root.look(r: Root, parts: [str]) -> Found needs { C } {
 /// `struct stat` in 8-byte words. The type is in the mode, whose place differs; the size's doesn't.
 priv fn look_at(dir: i32, name: std.ffi.CStr, arm: bool) -> Found needs { C } {
     let stat: [u64; 32] = [0; 32]
-    if C.fstatat(dir, name, mut stat, AT_NO_LINK) != 0 { return .Nothing }
+    let code = C.try_fstatat(dir, name, mut stat, AT_NO_LINK) catch { e => why(e) }
+    if code == GONE { return .Nothing }
+    if code < 0 { return .Unknown }
     let mode = if arm { stat[2] } else { stat[3] }
     match mode >> 12 & 0xF {
         8 => .File(stat[6])
@@ -147,17 +174,12 @@ pub fn Root.remove(r: Root, parts: [str]) -> bool needs { C } {
     r.beside(parts) { dir, name => if C.unlinkat(dir, name, 0) == 0 { 0 } else { C.unlinkat(dir, name, AT_FOLDER) } } == 0
 }
 
-/// Removes everything there, or nothing if nothing is. False if something is left.
+/// Removes everything there, or nothing if nothing is. False if something is left, or may be.
 pub fn Root.remove_all(r: Root, parts: [str]) -> bool needs { C, std.Unsafe } {
     if r.look(parts) == .Folder { for i in r.list_everything(parts) ?? [] { let _ = r.remove_all(below(parts, i.name)) } }
     let _ = r.remove(parts)
-    let left = false
-    let _ = r.beside(parts) { dir, name =>
-        let stat: [u64; 32] = [0; 32]
-        left = C.fstatat(dir, name, mut stat, AT_NO_LINK) == 0
-        0
-    }
-    !left
+    let stat: [u64; 32] = [0; 32]
+    r.beside(parts) { dir, name => C.try_fstatat(dir, name, mut stat, AT_NO_LINK) catch { e => why(e) } } == GONE
 }
 
 /// Replaces a file at `to`. The caller has looked whether it may.
@@ -166,44 +188,69 @@ pub fn Root.rename(r: Root, from: [str], to: [str]) -> bool needs { C } {
 }
 
 /// The files and folders in a folder, by name. `.None` if it isn't one or can't be read, which is not the
-/// same as an empty one: a copy of it would lose what is in it.
+/// same as an empty one. Anything else in it, such as a link, is left out.
 pub fn Root.list(r: Root, parts: [str]) -> Option<Vec<Item>> needs { C, std.Unsafe } {
     if r.look(parts) != .Folder { return .None }
     let out: Vec<Item> = []
-    for i in r.list_everything(parts)? { if i.found != .Nothing { out.push(Item { name: i.name.clone(), found: i.found }) } }
+    for i in r.list_everything(parts)? {
+        if i.found == .Unknown { return .None }
+        if i.found != .Nothing { out.push(Item { name: i.name.clone(), found: i.found }) }
+    }
     out.sort_by { a, b => a.name.cmp(b.name) }
     .Some(out)
 }
 
-/// The start of `struct dirent` before the name, on 64-bit machines.
-priv const ENTRY_NAME: u64 = 19
+/// The same for whoever needs all of it: `.None` too if something would be left out, for a copy would
+/// lose that.
+priv fn Root.list_whole(r: Root, parts: [str]) -> Option<Vec<Item>> needs { C, std.Unsafe } {
+    let out = r.list_everything(parts)?
+    if out.any({ i => i.found == .Nothing || i.found == .Unknown }) { return .None }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    .Some(out)
+}
 
-/// Links and the like too, as `.Nothing`. Names that aren't UTF-8 are left out.
+/// `struct linux_dirent64`: where its size is, and its name, which ends with a zero.
+priv const ENTRY_SIZE: u64 = 16
+priv const ENTRY_NAME: u64 = 19
+priv const LIST_BYTES: u64 = 0x8000
+
+/// Links and the like too, as `.Nothing`, and so are names that aren't UTF-8, which are changed to be.
 priv fn Root.list_everything(r: Root, parts: [str]) -> Option<Vec<Item>> needs { C, std.Unsafe } {
-    let out: Vec<Item> = []
     let dir = r.open_folder(parts)
     if dir < 0 { return .None }
-    // It owns the descriptor from now on.
-    let stream = C.fdopendir(dir)
-    if stream == 0 {
-        let _ = C.close(dir)
-        return .None
-    }
+    let out = list_open(dir, r.arm != 0)
+    let _ = C.close(dir)
+    out
+}
+
+/// `.None` if any part of the list can't be read.
+priv fn list_open(dir: i32, arm: bool) -> Option<Vec<Item>> needs { C } {
+    let out: Vec<Item> = []
+    let bytes = Vec.zeroed_u8(LIST_BYTES)
     while true {
-        let entry = C.readdir(stream)
-        if entry == 0 { break }
-        let bytes = c_bytes(entry + ENTRY_NAME)
-        let name = std.bytes.to_str(bytes) ?? continue
-        if name == "." || name == ".." { continue }
-        let found: Found = .Nothing
-        let _ = with_name(name) { n =>
-            found = look_at(dir, n, r.arm != 0)
-            0
+        let n = C.list_folder(if arm { 61 } else { 217 }, dir.to_i64(), mut bytes)
+        if n < 0 { return .None }
+        if n == 0 { return .Some(out) }
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let end = at + ENTRY_NAME
+            while bytes[end] != 0 { end += 1 }
+            let raw = bytes[at + ENTRY_NAME..end]
+            let name = std.text.from_utf8_lossy(raw)
+            let is_text = std.bytes.of_str(name) == raw
+            at += bytes[at + ENTRY_SIZE].to_u64() | bytes[at + ENTRY_SIZE + 1].to_u64() << 8
+            if name == "." || name == ".." { continue }
+            let found: Found = .Nothing
+            if is_text {
+                let _ = with_name(name) { n =>
+                    found = look_at(dir, n, arm)
+                    0
+                }
+            }
+            out.push(Item { name, found })
         }
-        out.push(Item { name: name.clone(), found })
     }
-    let _ = C.closedir(stream)
-    .Some(out)
+    .None
 }
 
 /// `parts` with one more name.
@@ -227,7 +274,7 @@ pub fn Root.copy_all(r: Root, from: [str], to: [str]) -> bool needs { C, std.Uns
 }
 
 priv fn Root.copy_folder(r: Root, from: [str], to: [str], room: u64) -> bool needs { C, std.Unsafe } {
-    let items = r.list(from) ?? return false
+    let items = r.list_whole(from) ?? return false
     if !r.make_folder(to) { return false }
     for i in items {
         let (a, b) = (below(from, i.name), below(to, i.name))
@@ -256,7 +303,7 @@ priv fn Root.copy_file(r: Root, from: [str], to: [str], room: u64) -> bool needs
 
 /// Puts everything below a folder on the disk. False if the disk refuses.
 pub fn Root.keep_all(r: Root, parts: [str]) -> bool needs { C, std.Unsafe } {
-    let items = r.list(parts) ?? return false
+    let items = r.list_whole(parts) ?? return false
     for i in items {
         let kept = if i.found == .Folder { r.keep_all(below(parts, i.name)) } else { r.keep_file(below(parts, i.name)) }
         if !kept { return false }
@@ -278,7 +325,7 @@ pub fn Root.digest(r: Root, parts: [str]) -> Option<u64> needs { C, std.Unsafe }
 @overflow(wrap)
 priv fn Root.digest_below(r: Root, parts: [str], path: str) -> Option<u64> needs { C, std.Unsafe } {
     let sum = std.hash.xxh64(std.bytes.of_str(path), 0)
-    let items = r.list(parts) ?? return .None
+    let items = r.list_whole(parts) ?? return .None
     for i in items {
         let (there, name) = (below(parts, i.name), "$path/${i.name}")
         sum += if i.found == .Folder { r.digest_below(there, name) ?? return .None } else { r.digest_file(there, name) ?? return .None }

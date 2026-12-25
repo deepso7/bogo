@@ -44,6 +44,48 @@ test "a folder that can't be read isn't an empty one" {
     }
 }
 
+test "a list that breaks off isn't a shorter one" {
+    provide { std.Unsafe, C, Entry, std.sys.Host } {
+        in_folder({ r, _ =>
+            assert r.make_folder(["a"])
+            let open = with_name("a") { name => C.openat(r.descriptor, name, path_flags(r.arm != 0).0, 0) }
+            assert list_open(open, r.arm != 0) == .Some([])
+            // The system answers with an error for a folder that is gone, which `readdir` calls the end.
+            assert r.remove(["a"]) && list_open(open, r.arm != 0) is .None
+            let _ = C.close(open)
+            // More names than one answer of the system holds.
+            assert r.make_folder(["b"])
+            for n in 0..2000u64 { assert r.make_file(["b", "a name that is long enough $n"], 0) }
+            assert (r.list(["b"]) ?? []).len() == 2000
+        })?
+    }
+}
+
+test "what can't be looked at isn't missing" {
+    provide { std.Unsafe, C, Entry, std.sys.Host } {
+        in_folder({ r, _ =>
+            let made = with_name("closed") { name => C.mkdirat(r.descriptor, name, 0o300) }
+            assert made == 0 && r.look(["closed", "a"]) == .Unknown && r.look(["nothing", "a"]) == .Nothing
+            // Nobody knows whether it is gone.
+            assert !r.remove_all(["closed", "a"]) && r.remove_all(["nothing", "a"])
+        })?
+    }
+}
+
+test "a copy with something left out is none" {
+    provide { std.Unsafe, C, Entry, Links, std.sys.Host } {
+        in_folder({ r, path =>
+            assert r.make_folder(["a"]) && r.make_folder(["b"]) && r.make_file(["a", "f"], 1)
+            // A name that isn't UTF-8, and a link.
+            let made = provide { std.mem.Arena } { C.openat(r.descriptor, std.ffi.CStr.from_bytes([0x61, 0x2F, 0xFF]) ?? c"", 1 | O_CREATE, FILE_MODE) }
+            let _ = C.close(made)
+            assert made >= 0 && r.list(["a"]) == .Some([Item { name: "f", found: .File(1) }])
+            provide { std.mem.Arena } { assert Links.symlink(c"f", std.ffi.CStr.from_str("$path/b/link") ?? c"") == 0 }
+            assert !r.copy_all(["a"], ["c"]) && r.digest(["a"]) is .None && !r.copy_all(["b"], ["d"]) && r.digest(["b"]) is .None
+        })?
+    }
+}
+
 test "the digest tells what is in a folder" {
     provide { std.Unsafe, C, Entry, std.sys.Host } {
         in_folder({ r, _ =>

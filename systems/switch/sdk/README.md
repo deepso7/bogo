@@ -86,7 +86,7 @@ Storage that can't sync a file or a folder at all says so with EINVAL or the lik
 
 **What that rests on:** the disk keeps what `fsync` said is kept. Names in a folder may change in any order until then.
 
-**How it was tested:** `saves_tests.blood` runs all of this on a disk that is made up. At every call for it the program is killed, the call fails once or all calls like it do, and the power goes, with every combination of what the disk may have kept. The same content is committed twice, and earlier content again. It starts from every state that this bogo or an older one leaves, and goes on from what it finds. The test looks at the first states only; raise `MOST` there after a change of `saves.blood`. Real programs were killed too, in qemu and in the app. No device has had its power cut.
+**How it was tested:** `saves_tests.blood` runs all of this on a disk that is made up. At every call for it the program is killed, the call fails once or all calls like it do, and the power goes, with every combination of what the disk may have kept. The same content is committed twice, and earlier content again. It starts from every state that this bogo or an older one leaves. The tests each look at a fixed share of that; `Share.Deep` there also goes on from what it finds, for minutes: use it after a change of `saves.blood`. Real programs were killed too, in qemu and in the app. No device has had its power cut.
 
 A thread, "bogo saves", puts the new save on the disk with `fsync` and then in its place, `save`. If the next commit comes first, it does that itself. The old way did all of it on the thread that asked. In the app on the emulator, five commits a second of two files of 64 KB and an empty one:
 

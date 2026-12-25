@@ -42,8 +42,7 @@ struct Files {
     /// What the program is told that its save can hold, and the journal behind it.
     size: u64
     journal: u64
-    /// See `Save.loose`.
-    loose: u64
+    memory: Memory
     mounts: [Mount; 16]
     open: [OpenFile; 1024]
     lists: [List; 64]
@@ -161,7 +160,7 @@ fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
     let nothing = Mount { kind: NOTHING, unused: 0, name: [0; 16] }
     let closed = OpenFile { descriptor: -1, generation: 0, mode: 0, kind: 0, users: 0, closing: 0 }
     host.at<Files>(s.files).write(Files {
-        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unchanged: 0, size: SAVE_BYTES, journal: SAVE_BYTES, loose: 0
+        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unchanged: 0, size: SAVE_BYTES, journal: SAVE_BYTES, memory: NOTHING_KNOWN
         mounts: [nothing; 16], open: [closed; 1024], lists: [List { entries: 0, count: 0, next: 0, generation: 0 }; 64]
     })
 }
@@ -172,8 +171,8 @@ priv const DAMAGED: u64 = 16
 priv const UNCHANGED: u64 = 20
 priv const SIZE: u64 = 24
 priv const JOURNAL: u64 = 32
-priv const LOOSE: u64 = 40
-priv const MOUNTS: u64 = 48
+priv const MEMORY: u64 = 40
+priv const MOUNTS: u64 = 56
 priv const OPEN: u64 = MOUNTS + 16 * 24
 priv const LISTS: u64 = OPEN + 1024 * 24
 
@@ -317,7 +316,7 @@ priv fn beside(path: str) -> str {
 fn Call.save(c: Call) -> Save needs { std.Unsafe } { save_of(c.s) }
 
 /// Once its folder is open.
-fn save_of(s: Fixed) -> Save needs { std.Unsafe } { save_in(host.at<host.Root>(s.files).read_at(1), host.read_c_text(s.save), s.files + LOOSE) }
+fn save_of(s: Fixed) -> Save needs { std.Unsafe } { save_in(host.at<host.Root>(s.files).read_at(1), host.read_c_text(s.save), s.files + MEMORY) }
 
 priv fn Call.set_damaged(c: Call, on: bool) needs { std.Unsafe } { host.at<u32>(c.s.files + DAMAGED).write(if on { 1 } else { 0 }) }
 
@@ -332,10 +331,7 @@ fn Call.save_exists(c: Call) -> bool needs { host.Native, host.Entry, host.Disk 
     c.with_save() { c.settled() {
         let folder = host.at<host.Root>(c.s.files).read_at(1)
         if folder.exists() { return c.save().exists() }
-        let root = host.open_root(beside(path)) ?? return host.look_outside(beside(path)) != .Nothing
-        let found = save_in(root, path, 0).exists()
-        root.close()
-        found
+        exists_at(path)
     } }
 }
 
@@ -549,7 +545,7 @@ priv fn Call.open_file(c: Call) -> u64 needs { host.Native, host.Disk } {
     let mode = c.arg32(2) & 7
     if mode & (READ | WRITE) == 0 { return BAD_PATH }
     if !host.can_write(c.guest, c.arg(0), 8) { return c.bad_pointer() }
-    if p.kind == ROM { return if mode == READ { c.open_place(p, mode) } else { READ_ONLY } }
+    if p.kind == ROM { return c.open_place(p, mode) }
     // No other thread may mount the save between the opening and the record of it: `open_save` counts those.
     c.with_save() {
         match c.place(1) {
@@ -560,6 +556,7 @@ priv fn Call.open_file(c: Call) -> u64 needs { host.Native, host.Disk } {
 }
 
 priv fn Call.open_place(c: Call, p: Place, mode: u32) -> u64 needs { host.Native, host.Disk } {
+    if p.kind == ROM && mode != READ { return READ_ONLY }
     let found = p.root.look(p.parts)
     if found == .Unknown { return c.cannot_look() }
     if !(found is .File(_)) { return PATH_NOT_FOUND }

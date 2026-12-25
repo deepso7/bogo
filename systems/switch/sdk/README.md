@@ -46,7 +46,7 @@ Names go through `host.Root`, which opens one folder at a time and follows no li
 
 `rom` is read where it is. Many threads can read at once: the lock is only held to find the file.
 
-A save is worked on in `save.work`, a copy. `Commit` copies that to `save.part` and renames it to `save.new.`, a growing number, and a digest of every name and byte in it. From then on the new save counts, and the program goes on. If a write fails, the next commit fails too, instead of storing half of it.
+A save is worked on in `save.work`, a copy. `Commit` copies that to `save.part` and renames it to `save.new.`, a number from the clock, and a digest of every name and byte in it. From then on the new save counts, and the program goes on. If a write fails, the next commit fails too, instead of storing half of it.
 
 The copy is made again only if something may have changed since the last commit, or if a file of the save is still open: some programs mount and unmount their save for every file they look at. Every call that can change the copy goes through `with_change`, which notes it first, under the lock that a commit and a mount take too. Unmounting without a commit gives up what was written since.
 
@@ -62,8 +62,10 @@ What is promised once `Commit` has answered that it worked:
 Why nothing can do worse. These hold after every single step, whatever fails or stops:
 
 - A copy of the save is the folder `save`, or one with a number. It is never changed, and only `save.part`, once it is complete, becomes one.
-- The last commit is the newest copy that is whole: the highest number first, then `save`. One that was cut off doesn't match the digest in its name. If a copy can't be read, no older one is taken for it: the mount fails, and the next try looks again. Numbers begin again once the last copy is `save`. If the power goes before the disk has that name, that copy comes back with its number beside a newer one that wasn't confirmed, and either may be taken.
+- The last commit is the newest copy that is whole: the highest number first, then `save`. One that was cut off doesn't match the digest in its name. If a copy can't be read, no older one is taken for it: the mount fails, and the next try looks again.
+- A number is the time in nanoseconds, or one more than the highest there is, so none is used twice. If somebody sets the clock back and then the power goes, a copy that the disk still has under a higher number can win over a newer one that wasn't confirmed yet.
 - A copy is confirmed once `fsync` has worked for its files, and then for the folder that has its name. Until then nothing older is removed or renamed. So there is always a confirmed copy, except of a save that never had one.
+- What has to go is renamed to `save.gone`, which nobody reads, and then deleted. A copy that doesn't match its digest goes first, whatever else fails: it may take the room that the program needs to start.
 - When the last commit is confirmed, the others are removed, and then it is renamed to `save`. If another one had a number, the disk has to confirm their removal before that, since `save` counts as the oldest.
 
 | What is there | The last commit | Confirmed |
@@ -76,9 +78,15 @@ Why nothing can do worse. These hold after every single step, whatever fails or 
 
 While the disk refuses, a commit removes the one before it if this process made that one and the disk never confirmed it, or the storage would fill up. A disk that always refuses keeps one more copy for each start.
 
+Storage that can't sync a file or a folder at all says so with EINVAL or the like. What it answers first counts for the whole run: once it has worked, such an error is a failure like any other.
+
+**Who opens the save without the SDK:** the test program's file functions and the SD card's service open the folder `save` itself. Before a program starts, `recover_save` finishes what the last run left and answers what they may open. If the last commit can't be put in its place, that is nothing: the log says so, the program starts, and the SDK's functions find the commit where it is. A program that uses only its SD card has no such commits, so it always gets its folder, unless that can't even be listed.
+
+**What isn't covered:** after `fsync` failed with EIO, Linux may answer the next one with success, although the data never got there. The older copy is removed then. If the power goes before Linux has written the data some other way, the save is damaged. It was the same before saves had numbers, and takes a disk that fails and a loss of power.
+
 **What that rests on:** the disk keeps what `fsync` said is kept. Names in a folder may change in any order until then.
 
-**How it was tested:** `saves_tests.blood` runs all of this on a disk that is made up. At every call for it the program is killed, the call fails once or all calls like it do, and the power goes, with every combination of what the disk may have kept. It starts from every state that this bogo or an older one leaves, and goes on from what it finds. The test looks at the first states only; raise `MOST` there after a change of `saves.blood`. Real programs were killed too, in qemu and in the app. No device has had its power cut.
+**How it was tested:** `saves_tests.blood` runs all of this on a disk that is made up. At every call for it the program is killed, the call fails once or all calls like it do, and the power goes, with every combination of what the disk may have kept. The same content is committed twice, and earlier content again. It starts from every state that this bogo or an older one leaves, and goes on from what it finds. The test looks at the first states only; raise `MOST` there after a change of `saves.blood`. Real programs were killed too, in qemu and in the app. No device has had its power cut.
 
 A thread, "bogo saves", puts the new save on the disk with `fsync` and then in its place, `save`. If the next commit comes first, it does that itself. The old way did all of it on the thread that asked. In the app on the emulator, five commits a second of two files of 64 KB and an empty one:
 

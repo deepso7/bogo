@@ -39,7 +39,7 @@ priv fn with_new_save(f: |Save, str| -> ()) needs { host.C, host.Disk, host.Entr
     defer std.r#test.TempDir.close_quiet(move temp)
     let path = temp.path().clone()
     let r = host.open_root(path)?
-    f(Save { beside: r, name: "save", loose: host.allocate(8)? }, "$path/save")
+    f(Save { beside: r, name: "save", memory: host.allocate(std.mem.size_of<Memory>())? }, "$path/save")
     r.close()
 }
 
@@ -190,7 +190,7 @@ test "of commits that the disk refused, the newest whole one counts" {
                         if spoil == ["one", "two", "three"][n] { std.sys.Fs.write("$save.new.${hex16(n + 14)}.$digest/file", b"thr") catch { _ => assert false } }
                     }
                     assert (s.numbered((s.copies() ?? [])[0]) ?? (0, 0)).0 == 16
-                    recover_save(save)
+                    assert recover_save(save) == save
                     let _ = s.beside.remove_all(s.work())
                     assert text_in(save) == "$expected$tail" && (s.beside.list([]) ?? []).len() == 1
                 })?
@@ -207,8 +207,27 @@ test "what a run left is finished before the next one looks" {
             assert s.commit()
             // As when the process dies between the two renames of an earlier commit.
             assert s.beside.remove_all(["save"]) && text_in(save) == ""
-            recover_save(save)
+            assert recover_save(save) == save
             assert text_in(save) == "one"
+        })?
+    }
+}
+
+test "only a save that is in its place may be opened without the SDK" {
+    provide { std.Unsafe, host.C, host.Disk.System, host.Entry, std.sys.Host } {
+        with_new_save({ s, save =>
+            // Nobody has ever saved here, so whoever opens it can say that it isn't there.
+            assert recover_save("") == "" && recover_save(save) == save && recover_save("$save/nothing/save") == "$save/nothing/save"
+            assert s.begin()
+            fill_folder("$save.work", "one")
+            // A file is in the way of the last commit.
+            assert s.commit() && s.beside.remove(["save"]) && s.beside.make_file(["save"], 0)
+            assert recover_save(save) == "" && s.exists() && s.begin() && text_in("$save.work") == "one"
+            assert s.beside.remove(["save"]) && recover_save(save) == save && text_in(save) == "one"
+            // Only the first commit was made, and the power went before the disk had all of it.
+            let _ = s.beside.remove_all(["save"])
+            fill_folder("$save.new.${hex16(1)}.${hex16(1)}", "tor")
+            assert recover_save(save) == save && s.beside.list(["save"]) == .Some([])
         })?
     }
 }

@@ -57,11 +57,19 @@ priv fn why(e: std.os.Errno) -> i32 {
 priv fn path_flags(arm: bool) -> (i32, i32) { if arm { (0x4000, 0x8000) } else { (0x1_0000, 0x2_0000) } }
 
 pub fn open_root(path: str) -> Root needs { Disk, C, Entry, std.Unsafe } fails { Error } {
-    let arm = is_arm64()
-    let descriptor = open_at(AT_CWD, path, path_flags(arm).0)
-    if descriptor < 0 { fail bad("can't open the folder $path") }
-    Root { descriptor, arm: if arm { 1 } else { 0 } }
+    let root = try_root(path)
+    if !root.exists() { fail bad("can't open the folder $path") }
+    root
 }
+
+/// The same for whoever has to know why there is none; see `is_missing`.
+pub fn try_root(path: str) -> Root needs { Disk, C, Entry, std.Unsafe } {
+    let arm = is_arm64()
+    Root { descriptor: open_at(AT_CWD, path, path_flags(arm).0), arm: if arm { 1 } else { 0 } }
+}
+
+/// Whether `try_root` found no such folder, and not just no way to open it now.
+pub fn Root.is_missing(r: Root) -> bool { r.descriptor == GONE }
 
 pub fn Root.exists(r: Root) -> bool { r.descriptor >= 0 }
 
@@ -338,23 +346,46 @@ priv fn why_not_kept(e: std.os.Errno) -> Kept {
     }
 }
 
-/// Puts what an open file or folder holds on the disk, and closes it.
-priv fn keep_open(fd: i32) -> Kept needs { Disk } {
-    if fd < 0 { return .Refused }
+/// What a storage has said so far about files and about folders. Some can only tell for one of the two.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Syncs { pub files: u32, pub folders: u32 }
+
+pub const NOT_ASKED: Syncs = Syncs { files: 0, folders: 0 }
+priv const WORKS: u32 = 1
+priv const CANNOT: u32 = 2
+
+/// Storage that can't tell never could. If it says so now and then, that is a failure like any other.
+priv fn believe(mut before: u32, answer: Kept) -> Kept {
+    if answer == .Refused { return answer }
+    let now = if answer == .Safe { WORKS } else { CANNOT }
+    let fits = before == 0 || before == now
+    if before != WORKS { before = now }
+    if fits { answer } else { .Refused }
+}
+
+priv fn sync_open(fd: i32) -> Kept needs { Disk } {
     let code = Disk.sync(fd) catch { e => 0 - e.code }
-    Disk.close(fd)
     if code < 0 { why_not_kept(std.os.Errno { code: 0 - code }) } else { .Safe }
 }
 
+/// Puts what an open file or folder holds on the disk, and closes it.
+priv fn keep_open(fd: i32, mut before: u32) -> Kept needs { Disk } {
+    if fd < 0 { return .Refused }
+    let kept = sync_open(fd)
+    if kept == .Unable { kept = sync_open(fd) }
+    Disk.close(fd)
+    believe(mut before, kept)
+}
+
 /// Puts everything below a folder on the disk.
-pub fn Root.keep_all(r: Root, parts: [str]) -> Kept needs { Disk } {
+pub fn Root.keep_all(r: Root, parts: [str], mut syncs: Syncs) -> Kept needs { Disk } {
     let items = r.list_whole(parts) ?? return .Refused
     let kept: Kept = .Safe
     for i in items {
-        kept = kept.with(if i.found == .Folder { r.keep_all(below(parts, i.name)) } else { keep_open(r.open(below(parts, i.name), .Read)) })
+        kept = kept.with(if i.found == .Folder { r.keep_all(below(parts, i.name), mut syncs) } else { keep_open(r.open(below(parts, i.name), .Read), mut syncs.files) })
         if kept == .Refused { return kept }
     }
-    kept.with(r.keep_folder(parts))
+    kept.with(r.keep_folder(parts, mut syncs))
 }
 
 /// A number that stands for every name and byte below a folder. `.None` if something can't be read.
@@ -388,4 +419,4 @@ priv fn Root.digest_file(r: Root, parts: [str], path: str, mut bytes: [u8]) -> O
 }
 
 /// Puts a folder's own list of names on the disk.
-pub fn Root.keep_folder(r: Root, parts: [str]) -> Kept needs { Disk } { keep_open(r.open_folder(parts)) }
+pub fn Root.keep_folder(r: Root, parts: [str], mut syncs: Syncs) -> Kept needs { Disk } { keep_open(r.open_folder(parts), mut syncs.folders) }

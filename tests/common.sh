@@ -118,12 +118,12 @@ build_app() {
     # Clang's own runtime library and headers come from the NDK too: a distribution's clang has none
     # for Android.
     android_flags="--sysroot='$llvm/sysroot' -resource-dir='$(newest "$llvm/lib/clang")' --rtlib=compiler-rt --unwindlib=none"
-    write_compiler cc-android "$android_flags -landroid -laaudio"
+    write_compiler cc-android "$android_flags -landroid -laaudio -lmediandk"
     BLOOD_CC=$WORK/cc-android build android.main --target android-arm64 -o "$WORK/runner"
     # The same program again, linked as a library. Not with `--emit cdylib`: there Blood wraps each
     # function that C calls so that a failure inside returns 0, and the program would go on as if
     # nothing had happened. The wrapper also makes every system call slower.
-    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio"
+    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio -lmediandk"
     BLOOD_CC=$WORK/cc-app build android.main --target android-arm64 -o "$WORK/libbogo.so"
     build_apk
     check_symbols "$WORK/runner" "$WORK/libbogo.so"

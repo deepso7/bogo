@@ -5,7 +5,7 @@
 build_app() {
     app=$1 app_files=/sdcard/Android/data/$1/files
     android_flags="--sysroot='$llvm/sysroot' -resource-dir='$(newest "$llvm/lib/clang")' --rtlib=compiler-rt --unwindlib=none"
-    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio"
+    write_compiler cc-app "$android_flags -shared -Wl,--undefined=ANativeActivity_onCreate -landroid -laaudio -lmediandk"
     BLOOD_CC=$WORK/cc-app build android.main --target android-arm64 -o "$WORK/libbogo.so"
     sed "s/android:label=\"bogo\"/android:label=\"$2\"/" "$root/apps/android/AndroidManifest.xml" >"$WORK/AndroidManifest.xml"
     "$BUILD_TOOLS/aapt2" compile -o "$WORK/resources.zip" --dir "$root/apps/android/res"

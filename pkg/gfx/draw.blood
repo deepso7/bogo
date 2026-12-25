@@ -553,8 +553,8 @@ fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: TextureSlot) -> BoundTexture fa
     for t in g.state.textures {
         if t.stage != stage || t.slot != slot.slot { continue }
         if misfit(t.view_, slot).is_some() {
-            // Without a comparison in the sampler, comparing is undefined in Vulkan. This gives 1.
-            return BoundTexture { view_: stand_in(slot), sampler: Sampler { compare: .Some(t.sampler.compare ?? .Always), ..t.sampler }, ..t }
+            let (view_, sampler) = stand_in(slot, t.sampler.compare)
+            return BoundTexture { view_, sampler, instead_of: .Some(t.view_), ..t }
         }
         let format = t.view_.texture.format
         // Games copy depth to colour textures and compare with those. Vulkan only does it with depth.
@@ -565,15 +565,54 @@ fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: TextureSlot) -> BoundTexture fa
     fail bad("no texture is bound to slot ${slot.slot} of the $stage shader")
 }
 
-/// What is wrong with a texture if the shader gets another in its place. Programs leave any texture where a shader has
-/// one that it then doesn't look into, so that mustn't cost the draw.
-priv fn misfit(v: View, s: TextureSlot) -> Option<str> {
+/// Why a texture can't be what a shader has in a slot.
+@derive(Copy, Eq)
+enum Misfit { NoDepth, OtherNumber, OtherSamples, OtherShape, NoCube }
+
+/// Programs leave any texture where a shader has one that it then doesn't look into, so none may cost the draw. What
+/// passes here is what `shape_range` can make a view of.
+fn misfit(v: View, s: TextureSlot) -> Option<Misfit> {
     let t = v.texture
-    if s.compares && !(t.format.is_depth() || t.format is .R32Float | .R16) { return .Some("the shader compares with a ${t.format} texture, which has no depth") }
-    let left = t.layers - v.layer
-    if t.form is .Plane && s.shape is .Cube | .Cubes && (!t.can_be_cube() || left < 6) { return .Some("a texture of ${t.width} by ${t.height} with ${t.layers} layers isn't a cube") }
+    if s.compares && !(t.format.is_depth() || t.format is .R32Float | .R16) { return .Some(.NoDepth) }
+    if t.format.storage().number != s.number { return .Some(.OtherNumber) }
+    if s.multisampled != (t.samples > 1) { return .Some(.OtherSamples) }
+    if t.form != s.shape.form() { return .Some(.OtherShape) }
+    if s.shape is .Cube | .Cubes && (!t.can_be_cube() || t.layers - v.layer < 6) { return .Some(.NoCube) }
     .None
 }
+
+fn Misfit.text(m: Misfit, t: Texture, s: TextureSlot) -> str {
+    match m {
+        .NoDepth => "the shader compares with a ${t.format} texture, which has no depth"
+        .OtherNumber => "a texture is ${t.format}, but the shader reads ${s.number}"
+        .OtherSamples => "a texture has ${t.samples} samples, and the shader expects ${if s.multisampled { "several" } else { "one" }}"
+        .OtherShape => "a texture is a ${t.form}, but the shader uses a ${s.shape}"
+        .NoCube => "a texture of ${t.width} by ${t.height} with ${t.layers} layers isn't a cube"
+    }
+}
+
+/// What a shader sees instead of a texture that doesn't fit: depth that is as far away as can be, or 0 in all parts.
+/// One pixel is every pixel, and six layers do for a cube. The program's sampler could answer with a border, so only
+/// its comparison counts. Without one, comparing is undefined in Vulkan, and here it gives 1.
+fn stand_in(s: TextureSlot, compare: Option<Compare>) -> (View, Sampler) {
+    let format: Format = if s.compares { .D16 } else { match s.number { .Float => .Rgba8, .Int => .Rgba8Sint, .Uint => .Rgba8Uint } }
+    let form = s.shape.form()
+    let layers: u32 = if form is .Volume { 1 } else { 6 }
+    let texture = Texture { at: NOT_GUEST, format, form, width: 1, height: 1, layers, samples: if s.multisampled { 4 } else { 1 }, layout: .Linear { stride: 256 } }
+    (View { texture }, Sampler { compare: if s.compares { .Some(compare ?? .Always) } else { .None }, wrap_x: .Edge, wrap_y: .Edge, wrap_z: .Edge })
+}
+
+/// Says once that a slot has a stand-in. A program can have it in every draw.
+priv fn Gpu.note_stand_in(mut g: Gpu, stage: Stage, slot: TextureSlot, v: View) {
+    let .Some(m) = misfit(v, slot) else { return }
+    let what = (stage, slot, m, v.texture.format)
+    if g.noted.len() >= MOST_NOTES || g.noted.contains(what) { return }
+    g.noted.push(what)
+    g.stand_ins.push("slot ${slot.slot} of the $stage shader: ${m.text(v.texture, slot)}, so it gets a stand-in")
+    if g.noted.len() == MOST_NOTES { g.stand_ins.push("more stand-ins won't be named") }
+}
+
+const MOST_NOTES: u64 = 64
 
 /// Which textures didn't fit the shader that has them, since the last time somebody asked.
 pub fn Gpu.take_stand_ins(mut g: Gpu) -> Vec<str> { std.mem.take(mut g.stand_ins) }
@@ -620,17 +659,12 @@ priv fn Gpu.find_image_texels(mut g: Gpu, stage: Stage, slot: ImageSlot) -> Texe
 
 /// What the shader sees of the texture in a slot, if that fits.
 fn Gpu.bound_range(g: Gpu, stage: Stage, slot: TextureSlot) -> Range fails { Error } {
-    sampled_range(g.bound_texture(stage, slot)?.view_, slot) catch { Error { problem, .. } => { fail bad("slot ${slot.slot} of the $stage shader: $problem") } }
+    shape_range(g.bound_texture(stage, slot)?.view_, slot.shape) catch { Error { problem, .. } => { fail bad("slot ${slot.slot} of the $stage shader: $problem") } }
 }
 
 priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled needs { Native, Tiling } fails { Error } {
     let t = g.bound_texture(stage, slot)?
-    if t.view_.texture.at == NOT_GUEST {
-        for own in g.state.textures {
-            if own.stage != stage || own.slot != slot.slot { continue }
-            if misfit(own.view_, slot) is .Some(problem) { g.stand_ins.push("slot ${slot.slot} of the $stage shader: $problem, so it gets a stand-in") }
-        }
-    }
+    if t.instead_of is .Some(v) { g.note_stand_in(stage, slot, v) }
     let range_ = g.bound_range(stage, slot)?
     let k = g.image(t.view_.texture)?
     let how = g.state.use_of(k, SAMPLED)
@@ -640,7 +674,7 @@ priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled
     }
     g.images[k].used = g.submission
     let s = if slot.compares { t.sampler } else { Sampler { compare: .None, ..t.sampler } }
-    Sampled { image: k, view_: t.view_, range_, sampler: g.sampler(s, g.images[k].format)?, slot }
+    Sampled { image: k, view_: t.view_, range_, sampler: g.sampler(s, g.images[k].format, t.instead_of.is_some() && slot.number != .Float)?, slot }
 }
 
 priv fn Gpu.find_image(mut g: Gpu, stage: Stage, slot: ImageSlot) -> ImageFound needs { Native, Tiling } fails { Error } {
@@ -695,22 +729,9 @@ priv fn Gpu.bind_vertices(mut g: Gpu, commands: u64, indexed: bool) needs { Nati
     }
 }
 
-/// The part of a texture the shader can look at, if the texture is what the shader expects.
-priv fn sampled_range(v: View, s: TextureSlot) -> Range fails { Error } {
+fn shape_range(v: View, shape: TextureShape) -> Range fails { Error } {
     let t = v.texture
-    if t.format.storage().number != s.number { fail bad("a texture is ${t.format}, but the shader reads ${s.number}") }
-    if s.multisampled != (t.samples > 1) { fail bad("a texture has ${t.samples} samples, and the shader expects ${if s.multisampled { "several" } else { "one" }}") }
-    shape_range(v, s.shape)?
-}
-
-priv fn shape_range(v: View, shape: TextureShape) -> Range fails { Error } {
-    let t = v.texture
-    let form: Form = match shape {
-        .Line | .Lines => .Line
-        .Volume => .Volume
-        _ => .Plane
-    }
-    if t.form != form { fail bad("a texture is a ${t.form}, but the shader uses a $shape") }
+    if t.form != shape.form() { fail bad("a texture is a ${t.form}, but the shader uses a $shape") }
     let left = t.layers - v.layer
     let layers = match shape {
         .Lines | .Layers => left
@@ -733,7 +754,7 @@ priv fn Gpu.share_targets(mut g: Gpu, program: u32, stages: [Stage]) needs { Nat
             let slot = g.programs[program].shaders[stage.set_index()].shader.textures[n]
             if slot.shape is .Buffer { continue }
             let v = g.bound_texture(stage, slot)?.view_
-            let r = sampled_range(v, slot)?
+            let r = shape_range(v, slot.shape)?
             let how = g.state.how_shared(v.texture, r) ?? { continue }
             shared.push((g.image(v.texture)?, how))
         }
@@ -780,7 +801,8 @@ priv fn Gpu.check_feedback(g: Gpu, found: [Found]) fails { Error } {
     }
 }
 
-priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Native } fails { Error } {
+/// Vulkan has other borders for whole numbers. By the letter, the kind has to be right even if no border is ever read.
+priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format, whole_border: bool = false) -> u64 needs { Native } fails { Error } {
     let smooth = g.usable_filter(.Linear, format) == vk.FILTER_LINEAR
     let limit = std.num.min(g.d.can.anisotropy, 16.0)
     let known = Sampler {
@@ -789,7 +811,7 @@ priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Nativ
         bias: std.num.max(std.num.min(s.bias, g.d.limits.max_sampler_lod_bias), 0.0 - g.d.limits.max_sampler_lod_bias)
         ..s
     }
-    for have in g.samplers { if have.0 == known { return have.1 } }
+    for have in g.samplers { if have.0 == known && have.2 == whole_border { return have.1 } }
     let info = g.d.scratch.put(vk.SamplerCreateInfo {
         mag_filter: filter_of(known.grow), min_filter: filter_of(known.shrink)
         mipmap_mode: if known.mix is .Linear { vk.SAMPLER_MIPMAP_MODE_LINEAR } else { vk.SAMPLER_MIPMAP_MODE_NEAREST }
@@ -798,6 +820,7 @@ priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Nativ
         compare_enable: flag(known.compare.is_some()), compare_op: compare_op(known.compare ?? .Always)
         anisotropy_enable: flag(known.anisotropy > 1.0), max_anisotropy: known.anisotropy
         border_color: match known.border {
+            _ if whole_border => vk.BORDER_COLOR_INT_TRANSPARENT_BLACK
             .Transparent => vk.BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
             .Black => vk.BORDER_COLOR_FLOAT_OPAQUE_BLACK
             .White => vk.BORDER_COLOR_FLOAT_OPAQUE_WHITE
@@ -806,7 +829,7 @@ priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Nativ
     let out = g.d.scratch.take(8)
     ok(g.d.f.create_sampler(g.d.at, info, 0, out), "making a sampler")?
     let handle: u64 = load(out)
-    g.samplers.push((known, handle))
+    g.samplers.push((known, handle, whole_border))
     handle
 }
 

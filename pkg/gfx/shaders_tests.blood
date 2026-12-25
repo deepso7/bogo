@@ -72,14 +72,14 @@ fn Writer.uniform(mut w: Writer, slot: u32, binding: u32, rows: u32, row: u32) -
 
 /// Samples level 0 of a texture, compared with `reference` if there is one.
 fn Writer.sample(mut w: Writer, slot: TextureSlot, place: spirv.Id, reference: Option<spirv.Id> = .None) -> spirv.Id {
-    let part = if slot.number is .Uint { w.m.u32_type() } else { w.m.f32_type() }
+    let part = match slot.number { .Uint => w.m.u32_type(), .Int => w.m.i32_type(), .Float => w.m.f32_type() }
     let shape: spirv.Shape = match slot.shape {
         .Line | .Lines => .Line
         .Volume => .Volume
         .Cube | .Cubes => .Cube
         _ => .Plane
     }
-    let image = w.m.texture_type(part, spirv.View { shape, layered: slot.shape is .Lines | .Layers | .Cubes }, slot.compares)
+    let image = w.m.texture_type(part, spirv.View { shape, layered: slot.shape is .Lines | .Layers | .Cubes, multisampled: slot.multisampled }, slot.compares)
     let of = w.m.sampled_type(image)
     let id = w.m.global(.UniformConstant, of)
     w.place(id, slot.binding)
@@ -88,6 +88,14 @@ fn Writer.sample(mut w: Writer, slot: TextureSlot, place: spirv.Id, reference: O
     let zero = w.m.f32(0.0)
     if reference is .Some(r) { return w.m.image_op(.ImageSampleDrefExplicitLod, part, [both, place, r], spirv.Extra { level: .Some(zero) }) }
     let color = w.m.vector_type(part, 4)
+    if slot.multisampled {
+        let u = w.m.u32_type()
+        let whole = w.m.vector_type(u, if slot.shape is .Layers { 3 } else { 2 })
+        let first = w.m.u32(0)
+        let texel = if slot.shape is .Layers { w.m.composite(whole, [first, first, first]) } else { w.m.composite(whole, [first, first]) }
+        let only = w.m.op(.Image, image, [both])
+        return w.m.image_op(.ImageFetch, color, [only, texel], spirv.Extra { sample: .Some(first) })
+    }
     w.m.image_op(.ImageSampleExplicitLod, color, [both, place], spirv.Extra { level: .Some(zero) })
 }
 
@@ -446,17 +454,18 @@ fn noting_fragment() -> Shader {
     w.finish(.Fragment)
 }
 
-/// Looks into a texture if the first word of uniform 2 isn't 0, and gives what it finds there, else `other`.
+/// Looks into a texture if the first word of uniform 2 isn't 0, and gives what it finds there, else `other`. The place is
+/// outside of the texture, where a sampler could answer with a border.
 priv fn Writer.maybe_sample(mut w: Writer, slot: TextureSlot, other: spirv.Id, act: (mut Writer, spirv.Id) -> ()) {
     let row = w.uniform(2, 5, 1, 0)
     let (f, of, yes) = (w.m.f32_type(), w.vec4(), w.m.bool_type())
-    let (half, zero) = (w.m.f32(0.5), w.m.f32(0.0))
+    let (half, far, zero) = (w.m.f32(0.5), w.m.f32(3.5), w.m.f32(0.0))
     let flag = w.m.extract(f, row, 0)
     let looks = w.m.op(.FOrdNotEqual, yes, [flag, zero])
-    let place = w.m.composite(of, [half, half, half, half])
+    let place = w.m.composite(of, [far, far, far, zero])
     let branch = w.m.begin_if(looks)
     let found = w.sample(slot, place, if slot.compares { .Some(half) } else { .None })
-    if slot.compares { found = w.m.op(.CompositeConstruct, of, [found, found, found, found]) }
+    if slot.compares { found = w.m.op(.CompositeConstruct, of, [found, found, found, found]) } else if slot.number != .Float { found = w.m.op(.Bitcast, of, [found]) }
     act(mut w, found)
     w.m.begin_else(mut branch)
     act(mut w, other)
@@ -472,25 +481,32 @@ fn maybe_fragment(slot: TextureSlot) -> Shader {
     w.finish(.Fragment)
 }
 
-/// Writes `i + 1` to word `i` of storage 1 for each workgroup. Word `i + 64` gets the first part of what is in texture 7
-/// if uniform 2 says so, else 0.5.
+/// Writes `i + 1` to word `i` of storage 1 for each of 16 workgroups. The four words from `i * 4 + 16` get what is in
+/// texture 7 if uniform 2 says so, else 0.5.
 fn maybe_compute(slot: TextureSlot) -> Shader {
     let w = Writer.new(0)
     let (u, f, of) = (w.m.u32_type(), w.m.f32_type(), w.vec4())
     let group = w.group()
     let i = w.m.extract(u, group, 0)
     let to = w.words(StorageSlot { slot: 1, binding: 1, written: true })
-    let (one, far, half) = (w.m.u32(1), w.m.u32(64), w.m.f32(0.5))
+    let (one, four, half) = (w.m.u32(1), w.m.u32(4), w.m.f32(0.5))
     let next = w.m.op(.IAdd, u, [i, one])
     let first = w.word(to, i)
     w.m.act(.Store, [first, next])
-    let at = w.m.op(.IAdd, u, [i, far])
-    let second = w.word(to, at)
+    let start = w.m.op(.IMul, u, [i, four])
+    let places: Vec<spirv.Id> = []
+    for k in 0..4u32 {
+        let more = w.m.u32(16 + k)
+        let at = w.m.op(.IAdd, u, [start, more])
+        places.push(w.word(to, at))
+    }
     let other = w.m.composite(of, [half, half, half, half])
     w.maybe_sample(slot, other) { w, v =>
-        let part = w.m.extract(f, v, 0)
-        let bits = w.m.op(.Bitcast, u, [part])
-        w.m.act(.Store, [second, bits])
+        for k in 0..4u64 {
+            let part = w.m.extract(f, v, k.to_u32())
+            let bits = w.m.op(.Bitcast, u, [part])
+            w.m.act(.Store, [places[k], bits])
+        }
     }
     w.finish_compute()
 }

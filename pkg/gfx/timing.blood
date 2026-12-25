@@ -1,0 +1,141 @@
+/// Where the GPU's own time goes, for finding out what to make faster. Off unless `time_parts` asks.
+///
+/// A mark is a time that the GPU writes once all work before it is done, so what lies between two marks
+/// adds up to the whole. Marks stand around passes and moves, never inside a pass: a GPU that draws in
+/// tiles runs what is inside many times over. They make it wait a little more than it would otherwise.
+namespace gfx
+
+priv const MARKS: u32 = 1024
+
+/// What the GPU did since the last `take_timings`, in nanoseconds.
+pub struct Timings {
+    pub pictures: u64 = 0
+    /// From the start of the work to its end, without the gaps between submissions.
+    pub busy: u64 = 0
+    /// Between the end of one submission and the start of the next.
+    pub idle: u64 = 0
+    /// In the order in which they first ran.
+    pub parts: Vec<TimedPart> = []
+}
+
+pub struct TimedPart { pub what: str, pub runs: u64, pub ns: u64 }
+
+struct Timer {
+    on: bool = false
+    /// One pool for each slot.
+    pools: Vec<u64> = []
+    /// What ended at each mark of a slot.
+    marks: Vec<Vec<str>> = []
+    /// How often each part came in this picture, to tell passes with the same targets apart.
+    seen: Map<str, u64>
+    places: Map<str, u64>
+    /// When the last submission ended, in ticks, or 0.
+    last: u64 = 0
+    so_far: Timings
+}
+
+fn Timer.new() -> Timer { Timer { seen: Map.new(), places: Map.new(), so_far: Timings {} } }
+
+/// Whether this GPU can tell the time. Measures from the next submission on.
+pub fn Gpu.time_parts(mut g: Gpu) -> bool needs { Native } fails { Error } {
+    if g.d.time_bits == 0 { return false }
+    for _ in g.timer.pools.len()..g.slots.len() {
+        let info = g.d.scratch.put(vk.QueryPoolCreateInfo { query_type: vk.QUERY_TYPE_TIMESTAMP, query_count: MARKS })
+        let out = g.d.scratch.take(8)
+        ok(g.d.f.create_query_pool(g.d.at, info, 0, out), "making a query pool")?
+        g.timer.pools.push(load(out))
+        g.timer.marks.push([])
+    }
+    g.timer.on = true
+    true
+}
+
+pub fn Gpu.take_timings(mut g: Gpu) -> Timings {
+    g.timer.places = Map.new()
+    std.mem.replace(mut g.timer.so_far, Timings {})
+}
+
+fn Gpu.start_marks(mut g: Gpu) needs { Native } {
+    if !g.timer.on { return }
+    let k = g.slot()
+    g.timer.marks[k].clear()
+    g.d.f.cmd_reset_query_pool(g.slots[k].uploads, g.timer.pools[k], 0, MARKS)
+    g.mark(g.slots[k].uploads, "")
+}
+
+/// Says that all since the last mark was `what`.
+fn Gpu.mark(mut g: Gpu, commands: u64, what: str) needs { Native } {
+    if !g.timer.on { return }
+    let k = g.slot()
+    let n = g.timer.marks[k].len()
+    if n >= MARKS.to_u64() { return }
+    let name = what.clone()
+    if !what.is_empty() {
+        let before = g.timer.seen.lookup(what) ?? 0
+        g.timer.seen.insert(what.clone(), before + 1)
+        if before > 0 { name = "$what, time ${before + 1}" }
+    }
+    g.d.f.cmd_write_timestamp(commands, vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timer.pools[k], n.to_u32())
+    g.timer.marks[k].push(name)
+}
+
+fn Gpu.mark_picture(mut g: Gpu) {
+    if !g.timer.on { return }
+    g.timer.seen = Map.new()
+    g.timer.so_far.pictures += 1
+}
+
+/// Adds up a submission that is done.
+fn Gpu.read_marks(mut g: Gpu, k: u64) needs { Native } {
+    if !g.timer.on || k >= g.timer.marks.len() || g.timer.marks[k].is_empty() { return }
+    let names = std.mem.take(mut g.timer.marks[k])
+    let out = Scratch.new()
+    let at = out.take(names.len() * 8)
+    let result = g.d.f.get_query_pool_results(g.d.at, g.timer.pools[k], 0, names.len().to_u32(), names.len() * 8, at, 8, vk.QUERY_RESULT_64_BIT)
+    if result != vk.SUCCESS { return }
+    let start: u64 = load(at)
+    // The GPU may take up a submission while the one before still runs.
+    if g.timer.last != 0 && start > g.timer.last { g.timer.so_far.idle += g.nanoseconds(start - g.timer.last) }
+    let now = std.num.max(start, g.timer.last)
+    for n in 1..names.len() {
+        let next: u64 = load(at + n * 8)
+        let ns = if next > now { g.nanoseconds(next - now) } else { 0 }
+        now = std.num.max(now, next)
+        g.timer.so_far.busy += ns
+        g.add_part(names[n], ns)
+    }
+    g.timer.last = now
+}
+
+priv fn Gpu.nanoseconds(g: Gpu, ticks: u64) -> u64 { (ticks.to_f64() * g.d.limits.timestamp_period.to_f64()).to_u64() }
+
+priv fn Gpu.add_part(mut g: Gpu, what: str, ns: u64) {
+    if g.timer.places.lookup(what) is .Some(n) {
+        g.timer.so_far.parts[n].runs += 1
+        g.timer.so_far.parts[n].ns += ns
+        return
+    }
+    g.timer.places.insert(what.clone(), g.timer.so_far.parts.len())
+    g.timer.so_far.parts.push(TimedPart { what: what.clone(), runs: 1, ns })
+}
+
+fn Gpu.close_marks(mut g: Gpu) needs { Native } {
+    for p in g.timer.pools { g.d.f.destroy_query_pool(g.d.at, p, 0) }
+    g.timer = Timer.new()
+}
+
+/// A name for an image or one of its levels.
+fn Texture.short(t: Texture) -> str {
+    let more = if t.depth > 1 { "x${t.depth}" } else if t.layers > 1 { "*${t.layers}" } else { "" }
+    let samples = if t.samples > 1 { ", ${t.samples} samples" } else { "" }
+    let at = std.bytes.Bytes.new()
+    at.push_hex(t.at, 10, .Lower)
+    "${t.format} ${t.width}x${t.height}$more at 0x${at.to_str() ?? ""}$samples"
+}
+
+fn State.name(s: State) -> str {
+    let all: Vec<str> = []
+    for c in s.colors { all.push(if c.level + c.layer == 0 { c.texture.short() } else { "${c.texture.short()} (level ${c.level}, layer ${c.layer})" }) }
+    if s.depth is .Some(d) { all.push(d.texture.short()) }
+    "pass to ${std.text.join(all, " + ")}"
+}

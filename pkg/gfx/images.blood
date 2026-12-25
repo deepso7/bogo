@@ -24,6 +24,8 @@ struct Image {
     /// The last submission that compared guest memory, and the last that used the image.
     checked: u64
     used: u64
+    /// The moment it was last known to be up to date.
+    seen: u64
 }
 
 /// The last use of part of an image, which the next one may have to wait for.
@@ -102,6 +104,7 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false) -> u64 needs { Nati
     let texture = Texture { format: t.format.plain(), ..t }
     let known = g.known.lookup(texture)
     let k = if known is .Some(n) { n } else { g.add_image(texture)? }
+    if !replaced && g.images[k].seen == g.moment { return k }
     // The rest of an array or the other levels aren't replaced by drawing to one of them.
     let all = replaced && t.levels == 1 && t.layers == 1 && t.depth == 1
     // This can end the submission, which does the clears that wait. If they are for this image, they
@@ -113,11 +116,16 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false) -> u64 needs { Nati
     g.state.clear_depth = depth
     g.state.clear_stencil = stencil
     result?
+    if !all { g.images[k].seen = g.moment }
     k
 }
 
 priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool) needs { Native, Tiling } fails { Error } {
     let span = g.images[k].span
+    if g.is_apart(span) {
+        g.refresh_image(k, replaced)?
+        return
+    }
     g.fetch_buffers(span)?
     g.finish_landings(span, true)?
     if !replaced && g.take_over(k)? { return }
@@ -196,7 +204,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     let count = t.layers.to_u64() * t.levels.to_u64()
     let image = Image {
         live: true, texture: t, places, span, handle, piece, format, uses: [UNUSED for _ in 0..count], views: [], storage
-        shadow, fresh: true, lost: false, checked: 0, used: 0
+        shadow, fresh: true, lost: false, checked: 0, used: 0, seen: 0
     }
     let k: u64 = 0
     while k < g.images.len() && g.images[k].live { k += 1 }
@@ -222,6 +230,7 @@ fn Gpu.retire_image(mut g: Gpu, k: u64) needs { Native } {
     }
     g.retire(.Image { handle: g.images[k].handle, piece: g.images[k].piece })
     let _ = g.known.remove(g.images[k].texture)
+    g.moment += 1
     C.free(g.images[k].shadow)
     g.images[k].live = false
 }
@@ -398,7 +407,11 @@ fn Image.is_ready(i: Image, r: Range, next: Use) -> bool {
     true
 }
 
-fn Gpu.mark_ahead(mut g: Gpu, k: u64) { if !g.ahead.contains(k) { g.ahead.push(k) } }
+fn Gpu.mark_ahead(mut g: Gpu, k: u64) {
+    if g.ahead.contains(k) { return }
+    g.ahead.push(k)
+    g.moment += 1
+}
 
 /// What a view is for.
 @derive(Copy, Eq)
@@ -505,6 +518,7 @@ fn Gpu.land_level(mut g: Gpu, from: Fetched, k: u64, level: u32, layer: u32) nee
     let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
     if !g.is_same(k, at, l.bytes) {
         g.images[k].checked = 0
+        g.moment += 1
         return
     }
     let bytes = read_bytes(g.images[k].shadow + at, l.bytes)

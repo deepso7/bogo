@@ -31,7 +31,17 @@ pub struct Gpu {
     /// Counts the calls that run commands. The guest only changes memory between them, so copies are
     /// compared with it once in each.
     round: u64
+    /// Goes up whenever a copy that was up to date may no longer be. What was looked at since then needn't
+    /// be again.
+    moment: u64
+    /// During the moment `apart_at`, guest memory has everything the GPU did in this range.
+    apart: Span
+    apart_at: u64
     buffers: Vec<Buffer>
+    /// Those that shaders wrote and guest memory doesn't have yet.
+    writers: Vec<u64>
+    /// Where each buffer starts, and its number, by address.
+    places: Vec<(u64, u64)>
     nothing: Option<StreamBuffer>
     /// See `moves.blood`: the buffer, and the program.
     moves: Option<StreamBuffer>
@@ -220,7 +230,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, buffers: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -300,6 +310,7 @@ pub fn Gpu.remove_memory(mut g: Gpu, span: Span) needs { Native, Tiling } fails 
     for i in 0..g.images.len() { if g.images[i].live && g.images[i].span.overlaps(span) { g.retire_image(i) } }
     for b in 0..g.buffers.len() { if g.buffers[b].live && g.buffers[b].span.overlaps(span) { g.retire_buffer(b) } }
     g.ahead = [i for i in g.ahead if g.images[i].live]
+    g.moment += 1
     // If nothing had used the range, nobody waited, and the last submission may still use what it retired.
     // `finish` destroys that.
     if !g.d.lost && !g.slots[g.slot()].running { g.destroy_retired(g.slot()) }
@@ -377,6 +388,7 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
     let spans = [m.span for m in g.memory]
     check(commands, spans)?
     g.round += 1
+    g.moment += 1
     g.begin()?
     let problem: Option<Error> = .None
     for k in 0..commands.len() {
@@ -481,6 +493,7 @@ pub fn Gpu.read(mut g: Gpu, slice: Slice) -> Vec<u8> needs { Native, Tiling } fa
     let spans = [m.span for m in g.memory]
     check([.Present(slice)], spans)?
     g.round += 1
+    g.moment += 1
     g.begin()?
     let result = try g.keep(slice)
     g.end()?
@@ -535,6 +548,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
     g.times.behind += g.times.waiting - waited
     g.submission += 1
+    g.moment += 1
     g.work.submissions += 1
     g.slots[next].submission = g.submission
     g.slots[next].stream_at = 0
@@ -665,9 +679,31 @@ fn Gpu.host(g: Gpu, at: u64) -> u64 {
 /// `own`, whose contents are about to be used as they are. With `replaced`, images entirely inside
 /// lose their contents instead.
 fn Gpu.settle(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
+    if g.is_apart(span) { return }
     g.fetch_buffers(span)?
     g.finish_landings(span, true)?
     g.settle_images(span, own, replaced)?
+}
+
+/// Whether guest memory has everything the GPU did in a range. Looking also finds the range around it for
+/// which that holds, as what comes next is often near.
+fn Gpu.is_apart(mut g: Gpu, span: Span) -> bool {
+    if g.apart_at == g.moment && g.apart.holds(span) { return true }
+    let free = Span { at: 0, bytes: std.u64.MAX }
+    for n in g.ahead { if !free.leave_out(g.images[n].span, span) { return false } }
+    for s in g.slots { for l in s.landings { if !free.leave_out(l.span, span) { return false } } }
+    for k in g.writers { for w in g.buffers[k].written { if !free.leave_out(w, span) { return false } } }
+    g.apart = free
+    g.apart_at = g.moment
+    true
+}
+
+/// Makes a range around `kept` end where `other` is. False if they overlap.
+priv fn Span.leave_out(mut s: Span, other: Span, kept: Span) -> bool {
+    if other.overlaps(kept) { return false }
+    let (from, to) = if other.at < kept.at { (std.num.max(s.at, other.end()), s.end()) } else { (s.at, std.num.min(s.end(), other.at)) }
+    s = Span { at: from, bytes: to - from }
+    true
 }
 
 /// Waits until guest memory has what is on its way to it. Without `written`, that isn't said of what
@@ -690,6 +726,7 @@ fn Gpu.settle_images(mut g: Gpu, span: Span, own: Option<Texture>, replaced: boo
     }
     let count = g.ahead.len()
     let wanted = [g.images[n].span.overlaps(span) for n in g.ahead]
+    if !wanted.contains(true) { return }
     if own is .Some(t) {
         // Contents that nothing else was drawn over since can be used as they are.
         for k in 0..count {
@@ -707,6 +744,7 @@ fn Gpu.settle_images(mut g: Gpu, span: Span, own: Option<Texture>, replaced: boo
     let out = [g.ahead[k] for k in 0..count if wanted[k]]
     if out.len() == 0 { return }
     g.ahead = [g.ahead[k] for k in 0..count if !wanted[k]]
+    g.moment += 1
     let result = try g.return_images(out)
     g.leaving.clear()
     result?
@@ -733,10 +771,14 @@ priv fn Gpu.touch(mut g: Gpu, span: Span) {
     for b in mut g.buffers { if b.live && b.span.overlaps(span) { b.checked = 0 } }
     g.uniforms.clear()
     g.state.ready = false
+    g.moment += 1
 }
 
 /// Only for images: guest memory isn't what changed.
-fn Gpu.touch_images(mut g: Gpu, span: Span) { for i in mut g.images { if i.live && i.span.overlaps(span) { i.checked = 0 } } }
+fn Gpu.touch_images(mut g: Gpu, span: Span) {
+    for i in mut g.images { if i.live && i.span.overlaps(span) { i.checked = 0 } }
+    g.moment += 1
+}
 
 fn Gpu.write_guest(mut g: Gpu, span: Span, bytes: [u8]) needs { Native, Tiling } fails { Error } {
     g.settle(span, .None)?
@@ -744,9 +786,13 @@ fn Gpu.write_guest(mut g: Gpu, span: Span, bytes: [u8]) needs { Native, Tiling }
     g.touch(span)
 }
 
+/// The GPU will have written this when the submission is done. A draw that uses it must wait, even if it's the
+/// same as the one before.
 fn Gpu.expect(mut g: Gpu, l: Landing) {
     let k = g.slot()
     g.slots[k].landings.push(l)
+    g.state.ready = false
+    g.moment += 1
 }
 
 /// Puts what the GPU wrote where it belongs.

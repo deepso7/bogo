@@ -41,10 +41,13 @@ priv struct Sound {
     /// The stream's device went away.
     broken: u32
     /// How many frames the device took since it last went on, and how many when it first ran out after
-    /// that, or `NEVER`. The sound thread sets them before the stream starts, and then only the audio
-    /// thread writes them.
+    /// that, or `NEVER`. Only the audio thread writes them.
     since: u32
     first_gap: u32
+    /// How often the device went on, which only the sound thread writes, and for which of those times the
+    /// two above are. A pause doesn't wait for the callback, so one may still run when the device goes on.
+    stretch: u32
+    counted: u32
     unused: u32
     lock: u64
     condition: u64
@@ -86,13 +89,14 @@ priv const SOUND_BELL: u64 = 32
 priv const SOUND_STREAM: u64 = 40
 priv const SOUND_SILENT: u64 = 52
 priv const SOUND_SINCE: u64 = SOUND_WANTED + 12
+priv const SOUND_STRETCH: u64 = SOUND_WANTED + 20
 /// Where `fade` is.
-priv const SOUND_FADE: u64 = SOUND_WANTED + 48
+priv const SOUND_FADE: u64 = SOUND_WANTED + 56
 priv const SOUND_LOCKS: u64 = 0x800
 priv const SOUND_FRAMES: u64 = 0x1000
 
 priv const NO_SOUND: Sound = Sound {
-    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, silent: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, since: 0, first_gap: NEVER, unused: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
+    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, silent: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, since: 0, first_gap: NEVER, stretch: 0, counted: 0, unused: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
 }
 
 shareable extern service Audio {
@@ -248,24 +252,29 @@ priv fn on_audio_data(stream: u64, sound: u64, to: u64, count: i32) -> i32 {
 priv const SETTLING_FRAMES: u32 = 24_000
 priv const NEVER: u32 = 0xFFFF_FFFF
 
-/// The device goes on now.
-priv fn begin_stretch(sound: u64) needs { std.Unsafe } {
-    let since = host.at<u32>(sound + SOUND_SINCE)
-    since.write(0)
-    since.write_at(1, NEVER)
+/// The device goes on now. The next callback begins to count anew.
+priv fn begin_stretch(sound: u64) needs { host.Native } {
+    let r = routines_in(sound)
+    host.Call.store(r.store, sound + SOUND_STRETCH, std.u32.wrapping_add(host.Call.load(r.load, sound + SOUND_STRETCH), 1))
 }
 
 priv fn device_line(s: Sound) -> str {
-    let first = if s.first_gap == NEVER { "not since it last went on" } else { "first ${s.first_gap / 48} ms after it last went on" }
+    let first = if s.first_gap == NEVER || s.counted != s.stretch { "not since it last went on" } else { "first ${s.first_gap / 48} ms after it last went on" }
     "sound: the device ran out ${s.gaps} times, $first, and its buffer is ${s.buffer} frames now"
 }
 
 /// Whether the device, which now has `gaps` in all, ran out while it played. `count` more frames go to it.
-priv fn runs_short(sound: u64, count: u32, gaps: u32) -> bool needs { std.Unsafe } {
+priv fn runs_short(sound: u64, count: u32, gaps: u32) -> bool needs { host.Native } {
     let before = host.at<u32>(sound + SOUND_STREAM + 8)
     let is_new = gaps != before.read()
     before.write(gaps)
     let since = host.at<u32>(sound + SOUND_SINCE)
+    let stretch = host.Call.load(routines_in(sound).load, sound + SOUND_STRETCH)
+    if since.read_at(3) != stretch {
+        since.write(0)
+        since.write_at(1, NEVER)
+        since.write_at(3, stretch)
+    }
     let taken = since.read()
     if is_new && since.read_at(1) == NEVER { since.write_at(1, taken) }
     since.write(std.num.min(std.u32.saturating_add(taken, count), NEVER - 1))

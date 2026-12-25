@@ -58,7 +58,7 @@ With `"start_incomplete": true` a program starts even if it needs functions that
 
 With `"silent": true` a program plays its sound as always, but nobody hears it. That is for tests: the device's volume stays as it is.
 
-Sound goes out in the device's own bursts, with an exclusive stream where the device allows one. Its buffer starts at two bursts and grows by one whenever it runs empty. What runs empty in the first half second after a start or a pause doesn't count for that: a device counts a gap for each pause, and the delay would grow with every one. At each pause the log says how large the buffer is, how often the device ran out in all, and how long after it last went on that first happened, in milliseconds of sound.
+Sound goes out in the device's own bursts, with an exclusive stream where the device allows one. Its buffer starts at two bursts and grows by one whenever it runs empty. What runs empty in the first half second after a start or a pause doesn't count for that: a device counts a gap for each pause, and the delay would grow with every one. A buffer that has grown stays as large for as long as its stream lives, even if one short stall was the reason: trying a smaller one could be heard. At each pause the log says how large the buffer is, how often the device ran out in all, and how long after it last went on that first happened, in milliseconds of sound.
 
 Programs that draw with the GPU use `systems/switch/graphics` instead, which has the window from their first `bogo_gfx_present` on. `bogo_video_present` then answers -1.
 

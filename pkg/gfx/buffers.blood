@@ -70,6 +70,10 @@ fn Gpu.buffer(mut g: Gpu, span: Span) -> u64 needs { Native, Tiling } fails { Er
     k
 }
 
+/// The same for a buffer that `buffer` was called for since the last draw or dispatch, without another look.
+/// In an open pass a second look can be wrong: with a target in the same memory, it would end the pass.
+fn Gpu.ready_buffer(g: Gpu, span: Span) -> u64 fails { Error } { g.holder(span) ?? { fail bad("the buffer at ${span.at} isn't there") } }
+
 /// The buffer with a range. No two of them share memory, so it can only be the last that starts before it.
 priv fn Gpu.holder(g: Gpu, span: Span) -> Option<u64> {
     let (low, high): (u64, u64) = (0, g.places.len())
@@ -126,13 +130,11 @@ priv fn Gpu.find_buffer(mut g: Gpu, span: Span) -> u64 needs { Native, Tiling } 
 
 /// The range widened to whole steps, but not past the guest's memory.
 priv fn Gpu.around(g: Gpu, span: Span) -> Span {
-    for m in g.memory {
-        if !m.span.holds(span) { continue }
-        let at = std.num.max(span.at / BUFFER_STEP * BUFFER_STEP, m.span.at)
-        let end = std.num.min(up_to(span.end() - m.span.at, BUFFER_STEP) + m.span.at, m.span.end())
-        return Span { at, bytes: end - at }
-    }
-    span
+    let .Some(k) = piece_with(g.spans, span) else { return span }
+    let m = g.spans[k]
+    let at = std.num.max(span.at / BUFFER_STEP * BUFFER_STEP, m.at)
+    let end = std.num.min(up_to(span.end() - m.at, BUFFER_STEP) + m.at, m.end())
+    Span { at, bytes: end - at }
 }
 
 fn Gpu.retire_buffer(mut g: Gpu, k: u64) needs { Native } {
@@ -157,7 +159,13 @@ priv fn Gpu.refresh_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { 
     if !g.buffers[k].fresh { g.work.compared += g.buffers[k].span.bytes }
     let start = g.buffers[k].span.at
     // What shaders wrote there must land first, or it would later seem newer than these changes.
+    let moment = g.moment
     for c in changes { g.finish_landings(Span { at: start + c.at, bytes: c.bytes }, true)? }
+    // What landed can have changed more than these.
+    if g.moment != moment {
+        g.refresh_buffer(k)?
+        return
+    }
     g.buffers[k].checked = g.round
     g.buffers[k].fresh = false
     if changes.len() == 0 { return }
@@ -193,10 +201,7 @@ priv fn Gpu.changes(g: Gpu, k: u64) -> Vec<Chunk> needs { C, std.Unsafe } {
         if C.compare(host + at, b.shadow + at, n) != 0 {
             if g.is_written(k, Span { at: b.span.at + at, bytes: n }) {
                 // Shaders and the guest may have written next to each other.
-                for w in 0..n / 4 {
-                    let here = at + w * 4
-                    if load<u32>(host + here) != load<u32>(b.shadow + here) { add_chunk(mut out, Chunk { at: here, bytes: 4 }) }
-                }
+                for here in at..at + n { if load<u8>(host + here) != load<u8>(b.shadow + here) { add_chunk(mut out, Chunk { at: here, bytes: 1 }) } }
             } else { add_chunk(mut out, Chunk { at, bytes: n }) }
         }
         at += n
@@ -241,6 +246,8 @@ fn Gpu.fetch_buffers(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Er
 }
 
 priv fn Gpu.fetch_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
+    // As in `settle_images`. They may fetch this one too.
+    g.do_clears()?
     let written = std.mem.take(mut g.buffers[k].written)
     if written.len() == 0 { return }
     g.writers = [w for w in g.writers if w != k]
@@ -350,7 +357,7 @@ fn Gpu.put_in_order(mut g: Gpu, uses: [Access]) needs { Native, Tiling } fails {
     let wait = false
     for u in uses { wait = wait || g.order.must_wait(u) }
     if wait {
-        g.leave_pass()?
+        g.end_pass()
         let info = g.d.scratch.put(vk.MemoryBarrier { src_access_mask: g.order.access, dst_access_mask: ANY_ACCESS })
         g.d.f.cmd_pipeline_barrier(g.commands(), g.order.stages, ANY_USE, 0, 1, info, 0, 0, 0, 0)
         g.order = Order.new()

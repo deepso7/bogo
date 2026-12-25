@@ -21,6 +21,8 @@ struct Image {
     fresh: bool
     /// Whether its contents were given up because something else was drawn there.
     lost: bool
+    /// Whether another image was brought up to date with it and is only a copy, which writing this one makes old.
+    copied: bool
     /// The last submission that compared guest memory, and the last that used the image.
     checked: u64
     used: u64
@@ -204,7 +206,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     let count = t.layers.to_u64() * t.levels.to_u64()
     let image = Image {
         live: true, texture: t, places, span, handle, piece, format, uses: [UNUSED for _ in 0..count], views: [], storage
-        shadow, fresh: true, lost: false, checked: 0, used: 0, seen: 0
+        shadow, fresh: true, lost: false, copied: false, checked: 0, used: 0, seen: 0
     }
     let k: u64 = 0
     while k < g.images.len() && g.images[k].live { k += 1 }
@@ -213,13 +215,18 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     k
 }
 
+/// After how many submissions without a use an image can go. What has several samples is nowhere else, so it
+/// stays longer, but not forever, as it's large and the memory may have long had another use.
 priv const OLD: u64 = 60
+priv const OLD_SAMPLES: u64 = 600
 
-/// Images in memory that is now used for something else.
+/// Images in memory that is now used for something else. One just asked for may be the other half of a copy.
 priv fn Gpu.drop_old_images(mut g: Gpu, span: Span) needs { Native } {
+    let moment = g.moment
     for k in 0..g.images.len() {
-        if !g.images[k].live || !g.images[k].span.overlaps(span) || g.ahead.contains(k) { continue }
-        if g.images[k].used + OLD < g.submission { g.retire_image(k) }
+        if !g.images[k].live || !g.images[k].span.overlaps(span) || g.ahead.contains(k) || g.images[k].seen == moment { continue }
+        let age = if g.images[k].texture.samples > 1 { OLD_SAMPLES } else { OLD }
+        if g.images[k].used + age < g.submission { g.retire_image(k) }
     }
 }
 
@@ -407,8 +414,16 @@ fn Image.is_ready(i: Image, r: Range, next: Use) -> bool {
     true
 }
 
+/// Everything that writes an image says so here, once it has the contents it should have before. The image
+/// is then newer than all that share its memory.
 fn Gpu.mark_ahead(mut g: Gpu, k: u64) {
-    if g.ahead.contains(k) { return }
+    let (known, newest) = (false, true)
+    for n in g.ahead { if n == k { known = true } else if known && g.images[n].span.overlaps(g.images[k].span) { newest = false } }
+    // Then nothing can have been brought up to date with it since the last time.
+    if known && newest && !g.images[k].copied { return }
+    g.images[k].copied = false
+    g.images[k].lost = false
+    g.ahead = [n for n in g.ahead if n != k]
     g.ahead.push(k)
     g.moment += 1
 }
@@ -563,8 +578,9 @@ fn Gpu.copy_from_texture(mut g: Gpu, from: Slice, area: Area, to: Pixels) needs 
     let format = from.texture.format
     let f = format.storage()
     let span = to.span(format, area)
-    g.settle(span, .None)?
+    // Last, as bringing the image up to date can leave what is in the span only there.
     let k = g.image(from.texture)?
+    g.settle(span, .None)?
     if !g.images[k].can_return() { fail bad("this GPU doesn't have $format, so it can't be copied back") }
     let fetched = g.fetch(k, Patch { level: from.level, layer: from.layer, area })?
     let rows = blocks(area.height, f.height).to_u64()
@@ -609,8 +625,9 @@ fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter
 
 /// Averages the samples of each pixel.
 fn Gpu.resolve(mut g: Gpu, from: Slice, to: Slice) needs { Native, Tiling } fails { Error } {
-    let target = g.image(to.texture, true)?
+    // The target last, as finding the source can change the memory under it.
     let source = g.image(from.texture)?
+    let target = g.image(to.texture, true)?
     g.leave_pass()?
     let commands = g.commands()
     g.use_image(commands, source, Range { layer: from.layer, level: 0 }, COPIED_FROM)

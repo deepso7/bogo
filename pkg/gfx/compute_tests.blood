@@ -342,3 +342,58 @@ test "operations on quads have a limit of their own" {
     assert needed(limited, words, .Vertex) is .Some(_) && needed(limited, words, .Fragment) is .None && needed(limited, words, .Compute) is .None
     assert needed(subgroup_lacks(all, vk.SUBGROUP_FEATURE_QUAD_BIT, true), words, .Vertex) is .None
 }
+
+test "a shader and later the guest write different bytes of a word" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_compute(adding_compute())?
+        b.write(SOURCE, words([0x11]))
+        let commands: Vec<Command> = [.SetComputeProgram(p)]
+        add(mut commands, add_to(SOURCE, COPY, 4, UNIFORMS))
+        b.g.submit(commands)?
+        b.g.wait_all()?
+        b.write(COPY + 1, [0x22])
+        let read = add_to(COPY, RESULT, 4, UNIFORMS)
+        read.push(.Signal(1))
+        b.g.submit(read)?
+        b.g.wait(1)?
+        assert b.read(RESULT, 4) == words([0x2211]) && b.read(COPY, 4) == words([0x2211])
+        b.close()?
+    } }
+}
+
+/// Counts all pixels of a target into `at`.
+priv fn count_into(paint: u32, at: u64) -> Vec<Command> {
+    let out = setup(target(OTHER_TARGET), paint, 192)
+    add(mut out, [.StartCounting, draw(0, 6), .StopCounting, .WriteCount { at }])
+    out
+}
+
+test "a count on its way doesn't keep a draw waiting, whatever is near the other number" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let paint = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        let drawn: Vec<u8> = []
+        let samples = Texture { at: COPY, format: .Rgba8, width: 16, height: 16, samples: 4, layout: .Tiled(0) }
+        let small = Texture { at: PICTURE, format: .Rgba8, width: 1, height: 2, layout: .Linear { stride: 16 } }
+        // The other number is 0 in guest memory: under an image with several samples, or between two rows of a copy.
+        let nears: [Vec<Command>; 2] = [
+            [.SetTargets { colors: [Slice { texture: samples }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }]
+            [.CopyFromTexture { from: Slice { texture: small }, area: Area { width: 1, height: 2 }, to: Pixels { at: COPY, stride: 16 } }]
+        ]
+        for near in nears {
+            let list = near.clone()
+            add(mut list, count_into(paint, SOURCE))
+            add(mut list, setup(target(), paint, 192))
+            add(mut list, [.ClearColor { target: 0, value: BLACK }, .SetCondition(.Some(Condition { a: COPY + 8, b: SOURCE, same: true })), draw(0, 6), .SetCondition(.None)])
+            let sent = try b.g.submit(list)
+            assert (if sent is .Err(e) { e.problem } else { "" }) == ""
+            drawn.push(pixel(b.g.read(Slice { texture: target() })?, 3, 3)[1])
+            b.g.wait_all()?
+            b.write(SOURCE, words([0, 0]))
+        }
+        assert "$drawn" == "[255, 255]"
+        b.close()?
+    } }
+}

@@ -40,9 +40,12 @@ priv struct Sound {
     active: u32
     /// The stream's device went away.
     broken: u32
-    /// For so many more frames the device's gaps are those of its start. The sound thread sets it before
-    /// the stream starts, and then only the audio thread uses it.
-    settling: u32
+    /// How many frames the device took since it last went on, and how many when it first ran out after
+    /// that, or `NEVER`. The sound thread sets them before the stream starts, and then only the audio
+    /// thread writes them.
+    since: u32
+    first_gap: u32
+    unused: u32
     lock: u64
     condition: u64
     /// Guards `written` against two of the program's threads playing at once.
@@ -82,14 +85,14 @@ priv const SOUND_MUTED: u64 = 28
 priv const SOUND_BELL: u64 = 32
 priv const SOUND_STREAM: u64 = 40
 priv const SOUND_SILENT: u64 = 52
-priv const SOUND_SETTLING: u64 = SOUND_WANTED + 12
+priv const SOUND_SINCE: u64 = SOUND_WANTED + 12
 /// Where `fade` is.
-priv const SOUND_FADE: u64 = SOUND_WANTED + 40
+priv const SOUND_FADE: u64 = SOUND_WANTED + 48
 priv const SOUND_LOCKS: u64 = 0x800
 priv const SOUND_FRAMES: u64 = 0x1000
 
 priv const NO_SOUND: Sound = Sound {
-    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, silent: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, settling: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
+    written: 0, taken: 0, underruns: 0, flowing: 0, muted: 0, bell: 0, burst: 0, buffer: 0, gaps: 0, silent: 0, routines: host.NO_ROUTINES, used: 0, active: 0, broken: 0, since: 0, first_gap: NEVER, unused: 0, lock: 0, condition: 0, writer_lock: 0, fade: NO_FADE
 }
 
 shareable extern service Audio {
@@ -243,16 +246,30 @@ priv fn on_audio_data(stream: u64, sound: u64, to: u64, count: i32) -> i32 {
 
 /// Half a second. A device counts a gap for each pause, some time after it goes on.
 priv const SETTLING_FRAMES: u32 = 24_000
+priv const NEVER: u32 = 0xFFFF_FFFF
+
+/// The device goes on now.
+priv fn begin_stretch(sound: u64) needs { std.Unsafe } {
+    let since = host.at<u32>(sound + SOUND_SINCE)
+    since.write(0)
+    since.write_at(1, NEVER)
+}
+
+priv fn device_line(s: Sound) -> str {
+    let first = if s.first_gap == NEVER { "not since it last went on" } else { "first ${s.first_gap / 48} ms after it last went on" }
+    "sound: the device ran out ${s.gaps} times, $first, and its buffer is ${s.buffer} frames now"
+}
 
 /// Whether the device, which now has `gaps` in all, ran out while it played. `count` more frames go to it.
 priv fn runs_short(sound: u64, count: u32, gaps: u32) -> bool needs { std.Unsafe } {
     let before = host.at<u32>(sound + SOUND_STREAM + 8)
     let is_new = gaps != before.read()
     before.write(gaps)
-    let settling = host.at<u32>(sound + SOUND_SETTLING)
-    let left = settling.read()
-    settling.write(std.u32.saturating_sub(left, count))
-    is_new && left == 0
+    let since = host.at<u32>(sound + SOUND_SINCE)
+    let taken = since.read()
+    if is_new && since.read_at(1) == NEVER { since.write_at(1, taken) }
+    since.write(std.num.min(std.u32.saturating_add(taken, count), NEVER - 1))
+    is_new && taken >= SETTLING_FRAMES
 }
 
 /// Gives the device one more burst whenever it ran out, as Android advises: the shortest delay that
@@ -340,12 +357,12 @@ priv fn keep_stream(sound: u64) needs { host.Native, Audio } {
                     continue
                 }
                 let _ = Audio.pause(stream)
-                host.android_log("sound: the device ran out ${s.gaps} times, and its buffer is ${s.buffer} frames now")
+                host.android_log(device_line(host.at<Sound>(sound).read()))
             }
             continue
         }
         if stream == 0 { stream = open_stream(sound) }
-        host.at<u32>(sound + SOUND_SETTLING).write(SETTLING_FRAMES)
+        begin_stretch(sound)
         if stream == 0 || Audio.start(stream) != 0 {
             // No device, or one that is just going away. Try again with a new stream, but not at once.
             if stream != 0 { let _ = Audio.close(stream) }

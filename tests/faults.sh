@@ -35,6 +35,8 @@ state old-and-new save.old "$new"
 state next save save.next
 state old-and-next save.old save.next
 state only-old "" save.old
+# Killed just before the newer one becomes `save`. If the disk refuses then, it has to be found where it is.
+state only-new "" "$new"
 
 # try_state FOLDER: prints what went wrong, and at the end how many faults there were.
 try_state() {

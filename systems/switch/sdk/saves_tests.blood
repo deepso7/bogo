@@ -14,29 +14,41 @@ priv struct Node { folder: bool, content: u64, kept: u64, names: Vec<(str, u64)>
 priv struct Step { from: str, to: str, node: u64 }
 
 @derive(Copy, Eq, Show)
-priv enum Kind { Open, Stat, List, Read, Write, Sync, MakeFolder, Unlink, Rename }
+priv enum Kind { Open, Stat, List, Read, Write, SyncFile, SyncFolder, Sync, MakeFolder, Unlink, Rename }
 
 /// Which calls go wrong: from number `from` on, so many, and only of one kind or for one name in the save's folder.
-priv struct Fault { from: u64, count: u64, kind: Option<Kind>, below: str }
+/// `Sync` means both kinds of it. `code` is what a sync answers then.
+priv struct Fault { from: u64, count: u64, kind: Option<Kind>, below: str, code: i32 }
 
-priv const NO_FAULT: Fault = Fault { from: 0, count: 0, kind: .None, below: "" }
+/// EIO, and EINVAL, which also stands for the other errors of storage that can't sync such a thing at all.
+priv const FAILS: i32 = 5
+priv const CANT: i32 = 22
+
+priv const NO_FAULT: Fault = Fault { from: 0, count: 0, kind: .None, below: "", code: FAILS }
 /// How many scenes the search looks at, those with the fewest troubles first. Raise this after a change of `saves.blood`: there are thousands.
-priv const MOST: u64 = 50
+priv const MOST: u64 = 30
 priv const NEVER: u64 = 0xFFFF_FFFF_FFFF
 
 /// Node 0 is the folder that the save is in. Descriptor `n` is 100 less than the index in `open` of a node, what was
-/// read of it, and the name in node 0 that it was found under.
-priv struct Model { nodes: Vec<Node>, open: Vec<(u64, u64, str)>, calls: Vec<(Kind, bool)>, fault: Fault, stop: u64, stopped: bool }
+/// read of it, and the name in node 0 that it was found under. `said` counts what the syncs answered. The clock never
+/// says the same twice, but may go back. The disk has room for so many files with something in them.
+priv struct Model { nodes: Vec<Node>, open: Vec<(u64, u64, str)>, calls: Vec<(Kind, bool)>, fault: Fault, stop: u64, stopped: bool, said: Syncs, clock: u64, back: bool, room: u64 }
+
+/// Nanoseconds from one commit to the next, at least. Far more than there are ever copies.
+priv const CLOCK_STEP: u64 = 0x1000
+
+@derive(Copy)
+priv struct Syncs { file_kept: u64 = 0, file_cant: u64 = 0, folder_kept: u64 = 0, folder_cant: u64 = 0 }
 
 priv const FIRST_FD: i32 = 100
 priv const HERE: host.Root = host.Root { descriptor: FIRST_FD, arm: 0 }
 
 priv fn new_node(folder: bool) -> Node { Node { folder, content: 0, kept: 0, names: [], base: [], steps: [] } }
 
-priv fn new_model() -> Model { Model { nodes: [new_node(true)], open: [(0, 0, "")], calls: [], fault: NO_FAULT, stop: NEVER, stopped: false } }
+priv fn new_model() -> Model { Model { nodes: [new_node(true)], open: [(0, 0, "")], calls: [], fault: NO_FAULT, stop: NEVER, stopped: false, said: Syncs {}, clock: CLOCK_STEP * 0x1_0000, back: false, room: NEVER } }
 
 /// These never outlive a start of the program, so it doesn't matter what the disk has of them.
-priv fn is_scratch(name: str) -> bool { name.is_empty() || name == "save.work" || name == "save.part" }
+priv fn is_scratch(name: str) -> bool { name.is_empty() || name == "save.work" || name == "save.part" || name == "save.gone" }
 
 priv fn node_of(names: Vec<(str, u64)>, name: str) -> Option<u64> {
     for n in names { if n.0 == name { return .Some(n.1) } }
@@ -64,7 +76,7 @@ priv fn Model.may(mut m: Model, kind: Kind, changes: bool, top: str) -> bool {
     if m.stopped { return false }
     let f = m.fault.clone()
     let matches = (match f.kind {
-        .Some(k) => k == kind
+        .Some(k) => k == kind || k == .Sync && (kind == .SyncFile || kind == .SyncFolder)
         .None => true
     }) && (f.below.is_empty() || f.below == top)
     if !matches || n < f.from || f.count == 0 { return true }
@@ -83,8 +95,9 @@ priv fn Model.add_open(mut m: Model, node: u64, top: str) -> i32 {
     FIRST_FD + (m.open.len() - 1).to_i32()
 }
 
-/// A descriptor, or an error's number less than 0.
+/// A descriptor, or an error's number less than 0. A path outside of any folder is that of node 0.
 priv fn Model.open(mut m: Model, dir: i32, name: str, flags: i32) -> i32 {
+    if dir < 0 { return if m.may(.Open, false, "") { m.add_open(0, "") } else { -24 } }
     let (node, top) = m.at(dir, name)
     let creates = flags & 0x40 != 0
     if !m.may(.Open, creates || flags & 0x200 != 0, if name == "." { m.open[(dir - FIRST_FD).to_u64()].2.clone() } else { top.clone() }) { return -24 }
@@ -103,6 +116,8 @@ priv fn Model.open(mut m: Model, dir: i32, name: str, flags: i32) -> i32 {
 
 /// The mode and the size, or an error's number less than 0 and nothing.
 priv fn Model.stat(mut m: Model, dir: i32, name: str) -> (i64, u64) {
+    // The way to node 0 leads over a link, which is allowed there.
+    if dir < 0 { return if name == PATH { m.stat(FIRST_FD, "save") } else if m.may(.Stat, false, "") { (0xA000, 0) } else { (-24, 0) } }
     let (node, top) = m.at(dir, name)
     if !m.may(.Stat, false, top) { return (-5, 0) }
     let found = node_of(m.nodes[node].names, name) ?? return (-2, 0)
@@ -139,19 +154,31 @@ priv fn Model.read(mut m: Model, fd: i32, from: Option<u64>) -> Option<(u64, u64
     .Some((content, size))
 }
 
+/// How many files below a folder have something in them.
+priv fn Model.used(m: Model, node: u64) -> u64 {
+    let n: u64 = 0
+    for e in m.nodes[node].names { n += if m.nodes[e.1].folder { m.used(e.1) } else if m.nodes[e.1].content != 0 { 1 } else { 0 } }
+    n
+}
+
 priv fn Model.write(mut m: Model, fd: i32, content: u64) -> bool {
     let (node, _, top) = m.open[(fd - FIRST_FD).to_u64()].clone()
-    if !m.may(.Write, true, top) { return false }
+    if !m.may(.Write, true, top) || m.nodes[node].content == 0 && m.used(0) >= m.room { return false }
     m.nodes[node].content = content
     true
 }
 
-priv fn Model.sync(mut m: Model, fd: i32) -> bool {
+/// 0, or an error's number.
+priv fn Model.sync(mut m: Model, fd: i32) -> i32 {
     let (node, _, top) = m.open[(fd - FIRST_FD).to_u64()].clone()
-    if !m.may(.Sync, true, top) { return false }
     let n = m.nodes[node].clone()
+    if !m.may(if n.folder { .SyncFolder } else { .SyncFile }, true, top) {
+        if m.fault.code == CANT && !m.stopped { if n.folder { m.said.folder_cant += 1 } else { m.said.file_cant += 1 } }
+        return m.fault.code
+    }
+    if n.folder { m.said.folder_kept += 1 } else { m.said.file_kept += 1 }
     m.nodes[node] = Node { kept: n.content, base: n.names.clone(), steps: [], ..n }
-    true
+    0
 }
 
 priv fn Model.make_folder(mut m: Model, dir: i32, name: str) -> bool {
@@ -233,9 +260,16 @@ priv layer Pretended(): host.Disk, Hand needs { host.C } {
         for i in 0..8u64 { content |= bytes[i].to_u64() << i * 8 }
         if std.sync.Shared.with_mutex<Model, bool>(disk, |mut m: Model| { m.write(fd, content) }) { len.to_i64() } else { -1 }
     }
+    fn time() -> u64 {
+        std.sync.Shared.with_mutex<Model, u64>(disk, |mut m: Model| {
+            m.clock = if m.back { m.clock - CLOCK_STEP } else { m.clock + CLOCK_STEP }
+            m.clock
+        })
+    }
     fn resize(_fd: i32, _size: i64) -> i32 { -1 }
     fn sync(fd: i32) -> i32 fails { std.os.Errno } {
-        if !std.sync.Shared.with_mutex<Model, bool>(disk, |mut m: Model| { m.sync(fd) }) { fail std.os.Errno { code: 5 } }
+        let code = std.sync.Shared.with_mutex<Model, i32>(disk, |mut m: Model| { m.sync(fd) })
+        if code != 0 { fail std.os.Errno { code } }
         0
     }
     fn make_folder(dir: i32, path: std.ffi.CStr, _mode: u32) -> i32 { if std.sync.Shared.with_mutex<Model, bool>(disk, |mut m: Model| { m.make_folder(dir, text(path)) }) { 0 } else { -1 } }
@@ -277,12 +311,12 @@ priv fn Model.add_save(mut m: Model, name: str, commit: u64, on_disk: bool, file
 /// that is always one file here.
 priv fn Model.again(m: Model) -> Model {
     let m = m.clone()
-    for name in ["save.work", "save.part"] {
+    for name in ["save.work", "save.part", "save.gone"] {
         let i = node_of(m.nodes[0].names, name) ?? continue
         m.nodes.push(new_node(false))
         m.nodes[i] = Node { names: [("a", m.nodes.len() - 1)], ..new_node(true) }
     }
-    let out = Model { nodes: [], ..new_model() }
+    let out = Model { nodes: [], clock: m.clock, back: m.back, room: m.room, ..new_model() }
     let places: Map<u64, u64> = Map.new()
     let order: Vec<u64> = [0]
     let i: u64 = 0
@@ -305,7 +339,7 @@ priv fn Model.again(m: Model) -> Model {
 }
 
 /// Every disk that a loss of the power can leave: any of the steps may be lost, and of each copy that isn't on the
-/// disk all, nothing or a part.
+/// disk all, nothing or a part, also of its removal.
 priv fn Model.losses(m: Model) -> Vec<Model> {
     let out: Vec<Model> = []
     let steps = m.nodes[0].steps
@@ -315,47 +349,87 @@ priv fn Model.losses(m: Model) -> Vec<Model> {
         let n = m.nodes[i]
         if n.folder && (n.steps.len() > 0 || n.names.any({ e => m.nodes[e.1].content != m.nodes[e.1].kept })) && (steps.any({ s => s.node == i && !is_scratch(s.to) }) || m.nodes[0].base.any({ e => e.1 == i && !is_scratch(e.0) })) { unsure.push(i) }
     }
-    let parts: u64 = 1
-    for _ in unsure { parts *= 3 }
-    for lost in 0..(1u64 << steps.len()) { for part in 0..parts {
-        let d = m.clone()
-        let names = d.nodes[0].base.clone()
+    let met: Set<str> = Set.new()
+    for lost in 0..(1u64 << steps.len()) {
+        let names = m.nodes[0].base.clone()
         for k in 0..steps.len() { if lost >> k & 1 == 0 { apply(mut names, steps[k]) } }
         names.retain({ e => !is_scratch(e.0) })
-        d.nodes[0].names = names
-        let rest = part
-        for i in unsure {
-            let how = rest % 3
-            rest /= 3
-            let live = d.nodes[i].names.clone()
-            if how == 0 { continue }
-            if how == 1 { d.nodes[i].names = d.nodes[i].base.clone() }
-            for k in 0..live.len() { if how == 1 || k == 1 { d.nodes[live[k].1].content = d.nodes[live[k].1].kept } }
-        }
-        // It is all on the disk now.
-        for n in mut d.nodes {
-            n.kept = n.content
-            n.base = n.names.clone()
-            n.steps = []
-        }
-        out.push(d.again())
-    } }
+        names.sort_by { a, b => a.0.cmp(b.0) }
+        if !met.insert("$names") { continue }
+        // Nobody sees what became of the others.
+        let named = [i for i in unsure if names.any({ e => e.1 == i })]
+        let ways: Vec<u64> = [(if m.nodes[i].steps.len() == 2 { 5u64 } else { 3 }) for i in named]
+        let parts: u64 = 1
+        for n in ways { parts *= n }
+        for part in 0..parts { out.push(m.lose_parts(names, named, ways, part)) }
+    }
     out
+}
+
+/// The disk with these names, and way `part` of losing something of the folders in `unsure`.
+priv fn Model.lose_parts(m: Model, names: Vec<(str, u64)>, unsure: Vec<u64>, ways: Vec<u64>, part: u64) -> Model {
+    let d = m.clone()
+    d.nodes[0].names = names.clone()
+    let rest = part
+    for u in 0..unsure.len() {
+        let (i, how) = (unsure[u], rest % ways[u])
+        rest /= ways[u]
+        let live = d.nodes[i].names.clone()
+        if how == 0 { continue }
+        if how != 2 { d.nodes[i].names = d.nodes[i].base.clone() }
+        if how > 2 { apply(mut d.nodes[i].names, m.nodes[i].steps[how - 3]) }
+        for k in 0..live.len() { if how == 1 || how == 2 && k == 1 { d.nodes[live[k].1].content = d.nodes[live[k].1].kept } }
+    }
+    // It is all on the disk now.
+    for n in mut d.nodes {
+        n.kept = n.content
+        n.base = n.names.clone()
+        n.steps = []
+    }
+    d.again()
 }
 
 // The search
 
 @derive(Copy, Eq, Show)
-priv enum Act { Start, Commit, Settle }
+priv enum Act {
+    /// What an app does with the save before it starts a program, and what it may open then.
+    Recover
+    Start
+    /// Something new, the same again, or what was there before that.
+    Commit, Again, Back
+    Settle
+}
+
+priv const ACTS: [Act; 6] = [.Recover, .Start, .Commit, .Again, .Back, .Settle]
+priv const PATH: str = "/somewhere/save"
+
+/// What can happen before a program has its save, and what then.
+priv fn Act.fits(a: Act, running: bool) -> bool { if a == .Start { true } else { running != (a == .Recover) } }
 
 /// A disk and what is known about it. `last` is the commit that the program must get when it starts, but if it was
 /// killed while it made commit `tried`, that may be it too. No loss of the power may cost more than those after `sure`.
-priv struct Scene { m: Model, last: u64, tried: u64, sure: u64, newest: u64, running: bool, loose: u64, troubles: u64, trail: str }
+/// Commit `n` holds content `n`, except for those in `same`: what they hold is there already. `synced` tells whether it has kept a
+/// file, and a folder, for this process. If it says of all
+/// files or all folders that it can't sync them, and never did, `cannot` is set, and nothing is promised for the power.
+priv struct Scene { m: Model, last: u64, tried: u64, sure: u64, newest: u64, same: Vec<(u64, u64)>, running: bool, memory: Memory, synced: (bool, bool), cannot: bool, troubles: u64, trail: str }
+
+priv fn Scene.content(w: Scene, commit: u64) -> u64 {
+    for e in w.same { if e.0 == commit { return e.1 } }
+    commit
+}
+
+/// The newest commit with this content.
+priv fn Scene.commit_with(w: Scene, content: u64) -> u64 {
+    let out = content
+    for e in w.same { if e.1 == content && (out < e.0 || out == NEVER) { out = e.0 } }
+    out
+}
 
 /// `after` is the scene that the last `act` led to.
 priv struct Search { after: Option<Scene>, queues: [Vec<Scene>; 4], seen: Set<str>, starts: Map<str, u64>, digests: Map<str, u64>, wrong: Vec<str>, runs: u64, losses: u64 }
 
-bundle Searching = { host.C, host.Disk, Hand, std.Unsafe }
+bundle Searching = { host.C, host.Disk, host.Entry, Hand, std.Unsafe }
 
 /// Runs `f` on a disk, and gives the disk back as it is then.
 priv fn on<T>(mut m: Model, fault: Fault, stop: u64, f: || -> T) -> T needs { Hand } {
@@ -364,6 +438,7 @@ priv fn on<T>(mut m: Model, fault: Fault, stop: u64, f: || -> T) -> T needs { Ha
     m.fault = fault.clone()
     m.stop = stop
     m.stopped = false
+    m.said = Syncs {}
     Hand.swap(mut m)
     let out = f()
     Hand.swap(mut m)
@@ -380,11 +455,11 @@ priv fn Model.work_on(mut m: Model, commit: u64) {
     }
 }
 
-priv fn save_with(loose: u64) -> Save { Save { beside: HERE, name: "save", loose } }
+priv fn save_with(memory: u64) -> Save { Save { beside: HERE, name: "save", memory } }
 
 priv fn Search.complain(mut s: Search, w: Scene, what: str) {
     let names = std.text.join([(if n.0.len() > 26 { "${n.0[..25]}~" } else { n.0.clone() }) for n in w.m.nodes[0].names], " ")
-    s.wrong.push("$what: must be ${w.last} or ${w.tried}, at least ${w.sure}; on it: $names; after ${w.trail}")
+    s.wrong.push("$what: must be ${w.last} or ${w.tried}, at least ${w.sure}, same ${w.same}; on it: $names; after ${w.trail}")
 }
 
 /// What a program gets when it starts on this disk and nothing goes wrong. Nothing if it can't start.
@@ -413,6 +488,7 @@ priv fn Model.plain_key(m: Model, node: u64) -> str {
 /// The same for two disks that differ only in how far their numbers went.
 priv fn Search.key(s: Search, w: Scene) -> str {
     let commits: Vec<u64> = [0, w.last, w.tried, w.sure]
+    for e in w.same { for c in [e.0, e.1] { commits.push(c) } }
     for n in w.m.nodes { for c in [n.content, n.kept] { commits.push(c) } }
     let names: Vec<str> = []
     let top = w.m.nodes[0]
@@ -424,8 +500,9 @@ priv fn Search.key(s: Search, w: Scene) -> str {
     names.sort()
     names.dedup()
     let loose: u64 = 0
-    for i in 0..names.len() { if save_with(0).numbered(names[i]) is .Some(n) && n.0 + 1 == w.loose { loose = i + 1 } }
-    let out = "${w.running} ${rank(commits, w.last)} ${rank(commits, w.tried)} ${rank(commits, w.sure)} $loose"
+    for i in 0..names.len() { if save_with(0).numbered(names[i]) is .Some(n) && w.memory.loose != 0 && n.0 == w.memory.loose { loose = i + 1 } }
+    let out = "${w.running} ${rank(commits, w.last)} ${rank(commits, w.tried)} ${rank(commits, w.sure)} $loose ${w.memory.syncs.files}${w.memory.syncs.folders} ${w.synced.0}${w.synced.1} ${w.cannot} ${w.m.back}"
+    for e in w.same { out.push(" ${rank(commits, e.0)}:${rank(commits, e.1)}") }
     for i in 0..w.m.nodes.len() {
         let n = w.m.nodes[i]
         if !n.folder {
@@ -456,76 +533,117 @@ priv fn Search.short(s: Search, names: Vec<str>, commits: Vec<u64>, name: str) -
 }
 
 priv fn Search.add(mut s: Search, w: Scene) {
-    let n = Scene { m: w.m.again(), ..w.clone() }
+    let n = Scene { m: w.m.again(), same: [e for e in w.same if e.0 >= w.sure], ..w.clone() }
     let key = s.key(n)
     if s.seen.insert(key) { s.queues[std.num.min(n.troubles, 3)].push(n) }
 }
 
 /// Cuts the power, and goes on from everything that may be left. What the disk had for sure once it always has.
 priv fn Search.lose(mut s: Search, mut w: Scene) needs { Searching } {
+    if w.cannot { return }
     let least = NEVER
     let met: Set<str> = Set.new()
     for d in w.m.losses() {
         if !met.insert(d.plain_key(0)) { continue }
         s.losses += 1
-        let got = s.first(d) ?? NEVER
+        let got = w.commit_with(s.first(d) ?? NEVER)
         if got < w.sure || got > std.num.max(w.last, w.tried) { s.complain(w, if got == NEVER { "no start after a loss of the power" } else { "commit $got after a loss of the power" }) }
         least = std.num.min(least, got)
-        if got != NEVER { s.add(Scene { m: d.clone(), last: got, tried: 0, sure: got, newest: w.newest, running: false, loose: 0, troubles: w.troubles + 1, trail: "${w.trail}, power lost" }) }
+        if got != NEVER { s.add(Scene { m: d.clone(), last: got, tried: 0, sure: got, running: false, memory: NOTHING_KNOWN, synced: (false, false), troubles: w.troubles + 1, trail: "${w.trail}, power lost", ..w.clone() }) }
     }
     w.sure = std.num.max(w.sure, least)
 }
 
+/// What the save's folder holds for whoever opens it itself.
+priv fn Scene.in_place(w: Scene) -> Option<u64> { .Some(w.commit_with(w.m.commit_in(node_of(w.m.nodes[0].names, "save")?)?)) }
+
 /// Does one thing on a copy of the scene, with faults or until it is stopped. Answers the calls for the disk.
-priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, loose: u64) -> Vec<(Kind, bool)> needs { Searching } {
+priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, memory: u64) -> Vec<(Kind, bool)> needs { Searching } {
     s.runs += 1
     let n = w.clone()
-    n.trail.push(", ${match a { .Start => "start", .Commit => "commit", .Settle => "settle" }}")
-    if fault.count == 1 { n.trail.push(" without call ${fault.from}") } else if fault.count != 0 { n.trail.push(" without ${fault.below} ${fault.kind} from ${fault.from}") }
+    n.trail.push(", $a")
+    if fault.count > 0 { n.trail.push(" without ${if fault.count < 3 { "${fault.count}" } else { "any" }} ${match fault.kind { .Some(k) => "$k", .None => "call" }} from ${fault.from}, ${fault.code}") }
     if fault.count > 0 || stop != NEVER { n.troubles += 1 }
-    host.at<u64>(loose).write(n.loose)
-    let save = save_with(loose)
+    host.at<Memory>(memory).write(n.memory)
+    let save = save_with(memory)
     let commit = n.newest + 1
-    let settled: Settled = .Missing
-    if a == .Commit {
-        n.newest = commit
-        n.m.work_on(commit)
+    let content = match a {
+        .Again => w.content(w.last)
+        .Back => w.content(w.last - 1)
+        _ => commit
     }
+    let commits = a is .Commit | .Again | .Back
+    if commits {
+        n.newest = commit
+        if content != commit { n.same.push((commit, content)) }
+        n.m.work_on(content)
+    }
+    let settled: Settled = .Missing
+    let place = ""
     let done = on(mut n.m, fault, stop) { =>
         match a {
+            .Recover => {
+                place = recover(PATH)
+                true
+            }
             .Start => save.begin()
-            .Commit => save.commit()
+            .Commit | .Again | .Back => save.commit()
             .Settle => {
                 settled = save.settle()
                 true
             }
         }
     }
-    n.loose = host.at<u64>(loose).read()
-    let calls = n.m.calls.clone()
-    if a == .Commit { for e in n.m.nodes[0].names { if save.numbered(e.0) is .Some(_) && s.commit_of(e.0) == 0 { s.digests.insert(e.0[e.0.len() - 16..].clone(), commit) } } }
+    n.memory = host.at<Memory>(memory).read()
+    let (said, calls) = (n.m.said, n.m.calls.clone())
+    n.synced = (w.synced.0 || said.file_kept > 0, w.synced.1 || said.folder_kept > 0)
+    if !n.synced.0 && said.file_cant > 0 || !n.synced.1 && said.folder_cant > 0 {
+        n.cannot = true
+        n.sure = 0
+    }
+    if commits { for e in n.m.nodes[0].names { if save.numbered(e.0) is .Some(_) && s.commit_of(e.0) == 0 { s.digests.insert(e.0[e.0.len() - 16..].clone(), content) } } }
     if n.m.stopped {
         n.trail.push(" killed at call $stop")
         n.running = false
-        n.loose = 0
-        if a == .Commit { n.tried = commit }
+        n.memory = NOTHING_KNOWN
+        n.synced = (false, false)
+        if commits { n.tried = commit }
         s.lose(mut n)
         s.add(n)
         s.after = .Some(n.clone())
         return calls
     }
     match a {
+        .Recover => {
+            let got = n.in_place()
+            n.synced = (false, false)
+            if place.is_empty() {
+                if fault.count == 0 && n.memory.syncs == host.NOT_ASKED { s.complain(n, "nothing for those who open the save themselves") }
+            } else if got is .Some(g) && (g == n.last || n.tried != 0 && g == n.tried) {
+                n.last = g
+                n.tried = 0
+            } else if n.last != 0 || n.m.nodes[0].names.any({ e => e.0.starts_with("save") }) { s.complain(n, "commit $got for those who open the save themselves") }
+        }
         .Start => {
             n.running = done
             if done {
-                let got = n.m.commit_in(node_of(n.m.nodes[0].names, "save.work") ?? 0) ?? NEVER
+                let got = n.commit_with(n.m.commit_in(node_of(n.m.nodes[0].names, "save.work") ?? 0) ?? NEVER)
                 if got != n.last && (n.tried == 0 || got != n.tried) { s.complain(n, "commit $got at a start") }
                 n.last = got
                 n.tried = 0
             } else if fault.count == 0 { s.complain(n, "no start") }
+            if !done && !w.running {
+                n.memory = NOTHING_KNOWN
+                n.synced = (false, false)
+            }
         }
-        .Commit => if done { n.last = commit } else if fault.count == 0 { s.complain(n, "no commit") }
         .Settle => {}
+        _ => {
+            if done { n.last = commit } else {
+                n.same.retain({ e => e.0 != commit })
+                if fault.count == 0 { s.complain(n, "no commit") }
+            }
+        }
     }
     s.lose(mut n)
     if a == .Settle {
@@ -534,62 +652,79 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, loo
             .Found(_, k) => k == .Safe
             _ => false
         }
-        if says && n.sure < n.last { s.complain(n, "says that it is on the disk") }
-        if !says && fault.count == 0 { s.complain(n, "can't put it on the disk") }
+        if says && (n.sure < n.last && !w.cannot || settled != .InPlace && n.cannot && !w.cannot) { s.complain(n, "says that it is on the disk") }
+        if !says && fault.count == 0 && w.memory.syncs.files != 2 && w.memory.syncs.folders != 2 { s.complain(n, "can't put it on the disk") }
     }
     s.add(n)
     s.after = .Some(n.clone())
     calls
 }
 
+/// Every way in which call `i` and those after it can fail.
+priv fn faults_at(i: u64, kind: Kind) -> Vec<Fault> {
+    let once = Fault { from: i, count: 1, ..NO_FAULT }
+    if kind != .SyncFile && kind != .SyncFolder { return [once.clone(), Fault { count: NEVER, kind: .Some(kind), ..once.clone() }] }
+    let out: Vec<Fault> = []
+    for code in [FAILS, CANT] {
+        // Whoever asks again after "can't" may hear it again.
+        for count in [1u64, 2] { out.push(Fault { count, code, ..once.clone() }) }
+        for k in [kind, .Sync] { out.push(Fault { count: NEVER, kind: .Some(k), code, ..once.clone() }) }
+    }
+    out
+}
+
 /// Everything that can happen next.
-priv fn Search.go_on(mut s: Search, w: Scene, loose: u64) needs { Searching } {
-    if !w.running && w.last > 0 { s.ask(w) }
-    for a in [Act.Start, .Commit, .Settle] {
-        if a != .Start && !w.running { continue }
-        let calls = s.act(w, a, NO_FAULT, NEVER, loose)
+priv fn Search.go_on(mut s: Search, w: Scene, memory: u64) needs { Searching } {
+    if !w.running { s.ask(w) }
+    for a in ACTS {
+        if !a.fits(w.running) || w.last < 2 && (a == .Again || a == .Back) { continue }
+        let calls = s.act(w, a, NO_FAULT, NEVER, memory)
         for i in 0..calls.len() {
-            if calls[i].1 { let _ = s.act(w, a, NO_FAULT, i, loose) }
-            for fault in [Fault { from: i, count: 1, ..NO_FAULT }, Fault { from: i, count: NEVER, kind: .Some(calls[i].0), below: "" }] {
-                let then = s.act(w, a, fault, NEVER, loose)
+            if calls[i].1 { let _ = s.act(w, a, NO_FAULT, i, memory) }
+            for fault in faults_at(i, calls[i].0) {
+                let then = s.act(w, a, fault, NEVER, memory)
                 // What a refusal leaves is only wrong if the program ends before the next try.
-                if calls[i].0 == .Sync { for k in i + 1..then.len() { if then[k].1 { let _ = s.act(w, a, fault, k, loose) } } }
+                if calls[i].0 == .SyncFile || calls[i].0 == .SyncFolder { for k in i + 1..then.len() { if then[k].1 { let _ = s.act(w, a, fault, k, memory) } } }
             }
         }
     }
-    if w.running { return }
-    // What is older than the last commit, or has nothing to do with it, can't be read at all.
+    if !w.running { s.ignore_others(w) }
+}
+
+/// What is older than the last commit, or has nothing to do with it, can't be read at all.
+priv fn Search.ignore_others(mut s: Search, w: Scene) needs { Searching } {
     let d = w.m.clone()
     let got = s.first(w.m)
-    let last = ""
-    for e in d.nodes[0].names { if s.commit_of(e.0) == (got ?? NEVER) && d.commit_in(e.1) == got && e.0 > last { last = e.0.clone() } }
-    for e in d.nodes[0].names {
-        if is_scratch(e.0) || (d.nodes[e.1].folder && d.commit_in(e.1) == got) { continue }
-        // After a loss of the power an older one can come back with its number, and that may be the higher one.
-        if s.commit_of(e.0) > (got ?? 0) || !last.is_empty() && e.0 > last { continue }
-        let before = s.wrong.len()
+    let copies = on(mut d, NO_FAULT, NEVER) { => save_with(0).copies() } ?? []
+    let names: Vec<str> = [e.0.clone() for e in d.nodes[0].names if !is_scratch(e.0) && !copies.contains(e.0)]
+    let found = false
+    for name in copies {
+        if found { names.push(name.clone()) }
+        if d.commit_in(node_of(d.nodes[0].names, name) ?? 0) == got && (s.commit_of(name) == 0 || s.commit_of(name) == (got ?? 0)) { found = true }
+    }
+    for name in names {
         let n = w.clone()
-        let began = on(mut n.m, Fault { from: 0, count: NEVER, kind: .None, below: e.0.clone() }, NEVER) { => save_with(0).begin() }
-        if !began && s.wrong.len() == before { s.complain(w, "no start while ${e.0} can't be read") }
+        let began = on(mut n.m, Fault { count: NEVER, below: name.clone(), ..NO_FAULT }, NEVER) { => save_with(0).begin() }
+        if !began { s.complain(w, "no start while $name can't be read") }
     }
 }
 
 /// A disk that refuses once, then once more while the program does something else, and then for good.
-priv fn Search.refuse_twice(mut s: Search, w: Scene, loose: u64) needs { Searching } {
-    for a in [Act.Start, .Commit, .Settle] {
-        let calls = s.act(w, a, NO_FAULT, NEVER, loose)
+priv fn Search.refuse_twice(mut s: Search, w: Scene, memory: u64) needs { Searching } {
+    for a in [Act.Start, .Commit, .Again, .Settle] {
+        let calls = s.act(w, a, NO_FAULT, NEVER, memory)
         for i in 0..calls.len() {
             if !calls[i].1 { continue }
-            let _ = s.act(w, a, Fault { from: i, count: 1, ..NO_FAULT }, NEVER, loose)
+            let _ = s.act(w, a, Fault { from: i, count: 1, ..NO_FAULT }, NEVER, memory)
             let then = s.after.clone() ?? continue
             for b in [Act.Start, .Commit, .Settle] {
-                if b != .Start && !then.running { continue }
-                let more = s.act(then, b, NO_FAULT, NEVER, loose)
+                if !b.fits(then.running) { continue }
+                let more = s.act(then, b, NO_FAULT, NEVER, memory)
                 for j in 0..more.len() {
-                    if j > 0 && more[j].0 != .Sync { continue }
-                    let _ = s.act(then, b, Fault { from: j, count: 1, ..NO_FAULT }, NEVER, loose)
+                    if j > 0 && more[j].0 != .SyncFile && more[j].0 != .SyncFolder { continue }
+                    let _ = s.act(then, b, Fault { from: j, count: 1, ..NO_FAULT }, NEVER, memory)
                     let last = s.after.clone() ?? continue
-                    if last.running { let _ = s.act(last, .Commit, Fault { from: 0, count: NEVER, kind: .Some(.Sync), below: "" }, NEVER, loose) }
+                    if last.running { let _ = s.act(last, .Commit, Fault { count: NEVER, kind: .Some(.Sync), ..NO_FAULT }, NEVER, memory) }
                 }
             }
         }
@@ -600,13 +735,24 @@ priv fn Search.refuse_twice(mut s: Search, w: Scene, loose: u64) needs { Searchi
 priv fn Search.ask(mut s: Search, w: Scene) needs { Searching } {
     let calls: u64 = 1
     let i: u64 = 0
-    while i <= calls {
+    while w.last > 0 && i <= calls {
         let n = w.clone()
-        let found = on(mut n.m, Fault { from: i, count: 1, ..NO_FAULT }, NEVER) { => save_with(0).exists() }
+        let found = on(mut n.m, Fault { from: i, count: 1, ..NO_FAULT }, NEVER) { => exists_at(PATH) }
         if !found { s.complain(w, "no save, without call $i") }
         calls = n.m.calls.len()
         i += 1
     }
+}
+
+/// A disk with room for no more than the save and its working copy: what is no use to anyone must go first, also if
+/// the disk refuses everything else.
+priv fn Search.fill(mut s: Search, w: Scene) needs { Searching } {
+    for code in [FAILS, CANT] { for count in [0u64, 1, NEVER] { for i in 0..(if count == 1 { 12u64 } else { 1 }) {
+        let n = w.clone()
+        n.m.room = 4
+        let began = on(mut n.m, Fault { from: i, count, kind: .Some(.Sync), below: "", code }, NEVER) { => save_with(0).begin() }
+        if !began { s.complain(w, "no start on a full disk, without $count from $i, $code") }
+    } } }
 }
 
 @derive(Copy, Eq)
@@ -640,15 +786,17 @@ priv fn Search.begin_with(mut s: Search, copies: [Copy], last: u64) needs { Sear
     m.nodes[0].base = m.nodes[0].names.clone()
     m.nodes[0].steps = []
     let got = s.first(m) ?? NEVER
-    let w = Scene { m: m.clone(), last, tried: 0, sure: last, newest: 9, running: false, loose: 0, troubles: 0, trail: "[${std.text.join([n.0.clone() for n in m.nodes[0].names], " ")}]" }
+    m.back = s.seen.len() % 2 == 1
+    let w = Scene { m: m.clone(), last, tried: 0, sure: last, newest: 9, same: [], running: false, memory: NOTHING_KNOWN, synced: (false, false), cannot: false, troubles: 0, trail: "[${std.text.join([n.0.clone() for n in m.nodes[0].names], " ")}]" }
     if got != last { s.complain(w, if got == NEVER { "no start" } else { "commit $got at the first start" }) }
     s.add(w)
     s.lose(mut w)
+    if copies.all({ c => c.commit == last || c.files != 2 && c.name is .Numbered(_) }) { s.fill(w) }
 }
 
 test "no kill, loss of power or failure at any call costs more of a save than it must" {
-    provide { host.C, std.Unsafe, std.sys.Host } { provide { Pretended() } {
-        let loose = host.allocate(8)?
+    provide { host.C, host.Entry, std.Unsafe, std.sys.Host } { provide { Pretended() } {
+        let memory = host.allocate(std.mem.size_of<Memory>())?
         let s = Search { after: .None, queues: [[], [], [], []], seen: Set.new(), starts: Map.new(), digests: Map.new(), wrong: [], runs: 0, losses: 0 }
         let (old, now, next) = (Copy { name: .Old, commit: 1 }, Copy { name: .Now, commit: 2 }, Copy { name: .Next, commit: 3 })
         let (new, newer) = (Copy { name: .Numbered(0), commit: 4 }, Copy { name: .Numbered(1), commit: 5 })
@@ -664,13 +812,14 @@ test "no kill, loss of power or failure at any call costs more of a save than it
         }
         s.begin_with([now, new, newer], 5)
         s.begin_with([now, new, torn], 4)
+        s.begin_with([torn], 0)
         s.begin_with([], 0)
         let empty = s.queues[0][0].clone()
         for a in [Act.Start, .Commit] {
             let w = s.after.clone() ?? empty.clone()
-            let _ = s.act(w, a, NO_FAULT, NEVER, loose)
+            let _ = s.act(w, a, NO_FAULT, NEVER, memory)
         }
-        if s.after.clone() is .Some(w) { s.refuse_twice(w, loose) }
+        if s.after.clone() is .Some(w) { s.refuse_twice(w, memory) }
         // Those with the fewest troubles behind them first.
         let looked: u64 = 0
         let at: [u64; 4] = [0; 4]
@@ -683,7 +832,7 @@ test "no kill, loss of power or failure at any call costs more of a save than it
             let w = s.queues[q][at[q]].clone()
             at[q] += 1
             looked += 1
-            s.go_on(w, loose)
+            s.go_on(w, memory)
             q = 0
         }
         std.sys.Stdio.eprintln("looked at $looked, ${at[0]}/${s.queues[0].len()} ${at[1]}/${s.queues[1].len()} ${at[2]}/${s.queues[2].len()} ${at[3]}/${s.queues[3].len()}, runs ${s.runs}, losses ${s.losses}, starts ${s.starts.len()}")

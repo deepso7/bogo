@@ -36,7 +36,7 @@ Every five seconds of sound, and when a renderer closes, the report gets a line:
 
     sound: renderer 0 made 1000 frames of 5 ms in 0.4 ms each, longest 2.1, 0 late, 0 gaps, 15 ms ahead
 
-"Late" are frames that came after the sound had run out. "Gaps" are the times that the machine had nothing to play, whoever's fault it was. If the sound ran out in the first half second after a pause, the line goes on with the first time that it did:
+"Late" are frames that came after the sound had run out. "Gaps" are the times that the machine had nothing to play, whoever's fault it was. Those that nobody could hear, because the renderer was stopped or silent, aren't late, and are told apart: `0 late, 1 more in silence, 1 gaps`. Nor are those late that come while a new lead is being built. If the sound ran out in the first half second after a pause, the line goes on with the first time that it did:
 
     , a gap until frame 1 after a pause, 21.3 ms after it
 

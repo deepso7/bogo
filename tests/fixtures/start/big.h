@@ -81,11 +81,23 @@ static int is_big(const char *folder, u64 n, int full) {
 
 static const char *const BIG[] = {"device"};
 
+// Which commit the save is of. 0 if there is none.
+static u64 big_number(const char *head) {
+    u64 file, first;
+    if (open_file(&file, head, READ)) return 0;
+    if (read_whole(file, 0, &first, 8)) first = 0;
+    close_file(file);
+    return (first - big_word(0, 25, 0)) / 1000000007;
+}
+
 // The save before stays beside the new one, as a backup in a folder that gets a new name each time.
-// Between two saves the program looks at files, and gives up something it wrote.
+// Between two saves the program looks at files, and gives up something it wrote. It goes on from what is there.
 static int save_big_until_killed(void) {
     u32 kind;
-    for (u64 n = 1; n < 10000; n++) {
+    CHECK(mount_device_save("device") == 0);
+    u64 first = big_number("device:/now/head");
+    unmount("device");
+    for (u64 n = first + 1; n < 10000; n++) {
         CHECK(mount_device_save("device") == 0);
         if (n > 1) CHECK((n == 2 || delete_all("device:/last") == 0) && rename_file("device:/now", "device:/last") == 0);
         CHECK(write_big("device:/now", n, 0) == 0 && commit_many(BIG, 1) == 0);
@@ -102,12 +114,10 @@ static int save_big_until_killed(void) {
 }
 
 static int check_big_save(void) {
-    u64 file, first;
     u32 kind;
-    CHECK(mount_device_save("device") == 0 && open_file(&file, "device:/now/head", READ) == 0 && read_whole(file, 0, &first, 8) == 0);
-    close_file(file);
-    u64 n = (first - big_word(0, 25, 0)) / 1000000007;
-    CHECK(is_big("device:/now", n, 0));
+    CHECK(mount_device_save("device") == 0);
+    u64 n = big_number("device:/now/head");
+    CHECK(n > 0 && is_big("device:/now", n, 0));
     CHECK(n == 1 ? entry_type(&kind, "device:/last") == NOT_FOUND : is_big("device:/last", n - 1, 0));
     say("found", n);
     return 1;
@@ -186,11 +196,9 @@ static int fill(void) {
 
 // The next start, on the disk that is still full. Then there is room again.
 static int check_filled(void) {
-    u64 file, first;
-    CHECK(mount_device_save("device") == 0 && open_file(&file, "device:/head", READ) == 0 && read_whole(file, 0, &first, 8) == 0);
-    close_file(file);
-    u64 n = (first - big_word(0, 25, 0)) / 1000000007;
-    CHECK(is_growing(n) && delete_all("device:/grown") == 0 && write_big_file("device:/head", n + 1, 25, 1024) == 0 && commit_many(BIG, 1) == 0);
+    CHECK(mount_device_save("device") == 0);
+    u64 n = big_number("device:/head");
+    CHECK(n > 0 && is_growing(n) && delete_all("device:/grown") == 0 && write_big_file("device:/head", n + 1, 25, 1024) == 0 && commit_many(BIG, 1) == 0);
     unmount("device");
     CHECK(mount_device_save("device") == 0 && is_big_file("device:/head", n + 1, 25, 1024));
     say("found", n);

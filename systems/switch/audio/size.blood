@@ -1,0 +1,68 @@
+/// How much memory the system's own renderer asks of a program.
+///
+/// The one on the main processor needs more, which we bring ourselves. A program may have set aside just
+/// what the system needs, so that is what it hears. From nxnative (`ar_service_work_size` in
+/// dm/host/hle_audren.c), see NOTICE.
+namespace switch.audio
+
+/// `nn::audio::AudioRendererParameter`, as 32-bit words.
+priv const RATE_WORD: u64 = 0
+const SAMPLES_WORD: u64 = 1
+const CHANNELS_WORD: u64 = 2
+priv const DROP_WORD: u64 = 8
+/// Which processor: 0 for the Switch's own one for sound, 1 for the main one.
+const PROCESSOR_WORD: u64 = 11
+/// Who starts each frame: 0 for the system, 1 for the program.
+const STARTER_WORD: u64 = 12
+/// "REV" and a number, in one of these words.
+priv const REVISION_WORDS: [u64; 2] = [13, 14]
+const PARAMETER_WORDS: u64 = 16
+
+/// The number of the renderer's revision, counted from 1.
+fn revision_of(p: [u32; 16]) -> Option<u64> {
+    for word in REVISION_WORDS {
+        if p[word] & 0xFF_FFFF == 0x56_4552 && p[word] >> 24 > 0x30 { return .Some((p[word] >> 24).to_u64() - 0x30) }
+    }
+    .None
+}
+
+/// What is wrong with a parameter, if it isn't what we know.
+fn problem_with(p: [u32; 16]) -> Option<str> {
+    if revision_of(p) is .None { return .Some("has no revision where it should be") }
+    if p[PROCESSOR_WORD] > 1 || p[STARTER_WORD] > 1 { return .Some("names an unknown processor or mode") }
+    if p[RATE_WORD] != 48000 && p[RATE_WORD] != 32000 { return .Some("wants ${p[RATE_WORD]} samples a second") }
+    if p[SAMPLES_WORD] != p[RATE_WORD] / 200 { return .Some("wants frames of ${p[SAMPLES_WORD]} samples") }
+    for i in 2..11u64 { if i != DROP_WORD && p[i] > 0x1_0000 { return .Some("has a number that is too large") } }
+    .None
+}
+
+/// Bytes, or `.None` for a revision that we don't know. `p` has no problem.
+fn system_size(p: [u32; 16]) -> Option<u64> {
+    let r = revision_of(p)?
+    if r > 15 { return .None }
+    let n: Vec<u64> = [v.to_u64() for v in p]
+    let (mix, sub, voices, sinks, effects, perf, splitters, targets) = (n[2], n[3], n[4], n[5], n[6], n[7], n[9], n[10])
+    let mixes = sub + 1
+    let size = image.align_up(((sinks + sub) * 0x3C0 + n[1] * 4) * (mix + 6), 64)
+    size += image.align_up(mix * 4, 64) + sub * 0x400 + mixes * 0x940 + image.align_up(mixes * 8, 16)
+    size += voices * 0x1D0 + image.align_up(voices * (if r >= 15 { 0x238u64 } else { 0x220 }), 16) + image.align_up(voices * 8, 16)
+    if r >= 2 {
+        let target = if r >= 15 { 0x130u64 } else if r >= 12 { 8 } else { 0xE0 }
+        size += image.align_up(mixes * mixes * 4 + mixes * 12 + 2 * image.align_up(mixes, 64) / 8 + image.align_up(mixes * mixes, 64) / 8, 16)
+        size += splitters * 0x20 + image.align_up(targets * target, 16)
+        if r < 5 { size += image.align_up(targets * 4, 16) }
+    }
+    size += (effects + voices * 4) * 0x20 + 0x50
+    if r >= 12 && splitters > 0 && targets > 0 { size += image.align_up(targets * (if r >= 14 { 0xE0u64 } else { 0x80 }), 64) }
+    size = image.align_up(size + (if r >= 9 { effects * 0x80 } else { 0 }), 64)
+    size += (sinks + sub) * 0x280 + effects * (if r >= 9 { 0x530u64 } else { 0x4B0 }) + sinks * 0x170 + voices * 0x100 + 0x40
+    if perf > 0 {
+        let (each, more) = if r >= 5 { (0x18u64, 0x990u64) } else { (0x10u64, 0x658u64) }
+        size += image.align_up(((sub + voices + sinks + effects + 1) * each + more) * (perf + 1), 64) + 0xC0
+    }
+    let commands = if r < 5 { 0x1_8000u64 } else {
+        effects * 0x540 + sub * 0x3F24 + sinks * 0x130 + targets * 0x360 + voices * (splitters * 0x50 + (if r >= 8 { 0x284u64 } else { 0x250 }))
+            + (voices + sub + effects + sinks + 0x65) * 0x28 + 0x2C4
+    }
+    .Some(image.align_up(size + commands + 0x7E, image.GUEST_PAGE))
+}

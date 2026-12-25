@@ -1,0 +1,100 @@
+/// The Switch's Opus decoder, done by the one in software that the program's SDK also has. Both take the
+/// same packets and answer the same. The idea is from nxnative (dm/host/hle_codec.c), see NOTICE.
+///
+/// The SDK keeps a record for each decoder. The program's object is made for the other decoder and may
+/// be too small, so the record is in memory of ours, found by the object's address.
+namespace switch.audio
+
+@repr(C) @derive(Copy)
+struct Decoder { object: u64, rate: u32, channels: u32 }
+
+const NO_DECODER: Decoder = Decoder { object: 0, rate: 0, channels: 0 }
+
+/// Four times what the SDKs that we know need.
+priv const RECORD_BYTES: u64 = 0x200
+priv const MOST_DECODERS: u64 = 64
+/// `nn::codec::OpusResult`: anything but 0 is a failure.
+priv const OPUS_FAILED: u64 = 1
+
+/// Whether the program's SDK has the decoder. If not, the log says once what is missing.
+priv fn Call.has_opus(c: Call) -> bool needs { host.Native } {
+    let lacking = missing(c.f, OPUS_FIRST, OPUS_LAST + 1)
+    if lacking.is_empty() { return true }
+    c.once(.NoOpus, "no Opus: this program's SDK has no decoder in software that bogo knows. It lacks $lacking")
+    false
+}
+
+fn Call.opus_size(c: Call) -> u64 needs { host.Native } {
+    // Not 0, or the program would fail to allocate it.
+    if c.has_opus() { c.theirs(OPUS_SIZE, [c.arg(0), c.arg(1)]) } else { image.GUEST_PAGE }
+}
+
+priv fn find_decoder(t: Table, object: u64) -> Option<u64> {
+    for i in 0..MOST_DECODERS { if object != 0 && t.decoders[i].object == object { return .Some(i) } }
+    .None
+}
+
+fn Call.opus_start(c: Call) -> u64 needs { host.Native } {
+    if !c.has_opus() { return OPUS_FAILED }
+    let object = c.arg(0)
+    if object == 0 || !host.can_write(c.guest, object, 16) {
+        let _ = c.bad_pointer()
+        return OPUS_FAILED
+    }
+    // The program may have dropped an object there without a word.
+    let _ = c.opus_end()
+    let place: Option<u64> = c.with_table { t =>
+        if t.decoder_memory == 0 { t.decoder_memory = host.allocate(MOST_DECODERS * RECORD_BYTES) ?? 0 }
+        if t.decoder_memory == 0 { return Option<u64>.None }
+        for i in 0..MOST_DECODERS {
+            if t.decoders[i].object == 0 {
+                t.decoders[i] = Decoder { object, rate: c.arg32(1), channels: c.arg32(2) }
+                return .Some(t.decoder_memory + i * RECORD_BYTES)
+            }
+        }
+        .None
+    }
+    let .Some(record) = place else {
+        c.once(.NoOpus, "more than $MOST_DECODERS Opus decoders at once")
+        return OPUS_FAILED
+    }
+    let _ = host.C.set(record, 0, RECORD_BYTES)
+    let result = c.theirs(OPUS_START, [record, c.arg(1), c.arg(2), c.arg(3), c.arg(4)]) & 0xFFFF_FFFF
+    if result != SUCCESS { let _ = c.forget_decoder() }
+    result
+}
+
+/// Where the SDK's record for the program's object is.
+priv fn Call.record(c: Call) -> Option<u64> needs { host.Native } {
+    let object = c.arg(0)
+    c.with_table { t => if find_decoder(t, object) is .Some(i) { .Some(t.decoder_memory + i * RECORD_BYTES) } else { .None } }
+}
+
+priv fn Call.forget_decoder(c: Call) needs { host.Native } {
+    let object = c.arg(0)
+    c.with_table { t => if find_decoder(t, object) is .Some(i) { t.decoders[i] = NO_DECODER } }
+}
+
+fn Call.opus_end(c: Call) -> u64 needs { host.Native } {
+    if c.record() is .Some(record) {
+        let _ = c.theirs(OPUS_END, [record])
+        c.forget_decoder()
+    }
+    SUCCESS
+}
+
+fn Call.opus_reset(c: Call) -> u64 needs { host.Native } {
+    if c.record() is .Some(record) { let _ = c.theirs(OPUS_RESET, [record]) }
+    SUCCESS
+}
+
+/// The SDK's own code uses the program's pointers, as it would without us.
+fn Call.opus_decode(c: Call) -> u64 needs { host.Native } {
+    let .Some(record) = c.record() else { return OPUS_FAILED }
+    c.theirs(OPUS_DECODE, [record, c.arg(1), c.arg(2), c.arg(3), c.arg(4), c.arg(5), c.arg(6)]) & 0xFFFF_FFFF
+}
+
+fn Call.opus_number(c: Call, f: Decoder -> u32) -> u64 needs { host.Native } {
+    let object = c.arg(0)
+    c.with_table { t => if find_decoder(t, object) is .Some(i) { f(t.decoders[i]).to_u64() } else { 0 } }
+}

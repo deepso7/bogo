@@ -45,6 +45,7 @@ Shared code may never depend on, name or special-case a system. A system may dep
 | `systems/switch/graphics` | What programs call to draw, run-time shader translation and its cache, fences and frame pacing |
 | `systems/switch/vulkan` | Vulkan for programs that bring the Switch's driver: passed on to the machine's, with a swapchain and pipeline cache of ours |
 | `systems/switch/sdk` | The functions of a program's own SDK that need a service: files, saves, controllers, sound, user, time, network. Replaced by name |
+| `systems/switch/audio` | The audio renderer and the Opus decoder, both done by the program's own SDK, and the line that mixes all sound |
 | `systems/switch/nvn` | The Switch's own graphics library, answered by name on top of `systems/switch/graphics` |
 | `systems/switch/services` | Answers messages to the system's services, for homebrew that draws with the processor |
 | `systems/switch/kernel` | System calls, kernel objects, memory states, waiting rules, result codes, the counter and start-up |
@@ -153,6 +154,8 @@ Two limits follow from this:
 Every named undefined symbol gets an import stub in the generated code. The loader binds a symbol in this order: a host override, an export of a loaded module, a host function (through the import stub), zero if the symbol is weak, otherwise an error naming it.
 
 A host override also replaces the function inside the module that exports it. The loader writes a branch at the function's first instruction, to a stub after the module's generated code. Packs don't change for this, so they stay valid when the app is updated. If the same code has other names that aren't replaced by the same function, it stays as it is and the log says so.
+
+A host function can also redirect only the calls from other modules. The function itself stays as it is, so the module that exports it still calls it, and the host can too.
 
 A program can ask for some host functions by name, as Vulkan allows. The loader gives those a stub each, and the program gets its address.
 

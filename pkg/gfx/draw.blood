@@ -416,9 +416,9 @@ priv fn Gpu.vertex_reads(g: Gpu, indexed: bool, records: Option<Span>) -> Vec<Ac
 /// Bringing memory up to date can end the render pass or the whole submission, so it comes first, for
 /// everything the draw or dispatch uses. After that nothing can. Stages not in `new` only have other uniforms.
 priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], reads: [Access], draws: bool) needs { Native, Tiling } fails { Error } {
-    let before = g.submission
-    // Again if that started a new submission, where everything must be looked at anew.
-    for _ in 0..3 {
+    // Again if that changed what anything else may have, until all of it is ready at the same time.
+    for _ in 0..8 {
+        let before = g.moment
         for r in reads { let _ = g.buffer(r.span)? }
         for s in stages { g.refresh_uniforms(program, s)? }
         for s in new { g.refresh_slots(program, s)? }
@@ -426,8 +426,7 @@ priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [St
             for k in 0..g.state.colors.len() { let _ = g.image(g.state.colors[k].texture, g.state.clear_colors[k].is_some())? }
             if g.state.depth is .Some(d) { let _ = g.image(d.texture, g.state.clears_depth(d))? }
         }
-        if g.submission == before { return }
-        before = g.submission
+        if g.moment == before { return }
     }
 }
 
@@ -448,12 +447,46 @@ priv fn Gpu.refresh_slots(mut g: Gpu, program: u32, stage: Stage) needs { Native
     }
     for n in 0..g.programs[program].shaders[s].shader.images.len() {
         let i = g.programs[program].shaders[s].shader.images[n]
-        if i.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, i.slot, true)?.span)? } else { let _ = g.storage_image(g.bound_image(stage, i.slot)?.texture)? }
+        if i.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, i.slot, true)?.span)? } else { g.need(g.storage_image(g.bound_image(stage, i.slot)?.texture)?) }
     }
     for n in 0..g.programs[program].shaders[s].shader.textures.len() {
         let r = g.programs[program].shaders[s].shader.textures[n]
-        if r.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, r.slot, false)?.span)? } else { let _ = g.image(g.bound_texture(stage, r)?.view_.texture)? }
+        if r.shape is .Buffer { let _ = g.buffer(g.bound_texels(stage, r.slot, false)?.span)? } else { g.need(g.image(g.bound_texture(stage, r)?.view_.texture)?) }
     }
+}
+
+priv fn Gpu.need(mut g: Gpu, image: u64) { if !g.needed.contains(image) { g.needed.push(image) } }
+
+/// Call this once a draw or dispatch is recorded: only then did its shaders write anything.
+///
+/// If they wrote the memory of something else that this command also wrote, what they wrote is the newest: an
+/// image or buffer of a shader is newer than a target, and one image is newer than those in slots before it.
+/// Images can't be told apart by the pixel, so in the memory they share, all of the newest one's pixels count.
+/// Of a buffer only the bytes that changed do. No order would be right for every program: here one command
+/// writes the same bytes in two ways.
+fn Gpu.finish_writes(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if g.written_images.len() == 0 && g.written_spans.len() == 0 { return }
+    let images = std.mem.take(mut g.written_images)
+    let spans = std.mem.take(mut g.written_spans)
+    // The next draw to a target in the same memory must have it brought up to date.
+    let shared = false
+    for k in images { shared = shared || g.state.has_target_in(g.images[k].span)? }
+    for span in spans { shared = shared || g.state.has_target_in(span)? }
+    if shared { g.end_pass() }
+    for k in images { g.mark_ahead(k) }
+    for span in spans { g.mark_written(g.ready_buffer(span)?, span) }
+    // Nothing says which of a buffer and an image is newer, so they are put together now.
+    for span in spans {
+        if ![g.images[n].span.overlaps(span) for n in g.ahead].contains(true) { continue }
+        g.settle_images(span, .None)?
+        g.fetch_buffers(span)?
+        g.finish_landings(span, true)?
+    }
+}
+
+priv fn State.has_target_in(s: State, span: Span) -> bool needs { Tiling } fails { Error } {
+    for c in s.colors { if c.texture.span()?.overlaps(span) { return true } }
+    s.depth is .Some(d) && d.texture.span()?.overlaps(span)
 }
 
 priv fn State.has_constants(s: State, stage: Stage, slot: u32) -> bool {
@@ -562,21 +595,21 @@ priv fn Gpu.find_image(mut g: Gpu, stage: Stage, slot: ImageSlot) -> ImageFound 
         g.end_pass()
         g.use_image(g.commands(), k, range_, next)
     }
-    if slot.written { g.mark_ahead(k) }
+    if slot.written { g.written_images.push(k) }
     ImageFound { image: k, format, range_, slot }
 }
 
-/// Makes the buffers wait for earlier writes, and says what will be written now.
+/// Makes the buffers wait for earlier writes, and notes what will be written.
 priv fn Gpu.put_resources_in_order(mut g: Gpu, found: [Found], reads: [Access]) needs { Native, Tiling } fails { Error } {
     let all: Vec<Access> = reads.to_vec()
     for f in found {
         for s in f.storage {
             all.push(if s.slot.written { Access { span: s.span, ..SHADER_WRITES } } else { Access { span: s.span, ..SHADER_READS } })
-            if s.slot.written { g.mark_written(s.buffer, s.span) }
+            if s.slot.written { g.written_spans.push(s.span) }
         }
         for t in f.texels {
             all.push(if t.written { Access { span: t.span, ..SHADER_WRITES } } else { Access { span: t.span, ..SHADER_READS } })
-            if t.written { g.mark_written(t.buffer, t.span) }
+            if t.written { g.written_spans.push(t.span) }
         }
     }
     g.put_in_order(all)?

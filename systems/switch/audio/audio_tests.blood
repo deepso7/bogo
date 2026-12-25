@@ -103,7 +103,7 @@ test "the clock sets the pace, and other sound that waits only slows it a little
 
 /// A renderer's thread and a machine, with a clock of their own.
 @derive(Copy)
-priv struct Scene { t: Timing, now: u64, there: u64, done: u64, silent: bool, taken_at: u64, behind: u64, paused: u64, mute: bool }
+priv struct Scene { t: Timing, now: u64, there: u64, done: u64, silent: bool, taken_at: u64, turns: u32, paused: u64, mute: bool }
 
 /// Lets `ns` pass, and answers how many frames were made. Making one takes 0.1 ms. Every `every` ns the
 /// machine takes up to `piece` frames of sound. `forgets` is one that never says that anything waits.
@@ -118,7 +118,7 @@ priv fn Scene.run(mut s: Scene, ns: u64, piece: u64, every: u64, forgets: bool) 
             let dropped = s.t.full && s.silent
             let there = s.there
             if !dropped { s.there += FRAME }
-            s.t.learn(s.now, Look { left: there, silent: s.mute || s.t.full, before: s.behind, behind: s.behind, paused: s.paused })
+            s.t.learn(Look { left: there, silent: s.mute || s.t.full, before: s.turns, after: s.turns, now: s.now, paused: s.paused })
             s.silent = s.t.full
             made += 1
             s.now += 100_000
@@ -131,11 +131,11 @@ priv fn Scene.run(mut s: Scene, ns: u64, piece: u64, every: u64, forgets: bool) 
     made
 }
 
-priv fn new_scene() -> Scene { Scene { t: new_timing(1_000_000_000, 0), now: 1_000_000_000, there: 0, done: 0, silent: true, taken_at: 1_000_000_000, behind: 0, paused: 0, mute: false } }
+priv fn new_scene() -> Scene { Scene { t: new_timing(1_000_000_000, 0), now: 1_000_000_000, there: 0, done: 0, silent: true, taken_at: 1_000_000_000, turns: 0, paused: 0, mute: false } }
 
 /// The program is paused and goes on.
 priv fn Scene.pause(mut s: Scene) {
-    s.behind += 7_000_000_000
+    s.turns += 4
     s.paused = s.now
 }
 
@@ -158,7 +158,7 @@ test "frames go by the clock whatever the machine does, and the lead comes back"
     assert s.t.late <= 2 && !s.t.filling && s.there >= FRAME
     // The sound runs out, and the machine stalls before the lead is there again.
     let ahead = s.t.ahead
-    s.t.ran_out(s.now, false)
+    s.t.ran_out(s.now)
     s.there = FRAME
     s.t.moved = s.now - 2 * STALLED_NS
     s.t.heard = s.done
@@ -312,24 +312,98 @@ test "the half second begins when the program goes on, not when the first frame 
     }
 }
 
-test "a look at the queue with a pause in its middle teaches nothing" {
-    let second: u64 = 1_000_000_000
-    for left in [0u64, 24] {
-        let s = new_scene()
-        let _ = s.run(10 * second, 192, 4_000_000, false)
-        let (needed, before) = (s.t.needed, s.behind)
-        s.pause()
-        s.t.learn(s.now, Look { left, silent: false, before, behind: s.behind, paused: s.paused })
-        // The gap counts, but nobody knows when it was.
-        assert s.t.late == (if left == 0 { 1 } else { 0 }) && s.t.gap_frame == 0
-        assert s.t.ahead == FEWEST_AHEAD && s.t.on_return == 0 && s.t.return_needed == 0 && s.t.needed == needed && !s.t.has_learned
-        // The next is the first after the pause.
-        s.t.filling = false
-        s.t.learn(s.now + 1_000_000, Look { left: 0, silent: false, before: s.behind, behind: s.behind, paused: s.paused })
-        assert s.t.gap_frame == 1 && s.t.gap_ns == 1_000_000 && s.t.on_return == 0
-        let _ = s.run(second, 192, 4_000_000, false)
-        assert s.t.ahead == FEWEST_AHEAD && s.t.needed == needed
+/// What a look can learn or count.
+priv fn learned(t: Timing) -> [u64; 8] { [t.ahead, t.needed, t.on_return, t.return_needed, t.frame, t.gap_frame, t.returned, t.came_back.to_u64()] }
+
+/// Pauses and resumes `clock` in turns, at each place of `at` that is `here`.
+priv fn turn_at(clock: u64, at: [u64], here: u64) needs { host.Native } {
+    for p in at { if p == here { if host.is_paused(clock) { host.resume(clock) } else { host.pause(clock) } } }
+}
+
+/// A look with real pauses and returns at the places `at`: 0 to 4 are before each of its reads, and 5 is after
+/// all of them.
+priv fn look_with(clock: u64, at: [u64], left: u64) -> Look needs { host.Native } {
+    let last: u64 = 0
+    let out = take_look(
+        false
+        { =>
+            turn_at(clock, at, last)
+            last = 4
+            host.turns(clock)
+        }
+        { =>
+            turn_at(clock, at, 1)
+            left
+        }
+        { =>
+            turn_at(clock, at, 2)
+            host.clock_time(clock)
+        }
+        { =>
+            turn_at(clock, at, 3)
+            host.last_pause(clock)
+        }
+    )
+    turn_at(clock, at, 5)
+    out
+}
+
+/// All ways to put up to `count` things in order at places from `from` to 5.
+priv fn places(count: u64, from: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[]]
+    if count == 0 { return out }
+    for first in from..6 {
+        for rest in places(count - 1, first) {
+            let all: Vec<u64> = [first]
+            for p in rest { all.push(p) }
+            out.push(all)
+        }
     }
+    out
+}
+
+test "wherever pauses begin and end around a look, it learns only from one without any" {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+        let clock = host.new_clock()?
+        let (looks, whole) = (0u64, 0u64)
+        for starts_paused in [false, true] {
+            for at in places(5, 0) {
+                for left in [0u64, 24, 700] {
+                    if host.is_paused(clock) != starts_paused { turn_at(clock, [0], 0) }
+                    // It has run for long, as far as it knows.
+                    let t = new_timing(host.clock_time(clock), host.turns(clock))
+                    t.filling = false
+                    t.frame = 100
+                    let before = learned(t)
+                    let first = [p for p in at if p == 0].len()
+                    let is_whole = !at.any({ p => p > 0 && p < 5 }) && (first % 2 == 1) == starts_paused
+                    let came_back = host.returns_at(host.turns(clock))
+                    let l = look_with(clock, at, left)
+                    t.learn(l)
+                    looks += 1
+                    if is_whole {
+                        whole += 1
+                        assert t.frame == (if first == 0 { 101 } else { 1 }) && t.late == (if left == 0 { 1 } else { 0 })
+                    } else {
+                        assert learned(t) == before && t.lasting == 0 && !t.has_learned
+                        // Nobody hears what runs out while it is paused all the time.
+                        let is_paused_throughout = !at.any({ p => p > 0 && p < 5 })
+                        assert t.late == (if left == 0 && !is_paused_throughout { 1 } else { 0 }) && t.filling == (left == 0)
+                    }
+                    // The next look, with nothing in its way, finds the return if there was one since.
+                    if host.is_paused(clock) { host.resume(clock) }
+                    let seen = t.came_back
+                    let (frame, late, needed, on_return) = (t.frame, t.late, t.needed, t.on_return)
+                    t.learn(look_with(clock, [], 0))
+                    let is_back = host.returns_at(host.turns(clock)) != seen
+                    assert seen == came_back || is_whole
+                    assert t.frame == (if is_back { 1 } else { frame + 1 })
+                    if is_back { assert t.returned == host.last_pause(clock) && t.gap_frame == 1 && t.late == late + 1 && t.needed == needed && t.on_return == on_return }
+                }
+            }
+        }
+        assert looks == 2 * 3 * 462 && whole > 0
+    } }
 }
 
 test "pauses in silence don't make it forget what others needed" {

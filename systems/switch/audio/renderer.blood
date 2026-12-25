@@ -447,9 +447,9 @@ struct Timing {
     stretch: u64
     needed: u64
     needed_before: u64
-    /// How far the program's clock is behind the machine's, which changes with each pause. Then when it last
-    /// came back, and for the first half second the lead to go on with after that, or 0 at any other time.
-    behind: u64
+    /// How often the program came back from a pause, when it last did, and for the first half second the lead
+    /// to go on with after that, or 0 at any other time.
+    came_back: u32
     returned: u64
     lasting: u64
     /// The lead for that time, once the sound ran out in it.
@@ -468,8 +468,8 @@ struct Timing {
     gap_ns: u64
 }
 
-fn new_timing(now: u64, behind: u64) -> Timing {
-    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, late_silent: 0, was_dry: false, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0, behind, returned: 0, lasting: 0, on_return: 0, returns: 0, has_learned: false, return_needed: 0, return_needed_before: 0, frame: 1, gap_frame: 0, gap_ns: 0 }
+fn new_timing(now: u64, turns: u32) -> Timing {
+    let t = Timing { due: 0, ahead: FEWEST_AHEAD, late: 0, late_silent: 0, was_dry: false, filling: false, full: false, heard: 0, moved: now, stretch: now, needed: 0, needed_before: 0, came_back: host.returns_at(turns), returned: 0, lasting: 0, on_return: 0, returns: 0, has_learned: false, return_needed: 0, return_needed_before: 0, frame: 1, gap_frame: 0, gap_ns: 0 }
     t.fill(now)
     t
 }
@@ -503,36 +503,50 @@ fn Timing.begin(mut t: Timing, now: u64, there: u64, done: u64) {
     t.due = due_after(t.due, now, there, t.ahead)
 }
 
-/// What a frame found when it came. The queue is looked at between two looks at the clock.
+/// What a frame found when it came.
 @derive(Copy)
 struct Look {
-    /// How many frames were still there.
-    left: u64
     /// Nobody hears the frame.
     silent: bool
-    /// `Timing.behind` before that and after. If they differ, the program was paused in between, and nobody
-    /// knows to which side of the pause `left` belongs.
-    before: u64
-    behind: u64
-    /// When the program was last paused, by its clock, which is also when it went on.
+    /// `host.turns` before everything else here was read and after. Only if they are the same, and the
+    /// program ran, does all of it belong together.
+    before: u32
+    after: u32
+    /// How many frames were still there.
+    left: u64
+    /// The program's clock, and what it showed when the program was last paused, which is also when it went on.
+    now: u64
     paused: u64
 }
 
-/// A frame was made, and `now` is after `l`. Learns from it how long the lead has to be.
-fn Timing.learn(mut t: Timing, now: u64, l: Look) {
-    let is_torn = l.before != l.behind
-    t.look_back(now, l)
-    // The next one is the first that surely came after the pause.
-    if is_torn { t.frame = 0 }
+/// Reads all that in the only right order.
+fn take_look(silent: bool, turns: () -> u32, left: () -> u64, now: () -> u64, paused: () -> u64) -> Look {
+    let before = turns()
+    let out = Look { silent, before, after: before, left: left(), now: now(), paused: paused() }
+    Look { after: turns(), ..out }
+}
+
+/// A frame was made. Learns from it how long the lead has to be.
+fn Timing.learn(mut t: Timing, l: Look) {
+    if l.before != l.after || !host.runs_at(l.after) {
+        // Paused, or for a part of the time. The next frame that surely isn't sees that the program is back.
+        t.was_dry = false
+        if l.left != 0 || t.filling { return }
+        // While it was paused all the time, nobody heard that.
+        if l.before != l.after && !l.silent { t.late += 1 }
+        t.fill(l.now)
+        return
+    }
+    t.look_back(l)
     if l.silent { t.count_silent(l.left) } else { t.was_dry = false }
-    if l.left == 0 && !l.silent { t.ran_out(now, is_torn) } else { t.ease(now, l.left, !l.silent && !is_torn) }
+    if l.left == 0 && !l.silent { t.ran_out(l.now) } else { t.ease(l.now, l.left, !l.silent) }
 }
 
 /// Sees whether the program was paused since the last frame, and whether it has been back for long enough.
-priv fn Timing.look_back(mut t: Timing, now: u64, l: Look) {
+priv fn Timing.look_back(mut t: Timing, l: Look) {
     t.frame += 1
-    if l.behind != t.behind {
-        t.behind = l.behind
+    if host.returns_at(l.after) != t.came_back {
+        t.came_back = host.returns_at(l.after)
         t.frame = 1
         t.returned = l.paused
         if t.lasting == 0 { t.lasting = t.ahead }
@@ -548,7 +562,7 @@ priv fn Timing.look_back(mut t: Timing, now: u64, l: Look) {
         }
     }
     // Also at the first look, if that comes late.
-    if t.lasting != 0 && now >= t.returned + RETURN_NS {
+    if t.lasting != 0 && l.now >= t.returned + RETURN_NS {
         t.ahead = t.lasting
         t.lasting = 0
     }
@@ -562,18 +576,19 @@ priv fn Timing.need(mut t: Timing, frames: u64) {
 }
 
 /// The sound had run out before the frame came.
-fn Timing.ran_out(mut t: Timing, now: u64, is_torn: bool) {
+fn Timing.ran_out(mut t: Timing, now: u64) {
     let has_returned = t.lasting != 0
     let is_first = t.frame == 1
-    if (has_returned || is_first) && !is_torn && t.gap_frame == 0 {
+    if (has_returned || is_first) && t.gap_frame == 0 {
         t.gap_frame = t.frame
         t.gap_ns = std.u64.saturating_sub(now, t.returned)
     }
-    if t.filling { return }
+    // The first one counts, even if a lead was being built when the program was paused.
+    if t.filling && !is_first { return }
     t.late += 1
     // Before the first frame after a pause no lead could be built, however late the frame comes. If this made
     // the lead longer, a program that takes long to go on would be heard later after each pause.
-    if is_torn || is_first { if has_returned { t.ahead = std.num.max(t.ahead, t.on_return) } } else {
+    if is_first { if has_returned { t.ahead = std.num.max(t.ahead, t.on_return) } } else {
         t.ahead = std.num.min(t.ahead + t.ahead / 2, MOST_AHEAD)
         if has_returned {
             t.on_return = std.num.max(t.on_return, t.ahead)
@@ -629,7 +644,7 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
     let count = 0u64
     let volume = 0.0f32
     let gaps_before = gaps(line) ?? 0
-    let timing = new_timing(host.clock_time(clock), host.machine_time(clock, 0))
+    let timing = new_timing(host.clock_time(clock), host.turns(clock))
     while true {
         let closing = host.Call.load(c.host.routines.load, r.own + OWN_CLOSING) != 0
         let now = host.clock_time(clock)
@@ -652,18 +667,22 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
         c.release(r)
 
         let is_silent = volume == 0.0 && next == 0.0
-        let before = host.machine_time(clock, 0)
-        let left = locked(line) { =>
-            if timing.full && is_silent { return there }
-            let left = ahead_of(line, clock, i)
-            add_rendered(line, clock, i, to, FRAME, volume, next)
-            left
-        }
+        let look = take_look(
+            is_silent
+            { => host.turns(clock) }
+            { =>
+                locked(line) { =>
+                    if timing.full && is_silent { return there }
+                    let left = ahead_of(line, clock, i)
+                    add_rendered(line, clock, i, to, FRAME, volume, next)
+                    left
+                }
+            }
+            { => host.clock_time(clock) }
+            { => host.last_pause(clock) }
+        )
         volume = next
-        let made = host.clock_time(clock)
-        // `behind` is read last, so that a pause since `before` can't be missed.
-        let paused = host.last_pause(clock)
-        if !closing { timing.learn(made, Look { left, silent: is_silent, before, behind: host.machine_time(clock, 0), paused }) }
+        if !closing { timing.learn(look) }
         if works { count += 1 }
         if count == LONG_ENOUGH || closing {
             let gaps_now = gaps(line) ?? gaps_before + timing.late.to_u64() + timing.late_silent.to_u64()

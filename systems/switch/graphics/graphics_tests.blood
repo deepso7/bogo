@@ -539,27 +539,46 @@ test "without targets nothing is drawn, and what comes after still is" {
     } }
 }
 
-test "a list that was given up doesn't leave the next one with older targets" {
+/// The last targets of a list: the ones it started with, others, some outside of the guest's memory, or none.
+@derive(Copy, Eq, Show)
+priv enum Targets { Same, Other, Far, Empty }
+
+test "a list that is given up leaves the targets it would have had, or none" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?
         let render = renderer_of(r)
-        let program = add_box(r)?
-        let _ = prepare(r.g, program, "")
-        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
-        put_box(r, RIGHT_HALF_RED)
-        let list = set_up(r, program)?
-        assert paint(r, list)
-        for _ in 0..20 { assert put(r.g, list, "draw_indexed", IndexedRecord { shape: 3, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: 0 }) }
-        let other = TextureRecord { at: r.memory + EARLIER, ..target(r) }
-        assert put(r.g, list, "targets", TargetsRecord { color_count: 1, has_depth: 0, colors: [other; 8], depth: other }) && send_list(r.g, list).is_some()
-        run_next(mut render)
-        let next = begin_list(r.g) ?? { fail host.bad("no list") }
-        assert put(r.g, next, "clear_color", ClearRecord { target: 0, color: [1.0, 1.0, 1.0, 1.0] })
-        assert put(r.g, next, "read_texture", ReadRecord { texture: target(r), to: r.memory + RESULT, stride: SIDE * 4, unused: 0 })
-        let fence = send_list(r.g, next) ?? 0
-        run_next(mut render)
-        wait_done(r, mut render, fence)
-        assert shared_of(r.g).done == fence && shows(r, RED) && render.gpu[0].messages() == ""
+        let old = gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * 4 } } }
+        let other = gfx.Slice { texture: gfx.Texture { at: r.memory + EARLIER, ..old.texture } }
+        // One fails when it runs, and the other is refused before anything does.
+        let indexed: gfx.Command = .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: false }
+        let outside: gfx.Command = .SetVertexBuffer { index: 0, span: gfx.Span { at: 0x1000, bytes: 64 } }
+        let wrong: Vec<str> = []
+        for failing in [indexed.clone(), outside.clone()] {
+            for last in [gfx.Command.StopCounting, indexed.clone(), outside.clone()] {
+                let ways: [Targets; 4] = [.Same, .Other, .Far, .Empty]
+                for way in ways {
+                    // The older targets come from a list that ran, whatever happens to the next.
+                    for t in [other, old] { render.submit([.SetTargets { colors: [t], depth: .None }, .ClearColor { target: 0, value: [0; 4] }]) }
+                    let commands: Vec<gfx.Command> = []
+                    for _ in 0..20 { commands.push(failing.clone()) }
+                    let colors: Vec<gfx.Slice> = match way {
+                        .Same => [old]
+                        .Other => [other]
+                        .Far => [gfx.Slice { texture: gfx.Texture { at: 0x1000, ..old.texture } }]
+                        .Empty => []
+                    }
+                    commands.push(.SetTargets { colors, depth: .None })
+                    commands.push(last.clone())
+                    render.submit(commands)
+                    // The next list counts on them.
+                    render.submit([.ClearColor { target: 0, value: [0x3F80_0000; 4] }])
+                    let seen = [render.gpu[0].read(t)?[0] == 255 for t in [old, other]]
+                    if seen[0] != (way is .Same) || seen[1] != (way is .Other) { wrong.push("${name_of(failing)} ${name_of(last)} $way: $seen") }
+                }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert render.gpu[0].messages() == ""
     } }
 }
 

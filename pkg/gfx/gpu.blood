@@ -48,6 +48,11 @@ pub struct Gpu {
     needed: Vec<u64>
     written_images: Vec<u64>
     written_spans: Vec<Span>
+    /// The draw being recorded if it could cover a target, and the targets it covers.
+    few: Option<Few>
+    covered: Vec<u64>
+    covering: Covering
+    uncovered: Vec<str>
     buffers: Vec<Buffer>
     /// Those that shaders wrote and guest memory doesn't have yet.
     writers: Vec<u64>
@@ -132,6 +137,9 @@ pub struct Work {
     pub moved: u64 = 0
     /// What was read from those others for that.
     pub gathered: u64 = 0
+    /// Targets for which that wasn't needed, as a draw covered them, and those where `Covering.Check` disagrees.
+    pub covered: u64 = 0
+    pub uncovered: u64 = 0
     pub buffers: u64 = 0
     pub uniforms: u64 = 0
     pub sets: u64 = 0
@@ -146,6 +154,7 @@ pub fn Work.since(a: Work, b: Work) -> Work {
         submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
         compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
         returned: a.returned - b.returned, returning: a.returning - b.returning, moved: a.moved - b.moved, gathered: a.gathered - b.gathered
+        covered: a.covered - b.covered, uncovered: a.uncovered - b.uncovered
         buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
         pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
     }
@@ -244,7 +253,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, needed: [], written_images: [], written_spans: [], buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], covering: .Skip, uncovered: [], buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -417,11 +426,19 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
         }
         if problem.is_some() {
             g.work.refused += 1
+            g.say_what_is_lost()
             break
         }
     }
     g.end()?
     if move problem is .Some(e) { fail e }
+}
+
+/// A draw that covers its target gives up what was there. If it's refused after that, somebody should know.
+fn Gpu.say_what_is_lost(mut g: Gpu) {
+    for k in g.covered {
+        if g.state.drawing || g.state.clear_colors[k].is_some() { g.uncovered.push("a refused draw of program ${g.state.program ?? 0} leaves ${g.state.colors[k].texture.short()} black") }
+    }
 }
 
 priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
@@ -430,6 +447,8 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
     g.needed.clear()
     g.written_images.clear()
     g.written_spans.clear()
+    g.few = .None
+    g.covered.clear()
     let clears = c is .ClearColor { .. } | .ClearDepth { .. }
     if clears || c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { if !g.is_on(clears)? { return } }
     if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .Dispatch(_) | .DispatchIndirect { .. } { g.do_clears()? }
@@ -438,13 +457,13 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
         .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
         .ClearColor { target, value } => { g.clear_color(target, value)? }
         .ClearDepth { depth, stencil } => { g.clear_depth(depth, stencil)? }
-        .Draw { shape, first, count, instances, first_instance } => {
-            g.prepare(shape, false, .None, .None)?
-            g.d.f.cmd_draw(g.commands(), count, instances, first, first_instance)
+        .Draw { shape, first, count, instances, .. } => {
+            if shape is .Triangles && count == 3 && instances == 1 { g.few = .Some(Few { first, base: 0, indexed: false, restart: false, shape }) }
+            g.draw(c)?
         }
-        .DrawIndexed { shape, first, count, base, instances, first_instance, restart } => {
-            g.prepare(shape, restart, .Some(first.to_u64() + count.to_u64()), .None)?
-            g.d.f.cmd_draw_indexed(g.commands(), count, instances, first, base, first_instance)
+        .DrawIndexed { shape, first, count, base, instances, restart, .. } => {
+            if shape is .Triangles && count == 3 && instances == 1 { g.few = .Some(Few { first, base, indexed: true, restart, shape }) }
+            g.draw(c)?
         }
         .DrawIndirect { shape, at, draws, stride } => {
             let span = records(at, draws, stride, 16)
@@ -484,6 +503,29 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
         _ => { g.state.set(c) }
     }
     g.finish_writes()?
+}
+
+/// Records a draw that isn't indirect.
+priv fn Gpu.draw(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
+    g.draw_once(c)?
+    if g.covering is .Check && g.covered.len() > 0 {
+        let targets = std.mem.take(mut g.covered)
+        g.check_covered(c, targets)?
+    }
+}
+
+fn Gpu.draw_once(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
+    match c {
+        .Draw { shape, first, count, instances, first_instance } => {
+            g.prepare(shape, false, .None, .None)?
+            g.d.f.cmd_draw(g.commands(), count, instances, first, first_instance)
+        }
+        .DrawIndexed { shape, first, count, base, instances, first_instance, restart } => {
+            g.prepare(shape, restart, .Some(first.to_u64() + count.to_u64()), .None)?
+            g.d.f.cmd_draw_indexed(g.commands(), count, instances, first, base, first_instance)
+        }
+        _ => {}
+    }
 }
 
 /// Whether the GPU has done everything before a signal, however often it was submitted. Signals aren't

@@ -101,28 +101,35 @@ fn Device.stored(mut d: Device, f: Format) -> Format needs { Native } fails { Er
 }
 
 /// The image for a texture, with the contents it should have now. With `replaced`, the contents are
-/// about to be overwritten and don't matter.
-fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false) -> u64 needs { Native, Tiling } fails { Error } {
+/// about to be overwritten and don't matter. With a `level` as well, that is only so for this one.
+fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false, level: Option<u32> = .None) -> u64 needs { Native, Tiling } fails { Error } {
     let texture = Texture { format: t.format.plain(), ..t }
     let known = g.known.lookup(texture)
     let k = if known is .Some(n) { n } else { g.add_image(texture)? }
     if !replaced && g.images[k].seen == g.moment { return k }
     // The rest of an array or the other levels aren't replaced by drawing to one of them.
     let all = replaced && t.levels == 1 && t.layers == 1 && t.depth == 1
+    let but: Option<u32> = if replaced && t.levels > 1 && t.layers == 1 && t.depth == 1 { level } else { .None }
     // This can end the submission, which does the clears that wait. If they are for this image, they
     // would be lost when it's read from guest memory afterwards.
     let (colors, depth, stencil) = (g.state.clear_colors, g.state.clear_depth, g.state.clear_stencil)
     g.state.forget_clears()
-    let result = try g.update_image(k, texture, all)
+    let result = try g.update_image(k, texture, all, but)
     g.state.clear_colors = colors
     g.state.clear_depth = depth
     g.state.clear_stencil = stencil
     result?
-    if !all { g.images[k].seen = g.moment }
+    if !all && but is .None { g.images[k].seen = g.moment }
     k
 }
 
-priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool) needs { Native, Tiling } fails { Error } {
+/// Makes the image for a texture if there is none, and leaves its contents for later.
+fn Gpu.make_known(mut g: Gpu, t: Texture) needs { Native, Tiling } fails { Error } {
+    let texture = Texture { format: t.format.plain(), ..t }
+    if g.known.lookup(texture) is .None { let _ = g.add_image(texture)? }
+}
+
+priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool, but: Option<u32>) needs { Native, Tiling } fails { Error } {
     let span = g.images[k].span
     if g.is_apart(span) {
         g.refresh_image(k, replaced)?
@@ -130,7 +137,7 @@ priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool) n
     }
     g.fetch_buffers(span)?
     g.finish_landings(span, true)?
-    if !replaced && g.take_over(k)? { return }
+    if !replaced && g.take_over(k, but)? { return }
     g.settle_images(span, .Some(texture), replaced)?
     g.refresh_image(k, replaced)?
 }

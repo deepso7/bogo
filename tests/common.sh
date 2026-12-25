@@ -353,11 +353,28 @@ test_graphics() {
 # Right after the `graphics` fixture, whose output says whether there is a GPU.
 test_nvn() {
     case $output in *skipped*) return ;; esac
-    expect "$1" nvn 0 0 "*result: returned 0" || return 0
-    case $output in *"Validation Error"*) fail "$1 nvn: Vulkan's validation layer" "$output" ;; esac
-    for name in nvnNobodyHasThis nvnCommandBufferDrawTexture; do
-        [ "$(echo "$output" | grep -c "not supported yet: $name")" = 1 ] || fail "$1 nvn: one line must say that $name isn't supported" "$output"
+    # Then with every draw that covers its target done twice, to see whether it does.
+    for how in usual prove; do
+        capture "$1" "$how"
+        expect "$1" nvn 0 0 "*result: returned 0" || break
+        case $output in *"Validation Error"*) fail "$1 nvn, $how: Vulkan's validation layer" "$output" ;; esac
+        for name in nvnNobodyHasThis nvnCommandBufferDrawTexture; do
+            [ "$(echo "$output" | grep -c "not supported yet: $name")" = 1 ] || fail "$1 nvn, $how: one line must say that $name isn't supported" "$output"
+        done
+        case $output in *"a draw covers its target"*) ;; *) fail "$1 nvn, $how: no draw covered its target, so nothing tests that" "$output" ;; esac
+        case $output in *"doesn't cover"*) fail "$1 nvn, $how: a draw doesn't cover its target" "$output" ;; esac
     done
+    capture "$1" usual
+}
+
+# What the graphics do besides drawing: `usual` for nothing, or a word that systems/switch/graphics/capture.blood knows.
+capture() {
+    set -- "$1" "$([ "$2" = usual ] && echo "rm -rf cache/capture" || echo "mkdir -p cache/capture && echo $2 >cache/capture/when")"
+    case $1 in
+    qemu) (cd "$WORK/files" && eval "$2") ;;
+    shell) on_device "cd $device && $2" ;;
+    app) on_device "cd $app_files && $2" ;;
+    esac
 }
 
 # The second run must find what the driver compiled in the first.

@@ -44,7 +44,9 @@ def local_files(folder):
 
 def device_files(folder):
     # Not `-exec stat {} +`: Android's find gives it more names than fit, if a folder has tens of thousands.
-    lines = shell(f"mkdir -p {quote(folder)} && cd {quote(folder)} && find . -type f -print0 | xargs -0 -r stat -c '%s %n'").splitlines()
+    # Nor a pipe between the two, which would hide that find failed.
+    found = shell(f"mkdir -p {quote(folder)} && cd {quote(folder)} && find . -type f -print0")
+    lines = shell(f"cd {quote(folder)} && xargs -0 -r stat -c '%s %n'", found.encode()).splitlines()
     return {path[2:]: int(size) for size, path in (l.split(" ", 1) for l in lines)}
 
 

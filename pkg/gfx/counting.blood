@@ -29,31 +29,29 @@ fn Gpu.write_count(mut g: Gpu, at: u64) needs { Native, Tiling } fails { Error }
 
 /// Whether draws and clears happen now. While the GPU still has to count one of the numbers, a draw
 /// goes ahead: it would only be left out because nobody sees it. A clear would erase what is there, so
-/// it waits for the numbers. So does a draw for what a shader wrote, which can mean anything and which
-/// nobody may ask for otherwise.
+/// it waits for the numbers. So does a draw if a shader, a copy or anything drawn gave one of them, which can
+/// mean anything and which nobody may ask for otherwise.
 fn Gpu.is_on(mut g: Gpu, clears: bool) -> bool needs { Native, Tiling } fails { Error } {
     let .Some(c) = g.state.condition else { return true }
     let spans = [Span { at: c.a, bytes: 8 }, Span { at: c.b, bytes: 8 }]
-    let waits = clears || g.is_from_shaders(spans[0]) || g.is_from_shaders(spans[1])
-    for span in spans {
-        if !g.is_unfinished(span) { continue }
-        if !waits { return true }
-        g.settle(span, .None)?
-    }
+    for span in spans { g.clear_before(span)? }
+    let waits = clears || g.is_made(spans[0]) || g.is_made(spans[1])
+    for span in spans { if waits { g.settle(span, .None)? } else if g.is_counted(span) { return true } }
     (load<u64>(g.host(c.a)) == load<u64>(g.host(c.b))) == c.same
 }
 
-/// Whether shaders wrote part of a range and guest memory doesn't have it yet.
-priv fn Gpu.is_from_shaders(g: Gpu, span: Span) -> bool {
+/// Whether guest memory in a range doesn't have yet what the GPU made there other than counts and announced
+/// numbers.
+priv fn Gpu.is_made(g: Gpu, span: Span) -> bool {
+    for n in g.ahead { if g.images[n].span.overlaps(span) { return true } }
     for k in g.writers { for w in g.buffers[k].written { if w.overlaps(span) { return true } } }
-    for s in g.slots { for l in s.landings { if l.what is .Written { .. } && l.span.overlaps(span) { return true } } }
+    for s in g.slots { for l in s.landings { if l.what is .Rows { .. } | .Level { .. } | .Written { .. } && l.span.overlaps(span) { return true } } }
     false
 }
 
-/// Whether the GPU still has something for this part of guest memory.
-priv fn Gpu.is_unfinished(g: Gpu, span: Span) -> bool {
-    for k in g.writers { for w in g.buffers[k].written { if w.overlaps(span) { return true } } }
-    for s in g.slots { for l in s.landings { if l.span.overlaps(span) { return true } } }
+/// Whether a count or an announced number is on its way to a range.
+priv fn Gpu.is_counted(g: Gpu, span: Span) -> bool {
+    for s in g.slots { for l in s.landings { if l.what is .PutCount | .PutNumber { .. } && l.span.overlaps(span) { return true } } }
     false
 }
 

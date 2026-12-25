@@ -392,3 +392,37 @@ test "a shader and later the guest write different bytes of a word" {
         b.close()?
     } }
 }
+
+test "a condition on numbers of which one is still an image's or a clear's" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let (p, paint) = (b.g.add_compute(adding_compute())?, b.g.add_program(plain_vertex(), .Some(color_fragment()))?)
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        // The shader's number becomes 0xFFFFFFFF twice, and so does what is in the image.
+        b.write(SOURCE, words([0xFFFF_FFFF, 0xFFFF_FFFF]))
+        let image = Texture { at: COPY + 0x1000, format: .Rgba8, width: 16, height: 4, layout: .Linear { stride: 64 } }
+        let drawn: Vec<u8> = []
+        // The image is drawn to in the same pass as something else, or only its clear waits.
+        for sent in [true, false] {
+            b.write(COPY, words([0, 0]))
+            b.write(COPY + 0x1000, words([1, 2]))
+            let list: Vec<Command> = [.SetComputeProgram(p)]
+            add(mut list, add_to(SOURCE, COPY, 8, UNIFORMS))
+            add(mut list, [.SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: BLACK }])
+            add(mut list, [.SetTargets { colors: [Slice { texture: image }], depth: .None }, .ClearColor { target: 0, value: [0x3F80_0000; 4] }])
+            if sent {
+                b.g.submit(list)?
+                list = []
+            }
+            let condition = Command.SetCondition(.Some(Condition { a: COPY, b: COPY + 0x1000, same: true }))
+            if !sent { list.push(condition.clone()) }
+            add(mut list, setup(target(), paint, 192))
+            if sent { list.push(condition.clone()) }
+            add(mut list, [draw(0, 6), .SetCondition(.None)])
+            b.g.submit(list)?
+            drawn.push(pixel(b.g.read(Slice { texture: target() })?, 3, 3)[1])
+        }
+        assert "$drawn" == "[255, 255]"
+        b.close()?
+    } }
+}

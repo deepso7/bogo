@@ -31,7 +31,7 @@ What to know when recording:
 - A target or texture in memory where the GPU drew something else takes over those bytes on the GPU, with a small compute shader, if the layout has a formula (`Tiling.steps`). Volumes, stencil and textures with several samples still go through guest memory, and so does everything the guest wrote to as well.
 - `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
 - `SetConstants` brings a uniform buffer's bytes with the command, for what isn't in guest memory.
-- `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to count one of them, a draw goes ahead and a clear waits. For one that a shader wrote, both wait.
+- `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to count one of them, a draw goes ahead and a clear waits. For one that a shader, a copy or a draw made, both wait.
 - `CopyTexture` scales, mirrors, and converts between colours. Depth can be scaled and mirrored too, but only into the same format, and compressed textures only copied as they are.
 - `Announce` writes or adds a number when everything before it is done.
 - Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.

@@ -34,6 +34,8 @@ priv enum Step {
     Pair { one: Spot, two: Spot, value: u32 }
     /// The same, and each word also to a place in a buffer.
     PairAndWords { one: Spot, two: Spot, value: u32, at: u64, to: u64 }
+    /// Paints if the two 64-bit numbers there are the same, or aren't.
+    When { a: u64, b: u64, same: bool, to: Spot, area: Area, value: u32 }
     /// Clears part of `common_samples`, paints it with a shader that also writes the colour to a buffer, and
     /// resolves it.
     Samples { area: Area, value: u32 }
@@ -214,6 +216,10 @@ priv fn Model.run(mut m: Model, s: Step) needs { Tiling } fails { Error } {
             if one.n != two.n { m.restore(two.n, old)? }
             m.stamp(two, area, value ^ 0xFFFF_FFFF)?
         }
+        .When { a, b, same, to, area, value } => {
+            let equal = m.word(a) == m.word(b) && m.word(a + 4) == m.word(b + 4)
+            if equal == same { m.run(.Paint { to, area, value })? }
+        }
         .PairAndWords { one, two, value, at, to } => {
             m.run(.Pair { one, two, value })?
             m.put_word(at, value)
@@ -346,6 +352,12 @@ priv fn Programs.commands(p: Programs, s: Step) -> Vec<Command> needs { Tiling }
         .Tally { to, area, at } => {
             let out = set_draw(to, area, p.tally, VERTICES + 256)
             add(mut out, [.SetStorage { stage: .Fragment, slot: 9, span: Span { at: COMMON + at, bytes: 4 } }, draw(0, 6)])
+            out
+        }
+        .When { a, b, same, to, area, value } => {
+            let out: Vec<Command> = [.SetCondition(.Some(Condition { a: COMMON + a, b: COMMON + b, same }))]
+            add(mut out, p.commands(.Paint { to, area, value })?)
+            out.push(.SetCondition(.None))
             out
         }
         .PairAndWords { one, two, value, at, to } => {
@@ -501,6 +513,8 @@ priv fn Dice.area(mut d: Dice, size: (u32, u32)) -> Area {
 priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails { Error } {
     let out: Vec<Step> = []
     let bound = Spot { n: 0 }
+    // A condition doesn't wait for these.
+    let announced: Vec<Span> = []
     while out.len() < count {
         // Mostly the same target, so that what else happens to its memory does so while it's bound.
         if d.roll(3) == 0 {
@@ -511,7 +525,7 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
         let (one, two) = (d.spot(), d.spot())
         let (at, to) = (d.roll(COMMON_BYTES / 4 - 256) * 4, d.roll(COMMON_BYTES / 4 - 256) * 4)
         let bytes = 4 + d.roll(256) * 4
-        let kind = d.roll(32)
+        let kind = d.roll(34)
         let next: Option<Step> = match kind {
             0 | 1 | 2 => .Some(.Clear { to: bound, area, value })
             3 => {
@@ -565,8 +579,17 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
             }
             29 => .Some(if d.roll(2) == 0 { .Samples { area: d.area((16, 16)), value } } else { .NoteSamples { area: d.area((16, 16)), at: (if d.roll(2) == 0 { at } else { 0x2800 + at / 4 }) / 256 * 256, value } })
             30 => .Some(.ResolveSamples)
+            31 | 32 => {
+                // Often two next to each other in an image, which are the same after a clear.
+                let from = common_textures()[one.n].span()?
+                let a = (from.at - COMMON + d.roll(from.bytes)) / 8 * 8
+                let b = if d.roll(3) == 0 { to / 8 * 8 } else { a + 8 }
+                let same = d.roll(2) == 0
+                if announced.any({ s => s.overlaps(Span { at: a, bytes: 8 }) || s.overlaps(Span { at: b, bytes: 8 }) }) { .None } else { .Some(.When { a, b, same, to: bound, area, value }) }
+            }
             _ => .Some(.Read(if d.roll(6) == 0 { Spot { n: ONLY_READ } } else { one }))
         }
+        if next is .Some(.Announce { at: there, .. }) { announced.push(Span { at: there, bytes: 4 }) }
         if next is .Some(s) { out.push(s) }
     }
     // Everything is looked at in the end.

@@ -24,7 +24,7 @@ struct region { u32 x, y, layer, width, height, depth; };
 
 enum { ORIGIN_LOWER_LEFT, ORIGIN_UPPER_LEFT };
 enum { POOL_CPU_UNCACHED = 2, POOL_GPU_CACHED = 0x20 };
-enum { RG32F = 0x16, RGB32F = 0x22, RGBA8 = 0x25, D32F = 0x34 };
+enum { R8 = 1, RG32F = 0x16, RGB32F = 0x22, RGBA8 = 0x25, D32F = 0x34 };
 enum { VERTEX, FRAGMENT };
 enum { TRIANGLES = 4 };
 enum { INDEX_SHORT = 1 };
@@ -109,6 +109,7 @@ typedef void memory_callback(commands *, int event, u64 at_least, void *data);
     F(void, CommandBufferClearColor, commands *, int, const float *, int)                          \
     F(void, CommandBufferClearDepthStencil, commands *, float, u8, int, int)                       \
     F(void, CommandBufferDrawElements, commands *, int, int, int, u64)                             \
+    F(void, CommandBufferCopyBufferToTexture, commands *, u64, const texture *, const void *, const struct region *, int) \
     F(void, CommandBufferCopyTextureToBuffer, commands *, const texture *, const void *, const struct region *, u64, int) \
     F(void, QueueBuilderSetDevice, builder *, device *)                                            \
     F(void, QueueBuilderSetDefaults, builder *)                                                    \

@@ -5,6 +5,7 @@
 // With 1 as the host's argument it goes on showing the picture, to look at.
 #define MEMORY_FUNCTIONS
 #include "nvn.h"
+#include "places.h"
 #include "shaders.h"
 
 #define SIDE 64
@@ -12,13 +13,17 @@
 #define WINDOW_TEXTURES 2
 // NVN keeps the first 256 for itself.
 #define HANDLES 257
+#define SHEET 256
+#define PIECES 1200
+#define LARGEST 24
 
 // What the GPU uses, all in one memory pool.
 static struct __attribute__((aligned(4096))) {
-    u8 code[0x2000], commands[0x4000], textures[0x20000];
+    u8 code[0x4000], commands[0x4000], textures[0x40000];
     u8 texture_table[HANDLES * 32], sampler_table[HANDLES * 32];
     float vertices[8][8], camera[16], toward_light[4];
     u32 result[SIDE * SIDE];
+    u8 pieces[PIECES][LARGEST * LARGEST], sheet[SHEET * SHEET];
     unsigned short indices[12];
 } shared;
 #define PLACE(member) ((u64)&shared.member - (u64)&shared)
@@ -26,20 +31,22 @@ static struct __attribute__((aligned(4096))) {
 static device the_device;
 static pool memory;
 static queue the_queue;
-static program lit;
+static program lit, corners;
 static table textures, samplers;
 static texture targets[WINDOW_TEXTURES], depth, picture;
 static u64 handle, texture_bytes;
 static u64 control[64];
 static u32 command_pieces, control_pieces, nested;
 
+static void say(const char *text) {
+    u64 n = 0;
+    while (text[n]) n++;
+    bogo_host_print(text, n);
+}
+
 static int finds_functions(void) {
     const char *missing = nvn_load(&the_device);
-    if (missing) {
-        u64 n = 0;
-        while (missing[n]) n++;
-        bogo_host_print(missing, n);
-    }
+    if (missing) say(missing);
     CHECK(!missing);
     CHECK(nvnBootstrapLoader("nvnNobodyHasThis") == 0);
     return 1;
@@ -110,21 +117,30 @@ static int makes_textures(void) {
     return 1;
 }
 
-// Puts the shaders where NVN's compiler would: 0x30 bytes of its own come first, and the constants last.
-static int makes_program(void) {
-    static u32 control_sections[2][0x800 / 4];
+// Puts a shader where NVN's compiler would: 0x30 bytes of its own come first, and the constants last.
+static struct shader_data put_shader(u8 *to, u32 *control_section, const void *words, u32 bytes, const void *constants, u32 constant_bytes) {
+    u32 at = (0x30 + bytes + 255) / 256 * 256;
+    __builtin_memcpy(to + 0x30, words, bytes);
+    if (constant_bytes) __builtin_memcpy(to + at, constants, constant_bytes);
+    control_section[0] = 0x98761234;
+    control_section[0x700 / 4] = constant_bytes ? at : 0;
+    control_section[0x704 / 4] = constant_bytes ? at + constant_bytes : 0x30 + bytes;
+    return (struct shader_data){to, control_section};
+}
+
+static int makes_programs(void) {
+    static u32 control_sections[4][0x800 / 4];
     static const float ambient[4] = {0.5f, 0.5f, 0.5f, 0};
-    u8 *vertex = shared.code, *fragment = shared.code + 0x1000;
-    u32 constants = (0x30 + sizeof lit_frag + 255) / 256 * 256;
-    __builtin_memcpy(vertex + 0x30, lit_vert, sizeof lit_vert);
-    __builtin_memcpy(fragment + 0x30, lit_frag, sizeof lit_frag);
-    __builtin_memcpy(fragment + constants, ambient, sizeof ambient);
-    control_sections[0][0] = control_sections[1][0] = 0x98761234;
-    control_sections[0][0x704 / 4] = 0x30 + sizeof lit_vert;
-    control_sections[1][0x700 / 4] = constants;
-    control_sections[1][0x704 / 4] = constants + sizeof ambient;
-    CHECK(nvnProgramInitialize(&lit, &the_device));
-    CHECK(nvnProgramSetShaders(&lit, 2, (struct shader_data[]){{vertex, control_sections[0]}, {fragment, control_sections[1]}}));
+    // A corner in the first two of four. The other number is a little under a quarter.
+    static const float places[4][4] = {{-1, -1, 0x1.fffffcp-3f}, {1, -1}, {1, 1}, {-1, 1}};
+    struct shader_data shaders[4] = {
+        put_shader(shared.code, control_sections[0], lit_vert, sizeof lit_vert, 0, 0),
+        put_shader(shared.code + 0x1000, control_sections[1], lit_frag, sizeof lit_frag, ambient, sizeof ambient),
+        put_shader(shared.code + 0x2000, control_sections[2], corners_vert, sizeof corners_vert, places, sizeof places),
+        put_shader(shared.code + 0x3000, control_sections[3], places_frag, sizeof places_frag, 0, 0),
+    };
+    CHECK(nvnProgramInitialize(&lit, &the_device) && nvnProgramInitialize(&corners, &the_device));
+    CHECK(nvnProgramSetShaders(&lit, 2, shaders) && nvnProgramSetShaders(&corners, 2, shaders + 2));
     return 1;
 }
 
@@ -241,6 +257,108 @@ static int draws(void) {
     return 1;
 }
 
+// A square whose corners a table holds, each pixel in the colour of its place. What is wrong is said,
+// because it depends on the compiler in the GPU's driver.
+static int knows_corners_and_places(void) {
+    commands c;
+    small_state polygon;
+    const texture *colors[] = {&targets[0]};
+    u64 at = nvnMemoryPoolGetBufferAddress(&memory);
+    u32 missing = 0, misplaced = 0;
+    command_pieces = control_pieces = 0;
+    nvnPolygonStateSetDefaults(&polygon);
+    nvnPolygonStateSetCullFace(&polygon, 0);
+    for (u32 i = 0; i < 6; i++) shared.indices[i] = (unsigned short)"\0\1\2\2\3\0"[i];
+    nvnCommandBufferInitialize(&c, &the_device);
+    nvnCommandBufferSetMemoryCallback(&c, more_memory);
+    nvnCommandBufferSetMemoryCallbackData(&c, &control);
+    nvnCommandBufferBeginRecording(&c);
+    nvnCommandBufferSetRenderTargets(&c, 1, colors, 0, 0, 0);
+    nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
+    nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
+    nvnCommandBufferClearColor(&c, 0, (float[4]){0, 0, 1, 1}, 15);
+    nvnCommandBufferBindPolygonState(&c, &polygon);
+    nvnCommandBufferBindProgram(&c, &corners, 31);
+    nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 6, at + PLACE(indices));
+    nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &(struct region){.width = SIDE, .height = SIDE, .depth = 1}, at + PLACE(result), 0);
+    u64 list = nvnCommandBufferEndRecording(&c);
+    nvnQueueSubmitCommands(&the_queue, 1, &list);
+    nvnQueueFinish(&the_queue);
+    nvnCommandBufferFinalize(&c);
+    put_shapes();
+    for (u32 y = 0; y < SIDE; y++)
+        for (u32 x = 0; x < SIDE; x++) {
+            u32 got = shared.result[y * SIDE + x], want = 0xff000000 | (y * 4 + 2) << 8 | (x * 4 + 2);
+            if (got == 0xffff0000) missing++;
+            else if (!is_near(got, want)) misplaced++;
+        }
+    if (missing) say("nvn check: a corner is wrong\n");
+    if (misplaced) say("nvn check: pixels don't know their place\n");
+    if (!missing && !misplaced) say("nvn check: corners and places are right\n");
+    CHECK(!missing && !misplaced);
+    return 1;
+}
+
+static u32 random_below(u32 end) {
+    static u32 state = 1;
+    state = state * 1664525 + 1013904223;
+    return (state >> 16) % end;
+}
+
+// Many small copies into one texture, as when text needs new letters: next to each other, over each
+// other, in one list and across several, with the texture read now and then. Every pixel must be the
+// last one written there.
+static int copies_pieces(void) {
+    static u8 want[SHEET * SHEET];
+    static u8 list_memory[0x10000] __attribute__((aligned(4096)));
+    static u64 list_control[0x1000 / 8];
+    texture sheet;
+    builder b;
+    pool lists;
+    commands c;
+    u64 at = nvnMemoryPoolGetBufferAddress(&memory);
+    if (!make_texture(&sheet, SHEET, R8)) return 0;
+    nvnMemoryPoolBuilderSetDefaults(&b);
+    nvnMemoryPoolBuilderSetDevice(&b, &the_device);
+    nvnMemoryPoolBuilderSetFlags(&b, POOL_CPU_UNCACHED | POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&b, list_memory, sizeof list_memory);
+    CHECK(nvnMemoryPoolInitialize(&lists, &b));
+    nvnTextureWriteTexels(&sheet, 0, &(struct region){.width = SHEET, .height = SHEET, .depth = 1}, want);
+    nvnCommandBufferInitialize(&c, &the_device);
+    u32 x = 0, y = 0, row = 0;
+    for (u32 i = 0; i < PIECES;) {
+        nvnCommandBufferAddCommandMemory(&c, &lists, 0, sizeof list_memory);
+        nvnCommandBufferAddControlMemory(&c, list_control, sizeof list_control);
+        nvnCommandBufferBeginRecording(&c);
+        for (u32 end = i + 1 + random_below(60); i < end && i < PIECES; i++) {
+            u32 width = 1 + random_below(LARGEST), height = 1 + random_below(LARGEST), left, top;
+            if (i % 3) {
+                // The next free place in the row.
+                if (x + width > SHEET) x = 0, y += row, row = 0;
+                if (y + LARGEST > SHEET) y = 0;
+                left = x, top = y;
+                x += width;
+                if (height > row) row = height;
+            } else {
+                left = random_below(SHEET - width + 1), top = random_below(SHEET - height + 1);
+            }
+            for (u32 k = 0; k < width * height; k++) {
+                shared.pieces[i][k] = (u8)(1 + random_below(255));
+                want[(top + k / width) * SHEET + left + k % width] = shared.pieces[i][k];
+            }
+            nvnCommandBufferCopyBufferToTexture(&c, at + PLACE(pieces) + i * sizeof shared.pieces[0], &sheet, 0, &(struct region){left, top, 0, width, height, 1}, 0);
+        }
+        nvnCommandBufferCopyTextureToBuffer(&c, &sheet, 0, &(struct region){.width = SHEET, .height = SHEET, .depth = 1}, at + PLACE(sheet), 0);
+        u64 list = nvnCommandBufferEndRecording(&c);
+        nvnQueueSubmitCommands(&the_queue, 1, &list);
+        nvnQueueFinish(&the_queue);
+        for (u32 k = 0; k < SHEET * SHEET; k++) CHECK(shared.sheet[k] == want[k]);
+    }
+    nvnCommandBufferFinalize(&c);
+    nvnMemoryPoolFinalize(&lists);
+    return 1;
+}
+
 // Without a window, showing a picture only waits its turn.
 static int shows(void) {
     builder b;
@@ -281,7 +399,7 @@ static int turns_around(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_program, draws, shows, turns_around};
+    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, copies_pieces, shows, turns_around};
     for (u32 i = 0; i < sizeof tests / sizeof tests[0]; i++) if (!tests[i]()) return (int)i + 1;
     return 0;
 }

@@ -90,6 +90,66 @@ static int saves(void) {
     return 1;
 }
 
+// The save as it was committed below, however often it is looked at.
+static int is_as_committed(void) {
+    u64 file;
+    s64 length;
+    u32 kind;
+    char text[8];
+    CHECK(mount_device_save("device") == 0);
+    CHECK(entry_type(&kind, "device:/new") == NOT_FOUND && entry_type(&kind, "device:/b") == NOT_FOUND && entry_type(&kind, "device:/day/moved") == NOT_FOUND);
+    CHECK(open_file(&file, "device:/day/one", READ) == 0 && file_size(&length, file) == 0 && length == 4 && read_whole(file, 0, text, 4) == 0 && equal(text, "good", 4));
+    close_file(file), unmount("device");
+    return 1;
+}
+
+// As a game does that mounts its save for each thing it does, leaves it mounted while it writes, commits a list of
+// that one name, and unmounts without a commit to give up.
+static int one_mount_for_each_call(void) {
+    const char *names[] = {"device"};
+    struct user user;
+    u64 file;
+    u32 kind, flush = 1;
+    s64 size, journal;
+    unmount("save");
+    // It makes its save larger, and looks whether that was enough.
+    CHECK(device_save_size(&size, &journal) == 0 && extend_device_save(size + 0x4000000, 0x4000000) == 0);
+    CHECK(device_save_size(&size, &size) == 0 && size == journal && device_save_size(&size, &journal) == 0 && size == journal + 0x4000000);
+    CHECK(last_user(&user) == 0 && extend_save(&user, 1, size) == 0 && device_save_size(&size, &journal) == 0 && journal == size);
+    CHECK(extend_device_save(-1, 0) != 0 && device_save_size(NOWHERE, &journal) != 0);
+    CHECK(mount_device_save("device") == 0 && create_folder("device:/day") == 0 && create_file("device:/day/one", 0) == 0 && write_some("device:/day/one", "good", 4) == 0);
+    CHECK(commit_many(names, 1) == 0);
+    unmount("device");
+    for (int i = 0; i < 20; i++) CHECK(is_as_committed());
+    // Every kind of change is given up.
+    for (int what = 0; what < 9; what++) {
+        CHECK(mount_device_save("device") == 0);
+        if (what == 0) CHECK(create_file("device:/new", 1) == 0);
+        if (what == 1) CHECK(create_folder("device:/b") == 0);
+        if (what == 2) CHECK(delete_file("device:/day/one") == 0);
+        if (what == 3) CHECK(delete_all("device:/day") == 0);
+        if (what == 4) CHECK(clean_folder("device:/day") == 0);
+        if (what == 5) CHECK(rename_file("device:/day/one", "device:/day/moved") == 0);
+        if (what == 6) { CHECK(open_file(&file, "device:/day/one", WRITE) == 0 && write_file(file, 0, "bad!", 4, &flush) == 0); close_file(file); }
+        if (what == 7) { CHECK(open_file(&file, "device:/day/one", WRITE) == 0 && set_file_size(file, 0) == 0); close_file(file); }
+        // A file that is still open belongs to what was given up.
+        if (what == 8) CHECK(open_file(&file, "device:/day/one", WRITE) == 0 && write_file(file, 0, "bad!", 4, &flush) == 0);
+        unmount("device");
+        CHECK(is_as_committed());
+        if (what == 8) { CHECK(write_file(file, 0, "ugly", 4, &flush) == 0); close_file(file); CHECK(is_as_committed()); }
+    }
+    // And what comes after that counts.
+    CHECK(mount_device_save("device") == 0 && write_some("device:/day/one", "best", 4) == 0 && commit_many(names, 1) == 0);
+    unmount("device");
+    char text[4];
+    CHECK(mount_device_save("device") == 0 && open_file(&file, "device:/day/one", READ) == 0 && read_whole(file, 0, text, 4) == 0 && equal(text, "best", 4));
+    close_file(file), unmount("device");
+    CHECK(mount_device_save("device") == 0 && delete_all("device:/day") == 0 && commit_many(names, 1) == 0 && entry_type(&kind, "device:/day") == NOT_FOUND);
+    unmount("device");
+    CHECK(last_user(&user) == 0 && mount_save("save", &user) == 0);
+    return 1;
+}
+
 static int is_signalled(const struct event *e, s64 timeout) {
     u32 index;
     return call_wait(&index, &e->reader, 1, timeout) == 0;

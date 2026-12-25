@@ -51,7 +51,23 @@ test_place() {
     "prepare_$place"
     expect "$place" program 0 0 '*result: returned 0' || true
     expect "$place" start 0 0 '*started well*result: returned 0' || true
-    [ "$place" = shell ] || test_killed_save "$place"
+    [ "$place" = shell ] || test_killed_save "$place" 1 2 "small save"
+    expect "$place" start 100 0 '*worked well*result: returned 0' || true
+    # As large as those of large games.
+    [ "$place" = shell ] || test_killed_save "$place" 5 6 "big save"
+    # A place without many open files, where a commit runs out of them. The suite itself needs few.
+    if [ "$place" = qemu ]; then
+        most=$(ulimit -Sn)
+        ulimit -Sn 200
+        expect qemu start 11 0 '*commits that failed 0000000[1-9]*failed well*result: returned 0' || true
+        ulimit -Sn "$most"
+        if command -v strace >/dev/null; then
+            matched=$(WORK=$WORK QEMU=$QEMU SYSROOT=$SYSROOT bash "$root/tests/faults.sh" 2>&1) || fail "qemu: a save after a call failed" "$matched"
+            echo "qemu: $(echo "$matched" | tail -n 1)"
+        else
+            echo "qemu: no strace, so no call was made to fail while a save is mounted"
+        fi
+    fi
     expect "$place" memory 0 0 'result: returned 0' || true
     test_endings "$place"
     [ "$place" = shell ] || test_report "$place"

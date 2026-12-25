@@ -18,10 +18,12 @@ priv const ENTRY_BYTES: u64 = 0x310
 
 priv fn open_program_files(rom: str) -> i32 needs { host.C, host.Entry, std.Unsafe } fails { host.Error } {
     if rom.is_empty() { return -1 }
-    let folder = host.open_root(rom)?
-    let fd = folder.open(["romfs.bin"], .Read)
-    folder.close()
-    fd
+    provide { host.Disk.System } {
+        let folder = host.open_root(rom)?
+        let fd = folder.open(["romfs.bin"], .Read)
+        folder.close()
+        fd
+    }
 }
 
 fn Services.file_services(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
@@ -33,13 +35,15 @@ fn Services.file_services(mut s: Services, mut c: Call) -> Option<u32> needs { N
     }
 }
 
-fn Services.file_system(mut s: Services, mut c: Call) -> Option<u32> needs { Native } fails { Refused } {
+fn Services.file_system(mut s: Services, mut c: Call) -> Option<u32> needs { Native, host.Disk } fails { Refused } {
     let n = c.request.command
     // Everything is on the card as soon as it is written.
     if n == 10 { return .Some(SUCCESS) }
     if n > 9 && n != 14 { return .None }
     let path = read_path(c, 0)? ?? return .Some(BAD_FILE_NAME)
     let found = s.card.look(path)
+    // Not that nothing is there: a program could begin a new file in its place.
+    if found == .Unknown { return .Some(TOO_MANY_OPEN) }
     // Commands come in pairs, for files and for folders.
     let fits = match n {
         1 | 5 | 8 => found is .File(_)
@@ -69,10 +73,10 @@ fn Services.file_system(mut s: Services, mut c: Call) -> Option<u32> needs { Nat
         8 => {
             let mode = c.request.word(0)?
             let fd = s.card.open(path, if mode & CAN_WRITE != 0 { .Change } else { .Read })
-            if fd < 0 { .Some(NO_SUCH_FILE) } else { s.give(mut c, .File, fd.to_u64(), mode)? }
+            if fd < 0 { .Some(TOO_MANY_OPEN) } else { s.give(mut c, .File, fd.to_u64(), mode)? }
         }
         9 => {
-            let list = open_listing(list_entries(s.card.list(path) ?? [], c.request.word(0)?)) ?? return .Some(OUT_OF_RANGE)
+            let list = open_listing(list_entries(s.card.list(path) ?? return .Some(TOO_MANY_OPEN), c.request.word(0)?)) ?? return .Some(OUT_OF_RANGE)
             s.give(mut c, .Directory, list)?
         }
         14 => {
@@ -167,7 +171,7 @@ fn list_entries(items: [host.Item], wanted: u32) -> std.bytes.Bytes {
         let (kind, size) = match item.found {
             .File(size) => (IS_FILE, size)
             .Folder => (IS_FOLDER, 0u64)
-            .Nothing => continue
+            .Nothing | .Unknown => continue
         }
         if wanted >> kind & 1 == 0 { continue }
         let start = out.len()

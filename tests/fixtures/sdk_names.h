@@ -16,7 +16,7 @@ struct entry { char name[0x304]; u8 kind; u8 unused[3]; s64 size; };
 enum {
     NOT_FOUND = 0x202, EXISTS = 0x402, NOT_EMPTY = 0x1002, NAME_EXISTS = 0x7802,
     BAD_PATH = 6002 << 9 | 2, NOT_MOUNTED = 6905 << 9 | 2, WRONG_MODE = 6000 << 9 | 2, READ_ONLY = 6369 << 9 | 2,
-    NO_APPEND = 6201 << 9 | 2, BAD_OFFSET = 3005 << 9 | 2,
+    NO_SPACE = 0x4E02, NO_APPEND = 6201 << 9 | 2, BAD_OFFSET = 3005 << 9 | 2,
     READ = 1, WRITE = 2, APPEND = 4, FOLDERS = 1, FILES = 2,
 };
 
@@ -149,6 +149,10 @@ SDK(u32, free_space, "_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", s64 *, const char *);
 SDK(u32, longest_path, "_ZN2nn2fs16GetPathLengthMaxEPmPKc", u64 *, const char *);
 SDK(u32, commit_save, "_ZN2nn2fs14CommitSaveDataEPKc", const char *);
 SDK(u32, commit_many, "_ZN2nn2fs6CommitEPKPKci", const char *const *, s32);
+SDK(u32, commit_with, "_ZN2nn2fs6CommitEPKcRKNS0_12CommitOptionE", const char *, const u32 *);
+SDK(u32, device_save_size, "_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", s64 *, s64 *);
+SDK(u32, extend_save, "_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", const struct user *, s64, s64);
+SDK(u32, extend_device_save, "_ZN2nn2fs20ExtendDeviceSaveDataEll", s64, s64);
 SDK(s32, open_mode, "_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", u64);
 SDK(u32, count_folder, "_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", s64 *, u64);
 SDK(u32, clean_folder, "_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", const char *);

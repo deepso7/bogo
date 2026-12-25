@@ -1,7 +1,7 @@
 namespace host
 
 /// Runs `f` with a new folder on the disk, and its path.
-priv fn in_folder(f: |Root, str| -> ()) needs { C, Entry, std.Unsafe, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn in_folder(f: |Root, str| -> ()) needs { C, Disk, Entry, std.Unsafe, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("bogo-folders")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let path = temp.join("root")?
@@ -12,7 +12,7 @@ priv fn in_folder(f: |Root, str| -> ()) needs { C, Entry, std.Unsafe, std.sys.En
 }
 
 test "files and folders below a folder" {
-    provide { std.Unsafe, C, Entry, std.sys.Host } {
+    provide { std.Unsafe, C, Disk.System, Entry, std.sys.Host } {
         in_folder({ r, _ =>
             assert r.make_folder(["a"]) && !r.make_folder(["a"]) && !r.make_folder(["x", "y"])
             assert r.make_file(["a", "f"], 5) && !r.make_file(["a", "f"], 5)
@@ -23,15 +23,89 @@ test "files and folders below a folder" {
             assert r.list(["a"]) == .Some([Item { name: "c", found: .Folder }, Item { name: "f", found: .File(5) }])
             assert r.list(["a", "f"]) is .None && r.list(["b"]) is .None
             assert !r.remove(["a"])
-            assert r.copy_all(["a"], ["b"]) && r.keep_all(["b"]) && r.look(["b", "c", "é"]) == .File(0) && r.look(["b", "f"]) == .File(5)
+            let syncs = NOT_ASKED
+            assert r.copy_all(["a"], ["b"]) && r.keep_all(["b"], mut syncs) == .Safe && r.look(["b", "c", "é"]) == .File(0) && r.look(["b", "f"]) == .File(5)
             assert r.rename(["b", "f"], ["b", "c", "h"]) && r.look(["b", "f"]) == .Nothing && r.look(["b", "c", "h"]) == .File(5)
             assert r.remove_all(["a"]) && r.look(["a"]) == .Nothing && r.remove_all(["a"])
         })?
     }
 }
 
+test "a folder that can't be read isn't an empty one" {
+    provide { std.Unsafe, C, Disk.System, Entry, std.sys.Host } {
+        in_folder({ r, _ =>
+            assert r.make_folder(["a"]) && r.make_file(["a", "f"], 5)
+            // Not even its owner may list it.
+            let made = with_name("closed") { name => C.mkdirat(r.descriptor, name, 0o300) }
+            assert made == 0 && r.look(["closed"]) == .Folder && r.list(["closed"]) is .None && r.digest(["closed"]) is .None
+            let syncs = NOT_ASKED
+            assert !r.copy_all(["closed"], ["copy"]) && r.keep_all(["closed"], mut syncs) == .Refused
+            assert r.rename(["closed"], ["a", "closed"]) && !r.copy_all(["a"], ["b"]) && r.digest(["a"]) is .None
+            assert r.remove_all(["a"])
+        })?
+    }
+}
+
+test "a list that breaks off isn't a shorter one" {
+    provide { std.Unsafe, C, Disk.System, Entry, std.sys.Host } {
+        in_folder({ r, _ =>
+            assert r.make_folder(["a"])
+            let open = with_name("a") { name => C.openat(r.descriptor, name, path_flags(r.arm != 0).0, 0) }
+            assert list_open(open, r.arm != 0) == .Some([])
+            // The system answers with an error for a folder that is gone, which `readdir` calls the end.
+            assert r.remove(["a"]) && list_open(open, r.arm != 0) is .None
+            let _ = C.close(open)
+            // More names than one answer of the system holds.
+            assert r.make_folder(["b"])
+            for n in 0..2000u64 { assert r.make_file(["b", "a name that is long enough $n"], 0) }
+            assert (r.list(["b"]) ?? []).len() == 2000
+        })?
+    }
+}
+
+test "storage that can't tell isn't storage that fails" {
+    for code in [22i32, 95, 38, 9, 13] { assert why_not_kept(std.os.Errno { code }) == .Unable }
+    // A broken disk, a full one, one that is full for this user, and one that nobody may write to.
+    for code in [5i32, 28, 122, 30] { assert why_not_kept(std.os.Errno { code }) == .Refused }
+    // Whoever could once can't say that it never could, and the other way round.
+    let runs: Vec<(Vec<Kept>, Kept)> = [([.Safe, .Unable], .Refused), ([.Unable, .Safe], .Refused), ([.Unable, .Unable], .Unable), ([.Refused, .Unable], .Unable), ([.Unable, .Safe, .Safe], .Safe), ([.Unable, .Safe, .Unable], .Refused)]
+    for (answers, last) in runs {
+        let (before, said) = (0u32, Kept.Refused)
+        for a in answers { said = believe(mut before, a) }
+        assert said == last
+    }
+    assert Kept.Safe.with(.Unable) == .Unable && Kept.Unable.with(.Safe) == .Unable && Kept.Unable.with(.Refused) == .Refused && Kept.Safe.with(.Safe) == .Safe
+}
+
+test "what can't be looked at isn't missing" {
+    provide { std.Unsafe, C, Disk.System, Entry, std.sys.Host } {
+        in_folder({ r, path =>
+            let made = with_name("closed") { name => C.mkdirat(r.descriptor, name, 0o300) }
+            assert made == 0 && r.look(["closed", "a"]) == .Unknown && r.look(["nothing", "a"]) == .Nothing
+            assert with_name("shut") { name => C.mkdirat(r.descriptor, name, 0) } == 0
+            assert look_outside("$path/shut/a") == .Unknown && look_outside("$path/shut") == .Folder && look_outside("$path/nothing") == .Nothing
+            // Nobody knows whether it is gone.
+            assert !r.remove_all(["closed", "a"]) && r.remove_all(["nothing", "a"])
+        })?
+    }
+}
+
+test "a copy with something left out is none" {
+    provide { std.Unsafe, C, Disk.System, Entry, Links, std.sys.Host } {
+        in_folder({ r, path =>
+            assert r.make_folder(["a"]) && r.make_folder(["b"]) && r.make_file(["a", "f"], 1)
+            // A name that isn't UTF-8, and a link.
+            let made = provide { std.mem.Arena } { C.openat(r.descriptor, std.ffi.CStr.from_bytes([0x61, 0x2F, 0xFF]) ?? c"", 1 | O_CREATE, FILE_MODE) }
+            let _ = C.close(made)
+            assert made >= 0 && r.list(["a"]) == .Some([Item { name: "f", found: .File(1) }])
+            provide { std.mem.Arena } { assert Links.symlink(c"f", std.ffi.CStr.from_str("$path/b/link") ?? c"") == 0 }
+            assert !r.copy_all(["a"], ["c"]) && r.digest(["a"]) is .None && !r.copy_all(["b"], ["d"]) && r.digest(["b"]) is .None
+        })?
+    }
+}
+
 test "the digest tells what is in a folder" {
-    provide { std.Unsafe, C, Entry, std.sys.Host } {
+    provide { std.Unsafe, C, Disk.System, Entry, std.sys.Host } {
         in_folder({ r, _ =>
             assert r.make_folder(["a"]) && r.make_folder(["a", "b"]) && r.make_file(["a", "b", "f"], 3) && r.copy_all(["a"], ["copy"])
             let whole = r.digest(["a"])
@@ -45,7 +119,7 @@ test "the digest tells what is in a folder" {
 }
 
 test "copies keep the bytes of files of any size" {
-    provide { std.Unsafe, C, Entry, std.sys.Host } {
+    provide { std.Unsafe, C, Disk.System, Entry, std.sys.Host } {
         in_folder({ r, path =>
             for size in [0u64, 1, COPY_SIZE, COPY_SIZE + 1, COPY_SIZE * 3 + 7] {
                 let bytes = Vec.zeroed_u8(size)
@@ -62,7 +136,7 @@ test "copies keep the bytes of files of any size" {
 }
 
 test "no name or link leads out of the folder" {
-    provide { std.Unsafe, C, Entry, Links, std.sys.Host } {
+    provide { std.Unsafe, C, Disk.System, Entry, Links, std.sys.Host } {
         in_folder({ r, path =>
             std.sys.Fs.write("$path/../secret", b"secret") catch { _ => assert false }
             provide { std.mem.Arena } {

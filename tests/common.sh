@@ -394,41 +394,42 @@ test_pictures() {
     echo "$output" | sed -n "s/^scene: microseconds for \(.*\) \([0-9]*\) 0$/$1: \2 us for \1/p; s/^graphics: \(.* programs ready\)/$1: \1/p"
 }
 
-# kill_PLACE SECONDS: kills the program while it saves again and again, and leaves its output in $output.
+# kill_PLACE SECONDS NUMBER: kills `start NUMBER` while it saves again and again, and leaves its output in $output.
 kill_qemu() {
     limit="-s KILL $1"
-    start_qemu start 1
+    start_qemu start "$2"
     limit=600
 }
 
 kill_app() {
-    open_app start 1
+    open_app start "$2"
     # Android needs a moment to start an app at all.
     sleep "$1" && sleep 1
     "$ADB" shell am force-stop "$app"
     output=$("$ADB" logcat -d -v raw -T "$since" -s bogo:V)
 }
 
-# Whenever the program is killed, its save must be whole and hold at least what it was told is stored.
+# Whenever the program is killed, its save must be whole and hold at least what it was told is stored. $2 is the
+# number of the program that saves, and $3 of the one that checks. $4 is what the save is called here.
 test_killed_save() {
     checked=0 bad=0
     for seconds in 1.1 1.23 1.37 1.42 1.58 1.61 1.75 1.89 1.94 2.07; do
         keep_save=
-        "kill_$1" "$seconds"
+        "kill_$1" "$seconds" "$2"
         stored=$(echo "$output" | sed -n 's/^stored 0*\([0-9]\)/\1/p' | tail -n 1)
         [ -n "$stored" ] || continue
         checked=$((checked + 1)) keep_save=true
-        expect "$1" start 2 0 '*found *result: returned 0' || { bad=$((bad + 1)); continue; }
+        expect "$1" start "$3" 0 '*found *result: returned 0' || { bad=$((bad + 1)); continue; }
         found=$(echo "$output" | sed -n 's/^found 0*\([0-9]\)/\1/p')
-        [ "$found" -ge "$stored" ] || { bad=$((bad + 1)); fail "$1: a killed program's save" "number $stored was stored, and $found was found"; }
+        [ "$found" -ge "$stored" ] || { bad=$((bad + 1)); fail "$1: a killed program's $4" "number $stored was stored, and $found was found"; }
     done
     # And if it was killed in the one moment in which no save has its name.
     if [ "$1" = qemu ]; then (cd "$WORK/files" && mv save save.next); else on_device "cd $app_files && mv save save.next"; fi
     checked=$((checked + 1))
-    expect "$1" start 2 0 '*found *result: returned 0' || bad=$((bad + 1))
+    expect "$1" start "$3" 0 '*found *result: returned 0' || bad=$((bad + 1))
     keep_save=
-    [ "$checked" -ge 5 ] || fail "$1: a killed program's save" "only $checked programs had saved anything before they were killed"
-    echo "$1: $bad of $checked saves were wrong after the program was killed"
+    [ "$checked" -ge 5 ] || fail "$1: a killed program's $4" "only $checked programs had saved anything before they were killed"
+    echo "$1: $bad of $checked times the $4 was wrong after the program was killed"
 }
 
 # Sound that the program's own SDK renders, and what is said when it can't. $2 is how often the app goes home.

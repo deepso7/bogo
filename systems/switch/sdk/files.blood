@@ -37,7 +37,12 @@ struct Files {
     beside_save: host.Root
     /// A write to the save failed since the last commit.
     damaged: u32
-    unused: u32
+    /// The working copy holds the last commit and nothing else.
+    unchanged: u32
+    /// What the program is told that its save can hold, and the journal behind it.
+    size: u64
+    journal: u64
+    memory: Memory
     mounts: [Mount; 16]
     open: [OpenFile; 1024]
     lists: [List; 64]
@@ -62,10 +67,10 @@ priv const FILES: u32 = 2
 enum FileCall {
     MountRom, RomCacheSize, MountSave, MountDeviceSave, SaveExists, Unmount, IsMounted, IsPathMounted, LengthMax, Commit, CommitMany
     Open, Close, Size, SetSize, Mode, Read, ReadAll, Write, Flush
-    EntryType, CreateFile, DeleteFile, CreateFolder, DeleteFolder, DeleteAll, Clean, Rename, OpenFolder, ReadFolder, CountFolder, CloseFolder, FreeSpace, SaveSize, WasRestored, MountAddOn, AddOnCacheSize
+    EntryType, CreateFile, DeleteFile, CreateFolder, DeleteFolder, DeleteAll, Clean, Rename, OpenFolder, ReadFolder, CountFolder, CloseFolder, FreeSpace, SaveSize, ExtendSave, ExtendDeviceSave, WasRestored, MountAddOn, AddOnCacheSize
 }
 
-const FILE_CALLS: [(str, FileCall); 46] = [
+const FILE_CALLS: [(str, FileCall); 48] = [
     ("_ZN2nn2fs8MountRomEPKcPvm", .MountRom), ("_ZN2nn2fs8MountRomEPKc", .MountRom), ("_ZN2nn2fs22QueryMountRomCacheSizeEPm", .RomCacheSize)
     ("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", .MountSave), ("_ZN2nn2fs19MountDeviceSaveDataEPKc", .MountDeviceSave)
     ("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", .SaveExists), ("_ZN2nn2fs7UnmountEPKc", .Unmount)
@@ -90,11 +95,14 @@ const FILE_CALLS: [(str, FileCall); 46] = [
     ("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", .CloseFolder)
     ("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", .FreeSpace), ("_ZN2nn2fs17GetTotalSpaceSizeEPlPKc", .FreeSpace)
     ("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", .SaveSize), ("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", .SaveSize)
+    ("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", .ExtendSave), ("_ZN2nn2fs20ExtendDeviceSaveDataEll", .ExtendDeviceSave)
     ("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", .WasRestored), ("_ZN2nn2fs17MountAddOnContentEPKciPvm", .MountAddOn)
     ("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", .AddOnCacheSize)
 ]
 
-fn Call.files(c: Call, what: FileCall) -> u64 needs { host.Native, host.Entry } {
+fn Call.files(c: Call, what: FileCall) -> u64 needs { host.Native, host.Entry } { provide { host.Disk.System } { c.file_call(what) } }
+
+priv fn Call.file_call(c: Call, what: FileCall) -> u64 needs { host.Native, host.Entry, host.Disk } {
     match what {
         .MountRom => c.mount(ROM)
         // Android keeps the lists of files, so the program's memory for them stays unused.
@@ -126,19 +134,33 @@ fn Call.files(c: Call, what: FileCall) -> u64 needs { host.Native, host.Entry } 
         // From a backup on Nintendo's servers.
         .WasRestored => c.give(0, 0u8)
         .MountAddOn => TARGET_NOT_FOUND
-        .FreeSpace => c.give(0, SAVE_BYTES)
-        .SaveSize => if c.put(c.arg(0), SAVE_BYTES) && c.put(c.arg(1), SAVE_BYTES) { SUCCESS } else { c.bad_pointer() }
+        .FreeSpace => c.give(0, c.save_size())
+        .ExtendSave => c.extend_save(c.arg(1), c.arg(2))
+        .ExtendDeviceSave => c.extend_save(c.arg(0), c.arg(1))
+        .SaveSize => if c.put(c.arg(0), c.save_size()) && c.put(c.arg(1), host.at<u64>(c.s.files + JOURNAL).read()) { SUCCESS } else { c.bad_pointer() }
     }
 }
 
-/// What a program is told that its save and the journal behind it can hold. Nothing is reserved.
+/// What a program is told at first that its save and the journal behind it can hold. Nothing is reserved.
 priv const SAVE_BYTES: u64 = 0x1000_0000
+priv const MOST_SAVE_BYTES: u64 = 0x1_0000_0000
+
+priv fn Call.save_size(c: Call) -> u64 needs { std.Unsafe } { host.at<u64>(c.s.files + SIZE).read() }
+
+/// Programs ask for the size again afterwards, to see whether it was enough. Only this run remembers it.
+priv fn Call.extend_save(c: Call, size: u64, journal: u64) -> u64 needs { host.C, std.Unsafe } {
+    if size > MOST_SAVE_BYTES || journal > MOST_SAVE_BYTES { return NO_SPACE }
+    c.locked() {
+        for (at, wanted) in [(c.s.files + SIZE, size), (c.s.files + JOURNAL, journal)] { host.at<u64>(at).write(std.num.max(host.at<u64>(at).read(), wanted)) }
+    }
+    SUCCESS
+}
 
 fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
     let nothing = Mount { kind: NOTHING, unused: 0, name: [0; 16] }
     let closed = OpenFile { descriptor: -1, generation: 0, mode: 0, kind: 0, users: 0, closing: 0 }
     host.at<Files>(s.files).write(Files {
-        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unused: 0
+        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unchanged: 0, size: SAVE_BYTES, journal: SAVE_BYTES, memory: NOTHING_KNOWN
         mounts: [nothing; 16], open: [closed; 1024], lists: [List { entries: 0, count: 0, next: 0, generation: 0 }; 64]
     })
 }
@@ -146,7 +168,11 @@ fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
 // The records are read and written piece by piece: all of them together are 30 KB.
 
 priv const DAMAGED: u64 = 16
-priv const MOUNTS: u64 = 24
+priv const UNCHANGED: u64 = 20
+priv const SIZE: u64 = 24
+priv const JOURNAL: u64 = 32
+priv const MEMORY: u64 = 40
+priv const MOUNTS: u64 = 64
 priv const OPEN: u64 = MOUNTS + 16 * 24
 priv const LISTS: u64 = OPEN + 1024 * 24
 
@@ -165,7 +191,7 @@ priv fn Call.locked<T>(c: Call, f: || -> T) -> T needs { host.C } {
 }
 
 /// Runs `f` while no commit is on its way to the disk.
-priv fn Call.settled<T>(c: Call, f: || -> T) -> T needs { host.C } {
+fn Call.settled<T>(c: Call, f: || -> T) -> T needs { host.C } {
     let _ = host.C.mutex_lock(c.s.settle_lock)
     let out = f()
     let _ = host.C.mutex_unlock(c.s.settle_lock)
@@ -178,6 +204,14 @@ priv fn Call.with_save<T>(c: Call, f: || -> T) -> T needs { host.C } {
     let out = f()
     let _ = host.C.mutex_unlock(c.s.save_lock)
     out
+}
+
+/// The same for what changes the working copy, or may have. Every such call goes through here.
+priv fn Call.with_change<T>(c: Call, f: || -> T) -> T needs { host.C, std.Unsafe } {
+    c.with_save() {
+        c.set_unchanged(false)
+        f()
+    }
 }
 
 // Mounts
@@ -204,7 +238,7 @@ priv fn Call.count_mounts(c: Call, kind: u32) -> u64 needs { host.C, std.Unsafe 
     }
 }
 
-priv fn Call.mount(c: Call, kind: u32) -> u64 needs { host.Native, host.Entry } {
+priv fn Call.mount(c: Call, kind: u32) -> u64 needs { host.Native, host.Entry, host.Disk } {
     let .Some(text) = c.text(0) else { return c.bad_pointer() }
     let name = std.text.from_utf8_lossy(text)
     if !is_mount_name(name) { return BAD_PATH }
@@ -227,7 +261,7 @@ priv fn Call.mount(c: Call, kind: u32) -> u64 needs { host.Native, host.Entry } 
     }
 }
 
-priv fn Call.open_rom(c: Call) -> bool needs { host.Native, host.Entry } {
+priv fn Call.open_rom(c: Call) -> bool needs { host.Native, host.Entry, host.Disk } {
     if host.at<host.Root>(c.s.files).read().exists() { return true }
     let path = host.read_c_text(c.s.rom)
     let root = c.open_folder(path) ?? return false
@@ -236,7 +270,7 @@ priv fn Call.open_rom(c: Call) -> bool needs { host.Native, host.Entry } {
 }
 
 /// Prepares the working copy. The caller holds the save's lock.
-priv fn Call.open_save(c: Call) -> bool needs { host.Native, host.Entry } {
+fn Call.open_save(c: Call) -> bool needs { host.Native, host.Entry, host.Disk } {
     let path = host.read_c_text(c.s.save)
     if !host.at<host.Root>(c.s.files).read_at(1).exists() {
         if path.is_empty() {
@@ -246,13 +280,24 @@ priv fn Call.open_save(c: Call) -> bool needs { host.Native, host.Entry } {
         let root = c.open_folder(beside(path)) ?? return false
         host.at<host.Root>(c.s.files).write_at(1, root)
     }
+    // Some programs mount for every file that they look at. A file that is still open from an earlier mount
+    // has to lose its way into the save, which a fresh copy does.
+    if host.at<u32>(c.s.files + UNCHANGED).read() != 0 && c.count_open(READ | WRITE) == 0 && host.at<host.Root>(c.s.files).read_at(1).look(c.save().work()) == .Folder { return true }
     c.set_damaged(false)
-    let ready = c.settled() { c.save().begin() }
-    if !ready { c.log("warning: the save in $path can't be prepared: is the storage full?") }
+    let ready = c.begin_save()
+    if !ready { c.log("warning: the save in $path can't be prepared: is the storage full, or can't it be read?") }
     ready
 }
 
-priv fn Call.open_folder(c: Call, path: str) -> Option<host.Root> needs { host.Native, host.Entry } {
+/// Goes back to the last commit. The caller holds the save's lock.
+priv fn Call.begin_save(c: Call) -> bool needs { host.Native, host.Disk } {
+    c.set_unchanged(false)
+    let ready = c.settled() { c.save().begin() }
+    c.set_unchanged(ready)
+    ready
+}
+
+priv fn Call.open_folder(c: Call, path: str) -> Option<host.Root> needs { host.Native, host.Entry, host.Disk } {
     if path.is_empty() {
         c.once("there is no folder with the game's files")
         return .None
@@ -268,19 +313,26 @@ priv fn beside(path: str) -> str {
     if folder.is_empty() { "." } else { folder.clone() }
 }
 
-priv fn Call.save(c: Call) -> Save needs { std.Unsafe } {
-    save_in(host.at<host.Root>(c.s.files).read_at(1), host.read_c_text(c.s.save))
-}
+fn Call.save(c: Call) -> Save needs { std.Unsafe } { save_of(c.s) }
+
+/// Once its folder is open.
+fn save_of(s: Fixed) -> Save needs { std.Unsafe } { save_in(host.at<host.Root>(s.files).read_at(1), host.read_c_text(s.save), s.files + MEMORY) }
 
 priv fn Call.set_damaged(c: Call, on: bool) needs { std.Unsafe } { host.at<u32>(c.s.files + DAMAGED).write(if on { 1 } else { 0 }) }
 
-priv fn Call.save_exists(c: Call) -> bool needs { host.Native, host.Entry } {
+priv fn Call.set_unchanged(c: Call, on: bool) needs { std.Unsafe } { host.at<u32>(c.s.files + UNCHANGED).write(if on { 1 } else { 0 }) }
+
+/// A program that hears of no save begins a new one, so it only does if there is none.
+fn Call.save_exists(c: Call) -> bool needs { host.Native, host.Entry, host.Disk } {
     let path = host.read_c_text(c.s.save)
     if path.is_empty() { return false }
-    let root = c.open_folder(beside(path)) ?? return false
-    let found = root.look([std.path.file_name(path) ?? "save"])
-    root.close()
-    found == .Folder
+    if host.look_outside(path) == .Folder { return true }
+    // A commit may be about to take that place. Under the lock, all of its steps are done or none is.
+    c.with_save() { c.settled() {
+        let folder = host.at<host.Root>(c.s.files).read_at(1)
+        if folder.exists() { return c.save().exists() }
+        exists_at(path)
+    } }
 }
 
 priv fn Call.unmount(c: Call) -> u64 needs { host.Native } {
@@ -293,7 +345,7 @@ priv fn Call.unmount(c: Call) -> u64 needs { host.Native } {
 }
 
 /// A mount without a journal has nothing to commit, which is fine.
-priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native } {
+priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native, host.Disk } {
     match c.find_mount(name) {
         NOTHING => return NOT_MOUNTED
         ROM => return SUCCESS
@@ -303,36 +355,40 @@ priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native } {
         // A program may not look whether its writes worked. What they left is no save.
         if host.at<u32>(c.s.files + DAMAGED).read() != 0 {
             c.log("warning: a write to the save failed, so this commit is refused and the last one stays")
-            let ready = c.settled() { c.save().begin() }
+            let ready = c.begin_save()
             if ready { c.set_damaged(false) }
             return NO_SPACE
         }
-        if c.count_writers() > 0 { c.once("the program commits its save while a file in it is still open for writing") }
+        if c.count_open(WRITE) > 0 { c.once("the program commits its save while a file in it is still open for writing") }
         let start = host.monotonic()
+        // Until it has worked, nothing is known about the copy, whatever goes wrong inside.
+        c.set_unchanged(false)
         let stored = c.settled() { c.save().commit() }
         if !stored {
             c.log("warning: the save can't be stored, and the last one stays: is the storage full?")
             return NO_SPACE
         }
+        c.set_unchanged(true)
         let _ = host.C.sem_post(c.s.committed)
         c.log("save stored in ${host.milliseconds(host.monotonic() - start)} ms")
         SUCCESS
     }
 }
 
-priv fn Call.count_writers(c: Call) -> u64 needs { host.C, std.Unsafe } {
+/// Files of the save that are open for any of `modes`.
+priv fn Call.count_open(c: Call, modes: u32) -> u64 needs { host.C, std.Unsafe } {
     c.locked() {
         let n: u64 = 0
         for i in 0..MAX_OPEN {
             let f = c.open_at(i)
-            if f.descriptor >= 0 && f.kind == SAVE && f.mode & WRITE != 0 { n += 1 }
+            if f.descriptor >= 0 && f.kind == SAVE && f.mode & modes != 0 { n += 1 }
         }
         n
     }
 }
 
 /// All the names are of the same save, so one commit does.
-priv fn Call.commit_many(c: Call) -> u64 needs { host.Native } {
+priv fn Call.commit_many(c: Call) -> u64 needs { host.Native, host.Disk } {
     let count = c.arg32(1).to_u64()
     if count > MAX_MOUNTS { return BAD_PATH }
     let saves: Vec<str> = []
@@ -371,47 +427,59 @@ priv fn Call.place(c: Call, n: u64) -> Result<Place, u64> needs { host.Native } 
 }
 
 /// `nn::fs::DirectoryEntryType`
-priv fn Call.entry_type(c: Call) -> u64 needs { host.Native } {
+priv fn Call.entry_type(c: Call) -> u64 needs { host.Native, host.Disk } {
     let p = match c.place(1) {
         .Ok(p) => p
         .Err(e) => return e
     }
     match p.root.look(p.parts) {
         .Nothing => PATH_NOT_FOUND
+        .Unknown => c.cannot_look()
         .Folder => c.give(0, 0u32)
         .File(_) => c.give(0, 1u32)
     }
 }
 
+/// Not that nothing is there: a program could begin a new file in its place.
+priv fn Call.cannot_look(c: Call) -> u64 needs { host.Native } {
+    c.once("the system can't tell what is there: are too many files open?")
+    TOO_MANY_OPEN
+}
+
 /// Makes or removes the file or folder that register 0 names.
-priv fn Call.change_entry(c: Call, what: FileCall) -> u64 needs { host.Native } {
+priv fn Call.change_entry(c: Call, what: FileCall) -> u64 needs { host.Native, host.Disk } {
     let p = match c.place(0) {
         .Ok(p) => p
         .Err(e) => return e
     }
     if p.kind == ROM { return READ_ONLY }
     if p.is_top && !(what is .Clean) { return if what is .CreateFolder || what is .CreateFile { PATH_EXISTS } else { BAD_PATH } }
-    c.with_save() {
+    c.with_change() {
         let found = p.root.look(p.parts)
+        if found == .Unknown { return c.cannot_look() }
+        // Before anything is removed: a folder that can't be read has lost nothing yet.
+        let items: Vec<host.Item> = if found == .Folder && (what is .DeleteFolder | .DeleteAll | .Clean) { p.root.list(p.parts) ?? return c.cannot_look() } else { [] }
         let is_file = found is .File(_)
         let makes = what is .CreateFile || what is .CreateFolder
         if makes {
             if found != .Nothing { return PATH_EXISTS }
-            if p.root.look(p.parts[..p.parts.len() - 1]) != .Folder { return PATH_NOT_FOUND }
+            let folder = p.root.look(p.parts[..p.parts.len() - 1])
+            if folder == .Unknown { return c.cannot_look() }
+            if folder != .Folder { return PATH_NOT_FOUND }
         } else if found == .Nothing || is_file != (what is .DeleteFile) { return PATH_NOT_FOUND }
         let done = match what {
             .CreateFile => {
-                if c.arg(1) > SAVE_BYTES { return NO_SPACE }
+                if c.arg(1) > c.save_size() { return NO_SPACE }
                 p.root.make_file(p.parts, c.arg(1))
             }
             .CreateFolder => p.root.make_folder(p.parts)
             .DeleteFolder => {
-                if (p.root.list(p.parts) ?? []).len() > 0 { return NOT_EMPTY }
+                if items.len() > 0 { return NOT_EMPTY }
                 p.root.remove(p.parts)
             }
             .Clean => {
                 let all = true
-                for i in p.root.list(p.parts) ?? [] { all = p.root.remove_all(host.below(p.parts, i.name)) && all }
+                for i in items { all = p.root.remove_all(host.below(p.parts, i.name)) && all }
                 all
             }
             .DeleteAll => p.root.remove_all(p.parts)
@@ -429,7 +497,7 @@ priv fn Call.write_failed(c: Call) -> u64 needs { host.Native } {
     NO_SPACE
 }
 
-priv fn Call.rename_entry(c: Call) -> u64 needs { host.Native } {
+priv fn Call.rename_entry(c: Call) -> u64 needs { host.Native, host.Disk } {
     let from = match c.place(0) {
         .Ok(p) => p
         .Err(e) => return e
@@ -440,9 +508,11 @@ priv fn Call.rename_entry(c: Call) -> u64 needs { host.Native } {
     }
     if from.kind == ROM || to.kind == ROM { return READ_ONLY }
     if from.is_top || to.is_top { return BAD_PATH }
-    c.with_save() {
-        if from.root.look(from.parts) == .Nothing || to.root.look(to.parts[..to.parts.len() - 1]) != .Folder { return PATH_NOT_FOUND }
-        if to.root.look(to.parts) != .Nothing { return PATH_EXISTS }
+    c.with_change() {
+        let (old, folder, new) = (from.root.look(from.parts), to.root.look(to.parts[..to.parts.len() - 1]), to.root.look(to.parts))
+        if old == .Unknown || folder == .Unknown || new == .Unknown { return c.cannot_look() }
+        if old == .Nothing || folder != .Folder { return PATH_NOT_FOUND }
+        if new != .Nothing { return PATH_EXISTS }
         // A folder can't go into itself; the program's mistake, not the disk's.
         if to.parts.len() > from.parts.len() && to.parts[..from.parts.len()] == from.parts[..] { return BAD_PATH }
         if from.root.rename(from.parts, to.parts) { SUCCESS } else { c.write_failed() }
@@ -467,18 +537,31 @@ priv fn Call.find_open(c: Call, handle: u64) -> Option<u64> needs { std.Unsafe }
     if f.descriptor < 0 || f.closing != 0 || make_handle(i, f.generation) != handle { .None } else { .Some(i) }
 }
 
-priv fn Call.open_file(c: Call) -> u64 needs { host.Native } {
+priv fn Call.open_file(c: Call) -> u64 needs { host.Native, host.Disk } {
     let p = match c.place(1) {
         .Ok(p) => p
         .Err(e) => return e
     }
     let mode = c.arg32(2) & 7
     if mode & (READ | WRITE) == 0 { return BAD_PATH }
-    if p.kind == ROM && mode != READ { return READ_ONLY }
     if !host.can_write(c.guest, c.arg(0), 8) { return c.bad_pointer() }
-    if !(p.root.look(p.parts) is .File(_)) { return PATH_NOT_FOUND }
+    if p.kind == ROM { return c.open_place(p, mode) }
+    // No other thread may mount the save between the opening and the record of it: `open_save` counts those.
+    c.with_save() {
+        match c.place(1) {
+            .Ok(p) => c.open_place(p, mode)
+            .Err(e) => e
+        }
+    }
+}
+
+priv fn Call.open_place(c: Call, p: Place, mode: u32) -> u64 needs { host.Native, host.Disk } {
+    if p.kind == ROM && mode != READ { return READ_ONLY }
+    let found = p.root.look(p.parts)
+    if found == .Unknown { return c.cannot_look() }
+    if !(found is .File(_)) { return PATH_NOT_FOUND }
     let descriptor = p.root.open(p.parts, if mode & WRITE != 0 { .Change } else { .Read })
-    if descriptor < 0 { return PATH_NOT_FOUND }
+    if descriptor < 0 { return c.cannot_look() }
     let handle = c.locked() {
         for i in 0..MAX_OPEN {
             let old = c.open_at(i)
@@ -580,8 +663,8 @@ priv fn Call.write_file(c: Call) -> u64 needs { host.Native } {
     if size > 0 && !host.can_read(c.guest, from, size) { return c.bad_pointer() }
     c.with_file(c.arg(0)) { f =>
         if f.mode & WRITE == 0 { return WRONG_MODE }
-        if offset > SAVE_BYTES || size > SAVE_BYTES - offset { return BAD_OFFSET }
-        c.with_save() {
+        if offset > c.save_size() || size > c.save_size() - offset { return BAD_OFFSET }
+        c.with_change() {
             if offset + size > size_of_file(f) && f.mode & APPEND == 0 { return NO_APPEND }
             let done: u64 = 0
             while done < size {
@@ -597,8 +680,8 @@ priv fn Call.write_file(c: Call) -> u64 needs { host.Native } {
 priv fn Call.set_file_size(c: Call) -> u64 needs { host.Native } {
     c.with_file(c.arg(0)) { f =>
         if f.mode & WRITE == 0 { return WRONG_MODE }
-        if c.arg(1) > SAVE_BYTES { return NO_SPACE }
-        c.with_save() { if host.C.ftruncate(f.descriptor, c.arg(1).to_i64()) == 0 { SUCCESS } else { c.write_failed() } }
+        if c.arg(1) > c.save_size() { return NO_SPACE }
+        c.with_change() { if host.C.ftruncate(f.descriptor, c.arg(1).to_i64()) == 0 { SUCCESS } else { c.write_failed() } }
     }
 }
 
@@ -607,7 +690,7 @@ priv fn Call.flush_file(c: Call) -> u64 needs { host.Native } { c.with_file(c.ar
 
 // Lists
 
-priv fn Call.open_list(c: Call) -> u64 needs { host.Native } {
+priv fn Call.open_list(c: Call) -> u64 needs { host.Native, host.Disk } {
     let p = match c.place(1) {
         .Ok(p) => p
         .Err(e) => return e
@@ -615,7 +698,9 @@ priv fn Call.open_list(c: Call) -> u64 needs { host.Native } {
     let what = c.arg32(2) & 3
     if what == 0 { return BAD_PATH }
     if !host.can_write(c.guest, c.arg(0), 8) { return c.bad_pointer() }
-    let items = p.root.list(p.parts) ?? return PATH_NOT_FOUND
+    let found = p.root.look(p.parts)
+    if found == .Nothing || found is .File(_) { return PATH_NOT_FOUND }
+    let items = p.root.list(p.parts) ?? return c.cannot_look()
     let wanted = [i.clone() for i in items if i.name.len() < ENTRY_NAME_BYTES && what & (if i.found == .Folder { FOLDERS } else { FILES }) != 0]
     let entries = host.allocate((wanted.len() + 1) * ENTRY_BYTES) ?? return TOO_MANY_OPEN
     for n in 0..wanted.len() { write_entry(entries + n * ENTRY_BYTES, wanted[n]) }

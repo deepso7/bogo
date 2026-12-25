@@ -32,6 +32,8 @@ struct Renderer {
     /// Pictures since work was last said, and what had been done by then.
     pictures: u64
     last: Counts
+    /// Commands that were left out since the last line about work, by what was wrong.
+    left_out: Vec<(str, u64)> = []
     /// For drawing, and for compute shaders.
     draws: Chosen
     dispatches: Chosen
@@ -64,6 +66,8 @@ priv const SETTLED: u64 = 60
 priv const MAX_LOSSES: u32 = 3
 /// How many commands of one list may fail before the rest is dropped.
 priv const MAX_FAILURES: u64 = 16
+/// How many kinds of commands that were left out are counted apart.
+const MOST_KINDS: u64 = 8
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
@@ -231,6 +235,10 @@ priv fn Renderer.give_up(mut r: Renderer, rest: [gfx.Command]) needs { Drawing }
     let losses = r.losses
     let targets: Option<u64> = .None
     for k in 0..rest.len() { if rest[k] is .SetTargets { .. } { targets = .Some(k) } }
+    // What stands for bad targets isn't a command that was lost.
+    let lost: u64 = 0
+    for k in 0..rest.len() { if k + 1 < rest.len() && targets != .Some(k) && rest[k] != no_targets() { lost += 1 } }
+    if lost > 0 { count_in(mut r.left_out, "rest of a list that was given up", lost) }
     if targets is .Some(k) {
         if r.attempt([rest[k].clone()]) is .Some(e) {
             r.leave_out(rest[k], e.problem)
@@ -246,8 +254,19 @@ priv fn Renderer.give_up(mut r: Renderer, rest: [gfx.Command]) needs { Drawing }
 
 priv fn no_targets() -> gfx.Command { .SetTargets { colors: [], depth: .None } }
 
-/// Says that a command was left out.
-priv fn Renderer.leave_out(mut r: Renderer, c: gfx.Command, problem: str) needs { host.Native } { r.warn("${name_of(c)}: $problem") }
+/// Says and counts that a command was left out.
+priv fn Renderer.leave_out(mut r: Renderer, c: gfx.Command, problem: str) needs { host.Native } {
+    let why = "${name_of(c)}: $problem"
+    count_in(mut r.left_out, why, 1)
+    r.warn(why)
+}
+
+/// Counts a draw or dispatch without a program that can be used. Why it can't was said when that was found.
+priv fn Renderer.miss_program(mut r: Renderer, c: gfx.Command, program: Option<u32>) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    let problem = if program is .Some(n) { if prepared_program(r.g, n).is_some() { "shader program $n can't be used" } else { "there is no program $n" } } else { "no program is set" }
+    count_in(mut r.left_out, "${name_of(c)}: $problem", 1)
+}
 
 /// The commands without the draws and clears that have no targets. Programs may set none: a console then runs the
 /// shaders and writes no pixels. Here, what else those shaders would write is lost too.
@@ -324,7 +343,7 @@ fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
 // Programs
 
 /// Replaces the guest's programs with pkg/gfx's, and leaves out draws whose program can't be used.
-priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx.Command> needs { Drawing } {
+fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx.Command> needs { Drawing } {
     let out: Vec<gfx.Command> = []
     for c in commands {
         match c {
@@ -336,7 +355,7 @@ priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx
                 if r.draws.bound is .Some(n) {
                     if before != r.draws.bound { out.push(.SetProgram(n)) }
                     out.push(c.clone())
-                }
+                } else { r.miss_program(c, r.draws.program) }
             }
             .Dispatch(_) | .DispatchIndirect { .. } => {
                 let before = r.dispatches.bound
@@ -344,7 +363,7 @@ priv fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx
                 if r.dispatches.bound is .Some(n) {
                     if before != r.dispatches.bound { out.push(.SetComputeProgram(n)) }
                     out.push(c.clone())
-                }
+                } else { r.miss_program(c, r.dispatches.program) }
             }
             _ => {
                 r.remember(c)
@@ -535,6 +554,8 @@ priv fn Renderer.say_work(mut r: Renderer, spent: gfx.Times) needs { Drawing } {
     let n = r.pictures
     r.last = Counts { at: now, times: spent, work }
     r.pictures = 0
+    if !r.left_out.is_empty() { say(r.g, left_out_line(r.left_out, n)) }
+    r.left_out.clear()
     // A new device starts counting again.
     if work.submissions < last.work.submissions || spent.recording < last.times.recording { return }
     say(r.g, work_line(n, gfx_since(spent, last.times), work.since(last.work)))
@@ -560,6 +581,22 @@ fn timings_text(t: gfx.Timings) -> str {
 
 priv fn gfx_since(a: gfx.Times, b: gfx.Times) -> gfx.Times {
     gfx.Times { recording: a.recording - b.recording, submission: a.submission - b.submission, waiting: a.waiting - b.waiting, behind: a.behind - b.behind, showing: a.showing - b.showing }
+}
+
+/// `n` more of a kind. Past a few kinds, the rest count together.
+fn count_in(mut counts: Vec<(str, u64)>, what: str, n: u64) {
+    for k in 0..counts.len() {
+        if counts[k].0 == what || k == MOST_KINDS {
+            counts[k].1 += n
+            return
+        }
+    }
+    counts.push((if counts.len() < MOST_KINDS { what.clone() } else { "something else" }, n))
+}
+
+/// A warning is only said once, but this each time, as it matters how often a picture lacks something.
+fn left_out_line(counts: [(str, u64)], n: u64) -> str {
+    "graphics: left out in $n pictures: ${std.text.join(["${c.1} x ${c.0}" for c in counts], "; ")}"
 }
 
 /// The averages of `n` pictures.

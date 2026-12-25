@@ -419,6 +419,13 @@ priv fn Scene.content(w: Scene, commit: u64) -> u64 {
     commit
 }
 
+/// The oldest commit with this content that may still be the one: it isn't always known which it is.
+priv fn Scene.oldest_with(w: Scene, content: u64) -> u64 {
+    let out = if content >= w.sure { content } else { NEVER }
+    for e in w.same { if e.1 == content && e.0 >= w.sure { out = std.num.min(out, e.0) } }
+    out
+}
+
 /// The newest commit with this content.
 priv fn Scene.commit_with(w: Scene, content: u64) -> u64 {
     let out = content
@@ -546,9 +553,10 @@ priv fn Search.lose(mut s: Search, mut w: Scene) needs { Searching } {
     for d in w.m.losses() {
         if !met.insert(d.plain_key(0)) { continue }
         s.losses += 1
-        let got = w.commit_with(s.first(d) ?? NEVER)
+        let content = s.first(d) ?? NEVER
+        let got = w.commit_with(content)
         if got < w.sure || got > std.num.max(w.last, w.tried) { s.complain(w, if got == NEVER { "no start after a loss of the power" } else { "commit $got after a loss of the power" }) }
-        least = std.num.min(least, got)
+        least = std.num.min(least, w.oldest_with(content))
         if got != NEVER { s.add(Scene { m: d.clone(), last: got, tried: 0, sure: got, running: false, memory: NOTHING_KNOWN, synced: (false, false), troubles: w.troubles + 1, trail: "${w.trail}, power lost", ..w.clone() }) }
     }
     w.sure = std.num.max(w.sure, least)
@@ -562,6 +570,11 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
     s.runs += 1
     let n = w.clone()
     n.trail.push(", $a")
+    // An app does that in a new process.
+    if a == .Recover {
+        n.memory = NOTHING_KNOWN
+        n.synced = (false, false)
+    }
     if fault.count > 0 { n.trail.push(" without ${if fault.count < 3 { "${fault.count}" } else { "any" }} ${match fault.kind { .Some(k) => "$k", .None => "call" }} from ${fault.from}, ${fault.code}") }
     if fault.count > 0 || stop != NEVER { n.troubles += 1 }
     host.at<Memory>(memory).write(n.memory)
@@ -596,7 +609,7 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
     }
     n.memory = host.at<Memory>(memory).read()
     let (said, calls) = (n.m.said, n.m.calls.clone())
-    n.synced = (w.synced.0 || said.file_kept > 0, w.synced.1 || said.folder_kept > 0)
+    n.synced = (n.synced.0 || said.file_kept > 0, n.synced.1 || said.folder_kept > 0)
     if !n.synced.0 && said.file_cant > 0 || !n.synced.1 && said.folder_cant > 0 {
         n.cannot = true
         n.sure = 0
@@ -607,7 +620,8 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
         n.running = false
         n.memory = NOTHING_KNOWN
         n.synced = (false, false)
-        if commits { n.tried = commit }
+        // Before it had its name, it was nothing.
+        if commits && n.m.nodes[0].names.any({ e => save.numbered(e.0) is .Some(_) && node_of(w.m.nodes[0].names, e.0) is .None }) { n.tried = commit } else { n.same.retain({ e => e.0 != commit }) }
         s.lose(mut n)
         s.add(n)
         s.after = .Some(n.clone())
@@ -616,9 +630,10 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
     match a {
         .Recover => {
             let got = n.in_place()
+            n.memory = NOTHING_KNOWN
             n.synced = (false, false)
             if place.is_empty() {
-                if fault.count == 0 && n.memory.syncs == host.NOT_ASKED { s.complain(n, "nothing for those who open the save themselves") }
+                if fault.count == 0 { s.complain(n, "nothing for those who open the save themselves") }
             } else if got is .Some(g) && (g == n.last || n.tried != 0 && g == n.tried) {
                 n.last = g
                 n.tried = 0
@@ -652,7 +667,7 @@ priv fn Search.act(mut s: Search, w: Scene, a: Act, fault: Fault, stop: u64, mem
             .Found(_, k) => k == .Safe
             _ => false
         }
-        if says && (n.sure < n.last && !w.cannot || settled != .InPlace && n.cannot && !w.cannot) { s.complain(n, "says that it is on the disk") }
+        if says && (n.sure < n.last && n.content(n.sure) != n.content(n.last) && !w.cannot || settled != .InPlace && n.cannot && !w.cannot) { s.complain(n, "says that it is on the disk") }
         if !says && fault.count == 0 && w.memory.syncs.files != 2 && w.memory.syncs.folders != 2 { s.complain(n, "can't put it on the disk") }
     }
     s.add(n)
@@ -812,6 +827,7 @@ test "no kill, loss of power or failure at any call costs more of a save than it
         }
         s.begin_with([now, new, newer], 5)
         s.begin_with([now, new, torn], 4)
+        s.begin_with([Copy { files: 1, ..now }, new], 4)
         s.begin_with([torn], 0)
         s.begin_with([], 0)
         let empty = s.queues[0][0].clone()

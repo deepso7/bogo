@@ -3,7 +3,7 @@ namespace gfx
 
 /// The memory that everything here is in, and memory for results.
 priv const COMMON: u64 = PICTURE
-priv const COMMON_BYTES: u64 = 0x2800
+priv const COMMON_BYTES: u64 = 0x3800
 priv const COPIED: u64 = RESULT
 priv const SAMPLES: u64 = RESULT + 0x1_0000
 
@@ -32,6 +32,13 @@ priv enum Step {
     Tally { to: Spot, area: Area, at: u64 }
     /// A shader writes a word to all of one, and another to all of two, where both have texels.
     Pair { one: Spot, two: Spot, value: u32 }
+    /// The same, and each word also to a place in a buffer.
+    PairAndWords { one: Spot, two: Spot, value: u32, at: u64, to: u64 }
+    /// Clears part of `common_samples`, paints it with a shader that also writes the colour to a buffer, and
+    /// resolves it.
+    Samples { area: Area, value: u32 }
+    NoteSamples { area: Area, at: u64, value: u32 }
+    ResolveSamples
     /// A shader copies 4-byte texels.
     Store { from: Spot, to: Spot }
     ToTexture { from: u64, to: Spot, area: Area }
@@ -47,6 +54,9 @@ priv enum Step {
     Guest { at: u64, bytes: u64, value: u32 }
 }
 
+/// The number of the last one, which isn't written.
+priv const ONLY_READ: u64 = 11
+
 priv fn common_textures() -> Vec<Texture> {
     let t = target(COMMON)
     [
@@ -60,8 +70,16 @@ priv fn common_textures() -> Vec<Texture> {
         Texture { at: COMMON + 0x1602, format: .R8, width: 16, height: 16, layout: .Linear { stride: 16 }, ..t }
         Texture { at: COMMON + 0x1800, format: .Rg8, layout: .Linear { stride: 64 }, ..t }
         Texture { at: COMMON + 0x800, width: 64, height: 16, layout: .Linear { stride: 256 }, ..t }
+        // Buffers can start between its rows.
+        Texture { at: COMMON + 0x2010, width: 16, height: 8, ..t }
+        // Where `common_samples` is; only read.
+        Texture { at: COMMON + 0x2800, width: 16, height: 16, ..t }
     ]
 }
+
+/// Only the GPU has its contents, whatever happens to the memory. Nothing else is drawn to there, as each would
+/// take the memory from the other.
+priv fn common_samples() -> Texture { Texture { at: COMMON + 0x2800, format: .Rgba8, width: 16, height: 16, samples: 4, layout: .Tiled(0) } }
 
 priv fn common_depth() -> Texture { Texture { height: 16, ..target(COMMON + 0x200, .D32Float) } }
 
@@ -84,8 +102,22 @@ priv fn Spot.fits(s: Spot, to: Spot) -> bool {
 
 // What the commands should do.
 
-/// The bytes of the shared memory, or of a copy of it.
-priv struct Model { bytes: Vec<u8> }
+/// The bytes of the shared memory, or of a copy of it, and the colours in `common_samples`.
+priv struct Model { bytes: Vec<u8>, samples: Vec<u32> }
+
+priv fn Model.new() -> Model { Model { bytes: made_up(COMMON_BYTES, 1), samples: [0u32 for _ in 0..256] } }
+
+/// Whether one of these pixels has part of the word there. If one command writes both, either may win.
+priv fn Spot.touches(s: Spot, a: Area, at: u64) -> bool needs { Tiling } fails { Error } {
+    let (width, height) = s.size()
+    for y in a.y..std.num.min(a.y + a.height, height) {
+        for x in a.x..std.num.min(a.x + a.width, width) { if s.place(x, y)? < at + 4 && at < s.place(x, y)? + s.texel_bytes().to_u64() { return true } }
+    }
+    false
+}
+
+/// The texels both have.
+priv fn Spot.common_area(a: Spot, b: Spot) -> Area { Area { width: std.num.min(a.size().0, b.size().0), height: std.num.min(a.size().1, b.size().1) } }
 
 priv fn Spot.place(s: Spot, x: u32, y: u32) -> u64 needs { Tiling } fails { Error } {
     let t = common_textures()[s.n]
@@ -142,11 +174,13 @@ priv fn Model.word(m: Model, at: u64) -> u32 { word_at(m.bytes, at) }
 
 priv fn Model.put_word(mut m: Model, at: u64, value: u32) { for k in 0..4u32 { m.bytes[at + k.to_u64()] = (value >> (k * 8) & 255).to_u8() } }
 
+priv fn Model.fill_samples(mut m: Model, a: Area, value: u32) { for y in a.y..a.y + a.height { for x in a.x..a.x + a.width { m.samples[(y * 16 + x).to_u64()] = value } } }
+
 /// Some bytes that depend on `value`.
 priv fn made_up(n: u64, value: u32) -> Vec<u8> { [((((value.to_u64() + 1) * (k + 7) * 40503) >> 13) & 255).to_u8() for k in 0..n] }
 
 priv fn Model.run(mut m: Model, s: Step) needs { Tiling } fails { Error } {
-    let old = Model { bytes: m.bytes.clone() }
+    let old = Model { bytes: m.bytes.clone(), samples: m.samples.clone() }
     match s {
         .Clear { to, area, value } | .Paint { to, area, value } => { m.fill(to, area, value)? }
         .ClearDepth { value, .. } => { for k in 0..512u64 { m.put_word(0x200 + k * 4, depth_value(value).to_bits()) } }
@@ -172,18 +206,25 @@ priv fn Model.run(mut m: Model, s: Step) needs { Tiling } fails { Error } {
         }
         .Tally { to, area, at } => {
             m.fill(to, area, TALLY_COLOR)?
-            let count = std.u32.wrapping_add(old.word(at), area.width * area.height)
-            for k in 0..4u32 {
-                let new = ((count >> (k * 8)) & 255).to_u8()
-                if new != old.bytes[at + k.to_u64()] { m.bytes[at + k.to_u64()] = new }
-            }
+            m.put_word(at, std.u32.wrapping_add(old.word(at), area.width * area.height))
         }
         .Pair { one, two, value } => {
-            let area = Area { width: std.num.min(one.size().0, two.size().0), height: std.num.min(one.size().1, two.size().1) }
+            let area = one.common_area(two)
             m.stamp(one, area, value)?
             if one.n != two.n { m.restore(two.n, old)? }
             m.stamp(two, area, value ^ 0xFFFF_FFFF)?
         }
+        .PairAndWords { one, two, value, at, to } => {
+            m.run(.Pair { one, two, value })?
+            m.put_word(at, value)
+            m.put_word(to, value ^ 0xFFFF_FFFF)
+        }
+        .Samples { area, value } => { m.fill_samples(area, value) }
+        .NoteSamples { area, at, value } => {
+            m.fill_samples(area, value)
+            m.put_word(at, value)
+        }
+        .ResolveSamples => { for y in 0..16u32 { for x in 0..16u32 { m.put(Spot { n: 4 }, x, y, m.samples[(y * 16 + x).to_u64()])? } } }
         .Store { from, to } => {
             let ((w, h), (from_w, from_h)) = (to.size(), from.size())
             for y in 0..std.num.min(h, from_h) { for x in 0..std.num.min(w, from_w) { m.put_word(to.place(x, y)?, old.word(from.place(x, y)?)) } }
@@ -214,7 +255,7 @@ priv fn depth_value(value: u32) -> f32 { (value % 16).to_f32() / 16.0 }
 
 priv fn unpacked(value: u32) -> Vec<f32> { [((value >> (k * 8)) & 255).to_f32() / 255.0 for k in 0..4u32] }
 
-priv struct Programs { flat: u32, textured: u32, texels: u32, plain: u32, add: u32, store: u32, mix: u32, stamp: u32, tally: u32, pair: u32 }
+priv struct Programs { flat: u32, textured: u32, texels: u32, plain: u32, add: u32, store: u32, mix: u32, stamp: u32, tally: u32, pair: u32, pair_and_words: u32, note: u32 }
 
 priv fn bind(to: Spot, area: Area) -> Vec<Command> { [.SetTargets { colors: [to.slice()], depth: .None }, .SetScissor(area)] }
 
@@ -307,6 +348,34 @@ priv fn Programs.commands(p: Programs, s: Step) -> Vec<Command> needs { Tiling }
             add(mut out, [.SetStorage { stage: .Fragment, slot: 9, span: Span { at: COMMON + at, bytes: 4 } }, draw(0, 6)])
             out
         }
+        .PairAndWords { one, two, value, at, to } => {
+            let out = p.commands(.Pair { one, two, value })?
+            out[0] = .SetComputeProgram(p.pair_and_words)
+            let last = out.len() - 1
+            let go = out[last].clone()
+            out[last] = .SetStorage { stage: .Compute, slot: 0, span: Span { at: COMMON + at, bytes: 4 } }
+            add(mut out, [.SetStorage { stage: .Compute, slot: 1, span: Span { at: COMMON + to, bytes: 4 } }, go])
+            out
+        }
+        .Samples { area, value } => {
+            let c = unpacked(value)
+            [
+                .SetTargets { colors: [Slice { texture: common_samples() }], depth: .None }, .SetScissor(area)
+                .ClearColor { target: 0, value: color(c[0], c[1], c[2], c[3]) }
+            ]
+        }
+        .NoteSamples { area, at, value } => {
+            let c = unpacked(value)
+            // As if to a texture of the same size.
+            let out = set_draw(Spot { n: 4 }, area, p.note, VERTICES)
+            out[0] = .SetTargets { colors: [Slice { texture: common_samples() }], depth: .None }
+            add(mut out, [
+                .SetConstants { stage: .Fragment, slot: 3, bytes: floats([std.f32.from_bits(value), 0.0, 0.0, 0.0, c[0], c[1], c[2], c[3]]) }
+                .SetStorage { stage: .Fragment, slot: 9, span: Span { at: COMMON + at, bytes: 4 } }, draw(0, 6)
+            ])
+            out
+        }
+        .ResolveSamples => [.Resolve { from: Slice { texture: common_samples() }, to: Spot { n: 4 }.slice() }]
         .Pair { one, two, value } => {
             let (a, b) = (one.slice(), two.slice())
             [
@@ -357,10 +426,11 @@ priv fn first_wrong(steps: [Step], patience: u64) -> Option<(u64, str)> needs { 
         plain: b.g.add_program(plain_vertex(), .Some(color_fragment()))?, add: b.g.add_compute(adding_compute())?, store: b.g.add_compute(copying_compute())?
         mix: b.g.add_program(plain_vertex(), .Some(mixing_fragment()))?, stamp: b.g.add_program(plain_vertex(), .Some(stamping_fragment()))?
         tally: b.g.add_program(plain_vertex(), .Some(counting_fragment()))?, pair: b.g.add_compute(stamping_compute())?
+        pair_and_words: b.g.add_compute(stamping_compute(true))?, note: b.g.add_program(plain_vertex(), .Some(noting_fragment()))?
     }
     b.write(VERTICES, picture_box())
     b.write(VERTICES + 256, box(-1.0, -1.0, 1.0, 1.0, 0.0, [2.5 / 32.0, 0.0, 0.0, 0.0]))
-    let m = Model { bytes: made_up(COMMON_BYTES, 1) }
+    let m = Model.new()
     b.write(COMMON, m.bytes)
     let waiting: Vec<Command> = []
     let out: Option<(u64, str)> = .None
@@ -416,7 +486,7 @@ priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
 }
 
 priv fn Dice.spot(mut d: Dice) -> Spot {
-    let n = d.roll(common_textures().len())
+    let n = d.roll(ONLY_READ)
     let t = common_textures()[n]
     Spot { n, level: d.roll(t.levels.to_u64()).to_u32(), layer: d.roll(t.layers.to_u64()).to_u32() }
 }
@@ -441,7 +511,7 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
         let (one, two) = (d.spot(), d.spot())
         let (at, to) = (d.roll(COMMON_BYTES / 4 - 256) * 4, d.roll(COMMON_BYTES / 4 - 256) * 4)
         let bytes = 4 + d.roll(256) * 4
-        let kind = d.roll(28)
+        let kind = d.roll(32)
         let next: Option<Step> = match kind {
             0 | 1 | 2 => .Some(.Clear { to: bound, area, value })
             3 => {
@@ -480,9 +550,22 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
             20 => .Some(if d.roll(3) == 0 { .Guest { at, bytes, value } } else { .Send })
             21 | 22 => if one.fits(bound) && two.fits(bound) { .Some(.Mix { to: bound, area, one, two }) } else { .None }
             23 | 24 => if one.texel_bytes() == 4 && !one.is_same(bound) { .Some(.Stamp { to: bound, area, into: one, value }) } else { .None }
-            25 => .Some(.Tally { to: bound, area, at: at / 256 * 256 })
+            25 => {
+                let word = at / 256 * 256
+                if bound.touches(area, word)? { .None } else { .Some(.Tally { to: bound, area, at: word }) }
+            }
             26 => if one.texel_bytes() == 4 && two.texel_bytes() == 4 && !one.is_same(two) { .Some(.Pair { one, two, value }) } else { .None }
-            _ => .Some(.Read(one))
+            27 | 28 => {
+                // Somewhere in the memory of each.
+                let (first, second) = (common_textures()[one.n].span()?, common_textures()[two.n].span()?)
+                let (a, b) = (up_to(first.at - COMMON + d.roll(first.bytes), 256), up_to(second.at - COMMON + d.roll(second.bytes), 256))
+                let area = one.common_area(two)
+                let good = one.texel_bytes() == 4 && two.texel_bytes() == 4 && !one.is_same(two) && a != b
+                if !good || one.touches(area, a)? || one.touches(area, b)? || two.touches(area, a)? || two.touches(area, b)? { .None } else { .Some(.PairAndWords { one, two, value, at: a, to: b }) }
+            }
+            29 => .Some(if d.roll(2) == 0 { .Samples { area: d.area((16, 16)), value } } else { .NoteSamples { area: d.area((16, 16)), at: (if d.roll(2) == 0 { at } else { 0x2800 + at / 4 }) / 256 * 256, value } })
+            30 => .Some(.ResolveSamples)
+            _ => .Some(.Read(if d.roll(6) == 0 { Spot { n: ONLY_READ } } else { one }))
         }
         if next is .Some(s) { out.push(s) }
     }
@@ -591,6 +674,7 @@ test "shaders write images and buffers in the memory of a target or of each othe
         let wrong: Vec<str> = []
         let (small, large, half, slice_) = (Spot { n: 4 }, Spot { n: 1 }, Spot { n: 0 }, Spot { n: 5, layer: 1 })
         let part = Area { x: 4, y: 4, width: 8, height: 8 }
+        let least = Area { x: 5, y: 5, width: 9, height: 3 }
         for pair in [(small, large), (large, small), (half, large), (large, half), (small, slice_), (slice_, small), (slice_, Spot { n: 5 }), (Spot { n: 6 }, half)] {
             let (to, other) = pair
             let all = Area { width: to.size().0, height: to.size().1 }
@@ -606,7 +690,7 @@ test "shaders write images and buffers in the memory of a target or of each othe
                 [Step.Stamp { to, area: part, into: other, value: 0x5566_7788 }, .Clear { to, area: Area { width: 6, height: 5 }, value: 0x0A0B_0C0D }]
                 // A clear that waits for the draw.
                 [Step.Clear { to, area: all, value: 0x3333_3333 }, .Stamp { to, area: part, into: other, value: 0x5566_7788 }]
-                [Step.Tally { to, area: part, at: inside }], [Step.Tally { to, area: part, at: inside }, .Tally { to, area: all, at: inside }, .Paint { to, area: part, value: 0x0A0B_0C0D }]
+                [Step.Tally { to, area: part, at: inside }], [Step.Tally { to, area: part, at: inside }, .Tally { to, area: least, at: inside }, .Paint { to, area: part, value: 0x0A0B_0C0D }]
                 [Step.Clear { to, area: all, value: 0x3333_3333 }, .Tally { to, area: part, at: inside }]
             ]
             // Without a target, but one is bound. The images aren't of 4-byte texels otherwise.
@@ -654,6 +738,29 @@ test "a refused dispatch wrote nothing" {
         b.close()?
     } }
 }
+
+test "a dispatch writes two images and a word in the memory of each" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        // Next to the texels it writes of each: below them, and between two rows.
+        let steps: Vec<Step> = [.PairAndWords { one: Spot { n: 4 }, two: Spot { n: 10 }, value: 0x1234_5678, at: 0x1400, to: 0x2100 }, .Read(Spot { n: 10 }), .Read(Spot { n: 4 }), .Guest { at: 0, bytes: 4, value: 0 }]
+        assert first_wrong(steps, 30_000_000_000)? is .None
+    } }
+}
+
+test "several samples outlast a buffer in their memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        // The new texture there is read much later.
+        for first in [Step.NoteSamples { area: Area { width: 16, height: 16 }, at: 0x2900, value: 0x5566_7788 }, .Update { at: 0x2900, bytes: 4, value: 5 }] {
+            let steps: Vec<Step> = [.Samples { area: Area { width: 16, height: 16 }, value: 0x1122_3344 }, first]
+            for _ in 0..80 { steps.push(.Send) }
+            add_steps(mut steps, [.Read(Spot { n: ONLY_READ }), .ResolveSamples, .Read(Spot { n: 4 })])
+            let result = first_wrong(steps, 30_000_000_000)?
+            assert (if result is .Some(w) { "$first: ${w.1}" } else { "" }) == ""
+        }
+    } }
+}
+
+priv fn add_steps(mut to: Vec<Step>, more: [Step]) { for s in more { to.push(s) } }
 
 test "copying from an idle texture to a new one in the same memory" {
     provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {

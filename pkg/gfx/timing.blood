@@ -6,6 +6,8 @@
 namespace gfx
 
 priv const MARKS: u32 = 1024
+/// How many marks a picture may have. One with more, as of a program that never shows any, isn't told.
+const MOST_MARKS: u64 = 16 * 1024
 
 /// What the GPU did for the pictures it completed since the last `take_timings`, in nanoseconds.
 pub struct Timings {
@@ -19,14 +21,19 @@ pub struct Timings {
 
 pub struct TimedPart { pub what: str, pub runs: u64, pub ns: u64 }
 
+@derive(Copy)
+enum Ending { Nothing, Picture, TooLong }
+
 struct Timer {
     on: bool = false
     /// One pool for each slot.
     pools: Vec<u64> = []
     /// What ended at each mark of a slot.
     marks: Vec<Vec<str>> = []
-    /// Whether a slot's submission is the last of a picture.
-    ends: Vec<bool> = []
+    /// What ends with a slot's submission.
+    ends: Vec<Ending> = []
+    /// The marks of the picture that is being recorded.
+    marked: u64 = 0
     /// The parts of a picture whose last submission isn't done yet.
     unfinished: Vec<(str, u64)> = []
     /// How often each part came in this picture, to tell passes with the same targets apart.
@@ -46,7 +53,7 @@ pub fn Gpu.time_parts(mut g: Gpu) -> bool needs { Native } fails { Error } {
         ok(g.d.f.create_query_pool(g.d.at, info, 0, out), "making a query pool")?
         g.timer.pools.push(load(out))
         g.timer.marks.push([])
-        g.timer.ends.push(false)
+        g.timer.ends.push(.Nothing)
     }
     g.timer.on = true
     true
@@ -61,7 +68,7 @@ fn Gpu.start_marks(mut g: Gpu) needs { Native } {
     if !g.timer.on { return }
     let k = g.slot()
     g.timer.marks[k].clear()
-    g.timer.ends[k] = false
+    g.timer.ends[k] = .Nothing
     g.d.f.cmd_reset_query_pool(g.slots[k].uploads, g.timer.pools[k], 0, MARKS)
     g.mark(g.slots[k].uploads, "")
 }
@@ -71,7 +78,8 @@ fn Gpu.mark(mut g: Gpu, commands: u64, what: str) needs { Native } {
     if !g.timer.on { return }
     let k = g.slot()
     let n = g.timer.marks[k].len()
-    if n >= MARKS.to_u64() { return }
+    if n >= MARKS.to_u64() || g.timer.marked >= MOST_MARKS { return }
+    g.timer.marked += 1
     let name = what.clone()
     if !what.is_empty() {
         let before = g.timer.seen.lookup(what) ?? 0
@@ -82,17 +90,28 @@ fn Gpu.mark(mut g: Gpu, commands: u64, what: str) needs { Native } {
     g.timer.marks[k].push(name)
 }
 
-/// Says that a picture ends with this submission.
+/// Says that a picture ends with this submission, shown or not.
 fn Gpu.mark_picture(mut g: Gpu) {
     if !g.timer.on { return }
     g.timer.seen = Map.new()
     let k = g.slot()
-    g.timer.ends[k] = true
+    g.timer.ends[k] = if g.timer.marked >= MOST_MARKS { .TooLong } else { .Picture }
+    g.timer.marked = 0
 }
 
 /// Adds up a submission that is done.
 fn Gpu.read_marks(mut g: Gpu, k: u64) needs { Native } {
-    if !g.timer.on || k >= g.timer.marks.len() || g.timer.marks[k].is_empty() { return }
+    if !g.timer.on || k >= g.timer.marks.len() { return }
+    if !g.timer.marks[k].is_empty() { g.read_ticks(k) }
+    match g.timer.ends[k] {
+        .Nothing => {}
+        .Picture => { g.timer.end_picture() }
+        .TooLong => { g.timer.unfinished.clear() }
+    }
+    g.timer.ends[k] = .Nothing
+}
+
+priv fn Gpu.read_ticks(mut g: Gpu, k: u64) needs { Native } {
     let names = std.mem.take(mut g.timer.marks[k])
     let out = Scratch.new()
     let at = out.take(names.len() * 8)
@@ -100,7 +119,6 @@ fn Gpu.read_marks(mut g: Gpu, k: u64) needs { Native } {
     if result != vk.SUCCESS { return }
     let ticks: Vec<u64> = [load(at + n * 8) for n in 0..names.len()]
     g.timer.add(names, ticks, g.d.time_bits, g.d.limits.timestamp_period.to_f64())
-    if g.timer.ends[k] { g.timer.end_picture() }
 }
 
 /// Takes the marks of one submission, with a clock of so many bits and nanoseconds for a tick.

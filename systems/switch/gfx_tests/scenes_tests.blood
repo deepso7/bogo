@@ -42,13 +42,13 @@ test "a wrong pixel is noticed" {
     provide { gfx.C, std.Unsafe } { provide { vk.Calls, textures.BlockLinear } { assert outcome(s) == "1 of 16384 pixels are wrong" } }
 }
 
-/// Commands that change one corner of level `level`, so that the GPU has the newest contents.
-priv fn touch(t: gfx.Texture, level: u32) -> Vec<gfx.Command> {
+/// Commands that change one corner, or another area, of level `level`, so that the GPU has the newest contents.
+priv fn touch(t: gfx.Texture, level: u32, area: gfx.Area = gfx.Area { width: 3, height: 2 }) -> Vec<gfx.Command> {
     let s = gfx.Slice { texture: t, level }
     let depth = t.format is .D16 | .D32Float
     [
         if depth { .SetTargets { colors: [], depth: .Some(s) } } else { .SetTargets { colors: [s], depth: .None } }
-        .SetScissor(gfx.Area { width: 3, height: 2 })
+        .SetScissor(area)
         if depth { .ClearDepth { depth: .Some(0.25), stencil: .None } } else { .ClearColor { target: 0, value: [0x3E80_0000, 0x3E80_0000, 0, 0] } }
     ]
 }
@@ -71,16 +71,22 @@ test "a target takes over what others left in its memory, without a way through 
             (of(0x2000, .R8, 61, 33, 1, 1), of(0, .Rgba16Float, 65, 70, 4, 1))
             (of(0x2000, .R16Float, 31, 30, 0, 2), of(0x1000, .D32Float, 100, 60, 4, 1))
             (of(0, .Rgba32Float, 33, 33, 5, 1), of(0x600, .Rg8, 39, 50, 0, 1))
+            // Small ones deep in a large one, across two of its rows of blocks, and beside its first level.
+            (of(0, .D16, 256, 256, 1, 1), of(0x9C00, .R11g11b10Float, 30, 17, 1, 1))
+            (of(0, .Rgba8, 128, 128, 2, 4), of(0x11000, .R8, 60, 34, 0, 1))
         ]
         for k in 0..pairs.len() {
             // Everything is a depth and a number.
             let memory: Vec<u8> = [((n * 7 + n / 61 + k) % 0x3C).to_u8() for n in 0..bytes]
             let _ = gfx.C.copy_in(host, memory)
+            let took: Vec<u64> = []
             for t in [pairs[k].0, pairs[k].1, pairs[k].0] {
                 let level = t.levels - 1
                 let before = g.work()
-                g.submit(touch(t, level))?
                 let l = gfx.Tiling.places(t)?.levels[level]
+                // Else a part that wasn't copied would go unnoticed, as guest memory had the same.
+                let area = if k >= 6 && took.is_empty() { gfx.Area { width: l.width, height: l.height } } else { gfx.Area { width: 3, height: 2 } }
+                g.submit(touch(t, level, area))?
                 let to = gfx.Pixels { at: BASE + bytes, stride: l.row_bytes }
                 g.submit([.CopyFromTexture { from: gfx.Slice { texture: t, level }, area: gfx.Area { width: l.width, height: l.height }, to }])?
                 g.wait_all()?
@@ -89,19 +95,22 @@ test "a target takes over what others left in its memory, without a way through 
                 let start = t.at - BASE + l.offset
                 let had: Vec<u8> = []
                 gfx.Tiling.untile(t, l, memory[start..start + l.bytes], mut had)
-                // Only the corner is another.
+                // Only the area is another.
                 let texel = t.format.storage().bytes
                 assert rows.len() == had.len()
                 for n in 0..rows.len() {
                     let (x, y) = (n % l.row_bytes.to_u64(), n / l.row_bytes.to_u64())
-                    if x >= 3 * texel.to_u64() || y >= 2 { assert "$k $x $y ${rows[n]}" == "$k $x $y ${had[n]}" }
+                    if x >= area.width.to_u64() * texel.to_u64() || y >= area.height.to_u64() { assert "$k $x $y ${rows[n]}" == "$k $x $y ${had[n]}" }
                 }
                 let part = memory[start..start + l.bytes].to_vec()
                 gfx.Tiling.tile(t, l, rows, mut part)
                 for n in 0..l.bytes { memory[start + n] = part[n] }
                 assert g.work().since(before).returned == 0
+                took.push(g.work().since(before).gathered)
             }
             assert g.work().moved > 0
+            // Of 128 KB, only the rows of blocks that the small one lies in.
+            if k == 6 { assert took[0] == 0 && took[1] > 0 && took[1] <= 0x4000 }
             // The guest gets all of it once it's asked for.
             g.submit([.CopyBuffer { from: gfx.Span { at: BASE, bytes }, to: BASE + bytes }])?
             g.wait_all()?

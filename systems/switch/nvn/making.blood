@@ -62,7 +62,7 @@ const FIRST_COLORS: ColorState = ColorState { all: COPIES << 8 | ALWAYS << 12 }
 const COPIES: u32 = 3
 const ALWAYS: u32 = 8
 const FIRST_TEXTURE: Texture = Texture {
-    pool: 0, offset: 0, width: 1, height: 1, depth: 1, levels: 1, samples: 1, format: 0, target: TARGET_2D, flags: 0, stencil: 0, swizzle: [2, 3, 4, 5], stride: 0, unused: 0, packaged: 0
+    pool: 0, offset: 0, width: 1, height: 1, depth: 1, levels: 1, samples: 1, format: 0, target: TARGET_2D, flags: 0, stencil: 0, swizzle: [2, 3, 4, 5], stride: 0, unused: 0, packaged: 0, data: 0
 }
 const FIRST_SAMPLER: Sampler = Sampler { unused: 0, shrink: 4, grow: 1, wrap_x: 1, wrap_y: 1, wrap_z: 1, compares: 0, compare: 2, reduction: 0, min_level: -1000.0, max_level: 1000.0, anisotropy: 1.0, bias: 0.0, border: [0.0; 4] }
 const NO_CONSTANTS: Constants = Constants { at: 0, bytes: 0 }
@@ -110,16 +110,31 @@ fn Call.get_integer(c: Call) needs { host.Native } {
 /// `nvnMemoryPoolInitialize(pool, builder)`
 fn Call.make_pool(c: Call) -> u64 needs { Native } {
     let p = host.at<Pool>(c.arg(1)).read()
-    if p.flags & POOL_VIRTUAL != 0 || p.at == 0 {
+    if p.flags & POOL_VIRTUAL != 0 {
+        let at = c.add_virtual(p.bytes)
+        if at == 0 { c.warn(NOTE_POOL, "there is no room for a virtual pool of ${p.bytes} bytes") }
+        host.at<Pool>(c.arg(0)).write(Pool { at, ..p })
+        return if at == 0 { 0 } else { 1 }
+    }
+    if p.at == 0 {
         c.missing(NOTE_POOL, 0) { "a memory pool without memory of its own" }
         return 0
     }
-    if p.flags & POOL_GPU_NO_ACCESS == 0 && !switch.graphics.use_memory(c.graphics(), c.guest, switch.graphics.Range { at: p.at, bytes: p.bytes }) {
+    if p.is_for_gpu() && !switch.graphics.use_memory(c.graphics(), c.guest, p.range()) {
         c.warn(NOTE_POOL, "the GPU can't use a memory pool of ${p.bytes} bytes at ${host.hex(p.at)}")
         return 0
     }
     host.at<Pool>(c.arg(0)).write(p)
     1
+}
+
+/// `nvnMemoryPoolFinalize(pool)`. The program may use the memory for something else right after.
+fn Call.drop_pool(c: Call) needs { Native } {
+    let p = host.at<Pool>(c.arg(0)).read()
+    if p.at == 0 { return }
+    if p.flags & POOL_VIRTUAL != 0 { c.drop_virtual(p.at) }
+    if p.is_for_gpu() { switch.graphics.leave_memory(c.graphics(), c.guest, p.range()) }
+    host.at<Pool>(c.arg(0)).write(Pool { at: 0, bytes: 0, flags: 0 })
 }
 
 /// How much memory a builder's texture needs. `.None` if it can't be made.
@@ -138,6 +153,19 @@ fn Call.storage_size(c: Call, builder: u64) -> Option<u64> needs { host.Native }
             .None
         }
     }
+}
+
+/// `nvnTextureInitialize(texture, builder)`. What the program has in its own memory for the texture goes
+/// to its storage as it is.
+fn Call.make_texture(c: Call) -> u64 needs { Native } {
+    let .Some(bytes) = c.storage_size(c.arg(1)) else { return 0 }
+    let t = host.at<Texture>(c.arg(1)).read()
+    host.at<Texture>(c.arg(0)).write(Texture { data: 0, ..t })
+    if t.data != 0 {
+        let to = c.real(t.address(), bytes)
+        if t.pool != 0 && to != 0 { let _ = host.C.copy_in(to, host.read_bytes(t.data, bytes)) }
+    }
+    1
 }
 
 /// What a copy goes over. `depth` counts layers for a texture that has them.
@@ -161,12 +189,13 @@ fn Call.stride(c: Call) -> u64 needs { std.Unsafe } {
 fn Call.move_texels(c: Call, writes: bool, row_stride: u64, image_stride: u64) needs { Native } {
     let .Some(s) = c.seen(0) else { return }
     let r = host.at<Region>(c.arg(2)).read()
-    let good = provide { textures.BlockLinear } { try move_rows(s.view_, r, c.arg(3), writes, row_stride, image_stride) }
+    let good = provide { textures.BlockLinear } { try move_rows(c.real_view(s.view_), r, c.arg(3), writes, row_stride, image_stride) }
     if good.is_err() { c.warn(NOTE_COPY, "a program moved texels outside of a texture") }
 }
 
 fn move_rows(v: gfx.View, r: Region, rows_at: u64, writes: bool, row_stride: u64, image_stride: u64) needs { host.C, gfx.Tiling } fails { gfx.Error } {
     let t = v.texture
+    if t.at == 0 { fail gfx.Error { problem: "" } }
     let places = t.places()?
     let l = places.levels[v.first_level]
     let f = t.format.storage()
@@ -197,6 +226,51 @@ fn move_rows(v: gfx.View, r: Region, rows_at: u64, writes: bool, row_stride: u64
             let _ = host.C.copy_in(at, tiled)
         }
     }
+}
+
+/// Writes numbers where arguments 1 and up point, and answers 1.
+fn Call.answer(c: Call, numbers: [u32]) -> u64 needs { std.Unsafe } {
+    for k in 0..numbers.len() { if c.arg(k + 1) != 0 { host.at<u32>(c.arg(k + 1)).write(numbers[k]) } }
+    1
+}
+
+/// The getters of a view. They answer whether the program chose that part.
+fn Call.view_part(c: Call, f: Function) -> u64 needs { std.Unsafe } {
+    let v = host.at<TextureView>(c.arg(0)).read()
+    let (part, numbers): (u8, Vec<u32>) = match f {
+        .TextureViewGetLevels => (HAS_LEVELS, [v.first_level.to_u32(), v.levels.to_u32()])
+        .TextureViewGetLayers => (HAS_LAYERS, [v.first_layer.to_u32(), v.layers.to_u32()])
+        .TextureViewGetFormat => (HAS_FORMAT, [v.format.to_u32()])
+        .TextureViewGetSwizzle => (HAS_SWIZZLE, [n.to_u32() for n in v.swizzle])
+        .TextureViewGetDepthStencilMode => (HAS_STENCIL, [v.stencil.to_u32()])
+        _ => (HAS_TARGET, [v.target.to_u32()])
+    }
+    c.answer(numbers)
+    if v.set & part != 0 { 1 } else { 0 }
+}
+
+/// The getters of a sampler, or of its builder.
+fn Call.sampler_part(c: Call, f: Function) -> u64 needs { std.Unsafe } {
+    let s = host.at<Sampler>(c.arg(0)).read()
+    match f {
+        .SamplerGetMinMagFilter | .SamplerBuilderGetMinMagFilter => c.answer([s.shrink.to_u32(), s.grow.to_u32()])
+        .SamplerGetWrapMode | .SamplerBuilderGetWrapMode => c.answer([s.wrap_x.to_u32(), s.wrap_y.to_u32(), s.wrap_z.to_u32()])
+        .SamplerGetLodClamp | .SamplerBuilderGetLodClamp => c.answer([s.min_level.to_bits(), s.max_level.to_bits()])
+        .SamplerGetCompare | .SamplerBuilderGetCompare => c.answer([s.compares.to_u32(), s.compare.to_u32()])
+        .SamplerGetBorderColor | .SamplerBuilderGetBorderColor => {
+            host.at<[f32; 4]>(c.arg(1)).write(s.border)
+            1
+        }
+        .SamplerGetLodBias | .SamplerBuilderGetLodBias => c.answer_float(s.bias)
+        .SamplerGetMaxAnisotropy | .SamplerBuilderGetMaxAnisotropy => c.answer_float(s.anisotropy)
+        _ => s.reduction.to_u64()
+    }
+}
+
+/// A float is answered in a register of its own.
+priv fn Call.answer_float(c: Call, v: f32) -> u64 needs { std.Unsafe } {
+    host.at<[f32; 4]>(c.x + image.CTX_Q.to_u64()).write([v, 0.0, 0.0, 0.0])
+    0
 }
 
 /// `nvnTexturePoolRegisterTexture(pool, id, texture, view)`, and the same for images.
@@ -251,9 +325,10 @@ priv fn Call.wrap_of(c: Call, n: u8) -> u8 needs { host.Native } {
         6 => 1
         5 => 3
         0 | 7 => 2
+        2 | 3 => 4
         _ => {
-            c.missing(NOTE_SAMPLER, n.to_u64()) { "a texture that is mirrored once, as wrap mode $n" }
-            2
+            c.missing(NOTE_SAMPLER, n.to_u64()) { "a texture that is mirrored once and then has a border, as wrap mode $n" }
+            4
         }
     }
 }
@@ -272,7 +347,10 @@ priv fn Call.border_of(c: Call, s: Sampler) -> u8 needs { host.Native } {
 
 /// Where the code of a shader is, and what describes it. The second is only there during the call.
 @repr(C) @derive(Copy)
-priv struct ShaderData { code: u64, control: u64 }
+struct ShaderData { code: u64, control: u64 }
+
+/// How many bytes a shader has in `nvnProgramSetShadersExt`: the same, and an extension.
+const EXTENDED_SHADER: u64 = 24
 
 /// The code starts with this many bytes for NVN itself. The shader's own header follows.
 const CODE_START: u64 = 0x30
@@ -285,14 +363,21 @@ const CONTROL_SIZE: u64 = 0x704
 @derive(Copy)
 priv struct Shader { code: switch.graphics.Code, constants: Constants, launch: switch.graphics.Launch }
 
-/// `nvnProgramSetShaders(program, count, { code, control } *)`. The offsets in the control section
-/// are from dm/gfx/tools/shader_split.py and dmsh_build.py of nxnative; see NOTICE.
-fn Call.set_shaders(c: Call) -> u64 needs { Native } {
+/// `nvnProgramSetShaders(program, count, { code, control } *)`, with `step` bytes from one shader to the
+/// next. The offsets in the control section are from dm/gfx/tools/shader_split.py and dmsh_build.py of
+/// nxnative; see NOTICE.
+fn Call.set_shaders(c: Call, step: u64) -> u64 needs { Native } {
     let none = Shader { launch: switch.graphics.Launch { size: [0; 3], shared_bytes: 0, scratch_bytes: 0 }, code: switch.graphics.Code { range: switch.graphics.Range { at: 0, bytes: 0 } }, constants: NO_CONSTANTS }
     let (vertex, fragment, compute) = (none, none, none)
+    let whole = true
     let count = c.int(1).to_u64()
     for k in 0..std.num.min(count, 6) {
-        let .Some((stage, s)) = read_shader(host.at<ShaderData>(c.arg(2)).read_at(k)) else {
+        let at = c.arg(2) + k * step
+        if step == EXTENDED_SHADER {
+            let extension = host.at<u64>(at).read_at(2)
+            if extension != 0 { c.missing(NOTE_PROGRAM, 512) { "a shader with the extension ${host.hex(extension)}" } }
+        }
+        let .Some((stage, s)) = read_shader(host.at<ShaderData>(at).read()) else {
             c.missing(NOTE_PROGRAM, 256) { "a shader in a form that isn't known" }
             return 0
         }
@@ -300,13 +385,18 @@ fn Call.set_shaders(c: Call) -> u64 needs { Native } {
             VERTEX_KIND => { vertex = s }
             FRAGMENT_KIND => { fragment = s }
             COMPUTE_KIND => { compute = s }
+            // The shader is good, and a program may rely on that. Only its draws are left out.
             _ => {
-                c.missing(NOTE_PROGRAM, stage.to_u64()) { "a shader of kind $stage" }
-                return 0
+                c.missing(NOTE_PROGRAM, stage.to_u64()) { "a shader of kind $stage, so what it would draw is missing" }
+                whole = false
             }
         }
     }
     let p = host.at<Program>(c.arg(0)).read()
+    if !whole {
+        host.at<Program>(c.arg(0)).write(Program { bound: NO_PROGRAM, ..p })
+        return 1
+    }
     if compute.code.range.bytes != 0 {
         let .Some(n) = switch.graphics.new_compute(c.graphics(), compute.code, compute.launch) else {
             c.warn(NOTE_PROGRAM, "a compute program more than fit")

@@ -145,8 +145,10 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
 1. **Objects live in the game's memory, at the SDK's size,** which shrank over time: a texture has 0x80 bytes, a texture view 16. What doesn't fit goes elsewhere.
 2. **Games copy small state objects** (blend, depth, vertex layout). They hold values only, never our addresses.
 3. **Games write into objects without calling.** Buffers have their offset at 0x18 and size at 0x20. The byte at 0x10 of a command buffer is the game's.
-4. **Games hash objects.** Equal samplers must have equal bytes from byte 8 on, so every byte is written.
-5. **`GetCommandMemoryUsed` sizes heaps.** Limits, from the driver or, for the texture, from what nxnative found to be enough:
+4. **Games read objects back.** One copies its samplers through the getters. A getter that is missing doesn't fail there: the program goes on with whatever its stack had, and makes samplers from that. So a missing function that should write something is worse than one that draws nothing.
+5. **Virtual pools come first.** Textures and buffers are made in them, and even recorded, before a page is mapped. A list must be read with the pages of the moment it's submitted.
+6. **Games hash objects.** Equal samplers must have equal bytes from byte 8 on, so every byte is written.
+7. **`GetCommandMemoryUsed` sizes heaps.** Limits, from the driver or, for the texture, from what nxnative found to be enough:
 
    | Call | Bytes at most |
    |---|---:|
@@ -156,10 +158,17 @@ All found by nxnative on real games. [N: `docs/reference/nvn-objects.md`, `memor
    | One vertex buffer | 24 |
    | One texture | 24, with the handle 16 bytes in: one game changes it there |
 
-6. **Booleans define only their low 8 bits.**
-7. **A sync that was never used counts as finished,** and a finished one stays finished.
-8. **`nvnDeviceGetInteger` must answer the console's numbers,** the version included: some games refuse to start.
-9. **The crop may be set on the display layer** instead of the window. Link's Awakening in handheld mode draws 1280x720 into 1080p textures that way.
+8. **Booleans define only their low 8 bits.**
+9. **A sync that was never used counts as finished,** and a finished one stays finished.
+10. **`nvnDeviceGetInteger` must answer the console's numbers,** the version included: some games refuse to start.
+11. **The crop may be set on the display layer** instead of the window. Link's Awakening in handheld mode draws 1280x720 into 1080p textures that way.
+12. **Targets share memory within a picture.** One large game puts shadow maps, the depth buffer and small blur targets of different sizes at the same addresses, inside one virtual pool. Each must be cleared or read back in the right order, or parts of an older picture show through. The clears are sometimes left out by a condition, so a target can start with the bytes of another format and size. Rearranging those on the GPU saves a wait and a trip through guest memory for each.
+13. **`CPU_NO_ACCESS` is a promise worth using.** Pools with it hold that game's targets and most of its textures. Without looking for changes there, a picture needs 25 MB compared instead of 228.
+14. **Clears can hang on a render condition.** The game clears a target only if something drew there since the last clear: the program writes one number, a timestamp report puts 0 in the other. A timestamp report's count is 0, not the time.
+15. **Depth first, then colour where the depth is equal.** The two passes use different vertex shaders, so both must work out exactly the same position. Vulkan only promises that for positions marked `Invariant`. Software drivers do it anyway, so they can't show that the mark is missing. We haven't seen a real GPU go wrong without it: the picture that led here was wrong for another reason.
+16. **One small volume can empty a whole scene.** The pass that puts that game's 3D picture on screen has no texture coordinates of its own: it takes them from the pixel's position, and looks colours up in a small volume that was drawn the same way, eight slices at once. So the screen is one plain colour if the position, the volume or reading it is wrong, though the scene itself is fine. The next item says how that happened. `tests/fixtures/nvn` draws to eight slices of a volume, one by one, at once, and with colours from private memory, and says for each whether the slices and a sampler's view of them are right.
+17. **Asking for flushed denormals can cost the pixel's position.** Maxwell instructions say whether denormals count as 0 (`Ftz`), and Vulkan has `DenormFlushToZero` for a whole shader. Qualcomm's driver offers that. But in fragment shaders that ask for it, `FragCoord` reads as 0, in x and y. Measured on an Adreno 750, driver 512.762.24, with 48 variants of two shaders: all that ask are wrong and all others right, with and without the driver's optimiser, in volumes and flat images. `SignedZeroInfNanPreserve` is harmless. So `pkg/gfx` doesn't offer flushing on that driver, whatever the version, and the driver decides about denormals. It says that it can't keep them. Nothing in the translator relies on the mode: 16-bit denormals and products rounded toward 0 are done with whole numbers. If a driver did keep denormals, a tiny number would not count as 0 in a comparison or a division. Other versions and other inputs aren't measured.
+18. **Slots keep textures that the next shader doesn't expect.** The speech bubbles' shader looks into a flat texture where the colour volume is still bound. It gets 0, and the log says so.
 
 ## What can be tested without a game
 

@@ -269,6 +269,102 @@ test "instances, 16 and 32 bit indices, and strips that start again" {
     } }
 }
 
+test "vertex buffers that aren't bound are zeros, and don't matter if nothing is read from them" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(color_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+        b.write(UNIFORMS, floats([0.0, 0.0, 0.0, 0.0]))
+        let more = [Stream { stride: 32 }, Stream { stride: 0 }, Stream { stride: 16, per_instance: true }]
+        for c in [(0u32, [255u8, 0, 0, 255]), (2, [0, 0, 0, 0])] {
+            let layout: Command = .SetVertexLayout {
+                attributes: [Attribute { location: 0, format: .Rgba32Float }, Attribute { location: 1, buffer: c.0, offset: if c.0 == 0 { 16 } else { 0 }, format: .Rgba32Float }]
+                streams: more.to_vec()
+            }
+            b.g.submit([
+                .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }
+                .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetProgram(p), layout.clone()
+                .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 192 } }
+                .SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }, draw(0, 6)
+            ])?
+            assert pixel(b.g.read(Slice { texture: target() })?, 9, 9) == c.1
+        }
+        b.close()?
+    } }
+}
+
+test "attributes that the layout doesn't have are 0, 0, 0, 1" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 1.0, 1.0, 0.0]))
+        // With a place for one more buffer, and with one of 16 that nothing is read from.
+        for count in [1u32, 16] {
+            b.g.submit([
+                .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 0.0) }
+                .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetProgram(p)
+                .SetVertexLayout { attributes: [Attribute { location: 0, format: .Rgba32Float }], streams: [Stream { stride: 32 } for _ in 0..count] }
+                .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 192 } }, draw(0, 6)
+            ])?
+            assert pixel(b.g.read(Slice { texture: target() })?, 9, 9) == [0, 0, 0, 255]
+        }
+        b.close()?
+    } }
+}
+
+test "packed vertices, wide lines, and depth past the ends" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let can = b.g.abilities()
+        // A line through the middle, with 1, -1, a half and 1 in 10, 10, 10 and 2 bits as its colour.
+        // Then a box behind the far plane.
+        let packed: Vec<u8> = [0xFF, 0x01, 0x08, 0x50]
+        let vertices: Vec<u8> = []
+        for x in [-1.0f32, 1.0] {
+            vertices.append_copy(floats([x, 1.0 / 32.0, 0.0, 1.0]))
+            vertices.append_copy(packed)
+        }
+        for v in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            vertices.append_copy(floats([v.0, v.1, 1.5, 1.0]))
+            vertices.append_copy(packed)
+        }
+        b.write(VERTICES, vertices)
+        let ready: Vec<Command> = [
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: BLACK }
+            .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetProgram(p)
+            .SetVertexLayout {
+                attributes: [Attribute { location: 0, format: .Rgba32Float }, Attribute { location: 1, offset: 16, format: .Rgb10a2Snorm }]
+                streams: [Stream { stride: 20 }]
+            }
+            .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 160 } }
+        ]
+        for width in [1.0f32, 5.0] {
+            let commands = ready.clone()
+            commands.push(.SetRaster(Raster { line_width: width }))
+            commands.push(.Draw { shape: .Lines, first: 0, count: 2, instances: 1, first_instance: 0 })
+            b.g.submit(commands)?
+            let image = b.g.read(Slice { texture: target() })?
+            let rows: f32 = 0.0
+            for y in 0..SIDE {
+                let c = pixel(image, 9, y)
+                if c == [0; 4] { continue }
+                rows += 1.0
+                assert c[0] == 255 && c[1] == 0 && c[2] >= 127 && c[2] <= 129 && c[3] == 255
+            }
+            assert rows == (if can.line_width >= width { width } else { 1.0 })
+        }
+        for clamp_depth in [false, true] {
+            let commands = ready.clone()
+            commands.push(.SetRaster(Raster { clamp_depth }))
+            commands.push(draw(2, 6))
+            b.g.submit(commands)?
+            assert (pixel(b.g.read(Slice { texture: target() })?, 9, 9)[0] == 255) == (clamp_depth && can.clamp_depth)
+        }
+        b.close()?
+    } }
+}
+
 test "several targets, levels, layers and scaled copies" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?
@@ -439,6 +535,13 @@ test "a condition leaves draws and clears out, and numbers are announced in orde
             .SetCondition(.Some(Condition { a: RESULT, b: RESULT + 8, same: true })), draw(0, 6), .SetCondition(.None), .StopCounting
         ])?
         assert pixel(b.g.read(Slice { texture: target() })?, 3, 3)[0] == 255
+        // A clear waits until it knows: something was counted, and that isn't what the other says.
+        b.write(RESULT + 8, [0, 0, 0, 0, 0, 0, 0, 0])
+        b.g.submit([
+            .StartCounting, draw(0, 6), .WriteCount { at: RESULT }
+            .SetCondition(.Some(Condition { a: RESULT, b: RESULT + 8, same: true })), .ClearColor { target: 0, value: BLACK }, .SetCondition(.None), .StopCounting
+        ])?
+        assert pixel(b.g.read(Slice { texture: target() })?, 3, 3)[0] == 255
         b.g.submit([
             .Announce { at: RESULT + 24, value: 7, adds: true }, .Announce { at: RESULT + 28, value: 3, adds: false }
             .Announce { at: RESULT + 28, value: 0xFFFF_FFFF, adds: true }, .Signal(5)
@@ -447,6 +550,132 @@ test "a condition leaves draws and clears out, and numbers are announced in orde
         assert b.read(RESULT + 24, 8) == [12, 0, 0, 0, 2, 0, 0, 0]
         let wrong = try b.g.submit([.SetCondition(.Some(Condition { a: RESULT + 4, b: RESULT, same: true }))])
         assert wrong is .Err(_)
+        b.close()?
+    } }
+}
+
+test "depth targets of several sizes take turns in the same memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let sampled = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        let depth = Slice { texture: target(DEPTH_TARGET, .D32Float) }
+        let picture = Slice { texture: target() }
+        // The last ones end inside the big one, after 8 and 16 of its rows.
+        let small = [Slice { texture: Texture { at: DEPTH_TARGET, format: .D32Float, width: side, height: side, layout: .Linear { stride: side * 4 } } } for side in [22u32, 16]]
+        b.g.submit(setup(target(), p, 192))?
+        // Whether each part is a submission of its own, and whether something comes between clear and draw.
+        for t in [(true, true), (true, false), (false, true), (false, false)] {
+            let (apart, between) = t
+            for z in [0.25f32, 0.5, 0.75, 0.5, 0.25] {
+                let parts: Vec<Vec<Command>> = []
+                parts.push([.Update { at: VERTICES, bytes: box(-1.0, -1.0, 1.0, 1.0, z, [1.0, 0.0, 0.0, 1.0]) }, .SetProgram(p), .SetTargets { colors: [picture], depth: .None }, .ClearColor { target: 0, value: BLACK }])
+                for s in small { parts.push([.SetTargets { colors: [], depth: .Some(s) }, .ClearDepth { depth: .Some(1.0), stencil: .None }, .Update { at: RESULT, bytes: [1, 2, 3, 4] }]) }
+                parts.push([.SetTargets { colors: [picture], depth: .Some(depth) }, .ClearDepth { depth: .Some(1.0), stencil: .None }])
+                if between { parts.push([.Update { at: RESULT, bytes: [1, 2, 3, 4] }]) }
+                parts.push([.SetBlend { targets: [Blend { write_mask: 0 }], constant: [0.0; 4] }, .SetDepth(Depth { on: true, write: true, compare: .LessEqual }), draw(0, 6)])
+                parts.push([
+                    .SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .Some(depth) }, .SetProgram(sampled), .SetDepth(Depth {})
+                    .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: depth.texture }, sampler: Sampler {} }, draw(0, 6)
+                ])
+                parts.push([
+                    .SetTargets { colors: [picture], depth: .Some(depth) }, .SetProgram(p), .SetBlend { targets: [Blend {}], constant: [0.0; 4] }
+                    .SetDepth(Depth { on: true, compare: .Equal }), draw(0, 6)
+                ])
+                if apart { for c in parts { b.g.submit(c)? } } else {
+                    let all: Vec<Command> = []
+                    for c in parts { add(mut all, c) }
+                    b.g.submit(all)?
+                }
+                let image = b.g.read(picture)?
+                for y in 0..SIDE { assert pixel(image, 3, y)[0] == 255 }
+            }
+        }
+        b.close()?
+    } }
+}
+
+priv fn small(at: u64) -> Slice { Slice { texture: Texture { at, format: .Rgba8, width: 16, height: 16, layout: .Linear { stride: 64 } } } }
+
+test "targets that overlap are written back in order, and only if somebody reads the memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let (all, first, second) = (Slice { texture: target() }, small(TARGET), small(TARGET + 512))
+        let (red, green, blue) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0), color(0.0, 0.0, 1.0, 1.0))
+        let clear = [
+            Command.SetTargets { colors: [all], depth: .None }, .ClearColor { target: 0, value: red }
+            .SetTargets { colors: [first], depth: .None }, .ClearColor { target: 0, value: green }
+            .SetTargets { colors: [second], depth: .None }, .ClearColor { target: 0, value: blue }
+        ]
+        b.g.submit(clear)?
+        let before = b.g.work().submissions
+        for _ in 0..3 { b.g.submit(clear)? }
+        assert b.g.work().submissions == before + 3
+        let image = b.g.read(all)?
+        // Rows of 128 bytes: 4 of the first, 8 of the second, and the rest.
+        for t in [(0u32, [0u8, 255, 0, 255]), (3, [0, 255, 0, 255]), (4, [0, 0, 255, 255]), (11, [0, 0, 255, 255]), (12, [255, 0, 0, 255]), (31, [255, 0, 0, 255])] {
+            assert pixel(image, 7, t.0) == t.1
+        }
+        // The first is older than what the whole one got since, so nothing of it may come back.
+        b.g.submit([.SetTargets { colors: [first], depth: .None }, .ClearColor { target: 0, value: green }])?
+        b.g.submit([.SetTargets { colors: [all], depth: .None }, .ClearColor { target: 0, value: blue }])?
+        assert pixel(b.g.read(first)?, 3, 3, 16) == [0, 0, 255, 255]
+        // What the guest writes between lists is seen, also below what was drawn.
+        b.g.wait_all()?
+        b.write(TARGET, [9, 9, 9, 9])
+        assert pixel(b.g.read(all)?, 0, 0) == [9, 9, 9, 9]
+        b.close()?
+    } }
+}
+
+test "memory without pixels keeps what the guest or another image has there" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        // The second image has its rows where the first has the left half of them, and ends after it.
+        let (all, left) = (Slice { texture: target() }, Slice { texture: Texture { at: TARGET, format: .Rgba8, width: 16, height: 40, layout: .Linear { stride: 128 } } })
+        let (red, green, blue) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0), color(0.0, 0.0, 1.0, 1.0))
+        let place = TARGET + 5 * 128 + 20 * 4
+        assert pixel(b.g.read(all)?, 20, 5) == [0; 4]
+        b.write(place, [9, 9, 9, 9])
+        b.g.submit([.SetTargets { colors: [left], depth: .None }, .ClearColor { target: 0, value: green }])?
+        let image = b.g.read(all)?
+        assert pixel(image, 20, 5) == [9; 4] && pixel(image, 3, 5) == [0, 255, 0, 255]
+        // The same with what was drawn there, whether the second is replaced or drawn to in part.
+        for area in [Area { width: 16, height: 40 }, Area { width: 16, height: 20 }] {
+            b.g.submit([
+                .SetTargets { colors: [all], depth: .None }, .SetScissor(whole()), .ClearColor { target: 0, value: red }
+                .SetTargets { colors: [left], depth: .None }, .SetScissor(area), .ClearColor { target: 0, value: blue }
+            ])?
+            image = b.g.read(all)?
+            assert pixel(image, 20, 5) == [255, 0, 0, 255] && pixel(image, 3, 5) == [0, 0, 255, 255]
+            assert pixel(image, 3, 31) == (if area.height == 40 { [0u8, 0, 255, 255] } else { [255u8, 0, 0, 255] })
+        }
+        b.g.submit([.Update { at: RESULT, bytes: b.read(RESULT, 4) }])?
+        b.close()?
+    } }
+}
+
+test "memory the guest doesn't write is only looked at after commands wrote it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let whole_ = Slice { texture: target() }
+        b.write(TARGET, [1])
+        b.g.set_quiet(Span { at: TARGET, bytes: 0x2000 }, [Span { at: TARGET, bytes: 0x2000 }])
+        assert pixel(b.g.read(whole_)?, 0, 0)[0] == 1
+        let compared = b.g.work().compared
+        b.write(TARGET, [2])
+        assert pixel(b.g.read(whole_)?, 0, 0)[0] == 1 && b.g.work().compared == compared
+        b.g.submit([.Update { at: TARGET, bytes: [3] }])?
+        assert pixel(b.g.read(whole_)?, 0, 0)[0] == 3
+        // A new promise for the same memory starts over, and without one everything is compared.
+        b.write(TARGET, [4])
+        b.g.set_quiet(Span { at: TARGET, bytes: 0x2000 }, [Span { at: TARGET, bytes: 0x2000 }])
+        assert pixel(b.g.read(whole_)?, 0, 0)[0] == 4
+        b.g.set_quiet(Span { at: TARGET, bytes: 0x100 }, [])
+        for n in [5u8, 6] {
+            b.write(TARGET, [n])
+            assert pixel(b.g.read(whole_)?, 0, 0)[0] == n
+        }
         b.close()?
     } }
 }

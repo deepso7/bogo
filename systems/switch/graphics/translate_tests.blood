@@ -4,7 +4,7 @@ test "a new translator needs a new version" {
     let r = translate(box_source(), [], 0)?
     // If this fails because the translator changed, raise `VERSION` and put the new hash here.
     let found = "version $VERSION gives ${std.enc.hex_32(std.crypto.sha256(pack(r)))}"
-    assert found == "version 5 gives 8aeccb9937f4914025f3f7f11fba7c0f113588dc914bec85a8140ac98b68f8a8"
+    assert found == "version 11 gives 73b3c3e3bab4372e8256d08f84e725c3a84152ef45d1674c1d4cb92ec40e5661"
 }
 
 test "a shader jumps through a table among its own constants" {
@@ -36,6 +36,25 @@ test "packed translations come back the same, and damaged ones not at all" {
 test "a shader asks for exact floats only where the GPU has them" {
     let can = gfx.Abilities { flushes_denormals: true, keeps_special: true }
     assert translate(box_source(), [], float_bits(can))?.vertex.words != translate(box_source(), [], 0)?.vertex.words
+}
+
+test "a vertex shader writes all that the fragment shader reads" {
+    let s = box_source()
+    // The place an instruction reads or writes is from bit 28 on. The fragment shader now reads the next one.
+    s.fragment[25] = s.fragment[24]
+    let at = 0x50u64
+    let moved: u32 = 0
+    while at + 8 <= s.fragment.len() {
+        if (at - 0x50) % 32 != 0 && s.fragment[at + 7] == 0xE0 {
+            s.fragment[at + 4] += 1
+            moved += 1
+        }
+        at += 8
+    }
+    assert moved > 0
+    let r = translate(s, [], 0)?
+    let .Some(f) = r.fragment else { fail Refused { why: "no fragment shader" } }
+    for i in f.inputs { assert i.location == 1 && r.vertex.outputs.any({ o => o.location == 1 }) }
 }
 
 test "each fact, GPU and shader has its own file" {
@@ -151,4 +170,15 @@ test "facts about what a program doesn't use don't matter to it" {
     let drawn = translate(box_source(), [], 0)?
     assert matters(uint_fact(.Attribute, 0), drawn, false) && !matters(uint_fact(.Attribute, 1), drawn, false)
     assert matters(uint_fact(.Color, 0), drawn, false) && !matters(uint_fact(.Color, 1), drawn, false)
+}
+
+test "the form of a texture only matters if the shader took it for another" {
+    let r = everything()
+    let slot = r.vertex.textures[0]
+    for (shape, form, does) in [(gfx.TextureShape.Plane, BoundForm.Volume, true), (.Volume, .Volume, false), (.Plane, .Samples, true), (.Plane, .Line, true), (.Lines, .Line, false), (.Buffer, .Buffer, false), (.Line, .Buffer, true), (.Volume, .Plane, true), (.Line, .Plane, true), (.Cube, .Plane, false), (.Layers, .Plane, false)] {
+        let t = gfx.TextureSlot { shape, multisampled: false, ..slot }
+        let one = Ready { vertex: gfx.Shader { textures: [t], ..r.vertex.clone() }, fragment: .None }
+        assert matters(Fact { about: .ComputeTexture, index: slot.slot, number: .Float, form }, one, true) == does
+        assert matters(Fact { about: .ComputeTexture, index: slot.slot, number: .Uint, form }, one, true)
+    }
 }

@@ -96,7 +96,7 @@ fn rig() -> Rig needs { Rigged } fails { host.Error } {
     let s = new_nvn(graphics)?
     let h = host.new_host(host.Options { functions: [] })?
     let known = host.at<host.Host>(h).read()
-    host.at<host.Host>(h).write(host.Host { system: host.System { lend: TestSystem.lend().raw(), ..known.system }, ..known })
+    host.at<host.Host>(h).write(host.Host { system: host.System { lend: TestSystem.lend().raw(), give_back: TestSystem.lend().raw(), ..known.system }, ..known })
     let guest = host.allocate(image.HOST_PAGE)?
     host.at<u64>(guest).write(h)
     let memory = host.allocate(MEMORY)?
@@ -189,8 +189,8 @@ priv const AMBIENT: f32 = 0.2
 /// Where the constants are in the code of the fragment shader.
 priv const CONSTANTS: u32 = 0x300
 
-/// The program as the SDK's compiler would hand it over.
-priv fn Rig.make_program(r: Rig) -> u64 needs { Native } {
+/// The program as the SDK's compiler would hand it over, in one of the two ways there are.
+priv fn Rig.make_program(r: Rig, extended: bool = false) -> u64 needs { Native } {
     let program = r.object(9)
     assert r.call("nvnProgramInitialize", [program, r.device]) == 1
     let (vertex, fragment, controls) = (CODE, CODE + 0x1000, CODE + 0x2000)
@@ -201,8 +201,11 @@ priv fn Rig.make_program(r: Rig) -> u64 needs { Native } {
     r.put<u32>(controls + CONTROL_CONSTANTS, [0, CODE_START.to_u32() + LIT_VERTEX.len().to_u32() * 4])
     r.put<u32>(controls + 0x1000, [CONTROL_MAGIC])
     r.put<u32>(controls + 0x1000 + CONTROL_CONSTANTS, [CONSTANTS, CONSTANTS + 16])
-    r.put<u64>(LISTS, [r.memory + vertex, r.memory + controls, r.memory + fragment, r.memory + controls + 0x1000])
-    assert r.call("nvnProgramSetShaders", [program, 2, r.memory + LISTS]) == 1
+    let (first, second): ([u64; 2], [u64; 2]) = ([r.memory + vertex, r.memory + controls], [r.memory + fragment, r.memory + controls + 0x1000])
+    r.put<u64>(LISTS, first)
+    r.put<u64>(LISTS + if extended { EXTENDED_SHADER } else { 16 }, second)
+    if extended { r.put<u64>(LISTS + 16, [0]) }
+    assert r.call(if extended { "nvnProgramSetShadersExt" } else { "nvnProgramSetShaders" }, [program, 2, r.memory + LISTS]) == 1
     // The control sections are only there during the call.
     r.put<u32>(controls, [0u32; 0x800])
     program
@@ -324,7 +327,7 @@ test "draws a textured, lit scene, whichever way up the program wants its textur
             let queue = r.make_queue()
             let target = r.make_texture(7, 0xA_0000, SIDE, RGBA8)
             let depth = r.make_texture(8, 0xC_0000, SIDE, D32F)
-            let program = r.make_program()
+            let program = r.make_program(upper_left == 1)
             let handle = r.make_picture()
             let list = r.record() { r.draw_scene(target, depth, program, handle) }
             r.submit(queue, list)
@@ -347,7 +350,11 @@ test "what a queue has bound stays for its next lists" {
         let queue = r.make_queue()
         let (target, depth) = (r.make_texture(7, 0xA_0000, SIDE, RGBA8), r.make_texture(8, 0xC_0000, SIDE, D32F))
         let (program, handle) = (r.make_program(), r.make_picture())
-        r.submit(queue, r.record() { r.draw_scene(target, depth, program, handle) })
+        // No layout uses the second buffer yet.
+        r.submit(queue, r.record() {
+            r.call("nvnCommandBufferBindVertexBuffer", [r.buffer, 1, r.memory + VERTICES, 32 * 16])
+            r.draw_scene(target, depth, program, handle)
+        })
         // The first draws have no target, and the last one still leaves out red.
         let (at, b) = (r.object(16), r.buffer)
         r.call("nvnCommandBufferAddCommandMemory", [b, r.pool, COMMANDS, 0x1_0000])
@@ -360,6 +367,18 @@ test "what a queue has bound stays for its next lists" {
             r.call("nvnCommandBufferSetRenderTargets", [b, 1, at, 0, depth, 0])
             host.at<[f32; 4]>(at).write([0.0, 0.0, 0.0, 1.0])
             r.call("nvnCommandBufferClearColor", [b, 0, at, 15])
+            let state = r.object(17)
+            for k in 0..3u64 {
+                r.call("nvnVertexAttribStateSetDefaults", [state + k * 4])
+                r.call("nvnVertexAttribStateSetFormat", [state + k * 4, if k == 2 { 0x16 } else { 0x22 }, k * 12])
+                r.call("nvnVertexAttribStateSetStreamIndex", [state + k * 4, 1])
+            }
+            r.call("nvnCommandBufferBindVertexAttribState", [b, 3, state])
+            for k in 0..2u64 {
+                r.call("nvnVertexStreamStateSetDefaults", [state + k * 8])
+                r.call("nvnVertexStreamStateSetStride", [state + k * 8, 32])
+            }
+            r.call("nvnCommandBufferBindVertexStreamState", [b, 2, state])
             r.call("nvnCommandBufferDrawElementsBaseVertex", [b, 4, 1, 6, r.memory + INDICES, 4])
             host.at<[u32; 6]>(at).write([0, 0, 0, SIDE.to_u32(), SIDE.to_u32(), 1])
             let _ = r.call("nvnCommandBufferCopyTextureToBuffer", [b, target, 0, at, r.memory + RESULT, 0])
@@ -604,6 +623,36 @@ test "a draw with a texture that nobody registered is left out" {
     } }
 }
 
+test "a program with a stage that isn't supported is made, and only its draws are left out" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.put_cards()
+        r.put<f32>(UNIFORMS, CAMERA)
+        r.put<f32>(UNIFORMS + 256, TOWARD_LIGHT)
+        let queue = r.make_queue()
+        let (target, depth) = (r.make_texture(7, 0xA_0000, SIDE, RGBA8), r.make_texture(8, 0xC_0000, SIDE, D32F))
+        let (program, handle) = (r.make_program(), r.make_picture())
+        // The same again, with the vertex shader's code called a geometry shader in between.
+        let (kind, controls, other) = (CODE + CODE_START, CODE + 0x2000, r.object(18))
+        r.put<u32>(CODE + 0x4000, [GRAPHICS_MAGIC])
+        r.put<u32>(CODE + 0x4000 + CODE_START, LIT_VERTEX)
+        r.put<u32>(CODE + 0x4000 + CODE_START, [r.word(kind) & ~(15 << 10) | 4 << 10])
+        for (at, constants, size) in [(controls, 0u32, 0x1B0u32), (controls + 0x1000, CONSTANTS, CONSTANTS + 16)] {
+            r.put<u32>(at, [CONTROL_MAGIC])
+            r.put<u32>(at + CONTROL_CONSTANTS, [constants, size])
+        }
+        r.put<u64>(LISTS, [r.memory + CODE, r.memory + controls, r.memory + CODE + 0x4000, r.memory + controls, r.memory + CODE + 0x1000, r.memory + controls + 0x1000])
+        assert r.call("nvnProgramInitialize", [other, r.device]) == 1
+        assert r.call("nvnProgramSetShaders", [other, 3, r.memory + LISTS]) == 1
+        assert r.notes() == [(NOTE_PROGRAM, 4)]
+        r.submit(queue, r.record() { r.draw_scene(target, depth, other, handle) })
+        for k in 0..SIDE * SIDE { assert r.word(RESULT + k * 4) == 0xFFFF_00FF }
+        // A new queue, as the scene starts with a queue's first state.
+        r.submit(r.make_queue(), r.record() { r.draw_scene(target, depth, program, handle) })
+        assert r.wrong_pixels(false) == 0
+    } }
+}
+
 test "what isn't supported is refused, and said" {
     provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
         let r = rig()?
@@ -620,9 +669,222 @@ test "what isn't supported is refused, and said" {
         r.put<u32>(LISTS, [61, 0, 0, 4, 4, 1])
         r.call("nvnTextureWriteTexels", [good, 0, r.memory + LISTS, r.memory + TEXELS])
         assert r.said(NOTE_COPY)
-        // A pool that would get its memory later.
+        // The program would write a table through addresses that it can't use.
         r.call("nvnMemoryPoolBuilderSetFlags", [r.object(3), 0x220])
-        assert r.call("nvnMemoryPoolInitialize", [r.pool, r.object(3)]) == 0 && r.said(NOTE_POOL)
+        assert r.call("nvnMemoryPoolInitialize", [r.pool, r.object(3)]) == 1
+        assert r.call("nvnTexturePoolInitialize", [r.object(13), r.pool, 0, 300]) == 0 && r.said(NOTE_POOL)
+    } }
+}
+
+test "a new pool can lie over a finished one, and over one that is still there" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let queue = r.make_queue()
+        let area = image.align_up(host.allocate(0x2_0000)?, 0x1_0000)
+        let (builder, pool, over) = (r.object(3), r.object(20), r.object(21))
+        for round in 0..3u32 {
+            // The second starts inside the first, then the other way round, and then they are the same.
+            let (first, second): (u64, u64) = match round { 0 => (0, 0x4000), 1 => (0x4000, 0), _ => (0, 0) }
+            r.call("nvnMemoryPoolBuilderSetFlags", [builder, 0x22])
+            for (p, at) in [(pool, first), (over, second)] {
+                r.call("nvnMemoryPoolBuilderSetStorage", [builder, area + at, 0xC000])
+                assert r.call("nvnMemoryPoolInitialize", [p, builder]) == 1
+            }
+            r.call("nvnMemoryPoolFinalize", [pool])
+            // The other pool still works where both were, and its end puts the result in place.
+            let at = r.object(16)
+            let target = Rig { pool: over, ..r }.make_texture(7, 0x4000 - std.num.min(second, 0x4000), SIDE, RGBA8)
+            r.submit(queue, r.record() {
+                host.at<u64>(at).write(target)
+                r.call("nvnCommandBufferSetRenderTargets", [r.buffer, 1, at, 0, 0, 0])
+                r.call("nvnCommandBufferSetScissor", [r.buffer, 0, 0, SIDE, SIDE])
+                host.at<[f32; 4]>(at).write([round.to_f32() / 2.0, 1.0, 0.0, 1.0])
+                let _ = r.call("nvnCommandBufferClearColor", [r.buffer, 0, at, 15])
+            })
+            r.call("nvnMemoryPoolFinalize", [over])
+            let want: u32 = match round { 0 => 0xFF00_FF00, 1 => 0xFF00_FF80, _ => 0xFF00_FFFF }
+            for k in 0..SIDE * SIDE { assert host.at<u32>(area + 0x4000).read_at(k) == want }
+            // Nothing happens the second time.
+            r.call("nvnMemoryPoolFinalize", [over])
+        }
+        assert r.notes().is_empty()
+    } }
+}
+
+test "programs read samplers and views back, and nothing is left unwritten" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let (builder, sampler, view_, at) = (r.object(11), r.object(12), r.object(15), 0x1600u64)
+        let there: [u64; 4] = [r.memory + at, r.memory + at + 4, r.memory + at + 8, r.memory + at + 12]
+        let words = [r.word(at), 0]
+        r.call("nvnSamplerBuilderSetDefaults", [builder])
+        r.call("nvnSamplerBuilderSetMinMagFilter", [builder, 5, 1])
+        r.call("nvnSamplerBuilderSetWrapMode", [builder, 7, 5, 6])
+        r.floats([0.5, 3.0])
+        r.call("nvnSamplerBuilderSetLodClamp", [builder])
+        r.floats([8.0])
+        r.call("nvnSamplerBuilderSetMaxAnisotropy", [builder])
+        r.floats([-1.25])
+        r.call("nvnSamplerBuilderSetLodBias", [builder])
+        r.call("nvnSamplerBuilderSetCompare", [builder, 1, 4])
+        r.call("nvnSamplerBuilderSetReductionFilter", [builder, 2])
+        r.put<f32>(at, [1.0, 0.5, 0.25, 0.0])
+        r.call("nvnSamplerBuilderSetBorderColor", [builder, there[0]])
+        assert r.call("nvnSamplerInitialize", [sampler, builder]) == 1
+        let result = host.at<f32>(r.c.x + image.CTX_Q.to_u64())
+        for (kind, s) in [("Sampler", sampler), ("SamplerBuilder", builder)] {
+            for (name, want) in [
+                ("MinMagFilter", [5u32, 1, 9, 9]), ("WrapMode", [7, 5, 6, 9]), ("LodClamp", [0x3F00_0000, 0x4040_0000, 9, 9]), ("Compare", [1, 4, 9, 9])
+                ("BorderColor", [0x3F80_0000, 0x3F00_0000, 0x3E80_0000, 0])
+            ] {
+                r.put<u32>(at, [9, 9, 9, 9])
+                r.call("nvn${kind}Get$name", [s, there[0], there[1], there[2]])
+                assert host.at<[u32; 4]>(there[0]).read() == want
+            }
+            r.call("nvn${kind}GetMaxAnisotropy", [s])
+            assert result.read() == 8.0
+            r.call("nvn${kind}GetLodBias", [s])
+            assert result.read() == -1.25
+            assert r.call("nvn${kind}GetReductionFilter", [s]) == 2
+        }
+
+        r.call("nvnTextureViewSetDefaults", [view_])
+        for name in ["Levels", "Layers", "Format", "Swizzle", "DepthStencilMode", "Target"] { assert r.call("nvnTextureViewGet$name", [view_, there[0], there[1], there[2], there[3]]) == 0 }
+        for (name, count, values) in [
+            ("Levels", 2u64, [2u64, 3, 0, 0]), ("Layers", 2, [4, 5, 0, 0]), ("Format", 1, [0x25, 0, 0, 0]), ("Swizzle", 4, [5, 4, 3, 2]), ("DepthStencilMode", 1, [1, 0, 0, 0]), ("Target", 1, [4, 0, 0, 0])
+        ] {
+            r.call("nvnTextureViewSet$name", [view_, values[0], values[1], values[2], values[3]])
+            r.put<u32>(at, [9, 9, 9, 9])
+            assert r.call("nvnTextureViewGet$name", [view_, there[0], there[1], there[2], there[3]]) == 1
+            for k in 0..4u64 { assert r.word(at + k * 4).to_u64() == (if k < count { values[k] } else { 9 }) }
+        }
+        let texture = r.make_texture(7, 0xA_0000, SIDE, RGBA8)
+        r.call("nvnTextureGetSwizzle", [texture, there[0], there[1], there[2], there[3]])
+        assert host.at<[u32; 4]>(there[0]).read() == [2, 3, 4, 5]
+        assert r.notes().is_empty()
+    } }
+}
+
+/// Maps the requests that are in the lists' place.
+priv fn Rig.map_pages(r: Rig, pool: u64, count: u64) -> u64 needs { Native } { r.call("nvnMemoryPoolMapVirtual", [pool, count, r.memory + LISTS + 0x100]) }
+
+/// Clears a texture that is 0x4000 into a pool at `start`, and copies it to the result as a buffer.
+priv fn Rig.paint_virtual(r: Rig, queue: u64, target: u64, start: u64, red: f32) needs { Native } {
+    let at = r.object(16)
+    r.submit(queue, r.record() {
+        host.at<u64>(at).write(target)
+        r.call("nvnCommandBufferSetRenderTargets", [r.buffer, 1, at, 0, 0, 0])
+        r.call("nvnCommandBufferSetScissor", [r.buffer, 0, 0, SIDE, SIDE])
+        host.at<[f32; 4]>(at).write([red, 1.0, 0.0, 1.0])
+        r.call("nvnCommandBufferClearColor", [r.buffer, 0, at, 15])
+        let _ = r.call("nvnCommandBufferCopyBufferToBuffer", [r.buffer, start + 0x4000, r.memory + RESULT, 0x4000, 0])
+    })
+}
+
+test "a virtual pool has what is behind its pages, and its textures can come first" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let queue = r.make_queue()
+        let (builder, pool, physical) = (r.object(3), r.object(20), r.object(21))
+        // Only virtual pools show this memory to the GPU, so its flags say that neither side has access.
+        let memory = image.align_up(host.allocate(0x4_0000)?, 0x1_0000)
+        r.call("nvnMemoryPoolBuilderSetDefaults", [builder])
+        r.call("nvnMemoryPoolBuilderSetStorage", [builder, memory, 0x3_0000])
+        r.call("nvnMemoryPoolBuilderSetFlags", [builder, 0x189])
+        assert r.call("nvnMemoryPoolInitialize", [physical, builder]) == 1
+        r.call("nvnMemoryPoolBuilderSetDefaults", [builder])
+        r.call("nvnMemoryPoolBuilderSetStorage", [builder, 0, 0x1_0000])
+        r.call("nvnMemoryPoolBuilderSetFlags", [builder, 0x221])
+        assert r.call("nvnMemoryPoolInitialize", [pool, builder]) == 1
+        let start = r.call("nvnMemoryPoolGetBufferAddress", [pool])
+        assert start != 0 && r.call("nvnMemoryPoolMap", [pool]) == 0
+        let target = Rig { pool, ..r }.make_texture(7, 0x4000, SIDE, RGBA8)
+        // Nothing is there yet, and nothing happens.
+        r.paint_virtual(queue, target, start, 1.0)
+        assert r.notes() == [(NOTE_POOL, 1)]
+        r.forget_notes()
+
+        // Two requests, whose pages follow each other in the other pool.
+        r.put<Mapping>(LISTS + 0x100, [Mapping { pool: physical, from: 0x1000, to: 0x4000, bytes: 0x1000, storage_class: 0 }, Mapping { pool: physical, from: 0x2000, to: 0x5000, bytes: 0x3000, storage_class: 0 }])
+        assert r.map_pages(pool, 2) == 1
+        r.paint_virtual(queue, target, start, 1.0)
+        for k in 0..SIDE * SIDE { assert r.word(RESULT + k * 4) == 0xFF00_FFFF }
+        // Other pages later, and what was drawn stays where it was.
+        r.put<Mapping>(LISTS + 0x100, [Mapping { pool: physical, from: 0x1_0000, to: 0x4000, bytes: 0x4000, storage_class: 0 }])
+        assert r.map_pages(pool, 1) == 1
+        r.paint_virtual(queue, target, start, 0.0)
+        for k in 0..SIDE * SIDE { assert r.word(RESULT + k * 4) == 0xFF00_FF00 }
+        assert r.notes().is_empty()
+
+        // Pages that are apart, and requests that don't fit.
+        r.put<Mapping>(LISTS + 0x100, [Mapping { pool: physical, from: 0x2_0000, to: 0x5000, bytes: 0x1000, storage_class: 0 }])
+        assert r.map_pages(pool, 1) == 1
+        r.paint_virtual(queue, target, start, 1.0)
+        assert r.notes().contains((NOTE_POOL, 2))
+        for bad in [Mapping { pool: r.pool, from: 0, to: 0xF000, bytes: 0x2000, storage_class: 0 }, Mapping { pool: r.pool, from: 0x800, to: 0, bytes: 0x1000, storage_class: 0 }, Mapping { pool: r.pool, from: MEMORY, to: 0, bytes: 0x1000, storage_class: 0 }] {
+            r.put<Mapping>(LISTS + 0x100, [bad])
+            assert r.map_pages(pool, 1) == 0
+        }
+        // A copy of the pool's object is no good once the pool is gone.
+        let copy = host.at<Pool>(pool).read()
+        r.call("nvnMemoryPoolFinalize", [pool])
+        r.put<Mapping>(LISTS + 0x100, [Mapping { pool: physical, from: 0x1000, to: 0x4000, bytes: 0x1000, storage_class: 0 }])
+        host.at<Pool>(r.object(22)).write(copy)
+        assert r.map_pages(r.object(22), 1) == 0
+        assert r.call("nvnMemoryPoolInitialize", [pool, builder]) == 1
+        r.call("nvnMemoryPoolFinalize", [physical])
+        for (place, want) in [(0x1000u64, 0xFF00_FFFFu32), (0x1_0000, 0xFF00_FF00)] { for k in 0..SIDE * SIDE { assert host.at<u32>(memory + place).read_at(k) == want } }
+    } }
+}
+
+test "a texture starts with the data its builder names, and a window can use some of its textures" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let (builder, data) = (r.object(6), host.allocate(0x4000)?)
+        for k in 0..0x1000u64 { host.at<u32>(data).write_at(k, k.to_u32() * 3) }
+        r.make_texture(7, 0xA_0000, SIDE, RGBA8)
+        r.call("nvnTextureBuilderSetPackagedTextureData", [builder, data])
+        assert r.call("nvnTextureInitialize", [r.object(8), builder]) == 1
+        for k in 0..0x1000u64 { assert r.word(0xA_0000 + k * 4) == k.to_u32() * 3 }
+
+        let (window, made) = (r.object(18), r.object(17))
+        r.put<u64>(LISTS, [r.object(7), r.object(8), r.object(7)])
+        r.call("nvnWindowBuilderSetDefaults", [made])
+        r.call("nvnWindowBuilderSetNumActiveTextures", [made, 2])
+        r.call("nvnWindowBuilderSetTextures", [made, 3, r.memory + LISTS])
+        assert r.call("nvnWindowInitialize", [window, made]) == 1 && r.call("nvnWindowGetNumActiveTextures", [window]) == 2
+        for want in [0u32, 1, 0, 1] {
+            r.call("nvnWindowAcquireTexture", [window, 0, r.memory + LISTS])
+            assert r.word(LISTS) == want
+        }
+        r.call("nvnWindowSetNumActiveTextures", [window, 3])
+        for want in [2u32, 0, 1] {
+            r.call("nvnWindowAcquireTexture", [window, 0, r.memory + LISTS])
+            assert r.word(LISTS) == want
+        }
+    } }
+}
+
+test "a picture stays for as many turns as the window says" {
+    let ms: u64 = 1_000_000
+    // On time or a little late, the pictures stay in step. Later, the count starts anew.
+    assert due_after(100 * ms, 100 * ms, 2) == 100 * ms + 2 * TURN_NS && due_after(100 * ms, 103 * ms, 2) == 100 * ms + 2 * TURN_NS
+    assert due_after(100 * ms, 90 * ms, 1) == 100 * ms + TURN_NS && due_after(100 * ms, 110 * ms, 1) == 110 * ms + TURN_NS
+    assert due_after(0, 500 * ms, 0) == 500 * ms && due_after(0, 500 * ms, 0xFFFF_FFFF) == 500 * ms + 8 * TURN_NS
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        let (queue, builder, window) = (r.make_queue(), r.object(17), r.object(18))
+        r.put<u64>(LISTS, [r.make_texture(7, 0xA_0000, SIDE, RGBA8)])
+        for (interval, least, most) in [(3u64, 4 * 3 * TURN_NS, 40 * TURN_NS), (0, 0, 8 * TURN_NS)] {
+            r.call("nvnWindowBuilderSetDefaults", [builder])
+            r.call("nvnWindowBuilderSetTextures", [builder, 1, r.memory + LISTS])
+            r.call("nvnWindowBuilderSetPresentInterval", [builder, interval])
+            r.call("nvnWindowInitialize", [window, builder])
+            let start = host.monotonic()
+            for _ in 0..5 { r.call("nvnQueuePresentTexture", [queue, window, 0]) }
+            let took = host.monotonic() - start
+            assert took >= least && took < most
+        }
     } }
 }
 

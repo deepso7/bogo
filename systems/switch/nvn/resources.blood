@@ -49,7 +49,9 @@ priv fn Follower.pass_uniform(mut f: Follower, n: switch.graphics.Need) needs { 
 }
 
 /// What is bound as one of the program's constant buffers.
-priv fn Follower.constants(f: Follower, stage: u32, bank: u32) -> Constants {
+priv fn Follower.constants(f: Follower, stage: u32, bank: u32) -> Constants needs { Native } { f.c.real_part(f.bound_constants(stage, bank)) }
+
+priv fn Follower.bound_constants(f: Follower, stage: u32, bank: u32) -> Constants {
     if bank == OWN_CONSTANTS { return if stage == 2 { f.s.computes.vertex } else if stage == 1 { f.s.draws.fragment } else { f.s.draws.vertex } }
     if bank >= FIRST_UNIFORM && bank < FIRST_UNIFORM + 16 { f.s.uniforms[stage * 16 + bank - FIRST_UNIFORM] } else { NO_CONSTANTS }
 }
@@ -85,10 +87,11 @@ priv const REACH: u64 = 0x1_0000
 priv fn Follower.pass_storage(mut f: Follower, n: switch.graphics.Need) needs { Native } {
     let .Loaded { bank, byte } = switch.graphics.origin_of(n.slot) else { return }
     let stage = stage_index(n.stage)
-    let b = if bank == DRIVER_CONSTANTS { f.buffer_at(stage, byte) } else {
+    let whole = if bank == DRIVER_CONSTANTS { f.buffer_at(stage, byte) } else {
         let c = f.constants(stage, bank)
         if byte.to_u64() + 8 > c.bytes { NO_CONSTANTS } else { Constants { at: host.at<u64>(c.at + byte.to_u64()).read(), bytes: REACH } }
     }
+    let b = f.c.real_part(whole)
     if b.bytes == 0 {
         f.c.missing(NOTE_STORAGE, n.slot.to_u64() | stage.to_u64() << 32) { "a shader that uses a storage buffer without one being bound" }
         return
@@ -172,21 +175,21 @@ priv fn Follower.pass_texture(mut f: Follower, n: switch.graphics.Need) needs { 
     let .Some(handle) = f.new_handle(n) else { return }
     let .Some(e) = f.entry((handle & 0xF_FFFF).to_u64()) else { return }
     if unpack_texels(e.texture) is .Some((span, format)) {
-        if f.is_aligned(span) { f.to.add(.Texels { stage: n.stage, slot: n.slot, span, format }) }
+        if f.is_aligned(span) { f.to.add(.Texels { stage: n.stage, slot: n.slot, span: f.c.real_span(span.at, span.bytes), format }) }
         return
     }
     let (.Some(view_), .Some(sampler)) = (e.view(), f.sampler((handle >> 20).to_u64())) else { return }
-    f.to.add(.Texture { stage: n.stage, slot: n.slot, view_, sampler })
+    f.to.add(.Texture { stage: n.stage, slot: n.slot, view_: f.c.real_view(view_), sampler })
 }
 
 priv fn Follower.pass_image(mut f: Follower, n: switch.graphics.Need) needs { Native } {
     let .Some(handle) = f.new_handle(n) else { return }
     let .Some(e) = f.entry((handle & 0xF_FFFF).to_u64()) else { return }
     if unpack_texels(e.texture) is .Some((span, format)) {
-        if f.is_aligned(span) { f.to.add(.ImageTexels { stage: n.stage, slot: n.slot, span, format }) }
+        if f.is_aligned(span) { f.to.add(.ImageTexels { stage: n.stage, slot: n.slot, span: f.c.real_span(span.at, span.bytes), format }) }
         return
     }
-    if e.view() is .Some(v) { f.to.add(.Image { stage: n.stage, slot: n.slot, view_: gfx.View { levels: 1, parts: [.R, .G, .B, .A], ..v } }) }
+    if e.view() is .Some(v) { f.to.add(.Image { stage: n.stage, slot: n.slot, view_: gfx.View { levels: 1, parts: [.R, .G, .B, .A], ..f.c.real_view(v) } }) }
 }
 
 priv fn Follower.is_aligned(f: Follower, span: gfx.Span) -> bool needs { Native } {
@@ -201,11 +204,11 @@ priv fn TextureEntry.view(e: TextureEntry) -> Option<gfx.View> {
 
 priv fn SamplerEntry.sampler(s: SamplerEntry) -> gfx.Sampler {
     gfx.Sampler {
-        shrink: filter_of(s.shrink), grow: filter_of(s.grow), mix: filter_of(s.mix), wrap_x: WRAPS[s.wrap_x & 3], wrap_y: WRAPS[s.wrap_y & 3], wrap_z: WRAPS[s.wrap_z & 3]
+        shrink: filter_of(s.shrink), grow: filter_of(s.grow), mix: filter_of(s.mix), wrap_x: WRAPS[s.wrap_x % 5], wrap_y: WRAPS[s.wrap_y % 5], wrap_z: WRAPS[s.wrap_z % 5]
         border: match s.border { 1 => .Black, 2 => .White, _ => .Transparent }
         bias: s.bias, min_level: s.min_level, max_level: s.max_level, anisotropy: s.anisotropy, compare: if s.compare == 0 { .None } else { .Some(compare_of(s.compare.to_u32())) }
     }
 }
 
 fn filter_of(n: u8) -> gfx.Filter { if n != 0 { .Linear } else { .Nearest } }
-const WRAPS: [gfx.Wrap; 4] = [.Repeat, .Mirror, .Edge, .Border]
+const WRAPS: [gfx.Wrap; 5] = [.Repeat, .Mirror, .Edge, .Border, .MirrorOnce]

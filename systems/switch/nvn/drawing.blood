@@ -6,8 +6,8 @@ fn Follower.pass_targets(mut f: Follower) needs { Native } {
     f.reserve(8)
     if f.changed & TARGETS != 0 {
         let colors: Vec<gfx.Slice> = []
-        for k in 0..f.s.color_count { if words_slice(f.s.targets[k]) is .Some(s) { colors.push(s) } }
-        f.to.targets(colors, if f.s.has_depth != 0 { words_slice(f.s.targets[8]) } else { .None })
+        for k in 0..f.s.color_count { if f.c.words_slice(f.s.targets[k]) is .Some(s) { colors.push(s) } }
+        f.to.targets(colors, if f.s.has_depth != 0 { f.c.words_slice(f.s.targets[8]) } else { .None })
     }
     if f.changed & VIEW != 0 {
         f.to.add(.Viewport(f.s.viewport))
@@ -17,14 +17,15 @@ fn Follower.pass_targets(mut f: Follower) needs { Native } {
     f.changed &= ~(TARGETS | VIEW | CONDITION)
 }
 
-priv fn words_slice(s: SliceWords) -> Option<gfx.Slice> {
+priv fn Call.words_slice(c: Call, s: SliceWords) -> Option<gfx.Slice> needs { Native } {
     let w = s.words
-    .Some(gfx.Slice { texture: unpack_texture(Packed { words: [w[0], w[1], w[2], w[3], w[4]] })?, level: w[5] & 255, layer: w[5] >> 8 })
+    .Some(gfx.Slice { texture: c.real_texture(unpack_texture(Packed { words: [w[0], w[1], w[2], w[3], w[4]] })?), level: w[5] & 255, layer: w[5] >> 8 })
 }
 
-priv fn Follower.render_condition(f: Follower) -> Option<gfx.Condition> {
+priv fn Follower.render_condition(f: Follower) -> Option<gfx.Condition> needs { Native } {
     if f.s.renders < RENDER_IF_SAME { return .None }
-    .Some(gfx.Condition { a: f.condition, b: std.u64.wrapping_add(f.condition, 16), same: f.s.renders == RENDER_IF_SAME })
+    let at = f.c.real(f.condition, 24)
+    .Some(gfx.Condition { a: at, b: at + 16, same: f.s.renders == RENDER_IF_SAME })
 }
 
 /// Passes on everything a draw needs that has changed.
@@ -37,13 +38,25 @@ priv fn Follower.prepare(mut f: Follower) needs { Native } {
     if f.changed & DEPTH != 0 { f.to.add(.Depth(f.depth())) }
     if f.changed & BLENDS != 0 { f.pass_blends() }
     f.changed &= COMPUTE_PROGRAM
+    let wanted = if f.changed_buffers == 0 { 0u32 } else { f.changed_buffers & f.used_buffers() }
     for k in 0..16u32 {
-        if f.changed_buffers >> k == 0 { break }
-        let b = f.s.vertex_buffers[k]
-        if f.changed_buffers >> k & 1 != 0 && b.bytes != 0 { f.to.add(.VertexBuffer { index: k, span: gfx.Span { at: b.at, bytes: b.bytes } }) }
+        if wanted >> k == 0 { break }
+        let b = f.c.real_part(f.s.vertex_buffers[k])
+        if wanted >> k & 1 != 0 && b.bytes != 0 { f.to.add(.VertexBuffer { index: k, span: gfx.Span { at: b.at, bytes: b.bytes } }) }
     }
-    f.changed_buffers = 0
+    f.changed_buffers &= ~wanted
     for k in 0..f.draw_needs.len() { f.pass_need(f.draw_needs[k]) }
+}
+
+/// The vertex buffers that the layout reads, one bit for each. Programs leave others bound whose memory
+/// they have finished.
+priv fn Follower.used_buffers(f: Follower) -> u32 {
+    let used: u32 = 0
+    for k in 0..f.s.attribute_count {
+        let a = f.s.attributes[k]
+        if a.format != 0 && a.stream < 16 { used |= 1u32 << a.stream.to_u32() }
+    }
+    used
 }
 
 priv fn Follower.pass_layout(mut f: Follower) needs { Native } {
@@ -76,6 +89,7 @@ priv fn Follower.raster(f: Follower) -> gfx.Raster needs { Native } {
         cull: match p.cull { 1 => .Front, 2 => .Back, 3 => .Both, _ => .None }
         // A picture that is stored bottom row first is seen from behind, so to say.
         front_clockwise: (p.front == 0) != f.lower_left
+        clamp_depth: f.s.clamps != 0, line_width: if f.s.line_width > 0.0 { f.s.line_width } else { 1.0 }
     }
     if p.offsets & OFFSET_FILLS == 0 { return raster }
     gfx.Raster { slope_bias: f.s.offset[0], bias: f.s.offset[1], bias_limit: f.s.offset[2], ..raster }
@@ -159,7 +173,9 @@ priv fn Follower.pass_blends(mut f: Follower) needs { Native } {
     let all = f.s.colors.all
     let (operation, test_) = (all >> 8 & 15, all >> 12 & 15)
     if operation != COPIES { f.c.missing(NOTE_STATE, 32 + operation.to_u64()) { "logic operation $operation between colours" } }
-    if test_ != ALWAYS { f.c.missing(NOTE_STATE, 48 + test_.to_u64()) { "alpha test $test_" } }
+    let alpha = std.bytes.Bytes.new()
+    for w in [f.s.alpha_limit.to_bits(), if test_ == 0 { ALWAYS - 1 } else { test_ - 1 }, 0, 0] { alpha.push_u32_le(w) }
+    f.to.constants(.Fragment, switch.graphics.ALPHA_TEST, alpha.view_of())
     let targets: Vec<gfx.Blend> = []
     for k in 0..f.s.color_count {
         let b = f.s.blends[k]
@@ -208,7 +224,7 @@ fn Follower.draw_indexed(mut f: Follower, more: u32, count: u32, base: i32, at: 
         return
     }
     f.prepare()
-    f.to.add(.IndexBuffer { span: gfx.Span { at, bytes: count.to_u64() * 2 * size.to_u64() }, wide: size == 2 })
+    f.to.add(.IndexBuffer { span: f.c.real_span(at, count.to_u64() * 2 * size.to_u64()), wide: size == 2 })
     f.to.add(.DrawIndexed { shape, count, base, instances, first_instance, restart: f.s.restarts != 0 })
 }
 

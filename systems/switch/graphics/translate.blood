@@ -3,7 +3,7 @@ namespace switch.graphics
 
 /// Raise this when the same shader starts to translate differently, or old results stay in use. The
 /// test "a new translator needs a new version" says when.
-priv const VERSION: u32 = 5
+priv const VERSION: u32 = 11
 
 /// A program as it gave it to us: the machine code of its shaders, with their headers. Without a
 /// fragment shader only depth is drawn. A compute shader is alone, in the place of the vertex shader,
@@ -38,13 +38,55 @@ pub struct Launch {
 }
 
 /// Something that changes the translation and isn't in the shaders: that a vertex attribute, colour
-/// target, texture or image holds whole numbers, or that a texture is a buffer. Whatever has no fact
-/// holds floats and isn't one.
+/// target, texture or image holds whole numbers, or that a texture isn't a plane with one sample. What
+/// has no fact holds floats and is one, or a cube or several planes, which shaders always say themselves.
+/// That a texture is a plane is a fact too, for a shader that looks into something else.
 @derive(Copy, Eq, Hash)
-struct Fact { about: About, index: u32, number: gfx.Number, buffer: bool = false }
+struct Fact { about: About, index: u32, number: gfx.Number, form: BoundForm = .Plane }
 
 @derive(Copy, Eq, Hash)
-enum About { Attribute, Color, VertexTexture, FragmentTexture, ComputeTexture, VertexImage, FragmentImage, ComputeImage }
+enum BoundForm { Plane, Samples, Line, Volume, Buffer }
+
+fn form_of(t: gfx.Texture) -> BoundForm {
+    match t.form {
+        .Line => .Line
+        .Plane => if t.samples > 1 { .Samples } else { .Plane }
+        .Volume => .Volume
+    }
+}
+
+/// How a shader sees a texture of this form that it says nothing else about.
+priv fn view_for(f: BoundForm) -> Option<spirv.View> {
+    match f {
+        .Plane => .Some(spirv.View { shape: .Plane })
+        .Samples => .Some(spirv.View { shape: .Plane, multisampled: true })
+        .Line => .Some(spirv.View { shape: .Line })
+        .Volume => .Some(spirv.View { shape: .Volume })
+        .Buffer => .Some(spirv.View { shape: .Buffer })
+    }
+}
+
+priv fn BoundForm.fits(f: BoundForm, t: gfx.TextureSlot) -> bool {
+    match f {
+        .Plane | .Samples => t.multisampled == (f == .Samples) && !(t.shape is .Line | .Lines | .Volume | .Buffer)
+        .Line => t.shape is .Line | .Lines
+        .Volume => t.shape is .Volume
+        .Buffer => t.shape is .Buffer
+    }
+}
+
+@derive(Copy, Eq, Hash)
+enum About { Attribute, Color, VertexTexture, FragmentTexture, ComputeTexture, VertexImage, FragmentImage, ComputeImage, AlphaTest }
+
+/// The fragment shader's constant buffer for an alpha test: the number to compare with, and what a
+/// pixel needs to stay, from 0 for never to 7 for always. Programs are translated for the second.
+pub const ALPHA_TEST: u32 = 31
+const ALWAYS: u32 = 7
+
+fn alpha_test(bytes: [u8]) -> Vec<Fact> {
+    let compare = if bytes.len() >= 8 { std.bytes.load_u32_le(bytes, 4) } else { ALWAYS }
+    if compare >= ALWAYS { [] } else { [Fact { about: .AlphaTest, index: compare, number: .Uint }] }
+}
 
 fn texture_of(stage: gfx.Stage) -> About { match stage { .Vertex => .VertexTexture, .Fragment => .FragmentTexture, .Compute => .ComputeTexture } }
 fn image_of(stage: gfx.Stage) -> About { match stage { .Vertex => .VertexImage, .Fragment => .FragmentImage, .Compute => .ComputeImage } }
@@ -52,6 +94,12 @@ fn image_of(stage: gfx.Stage) -> About { match stage { .Vertex => .VertexImage, 
 /// A program that pkg/gfx can use, a compute shader again as `vertex`. `doubts` says where its meaning isn't certain; `pack` leaves it out.
 @derive(Eq)
 struct Ready { vertex: gfx.Shader, fragment: Option<gfx.Shader>, doubts: Vec<str> = [] }
+
+/// Enough to know what a program uses.
+fn Ready.without_words(r: Ready) -> Ready {
+    let fragment: Option<gfx.Shader> = if r.fragment is .Some(f) { .Some(gfx.Shader { words: [], ..f.clone() }) } else { .None }
+    Ready { vertex: gfx.Shader { words: [], ..r.vertex.clone() }, fragment, doubts: [] }
+}
 
 /// Why a program can't be translated: everything that was found, one problem to a line.
 struct Refused { why: str }
@@ -73,18 +121,22 @@ fn translate(s: Source, facts: [Fact], floats: u32) -> Ready fails { Refused } {
     let problems: Vec<str> = []
     let doubts: Vec<str> = []
     let first: gfx.Stage = if s.compute.is_some() { .Compute } else { .Vertex }
-    let vertex = translate_one(s, first, facts, floats, mut problems, mut doubts)
-    let fragment = if s.fragment.is_empty() { Option<gfx.Shader>.None } else { translate_one(s, .Fragment, facts, floats, mut problems, mut doubts) }
+    let (later_problems, later_doubts): (Vec<str>, Vec<str>) = ([], [])
+    let fragment = if s.fragment.is_empty() { Option<gfx.Shader>.None } else { translate_one(s, .Fragment, [], facts, floats, mut later_problems, mut later_doubts) }
+    let read_later = if fragment is .Some(f) { [i.location for i in f.inputs] } else { [] }
+    let vertex = translate_one(s, first, read_later, facts, floats, mut problems, mut doubts)
+    for p in later_problems { problems.push(p.clone()) }
+    for d in later_doubts { doubts.push(d.clone()) }
     if problems.is_empty() && vertex is .Some(v) { return Ready { vertex: v.clone(), fragment, doubts } }
     fail Refused { why: std.text.join(problems, "\n") }
 }
 
 /// Adds what is wrong to `problems`, and what may be to `doubts`.
-priv fn translate_one(s: Source, stage: gfx.Stage, facts: [Fact], floats: u32, mut problems: Vec<str>, mut doubts: Vec<str>) -> Option<gfx.Shader> {
+priv fn translate_one(s: Source, stage: gfx.Stage, read_later: Vec<u32>, facts: [Fact], floats: u32, mut problems: Vec<str>, mut doubts: Vec<str>) -> Option<gfx.Shader> {
     let name = match stage { .Vertex => "vertex shader", .Fragment => "fragment shader", .Compute => "compute shader" }
     let compute: Option<maxwell.Compute> = if s.compute is .Some(l) { .Some(maxwell.Compute { size: l.size, shared_bytes: l.shared_bytes, scratch_bytes: l.scratch_bytes }) } else { .None }
     let (code, at) = if stage == .Fragment { (s.fragment.clone(), s.fragment_constants) } else { (s.vertex.clone(), s.vertex_constants) }
-    let o = maxwell.Options { signed_depth: s.signed_depth, compute, constants: own_constants(code, at), ..options(stage, facts, floats) }
+    let o = maxwell.Options { signed_depth: s.signed_depth, read_later: read_later.clone(), compute, constants: own_constants(code, at), ..options(stage, facts, floats) }
     let s = try { maxwell.translate(code, o)? } catch {
         maxwell.Refused { problems: found } => {
             for p in found { problems.push(line(name, p)) }
@@ -112,16 +164,18 @@ fn float_bits(can: gfx.Abilities) -> u32 {
 }
 
 priv fn options(stage: gfx.Stage, facts: [Fact], floats: u32) -> maxwell.Options {
-    let buffer: Option<spirv.View> = .Some(spirv.View { shape: .Buffer })
+    let alpha_test: Option<maxwell.AlphaTest> = .None
+    if stage == .Fragment { for f in facts { if f.about == .AlphaTest { alpha_test = .Some(maxwell.AlphaTest { compare: f.index, bank: ALPHA_TEST }) } } }
     maxwell.Options {
         // pkg/gfx has a descriptor set for each stage.
         set: if stage == .Fragment { 1 } else { 0 }
         attributes: [to_maxwell(number_of(facts, .Attribute, n)) for n in 0..32u32]
         colors: [to_maxwell(number_of(facts, .Color, n)) for n in 0..8u32]
-        textures: [maxwell.TextureFact { handle: handle_of(f.index), number: to_maxwell(f.number), view: if f.buffer { buffer } else { .None } } for f in facts if f.about == texture_of(stage)]
+        textures: [maxwell.TextureFact { handle: handle_of(f.index), number: to_maxwell(f.number), view: view_for(f.form) } for f in facts if f.about == texture_of(stage)]
         images: [maxwell.ImageFact { handle: handle_of(f.index), number: to_maxwell(f.number) } for f in facts if f.about == image_of(stage)]
         floats: maxwell.FloatControls { flushes_denormals: floats & 1 != 0, keeps_denormals: floats & 2 != 0, keeps_special: floats & 4 != 0 }
         storage_alignment: gfx.STORAGE_ALIGNMENT.to_u32()
+        alpha_test
     }
 }
 
@@ -253,18 +307,20 @@ fn matters(f: Fact, r: Ready, compute: bool) -> bool {
     let first: gfx.Stage = if compute { .Compute } else { .Vertex }
     if f.about == .Attribute { return !compute && r.vertex.inputs.any({ p => p.location == f.index }) }
     if f.about == .Color { return r.fragment is .Some(s) && s.outputs.any({ p => p.location == f.index }) }
+    if f.about == .AlphaTest { return r.fragment is .Some(s) && s.outputs.any({ p => p.location == 0 }) }
     if uses(r.vertex, first, f) { return true }
     r.fragment is .Some(s) && uses(s, .Fragment, f)
 }
 
 priv fn uses(s: gfx.Shader, stage: gfx.Stage, f: Fact) -> bool {
-    if f.about == texture_of(stage) { return s.textures.any({ t => t.slot == f.index }) }
+    if f.about == texture_of(stage) { return s.textures.any({ t => t.slot == f.index && (f.number != .Float || !f.form.fits(t)) }) }
     f.about == image_of(stage) && s.images.any({ i => i.slot == f.index })
 }
 
 // Results as bytes, for files and for handing them to the render thread.
 
 priv const NUMBERS: [gfx.Number; 3] = [.Float, .Int, .Uint]
+priv const FORMS: [BoundForm; 5] = [.Plane, .Samples, .Line, .Volume, .Buffer]
 priv const TEXTURE_SHAPES: [gfx.TextureShape; 8] = [.Plane, .Layers, .Cube, .Line, .Lines, .Volume, .Cubes, .Buffer]
 priv const RAW_FORMATS: [Option<gfx.Format>; 7] = [.None, .Some(.R8Uint), .Some(.R16Uint), .Some(.R32Uint), .Some(.R32Sint), .Some(.Rg32Uint), .Some(.Rgba32Uint)]
 
@@ -339,13 +395,13 @@ priv fn cache_name(s: Source, facts: [Fact], floats: u32) -> str {
     let all = std.bytes.Bytes.new()
     for n in [VERSION, floats | (if s.signed_depth { 0x8000_0000 } else { 0 }), s.vertex.len().to_u32(), facts.len().to_u32(), one_bit(s.compute.is_some()), s.vertex_constants.to_u32(), s.fragment_constants.to_u32()] { all.push_u32_le(n) }
     if s.compute is .Some(l) { for n in [l.size[0], l.size[1], l.size[2], l.shared_bytes, l.scratch_bytes] { all.push_u32_le(n) } }
-    for f in facts { for n in [place_in(ABOUTS, f.about), f.index, place_in(NUMBERS, f.number), one_bit(f.buffer)] { all.push_u32_le(n) } }
+    for f in facts { for n in [place_in(ABOUTS, f.about), f.index, place_in(NUMBERS, f.number), place_in(FORMS, f.form)] { all.push_u32_le(n) } }
     all.push_bytes(s.vertex)
     all.push_bytes(s.fragment)
     std.enc.hex_32(std.crypto.sha256(all))
 }
 
-priv const ABOUTS: [About; 8] = [.Attribute, .Color, .VertexTexture, .FragmentTexture, .ComputeTexture, .VertexImage, .FragmentImage, .ComputeImage]
+priv const ABOUTS: [About; 9] = [.Attribute, .Color, .VertexTexture, .FragmentTexture, .ComputeTexture, .VertexImage, .FragmentImage, .ComputeImage, .AlphaTest]
 
 /// What an earlier run left, if the file is whole.
 priv fn load_translation(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -356,18 +412,19 @@ priv fn load_translation(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     .Some(bytes)
 }
 
-/// A program that can't be kept is only translated again next time.
-priv fn store_translation(path: str, bytes: [u8]) needs { std.sys.Fs } {
+/// Answers whether that worked. A program that can't be kept is only translated again next time.
+priv fn store_translation(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let file = std.bytes.Bytes.new()
     file.push_bytes(std.crypto.sha256(bytes))
     file.push_bytes(bytes)
-    let _ = try std.sys.Fs.write_atomic(path, file)
+    (try std.sys.Fs.write_atomic(path, file)).is_ok()
 }
 
 struct Translated {
     packed: Vec<u8>
-    /// Whether it was in the folder.
+    /// Whether it was in the folder, and whether it is now.
     known: bool
+    kept: bool
     doubts: Vec<str>
 }
 
@@ -375,9 +432,9 @@ struct Translated {
 /// doubts isn't kept, so that every run speaks of them.
 fn translated(s: Source, facts: [Fact], floats: u32, folder: str) -> Translated needs { std.sys.Fs } fails { Refused } {
     let path = "$folder/${cache_name(s, facts, floats)}.shader"
-    if !folder.is_empty() && load_translation(path) is .Some(found) { return Translated { packed: found.clone(), known: true, doubts: [] } }
+    if !folder.is_empty() && load_translation(path) is .Some(found) { return Translated { packed: found.clone(), known: true, kept: true, doubts: [] } }
     let r = translate(s, facts, floats)?
     let packed = pack(r)
-    if !folder.is_empty() && r.doubts.is_empty() { store_translation(path, packed) }
-    Translated { packed, known: false, doubts: r.doubts.clone() }
+    let kept = !folder.is_empty() && r.doubts.is_empty() && store_translation(path, packed)
+    Translated { packed, known: false, kept, doubts: r.doubts.clone() }
 }

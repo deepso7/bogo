@@ -1,0 +1,168 @@
+/// Virtual pools: addresses that get memory later, in pages, from other pools.
+///
+/// A virtual pool has a range of addresses that nobody can read, so that its addresses are like no
+/// others, and a table with the memory behind each page. Lists are recorded with those addresses.
+/// When one is submitted, they become the ones of the memory. So what is seen through two pools is
+/// the same for the GPU, and a list keeps the pages it was submitted with.
+namespace switch.nvn
+
+/// The table has the address behind each page, or 0.
+@repr(C) @derive(Copy)
+priv struct VirtualPool { at: u64, bytes: u64, table: u64 }
+
+/// After a lock: the addresses between which all virtual pools were so far, and how many there were at
+/// most. They only ever grow, so most addresses need no lock.
+@repr(C) @derive(Copy)
+priv struct VirtualBounds { start: u64, end: u64, count: u64 }
+
+priv const VIRTUAL_BOUNDS: u64 = 64
+/// The pools follow, and those with an address of 0 are free.
+priv const FIRST_VIRTUAL: u64 = 128
+priv const MAX_VIRTUAL: u64 = 1024
+priv const PAGE: u64 = 0x1000
+/// The largest that makes sense: the addresses a phone has are few.
+priv const MOST_VIRTUAL: u64 = 1 << 36
+
+fn new_virtual_pools() -> u64 needs { host.C } fails { host.Error } {
+    let all = host.allocate(FIRST_VIRTUAL + MAX_VIRTUAL * std.mem.size_of<VirtualPool>())?
+    if host.C.mutex_init(all, 0) != 0 { fail host.bad("can't make a lock") }
+    all
+}
+
+priv fn Call.virtual_pools(c: Call) -> u64 needs { std.Unsafe } { host.at<Shared>(c.shared).read().virtual_pools }
+
+priv fn virtual_pool(all: u64, k: u64) -> std.ffi.MutPtr<VirtualPool> needs { std.Unsafe } { host.at<VirtualPool>(all + FIRST_VIRTUAL + k * std.mem.size_of<VirtualPool>()) }
+
+/// The address of a new virtual pool, or 0.
+fn Call.add_virtual(c: Call, bytes: u64) -> u64 needs { Native } {
+    if bytes == 0 || bytes > MOST_VIRTUAL { return 0 }
+    let whole = image.align_up(bytes, image.HOST_PAGE)
+    let at = host.reserve(whole) ?? { return 0 }
+    let table = host.allocate(whole / PAGE * 8) ?? {
+        let _ = host.C.munmap(at, whole)
+        return 0
+    }
+    let all = c.virtual_pools()
+    let _ = host.C.mutex_lock(all)
+    let free = [k for k in 0..MAX_VIRTUAL if virtual_pool(all, k).read().at == 0]
+    if !free.is_empty() {
+        virtual_pool(all, free[0]).write(VirtualPool { at, bytes: whole, table })
+        let b = host.at<VirtualBounds>(all + VIRTUAL_BOUNDS).read()
+        host.at<VirtualBounds>(all + VIRTUAL_BOUNDS).write(VirtualBounds {
+            start: if b.count == 0 { at } else { std.num.min(b.start, at) }, end: std.num.max(b.end, at + whole), count: std.num.max(b.count, free[0] + 1)
+        })
+    }
+    let _ = host.C.mutex_unlock(all)
+    if !free.is_empty() { return at }
+    let _ = host.C.munmap(at, whole)
+    let _ = host.C.munmap(table, whole / PAGE * 8)
+    0
+}
+
+/// Lists that were submitted don't need it any more.
+fn Call.drop_virtual(c: Call, at: u64) needs { Native } {
+    let all = c.virtual_pools()
+    let _ = host.C.mutex_lock(all)
+    for k in 0..MAX_VIRTUAL {
+        let v = virtual_pool(all, k).read()
+        if v.at != at { continue }
+        virtual_pool(all, k).write(VirtualPool { at: 0, bytes: 0, table: 0 })
+        let _ = host.C.munmap(v.at, v.bytes)
+        let _ = host.C.munmap(v.table, v.bytes / PAGE * 8)
+        break
+    }
+    let _ = host.C.mutex_unlock(all)
+}
+
+/// `NVNmappingRequest`. Without a pool, the pages lose their memory. From dm/gfx/nvn/hle_nvn.c of
+/// nxnative; see NOTICE.
+@repr(C) @derive(Copy)
+struct Mapping { pool: u64, from: u64, to: u64, bytes: u64, storage_class: u64 }
+
+/// `nvnMemoryPoolMapVirtual(pool, count, requests)`
+fn Call.map_virtual(c: Call) -> u64 needs { Native } {
+    let p = host.at<Pool>(c.arg(0)).read()
+    if p.flags & POOL_VIRTUAL == 0 || p.at == 0 { return 0 }
+    let all = c.virtual_pools()
+    let _ = host.C.mutex_lock(all)
+    let v = find_virtual(all, p.at)
+    // The program can write to the object, and use a copy of it after the pool is gone.
+    let good = v.bytes != 0 && v.at == p.at && p.bytes <= v.bytes
+    for k in 0..if good { c.int(1).to_u64() } else { 0 } {
+        let m = host.at<Mapping>(c.arg(2)).read_at(k)
+        let from = if m.pool == 0 { Pool { at: 0, bytes: std.u64.MAX, flags: 0 } } else { host.at<Pool>(m.pool).read() }
+        let fits = m.to <= p.bytes && m.bytes <= p.bytes - m.to && (m.pool == 0 || from.at != 0 && from.flags & POOL_VIRTUAL == 0 && m.from <= from.bytes && m.bytes <= from.bytes - m.from)
+        if !fits || (m.to | m.bytes | m.from) % PAGE != 0 {
+            good = false
+            break
+        }
+        for n in 0..m.bytes / PAGE { host.at<u64>(v.table).write_at(m.to / PAGE + n, if m.pool == 0 { 0 } else { from.at + m.from + n * PAGE }) }
+    }
+    let _ = host.C.mutex_unlock(all)
+    if !good { c.warn(NOTE_POOL, "a program put pages in a virtual pool that don't fit") }
+    if good { 1 } else { 0 }
+}
+
+/// The virtual pool that has the address, or one of 0 bytes.
+priv fn find_virtual(all: u64, at: u64) -> VirtualPool needs { std.Unsafe } {
+    for k in 0..host.at<VirtualBounds>(all + VIRTUAL_BOUNDS).read().count {
+        let v = virtual_pool(all, k).read()
+        if v.at != 0 && at >= v.at && at - v.at < v.bytes { return v }
+    }
+    VirtualPool { at: 0, bytes: 0, table: 0 }
+}
+
+/// Where the memory behind an address is, and how many of the bytes follow each other there. An address
+/// outside of virtual pools stands for itself, and one without memory is 0.
+fn Call.behind(c: Call, at: u64, bytes: u64) -> (u64, u64) needs { Native } {
+    let all = c.virtual_pools()
+    let b = host.at<VirtualBounds>(all + VIRTUAL_BOUNDS).read()
+    if at < b.start || at >= b.end { return (at, bytes) }
+    let _ = host.C.mutex_lock(all)
+    let v = find_virtual(all, at)
+    let out = if v.bytes == 0 { (at, bytes) } else { behind_pages(v, at - v.at, std.num.min(bytes, v.bytes - (at - v.at))) }
+    let _ = host.C.mutex_unlock(all)
+    out
+}
+
+priv fn behind_pages(v: VirtualPool, offset: u64, bytes: u64) -> (u64, u64) needs { std.Unsafe } {
+    let table = host.at<u64>(v.table)
+    let first = table.read_at(offset / PAGE)
+    if first == 0 { return (0, 0) }
+    let known = PAGE - offset % PAGE
+    let page = offset / PAGE + 1
+    while known < bytes && table.read_at(page) == first + known + offset % PAGE {
+        known += PAGE
+        page += 1
+    }
+    (first + offset % PAGE, std.num.min(known, bytes))
+}
+
+/// The address of memory that must be there as a whole. If it isn't, that's said, and nothing finds the
+/// address that is answered.
+fn Call.real(c: Call, at: u64, bytes: u64) -> u64 needs { Native } {
+    let (found, known) = c.behind(at, bytes)
+    if known >= bytes { return found }
+    if found == 0 { c.missing(NOTE_POOL, 1) { "memory of a virtual pool that has no pages" } } else { c.missing(NOTE_POOL, 2) { "$bytes bytes of a virtual pool whose pages don't follow each other" } }
+    0
+}
+
+/// The same for a buffer, of which the first part may do.
+fn Call.real_part(c: Call, b: Constants) -> Constants needs { Native } {
+    let (at, bytes) = c.behind(b.at, b.bytes)
+    Constants { at, bytes }
+}
+
+fn Call.real_span(c: Call, at: u64, bytes: u64) -> gfx.Span needs { Native } { gfx.Span { at: c.real(at, bytes), bytes } }
+
+fn Call.real_texture(c: Call, t: gfx.Texture) -> gfx.Texture needs { Native } {
+    let (at, known) = c.behind(t.at, 1)
+    // Only a texture in a virtual pool has to be measured.
+    if known != 0 && at == t.at { return t }
+    let bytes = storage_bytes(t) ?? { 1 }
+    gfx.Texture { at: c.real(t.at, bytes), ..t }
+}
+
+fn Call.real_slice(c: Call, s: gfx.Slice) -> gfx.Slice needs { Native } { gfx.Slice { texture: c.real_texture(s.texture), ..s } }
+
+fn Call.real_view(c: Call, v: gfx.View) -> gfx.View needs { Native } { gfx.View { texture: c.real_texture(v.texture), ..v } }

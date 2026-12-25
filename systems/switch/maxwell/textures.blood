@@ -60,6 +60,24 @@ priv fn Emitter.view(e: Emitter, h: Handle, i: Instruction) -> spirv.View {
     v
 }
 
+/// The view of what is really there, if the caller says so and it isn't what the shader looks into. Cubes
+/// and layers are planes to the caller, and only the shader knows how it wants to see them.
+priv fn Emitter.other_view(e: Emitter, h: Handle, v: spirv.View) -> Option<spirv.View> {
+    let given = e.fact(h)?.view?
+    let alike = given.shape == v.shape || given.shape is .Plane && v.shape is .Cube
+    if alike && given.multisampled == v.multisampled { .None } else { .Some(given) }
+}
+
+/// Programs leave textures of another shape where a shader reads one whose value it then doesn't use.
+/// No Vulkan view fits both, so such reads give 0.
+priv fn Emitter.reads_nothing(mut e: Emitter, l: Lookup, to: [u32]) -> bool {
+    let .Some(given) = e.other_view(l.handle, l.view) else { return false }
+    e.doubts.push(Error { at: e.at, why: "looks into a ${l.view.shape} where a ${given.shape} is bound, which gives 0" })
+    let zero = e.n(0)
+    for r in to { e.write(r, zero) }
+    true
+}
+
 /// A lookup with nothing but a place, whose registers come from `c`.
 priv fn Emitter.place(e: Emitter, handle: Handle, view: spirv.View, mut c: Cursor) -> Lookup fails { Error } {
     let layer: Option<u32> = if view.layered { .Some(e.next(mut c)?) } else { .None }
@@ -360,6 +378,7 @@ priv fn Emitter.offset(mut e: Emitter, r: u32, count: u32, bits: u32, first: u32
 fn Emitter.texture(mut e: Emitter, i: Instruction) fails { Error } {
     let l = e.lookup(i)?
     let (parts, to) = e.results(i)?
+    if e.reads_nothing(l, to) { return }
     let gathers = i.op is .Tld4 | .Tld4s
     if l.reference is .Some(_) && !gathers && parts != [0u32] { fail e.refuse("a depth comparison with several results isn't supported") }
     let (color, number) = match i.op {
@@ -465,13 +484,15 @@ priv fn Emitter.gather(mut e: Emitter, l: Lookup, component: u32) -> (spirv.Id, 
 }
 
 /// The view and value of the texture or image that a query is about, and whether it's an image. The
-/// instruction doesn't say what it is, but other uses do. Without any, a texture whose width and height
-/// are asked for is taken for a plane, as nearly all are. If it's another shape or has several samples,
-/// pkg/gfx refuses the draw, so nothing is drawn wrong.
+/// instruction doesn't say what it is, but other uses do, or the caller. Without any, a texture whose
+/// width and height are asked for is taken for a plane, as nearly all are. If it's another shape or has
+/// several samples, pkg/gfx refuses the draw, so nothing is drawn wrong.
 priv fn Emitter.queried(mut e: Emitter, i: Instruction, h: Handle) -> (spirv.View, spirv.Id, bool) fails { Error } {
-    let view: Option<spirv.View> = if e.fact(h) is .Some(f) { f.view } else { .None }
-    if view is .None { for v in e.views { if v.0 == h { view = .Some(v.1) } } }
+    let given: Option<spirv.View> = if e.fact(h) is .Some(f) { f.view } else { .None }
+    let view: Option<spirv.View> = if given is .Some(v) && v.shape is .Buffer { given } else { .None }
+    if view is .None { for v in e.views { if v.0 == h && e.other_view(h, v.1) is .None { view = .Some(v.1) } } }
     let as_image = e.image_uses.any({ u => u.0 == h })
+    if view is .None && !as_image { view = given }
     if view is .None && !as_image && i.get(.Kind) == 1 && i.get(.Mask) & 6 == 2 {
         e.doubts.push(Error { at: e.at, why: "asks for the size of a texture that nothing else says the shape of, taken for two-dimensional with one sample" })
         view = .Some(spirv.View { shape: .Plane })
@@ -531,6 +552,7 @@ fn Emitter.tmml(mut e: Emitter, i: Instruction) fails { Error } {
     if e.header.stage != .Fragment { fail e.refuse("TMML outside a fragment shader") }
     let l = e.long_lookup(i)?
     let (parts, to) = e.results(i)?
+    if e.reads_nothing(l, to) { return }
     let (texture, _, _) = e.sampler(l.handle, l.view, false)
     let f = e.m.f32_type()
     let values = [e.float_register(r) for r in l.at]

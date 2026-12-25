@@ -19,6 +19,8 @@ struct Image {
     /// Guest memory as it was when the image was last brought up to date.
     shadow: u64
     fresh: bool
+    /// Whether its contents were given up because something else was drawn there.
+    lost: bool
     /// The last submission that compared guest memory, and the last that used the image.
     checked: u64
     used: u64
@@ -28,7 +30,7 @@ struct Image {
 @derive(Copy, Eq)
 struct Use { layout: u32, stages: u32, access: u32, writes: bool = false }
 
-priv const UNUSED: Use = Use { layout: vk.IMAGE_LAYOUT_UNDEFINED, stages: vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, access: 0 }
+const UNUSED: Use = Use { layout: vk.IMAGE_LAYOUT_UNDEFINED, stages: vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, access: 0 }
 const SHADER_STAGES: u32 = vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT
 const SAMPLED: Use = Use {
     layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -54,6 +56,17 @@ const DEPTH_USE: Use = Use {
     layout: vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
     stages: vk.PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
     access: vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, writes: true
+}
+/// Both a target and a texture, but not in the same level or layer. `GENERAL` is the only layout for that.
+const DRAWN_AND_SAMPLED: Use = Use {
+    layout: vk.IMAGE_LAYOUT_GENERAL, stages: SAMPLED.stages | DRAWN_TO.stages | DEPTH_USE.stages
+    access: SAMPLED.access | DRAWN_TO.access | DEPTH_USE.access, writes: true
+}
+/// A depth target that is only compared with, so that shaders can read it at the same time. The pass
+/// still stores it when it ends, which counts as writing.
+const DEPTH_READ: Use = Use {
+    layout: vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, stages: SHADER_STAGES | DEPTH_USE.stages
+    access: vk.ACCESS_SHADER_READ_BIT | DEPTH_USE.access, writes: true
 }
 
 @derive(Copy, Eq)
@@ -89,9 +102,27 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false) -> u64 needs { Nati
     let texture = Texture { format: t.format.plain(), ..t }
     let known = g.known.lookup(texture)
     let k = if known is .Some(n) { n } else { g.add_image(texture)? }
-    g.settle(g.images[k].span, .Some(texture), replaced)?
-    g.refresh_image(k, replaced)?
+    // The rest of an array or the other levels aren't replaced by drawing to one of them.
+    let all = replaced && t.levels == 1 && t.layers == 1 && t.depth == 1
+    // This can end the submission, which does the clears that wait. If they are for this image, they
+    // would be lost when it's read from guest memory afterwards.
+    let (colors, depth, stencil) = (g.state.clear_colors, g.state.clear_depth, g.state.clear_stencil)
+    g.state.forget_clears()
+    let result = try g.update_image(k, texture, all)
+    g.state.clear_colors = colors
+    g.state.clear_depth = depth
+    g.state.clear_stencil = stencil
+    result?
     k
+}
+
+priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool) needs { Native, Tiling } fails { Error } {
+    let span = g.images[k].span
+    g.fetch_buffers(span)?
+    g.finish_landings(span, true)?
+    if !replaced && g.take_over(k)? { return }
+    g.settle_images(span, .Some(texture), replaced)?
+    g.refresh_image(k, replaced)?
 }
 
 fn Texture.can_be_cube(t: Texture) -> bool { t.form is .Plane && t.samples == 1 && t.width == t.height && t.layers >= 6 }
@@ -118,9 +149,12 @@ priv fn Device.check_size(d: Device, t: Texture, format: Format) fails { Error }
     if t.samples > 1 && samples & t.samples == 0 { fail bad("this GPU has no $format textures with ${t.samples} samples") }
 }
 
+/// Where a texture is in guest memory.
+fn Texture.span(t: Texture) -> Span needs { Tiling } fails { Error } { Span { at: t.at, bytes: t.places()?.layer_bytes * t.layers.to_u64() } }
+
 priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fails { Error } {
     let places = t.places()?
-    let span = Span { at: t.at, bytes: places.layer_bytes * t.layers.to_u64() }
+    let span = t.span()?
     g.drop_old_images(span)
     let format = g.d.stored(t.format)?
     g.d.check_size(t, format)?
@@ -162,7 +196,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     let count = t.layers.to_u64() * t.levels.to_u64()
     let image = Image {
         live: true, texture: t, places, span, handle, piece, format, uses: [UNUSED for _ in 0..count], views: [], storage
-        shadow, fresh: true, checked: 0, used: 0
+        shadow, fresh: true, lost: false, checked: 0, used: 0
     }
     let k: u64 = 0
     while k < g.images.len() && g.images[k].live { k += 1 }
@@ -205,34 +239,40 @@ fn Gpu.storage_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fai
 }
 
 /// Whether guest memory for one level still is what the image was made from.
-priv fn Gpu.is_same(g: Gpu, k: u64, at: u64, bytes: u64) -> bool needs { C } {
+fn Gpu.is_same(g: Gpu, k: u64, at: u64, bytes: u64) -> bool needs { C } {
     C.compare(g.host(g.images[k].span.at) + at, g.images[k].shadow + at, bytes) == 0
 }
 
 /// Copies levels the guest changed since the last time.
-priv fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling } fails { Error } {
-    if g.images[k].checked == g.submission { return }
-    g.images[k].checked = g.submission
+fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling } fails { Error } {
+    let fresh = g.images[k].fresh || g.images[k].lost && !replaced
+    g.images[k].lost = false
+    if g.images[k].checked == g.round && !fresh { return }
+    let looked = g.images[k].checked != 0
+    g.images[k].checked = g.round
+    if looked && !fresh && g.is_quiet(g.images[k].span) { return }
     let t = g.images[k].texture
     if t.samples > 1 {
         if g.images[k].fresh { g.clear_new(k) }
         g.images[k].fresh = false
         return
     }
-    let fresh = g.images[k].fresh
     g.images[k].fresh = false
-    // The rest of an array or the other levels aren't replaced by drawing to one of them.
-    let skip = replaced && t.levels == 1 && t.layers == 1 && t.depth == 1
     let host = g.host(t.at)
+    let (start, before) = (g.now(), g.work.texturing)
     for layer in 0..t.layers {
         for level in 0..t.levels {
             let l = g.images[k].places.levels[level]
             let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
-            if !fresh && g.is_same(k, at, l.bytes) { continue }
+            if !fresh {
+                g.work.compared += l.bytes
+                if g.is_same(k, at, l.bytes) { continue }
+            }
             let _ = C.copy(g.images[k].shadow + at, host + at, l.bytes)
-            if !skip { g.upload(k, level, layer, g.images[k].shadow + at)? }
+            if !replaced { g.upload(k, level, layer, g.images[k].shadow + at)? }
         }
     }
+    g.work.comparing += g.now() - start - (g.work.texturing - before)
 }
 
 /// Where to record a copy that something recorded earlier in this submission mustn't see.
@@ -246,9 +286,12 @@ priv fn Gpu.upload(mut g: Gpu, k: u64, level: u32, layer: u32, from: u64) needs 
     let commands = g.upload_commands(g.images[k].used)?
     let t = g.images[k].texture
     let l = g.images[k].places.levels[level]
+    let start = g.now()
     let rows: Vec<u8> = []
     untile(t, l, read_bytes(from, l.bytes), mut rows)
     g.fill_image(commands, k, Patch { level, layer, area: Area { width: l.width, height: l.height }, slices: l.depth }, rows)?
+    g.work.textures += l.bytes
+    g.work.texturing += g.now() - start
 }
 
 /// What a copy moves. In a volume, `layer` is the first slice.
@@ -270,7 +313,7 @@ fn Gpu.fill_image(mut g: Gpu, commands: u64, k: u64, p: Patch, rows: [u8]) needs
 }
 
 /// One copy, or two for depth and stencil.
-priv fn Gpu.buffer_copies(g: Gpu, k: u64, offset: u64, p: Patch) -> Vec<vk.BufferImageCopy> {
+fn Gpu.buffer_copies(g: Gpu, k: u64, offset: u64, p: Patch) -> Vec<vk.BufferImageCopy> {
     let (t, stored) = (g.images[k].texture, g.images[k].format)
     let volume = t.form is .Volume
     let one = vk.BufferImageCopy {
@@ -441,8 +484,8 @@ fn Gpu.keep(mut g: Gpu, s: Slice) needs { Native, Tiling } fails { Error } {
     g.expect(Landing { span: NOWHERE, what: .Keep(f) })
 }
 
-/// Gives guest memory the contents of an image, and waits for that. Contents that can't be the
-/// guest's stay with the GPU.
+/// Gives guest memory the contents of an image once this submission is done. Contents that can't be
+/// the guest's stay with the GPU.
 fn Gpu.write_back(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
     if !g.images[k].can_return() { return }
     let t = g.images[k].texture
@@ -453,20 +496,36 @@ fn Gpu.write_back(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
             g.expect(Landing { span: g.images[k].span, what: .Level { from, image: k, level, layer } })
         }
     }
-    let now = g.submission
-    g.flush()?
-    g.finish(now)?
 }
 
 /// Writes a level to guest memory, unless the guest has written there itself since.
 fn Gpu.land_level(mut g: Gpu, from: Fetched, k: u64, level: u32, layer: u32) needs { Native, Tiling } {
+    let before = g.now()
     let l = g.images[k].places.levels[level]
     let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
-    if !g.is_same(k, at, l.bytes) { return }
+    if !g.is_same(k, at, l.bytes) {
+        g.images[k].checked = 0
+        return
+    }
     let bytes = read_bytes(g.images[k].shadow + at, l.bytes)
     tile(g.images[k].texture, l, from.rows(), mut bytes)
     let _ = C.copy_in(g.images[k].shadow + at, bytes)
-    let _ = C.copy_in(g.host(g.images[k].span.at) + at, bytes)
+    let start = g.images[k].span.at + at
+    let _ = C.copy_in(g.host(start), bytes)
+    // Newer images here must not take this for something the guest wrote.
+    let newer = g.ahead.clone()
+    let found = false
+    for n in g.leaving {
+        if found { newer.push(n) }
+        found = found || n == k
+    }
+    for n in newer {
+        let s = g.images[n].span
+        let (from, to) = (std.num.max(s.at, start), std.num.min(s.end(), start + l.bytes))
+        if from < to && g.images[n].texture.samples == 1 { let _ = C.copy(g.images[n].shadow + (from - s.at), g.host(from), to - from) }
+    }
+    g.work.returned += l.bytes
+    g.work.returning += g.now() - before
 }
 
 // Copies the guest asks for.
@@ -474,7 +533,7 @@ fn Gpu.land_level(mut g: Gpu, from: Fetched, k: u64, level: u32, layer: u32) nee
 fn Gpu.copy_to_texture(mut g: Gpu, from: Pixels, to: Slice, area: Area) needs { Native, Tiling } fails { Error } {
     let f = to.texture.format.storage()
     g.settle(from.span(to.texture.format, area), .None)?
-    let k = g.image(to.texture)?
+    let k = g.image(to.texture, to.is_all(area))?
     g.leave_pass()?
     let row_bytes = (blocks(area.width, f.width) * f.bytes).to_u64()
     let rows = std.bytes.Bytes.with_capacity(row_bytes * area.height.to_u64())
@@ -502,7 +561,7 @@ fn Gpu.copy_from_texture(mut g: Gpu, from: Slice, area: Area, to: Pixels) needs 
 
 fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter: Filter, mirror: (bool, bool)) needs { Native, Tiling } fails { Error } {
     let source = g.image(from.texture)?
-    let target = g.image(to.texture)?
+    let target = g.image(to.texture, to.is_all(b))?
     g.leave_pass()?
     let commands = g.commands()
     let aspect = aspects(g.images[source].format)

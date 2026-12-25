@@ -23,13 +23,17 @@ pub struct Abilities {
     /// Whether each colour target can blend in its own way.
     pub separate_blends: bool = false
     pub bias_limit: bool = false
+    pub clamp_depth: bool = false
+    /// The widest lines.
+    pub line_width: f32 = 1.0
+    pub mirror_once: bool = false
     /// The highest version of SPIR-V, as in a module's second word.
     pub spirv: u32 = 0x1_0300
     pub window: bool = false
     /// Whether `WriteCount` gives the number of samples. Otherwise only whether there were any.
     pub exact_counts: bool = false
     /// What shaders can ask for with 32-bit floats: to treat denormals as 0, to keep them, and to keep
-    /// the sign of 0, infinity and NaN.
+    /// the sign of 0, infinity and NaN. Left out if asking breaks something else.
     pub flushes_denormals: bool = false
     pub keeps_denormals: bool = false
     pub keeps_special: bool = false
@@ -246,6 +250,8 @@ fn Device.make_device(mut d: Device, options: Options) needs { Native } fails { 
     let extensions: Vec<u64> = if d.can.window { [d.scratch.text("VK_KHR_swapchain")] } else { [] }
     if robust { extensions.push(d.scratch.text("VK_EXT_robustness2")) }
     if restarts { extensions.push(d.scratch.text("VK_EXT_primitive_topology_list_restart")) }
+    d.can.mirror_once = have.contains("VK_KHR_sampler_mirror_clamp_to_edge")
+    if d.can.mirror_once { extensions.push(d.scratch.text("VK_KHR_sampler_mirror_clamp_to_edge")) }
     let info = d.scratch.put(vk.DeviceCreateInfo {
         p_next: at, queue_create_info_count: 1, p_queue_create_infos: queue
         enabled_extension_count: extensions.len().to_u32(), pp_enabled_extension_names: d.scratch.list(extensions)
@@ -261,6 +267,8 @@ priv fn Device.choose_features(mut d: Device, got: vk.PhysicalDeviceFeatures, op
     d.can.astc = got.texture_compression_astc_ldr == 1 && !options.without_astc
     d.can.separate_blends = got.independent_blend == 1
     d.can.bias_limit = got.depth_bias_clamp == 1
+    d.can.clamp_depth = got.depth_clamp == 1
+    if got.wide_lines == 1 { d.can.line_width = d.limits.line_width_range[1] }
     d.can.exact_counts = got.occlusion_query_precise == 1
     if got.sampler_anisotropy == 1 { d.can.anisotropy = d.limits.max_sampler_anisotropy }
     d.vertex_writes = got.vertex_pipeline_stores_and_atomics == 1
@@ -276,6 +284,7 @@ priv fn Device.choose_features(mut d: Device, got: vk.PhysicalDeviceFeatures, op
         robust_buffer_access: 1
         texture_compression_bc: flag(d.can.bc), texture_compression_astc_ldr: flag(d.can.astc)
         independent_blend: got.independent_blend, depth_bias_clamp: got.depth_bias_clamp
+        depth_clamp: got.depth_clamp, wide_lines: got.wide_lines
         sampler_anisotropy: got.sampler_anisotropy, occlusion_query_precise: got.occlusion_query_precise
         multi_draw_indirect: got.multi_draw_indirect, draw_indirect_first_instance: got.draw_indirect_first_instance
         // For shaders that need them.
@@ -288,14 +297,24 @@ priv fn Device.choose_features(mut d: Device, got: vk.PhysicalDeviceFeatures, op
     }
 }
 
+/// `VK_DRIVER_ID_QUALCOMM_PROPRIETARY`
+priv const QUALCOMM: u32 = 8
+
+/// Whether shaders can ask for denormals to be 0. Qualcomm's driver offers it, but in a fragment shader that
+/// asks, `FragCoord` reads as 0: measured on an Adreno 750 with driver 512.762.24. So nothing asks there,
+/// and the driver decides about denormals.
+fn can_flush(offered: bool, driver: u32) -> bool { offered && driver != QUALCOMM }
+
 /// Drivers with Vulkan 1.2 or later say what shaders can ask of floats.
 priv fn Device.ask_floats(mut d: Device) needs { Native } {
     if d.can.spirv < 0x1_0500 { return }
-    let floats = d.scratch.put(vk.PhysicalDeviceFloatControlsProperties {})
+    let driver = d.scratch.put(vk.PhysicalDeviceDriverProperties {})
+    let floats = d.scratch.put(vk.PhysicalDeviceFloatControlsProperties { p_next: driver })
     let at = d.scratch.put(vk.PhysicalDeviceProperties2 { p_next: floats })
     d.f.get_physical_device_properties2(d.physical, at)
     let got: vk.PhysicalDeviceFloatControlsProperties = load(floats)
-    d.can.flushes_denormals = got.shader_denorm_flush_to_zero_float32 == 1
+    let who: vk.PhysicalDeviceDriverProperties = load(driver)
+    d.can.flushes_denormals = can_flush(got.shader_denorm_flush_to_zero_float32 == 1, who.driver_id)
     d.can.keeps_denormals = got.shader_denorm_preserve_float32 == 1
     d.can.keeps_special = got.shader_signed_zero_inf_nan_preserve_float32 == 1
 }

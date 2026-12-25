@@ -1,0 +1,50 @@
+#version 450
+// Moves one level of a texture between rows without gaps and the arrangement of guest memory, both in
+// the same buffer. The words are in `moves_shader.blood`:
+//
+//     glslc -O --target-env=vulkan1.1 -mfmt=num -o - pkg/gfx/gen/moves.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std140) uniform Job {
+    uint row_bytes, rows;
+    // In words.
+    uint row_words, rows_at;
+    // See `Steps`.
+    uint x_bits, y_bits, block_step, row_step;
+    // Where the level starts and how much of the buffer is guest memory, in bytes. It can start before.
+    uint level_at, guest_bytes;
+    uint to_rows, depth;
+};
+layout(set = 0, binding = 1, std430) buffer Memory { uint words[]; };
+
+uint spread(uint v, uint bits) {
+    uint to = 0u;
+    for (; bits != 0u; bits &= bits - 1u) {
+        if ((v & 1u) != 0u) to |= bits & (~bits + 1u);
+        v >>= 1;
+    }
+    return to;
+}
+
+// Vulkan takes no depth outside 0 to 1.
+uint usable_depth(uint v) { return v > 0x7F800000u ? 0u : min(v, 0x3F800000u); }
+
+void main() {
+    // 16 bytes of a row are always next to each other.
+    uint x = gl_GlobalInvocationID.x * 16u, y = gl_GlobalInvocationID.y;
+    if (y >= rows) return;
+    uint start = level_at + (y >> bitCount(y_bits)) * row_step + (x >> bitCount(x_bits)) * block_step + spread(x, x_bits) + spread(y, y_bits);
+    for (uint k = 0u; k < 16u && x + k < row_bytes; k += 4u) {
+        uint there = start + k;
+        if (there >= guest_bytes) continue;
+        uint guest = there / 4u, row = rows_at + y * row_words + (x + k) / 4u;
+        if (to_rows != 0u) {
+            uint v = words[guest];
+            words[row] = depth != 0u ? usable_depth(v) : v;
+            continue;
+        }
+        uint left = row_bytes - x - k;
+        uint mask = left < 4u ? (1u << (left * 8u)) - 1u : 0xFFFFFFFFu;
+        words[guest] = mask == 0xFFFFFFFFu ? words[row] : (words[guest] & ~mask) | (words[row] & mask);
+    }
+}

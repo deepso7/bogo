@@ -8,6 +8,7 @@ NVN, the Switch's own graphics library, on top of `switch.graphics`. Programs fi
 | `calls.blood` | Every function we have, and what it does with its arguments |
 | `unsupported.blood` | The names of those that do nothing yet |
 | `making.blood` | Devices, pools, textures, samplers and programs |
+| `sparse.blood` | Virtual pools: addresses that get memory later, in pages of other pools |
 | `recording.blood` | Command buffers: records in the program's memory |
 | `submit.blood` | Submitted lists: following what they bind, counters, events, syncs |
 | `drawing.blood` | Draws and dispatches, with the state they need |
@@ -88,7 +89,8 @@ For each feature:
 | Storage buffers | The translator finds the address's place in a constant buffer, and we bind a Vulkan buffer there. Passing raw addresses needs an extension, and would hide from us which memory a shader changes. If the address comes from a game's own buffer nobody says its size, so 64 KB are bound |
 | Compute | The same tables. An indirect dispatch reads its counts on the GPU, but a shader that asks for the counts gets those of the submission |
 | Counters | Samples are counted by the GPU; the time is the CPU's at submission. The GPU's own clock would need a conversion that no game showed a need for |
-| Render conditions | Decided on the CPU when the draw is recorded, if the numbers are there. If the GPU still has them, it draws: too much is seen sooner than a black picture |
+| Render conditions | Decided on the CPU when the draw is recorded, if the numbers are there. If the GPU still has them, a draw goes ahead, as too much is better than a black picture, and a clear waits |
+| Present intervals | The thread that presents waits until the last picture has had its turns of 1/60 second. Counting the screen's own turns would make a program twice as fast on a screen with 120 Hz |
 | Multisampling | Vulkan's own samples and `Resolve`. The samples are never in the program's memory |
 | Separate textures and samplers | The two handles are joined when a draw needs them |
 | Transform feedback | Left out: nothing in nxnative's notes says that either game uses it |
@@ -122,11 +124,12 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 
 ## Not there
 
-- Transform feedback, geometry and tessellation shaders, indirect draws, `DrawTexture`, sparse memory, advanced blending, logic operations and the alpha test.
+- Geometry and tessellation shaders. A program with one is made, but what it would draw is left out.
+- Transform feedback, indirect draws, `DrawTexture`, sparse textures and textures whose pages in a virtual pool are apart, advanced blending and logic operations.
 - Clears of some channels only, scaled or mirrored slices of volumes, shaders that read a stencil, copies between formats of whole numbers and of fractions.
 - Counters other than samples and times. They write zeros.
 - Vertices that stay for more than one instance, 8-bit indices, polygons drawn as lines, more than one viewport.
-- Windows that show a part of a texture, and present intervals above 1.
+- Windows that show a part of a texture.
 - Buffers of texels that don't start at a multiple of 256.
 
 `nvnTextureReadTexels` reads the program's memory. What the GPU drew is only there after a copy to a buffer, or another use of that memory: see `pkg/gfx`.
@@ -144,6 +147,8 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 | Samplers | Shadow comparison, borders, separate handles, and handles in a uniform buffer |
 | Storage and compute | The numbers that 8 threads wrote, from two uniform buffers and the program's constants; an image and a buffer that a later draw reads |
 | Counters and conditions | The number of pixels, times in order, and draws that a condition leaves out |
+| Virtual pools | Textures made before there are pages, pages that change between lists, and requests that don't fit |
+| Getters | What samplers and views were given, and nothing beside it |
 | Events, values, syncs | The numbers in memory after each |
 | Multisampling | Edges through the middle of pixels, averaged from four samples |
 | State | Blend colour, depth offset and range, discarding, strips that start again |

@@ -10,6 +10,10 @@ priv fn Emitter.negate(mut e: Emitter, v: spirv.Id, on: bool) -> spirv.Id {
 /// Adds, and stores the sum and what's said about it. A term marked to be negated has its bits flipped
 /// and one added, or for `CarryIn` only the flip, because the low words' sum already had the one.
 priv fn Emitter.sum(mut e: Emitter, i: Instruction, terms: [(spirv.Id, bool)]) {
+    if !i.has(.CarryIn) && !i.has(.CarryOut) {
+        e.plain_sum(i, terms)
+        return
+    }
     let parts: Vec<spirv.Id> = []
     let ones: u32 = 0
     for (term, minus) in terms {
@@ -23,11 +27,33 @@ priv fn Emitter.sum(mut e: Emitter, i: Instruction, terms: [(spirv.Id, bool)]) {
     let v = parts[0]
     let wraps: Vec<spirv.Id> = []
     for part in parts[1..] {
-        v = e.uint(.IAdd, [v, part])
-        if i.has(.CarryOut) { wraps.push(e.truth(.ULessThan, [v, part])) }
+        if !i.has(.CarryOut) {
+            v = e.uint(.IAdd, [v, part])
+            continue
+        }
+        let (sum, wrapped) = e.add_with_carry(v, part)
+        v = sum
+        wraps.push(wrapped)
     }
     if i.has(.CarryOut) { e.write_flags(i, v, wraps) }
     e.write(i.get(.Dst), v)
+}
+
+/// The same without condition codes, with a real subtraction, which is shorter than flipped bits and 1 more.
+priv fn Emitter.plain_sum(mut e: Emitter, i: Instruction, terms: [(spirv.Id, bool)]) {
+    let sum: Option<spirv.Id> = .None
+    for (term, minus) in terms { if !minus { sum = .Some(if sum is .Some(v) { e.uint(.IAdd, [v, term]) } else { term }) } }
+    let v = sum ?? { e.n(0) }
+    for (term, minus) in terms { if minus { v = e.uint(.ISub, [v, term]) } }
+    e.write(i.get(.Dst), v)
+}
+
+/// A sum, and 1 if it wrapped around.
+priv fn Emitter.add_with_carry(mut e: Emitter, a: spirv.Id, b: spirv.Id) -> (spirv.Id, spirv.Id) {
+    let word = e.m.u32_type()
+    let pair = e.m.pair_type(word)
+    let both = e.m.op(.IAddCarry, pair, [a, b])
+    (e.m.extract(word, both, 0), e.m.extract(word, both, 1))
 }
 
 /// Sets the condition codes if the instruction does.
@@ -37,10 +63,7 @@ fn Emitter.tell(mut e: Emitter, i: Instruction, v: spirv.Id) { if i.has(.CarryOu
 /// so far are.
 priv fn Emitter.write_flags(mut e: Emitter, i: Instruction, v: spirv.Id, wraps: [spirv.Id]) {
     let count = e.n(0)
-    for w in wraps {
-        let one = e.choose(w, 1, 0)
-        count = e.uint(.IAdd, [count, one])
-    }
+    for w in wraps { count = e.uint(.IAdd, [count, w]) }
     let none = e.n(0)
     let zero = e.truth(.IEqual, [v, none])
     let zero_flag = e.zero_flag()
@@ -147,13 +170,12 @@ fn Emitter.iadd3(mut e: Emitter, i: Instruction) fails { Error } {
     if shift != 2 && (i.has(.NegA) || i.has(.NegB)) { fail e.refuse("IADD3.RS of a negated number isn't supported") }
     let x = e.negate(a, i.has(.NegA))
     let y = e.negate(b, i.has(.NegB))
-    let both = e.uint(.IAdd, [x, y])
+    let (both, wrapped) = e.add_with_carry(x, y)
     let sixteen = e.n(16)
     let moved = e.uint(if shift == 2 { .ShiftLeftLogical } else { .ShiftRightLogical }, [both, sixteen])
     if shift != 2 && !(i.has(.PartA) && i.has(.PartB)) {
         // The sum's 33rd bit isn't lost: compilers build the high word of a product on that.
-        let wrapped = e.truth(.ULessThan, [both, x])
-        let top = e.choose(wrapped, 0x1_0000, 0)
+        let top = e.uint(.ShiftLeftLogical, [wrapped, sixteen])
         moved = e.uint(.BitwiseOr, [moved, top])
     }
     e.sum(i, [(moved, false), (c, i.has(.NegC))])

@@ -24,15 +24,18 @@ What to know when recording:
 
 - Guest memory is compared with what the GPU last got, once per submitted list and range. The guest may change it between lists, but not while a list that uses it runs.
 - Commands see what those before them did, however they did it: draws, dispatches, copies and indirect records wait for each other where they have to.
+- `set_quiet` names memory the guest promises not to write. Copies of it are only compared after commands wrote there.
+- `work` counts draws, bytes and the time of each kind of work, to find out what a picture costs.
 - What shaders write to buffers is in guest memory once a later `Signal` is done. What they change next to the guest's own writes is merged byte by byte.
-- What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil.
+- What the GPU draws, or writes to images, goes back to guest memory only when a command uses that memory in another way, or with `CopyFromTexture`. That includes depth and stencil. Targets that overlap are kept in order of age, so one that is cleared before anybody reads it never goes back.
+- A target or texture in memory where the GPU drew something else takes over those bytes on the GPU, with a small compute shader, if the layout has a formula (`Tiling.steps`). Volumes, stencil and textures with several samples still go through guest memory, and so does everything the guest wrote to as well.
 - `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
 - `SetConstants` brings a uniform buffer's bytes with the command, for what isn't in guest memory.
-- `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to write one of them, it draws.
+- `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to write one of them, a draw goes ahead and a clear waits.
 - `CopyTexture` scales, mirrors, and converts between colours. Depth can be scaled and mirrored too, but only into the same format, and compressed textures only copied as they are.
 - `Announce` writes or adds a number when everything before it is done.
 - Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.
-- `remove_memory` takes back a range given to `add_memory`. Guest memory then has all that the GPU did there.
+- `add_memory` can cover memory that is known already, and `remove_memory` takes back any part. Guest memory then has all that the GPU did there. It only waits for the GPU if something used that part.
 - When `is_lost` says the GPU stopped working, nothing works any more but `remove_memory` and `close`. Open a new `Gpu` and give it everything again.
 - Restarting strips in lists of points, lines and triangles needs `VK_EXT_primitive_topology_list_restart`. Without it, the highest index is an ordinary one there.
 - ASTC, BC and D24S8 textures are converted on the CPU for GPUs that lack them.

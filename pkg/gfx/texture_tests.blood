@@ -97,6 +97,7 @@ test "packed, sRGB and whole number formats keep their parts in order" {
             (Format.B5g6r5, [0x1Fu8, 0, 0, 0], [0u8, 0, 255, 255]), (.R5g6b5, [0x1F, 0, 0, 0], [255, 0, 0, 255])
             (.Rgb10a2, [0xFF, 0x03, 0, 0xC0], [255, 0, 0, 255]), (.Bgra8, [255, 0, 0, 51], [0, 0, 255, 51])
             (.Rgba8Srgb, [188, 0, 0, 51], [128, 0, 0, 51]), (.R11g11b10Float, [0xC0, 0x03, 0, 0], [255, 0, 0, 255])
+            (.A4r4g4b4, [0xFF, 0x30, 0, 0], [255, 0, 51, 255]), (.A1b5g5r5, [0x3F, 0, 0, 0], [0, 0, 255, 255])
             (.Rg8, [51, 102, 0, 0], [51, 102, 0, 255]), (.Rgba8Snorm, [127, 0x81, 0, 127], [255, 0, 0, 255])
         ] {
             let picture = Texture { at: PICTURE, format: c.0, width: 1, height: 1, layout: .Linear { stride: 4 } }
@@ -124,6 +125,7 @@ layer Stacked: Tiling {
     }
     fn untile(_: Texture, _: Level, tiled: [u8], mut rows: Vec<u8>) { for b in tiled { rows.push(b) } }
     fn tile(_: Texture, _: Level, rows: [u8], mut tiled: [u8]) { copy(mut tiled, 0, rows, 0, rows.len()) }
+    fn steps(_: Texture, l: Level) -> Option<Steps> { if l.row_bytes % 4 == 0 { .Some(Steps { x_bits: 15, y_bits: 0, block_step: 16, row_step: l.row_bytes }) } else { .None } }
 }
 
 test "levels, layers and cubes" {
@@ -167,6 +169,83 @@ test "levels, layers and cubes" {
         for k in 0..16u64 { bytes[3 * 84 + 64 + k] = 255 }
         assert b.read(RESULT, bytes.len()) == bytes
         assert b.read(PICTURE, bytes.len()) == bytes
+        b.close()?
+    } }
+}
+
+test "levels are drawn from the others of a texture that is bound as a whole" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        b.write(VERTICES, picture_box())
+        let chain = Texture { at: PICTURE, format: .Rgba8, width: 32, height: 32, levels: 4, layout: .Tiled(0) }
+        // The first is half red and half green. Each of the rest takes the one before it.
+        let commands = setup(chain, p, 192)
+        add(mut commands, [
+            .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }, .SetScissor(Area { width: 16, height: 32 })
+            .ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 1.0) }
+        ])
+        for level in 1..4u32 {
+            let side = 32 >> level
+            let from = (level - 1).to_f32()
+            add(mut commands, [
+                .SetTargets { colors: [Slice { texture: chain, level }], depth: .None }, .SetScissor(Area { width: side, height: side })
+                .SetViewport(Viewport { width: side.to_f32(), height: side.to_f32() })
+                .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: chain }, sampler: Sampler { min_level: from, max_level: from } }, draw(0, 6)
+            ])
+        }
+        // And back: the smallest is added to the second, twice in one pass.
+        add(mut commands, [
+            .SetTargets { colors: [Slice { texture: chain, level: 3 }], depth: .None }, .ClearColor { target: 0, value: color(0.0, 0.0, 0.2, 0.0) }
+            .SetTargets { colors: [Slice { texture: chain, level: 1 }], depth: .None }, .SetScissor(Area { width: 16, height: 16 })
+            .SetViewport(Viewport { width: 16.0, height: 16.0 }), .SetBlend { targets: [Blend { on: true, target: .One, target_alpha: .One }], constant: [0.0; 4] }
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: chain }, sampler: Sampler { min_level: 3.0, max_level: 3.0 } }, draw(0, 6), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        for (level, blue) in [(1u32, 102u8), (2, 0)] {
+            let side = 32 >> level
+            let image = b.g.read(Slice { texture: chain, level })?
+            for x in 0..side {
+                let (got, want) = (pixel(image, x, 3, side).to_vec(), (if x < side / 2 { [0u8, 255, blue, 255] } else { [255u8, 0, blue, 255] }).to_vec())
+                assert "$level $x $got" == "$level $x $want"
+            }
+        }
+        // Only the level itself, which nothing defines.
+        let result = try b.g.submit([.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: chain, first_level: 1, levels: 1 }, sampler: Sampler {} }, draw(0, 6)])
+        assert result is .Err(gfx.Error { problem, .. }) && problem.contains("it draws to")
+        b.close()?
+    } }
+}
+
+test "a shader reads the depth it is compared with" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        let flat = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+        let vertices = picture_box()
+        // Behind the left half, and in front of all of it.
+        vertices.append_copy(box(-1.0, -1.0, 0.0, 1.0, 0.75, [0.0, 0.0, 1.0, 1.0]))
+        b.write(VERTICES, vertices)
+        let depth = target(DEPTH_TARGET, .D32Float)
+        let commands = setup(target(), p, 384)
+        add(mut commands, [
+            .SetTargets { colors: [Slice { texture: target() }], depth: .Some(Slice { texture: depth }) }, .ClearColor { target: 0, value: BLACK }
+            .ClearDepth { depth: .Some(0.5), stencil: .None }, .SetDepth(Depth { on: true, compare: .Less })
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: depth }, sampler: Sampler {} }, draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        assert pixel(image, 5, 5)[0] >= 127 && pixel(image, 5, 5)[0] <= 128 && pixel(image, 30, 30) == pixel(image, 5, 5)
+        // Drawn over after all: then what was bound no longer matters.
+        b.g.submit([
+            .SetProgram(flat), .SetDepth(Depth { on: true, write: true, compare: .Greater }), draw(6, 6)
+            .ClearDepth { depth: .Some(0.25), stencil: .None }, .SetProgram(p), .SetDepth(Depth { on: true, compare: .Less }), draw(0, 6)
+        ])?
+        image = b.g.read(Slice { texture: target() })?
+        for x in [5u32, 25] { assert pixel(image, x, 5)[0] >= 63 && pixel(image, x, 5)[0] <= 64 }
+        // While it's written, it can't be read.
+        let result = try b.g.submit([.SetDepth(Depth { on: true, write: true }), draw(0, 6)])
+        assert result is .Err(gfx.Error { problem, .. }) && problem.contains("it draws to")
         b.close()?
     } }
 }
@@ -235,6 +314,32 @@ test "volumes, lines, arrays of cubes and buffers of texels" {
     } }
 }
 
+test "a texture that is mirrored once" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        let vertices: Vec<u8> = []
+        for v in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            // From 2 pictures before the picture to 2 after its start.
+            vertices.append_copy(floats([v.0, v.1, 0.0, 1.0, v.0 * 2.0, 0.5, 0.0, 0.0]))
+        }
+        b.write(VERTICES, vertices)
+        b.write(PICTURE, [255, 0, 0, 255, 0, 255, 0, 255])
+        let picture = Texture { at: PICTURE, format: .Rgba8, width: 2, height: 1, layout: .Linear { stride: 8 } }
+        let commands = setup(target(), p, 192)
+        commands.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: picture }, sampler: Sampler { wrap_x: .MirrorOnce, wrap_y: .Edge } })
+        commands.push(draw(0, 6))
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        let once = b.g.abilities().mirror_once
+        for x in 0..SIDE {
+            let red = x >= 12 && x < 20 || !once && (x < 4 || x >= 28)
+            assert (x, pixel(image, x, 5)) == (x, if red { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] })
+        }
+        b.close()?
+    } }
+}
+
 test "comparing with a depth texture, as shadows do" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?
@@ -254,9 +359,20 @@ test "comparing with a depth texture, as shadows do" {
             .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: map }, sampler: Sampler { compare: .Some(.LessEqual) } }, draw(6, 6)
         ])
         b.g.submit(commands)?
-        let image = b.g.read(Slice { texture: target() })?
         // The reference, 0.5, is behind 0.25 on the left and before 1 on the right.
+        let image = b.g.read(Slice { texture: target() })?
         for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == (if x < 16 { [0u8; 4] } else { [255u8; 4] }) } }
+
+        // The same with depth that was drawn as a colour, the other way around.
+        let drawn = target(PICTURE, .R32Float)
+        b.g.submit([
+            .SetTargets { colors: [Slice { texture: drawn }], depth: .None }, .ClearColor { target: 0, value: color(0.25, 0.0, 0.0, 0.0) }
+            .SetScissor(Area { width: 16, height: 32 }), .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 0.0) }
+            .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .SetScissor(whole())
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: drawn }, sampler: Sampler { compare: .Some(.LessEqual) } }, draw(6, 6)
+        ])?
+        image = b.g.read(Slice { texture: target() })?
+        for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == (if x < 16 { [255u8; 4] } else { [0u8; 4] }) } }
         b.close()?
     } }
 }

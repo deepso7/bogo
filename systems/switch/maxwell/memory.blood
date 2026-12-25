@@ -29,6 +29,14 @@ fn Emitter.part(mut e: Emitter, id: spirv.Id, n: Number, part: u32) -> spirv.Id 
     e.m.op(.Load, t, [at])
 }
 
+/// The same for a built-in of `count` parts, but loads all of them first.
+fn Emitter.part_of_all(mut e: Emitter, id: spirv.Id, n: Number, count: u32, part: u32) -> spirv.Id {
+    let t = e.number_type(n)
+    let all = e.m.vector_type(t, count)
+    let v = e.m.op(.Load, all, [id])
+    e.m.extract(t, v, part)
+}
+
 /// The input variable for a built-in, made on first use.
 fn Emitter.builtin(mut e: Emitter, b: spirv.BuiltIn, of: spirv.Id) -> spirv.Id {
     if e.builtins.lookup(b.code()) is .Some(id) { return id }
@@ -124,14 +132,14 @@ priv fn Emitter.frag_coord(mut e: Emitter, part: u32) -> spirv.Id {
     let f = e.m.f32_type()
     let all = e.m.vector_type(f, 4)
     let id = e.builtin(.FragCoord, all)
-    e.part(id, .Float, part)
+    e.part_of_all(id, .Float, 4, part)
 }
 
 priv fn Emitter.point_coord(mut e: Emitter, part: u32) -> spirv.Id {
     let f = e.m.f32_type()
     let pair = e.m.vector_type(f, 2)
     let id = e.builtin(.PointCoord, pair)
-    e.part(id, .Float, part)
+    e.part_of_all(id, .Float, 2, part)
 }
 
 priv fn Emitter.varying(mut e: Emitter, i: Instruction, at: u32, multiply: bool) -> spirv.Id fails { Error } {
@@ -198,10 +206,12 @@ fn Emitter.float_register(mut e: Emitter, r: u32) -> spirv.Id {
 
 // Outputs.
 
-/// Makes the vertex outputs that some instruction writes. Parts that aren't written are 0, 0, 0, 1.
+/// Makes the vertex outputs that some instruction writes or the next shader reads. Parts that aren't
+/// written are 0, 0, 0, 1.
 /// The point size is always there, because Vulkan draws no points without one.
 fn Emitter.open_rows(mut e: Emitter, g: Graph) {
     let used: Set<u32> = Set.new()
+    for l in e.options.read_later { let _ = used.insert(GENERIC + l * 16) }
     for b in g.blocks {
         for i in b.code {
             if i.op != .Ast { continue }
@@ -226,6 +236,9 @@ fn Emitter.open_rows(mut e: Emitter, g: Graph) {
             let all = e.m.vector_type(f, 4)
             let p = e.m.global(.Output, all)
             e.m.decorate(p, .BuiltIn, .Some(spirv.BuiltIn.Position.code()))
+            // Programs draw depth with one shader and then colours with another where the depth is
+            // equal. Without this, drivers may work out the same position differently in each.
+            e.m.decorate(p, .Invariant)
             p
         } else { e.vector(.Output, .Float, (at - GENERIC) / 16) }
         let parts = [e.m.local(f, zero), e.m.local(f, zero), e.m.local(f, zero), e.m.local(f, one)]
@@ -310,9 +323,28 @@ priv fn Emitter.close_rows(mut e: Emitter) {
     }
 }
 
+/// The first target's colour comes first, so its alpha is in r3.
+priv fn Emitter.test_alpha(mut e: Emitter, t: AlphaTest) {
+    if e.colors[0].is_none() || number_at(e.options.colors, 0) != .Float { return }
+    let alpha = e.float_register(3)
+    let zero = e.n(0)
+    let bits = e.bank_word(t.bank, zero, zero)
+    let limit = e.float(.Bitcast, [bits])
+    let how = match t.compare { 5 => 13u32, 7 => 15, n => n }
+    let passes = e.compare_floats(how, alpha, limit)
+    let fails_ = e.truth(.LogicalNot, [passes])
+    e.m.capability(.DemoteToHelperInvocation)
+    e.guard = .Some(fails_)
+    let branch = e.begin_guard()
+    e.m.act(.DemoteToHelperInvocation, [])
+    e.end_guard(move branch)
+    e.guard = .None
+}
+
 /// Colours are in registers from r0, four for each target in use. Depth comes after a register kept
 /// for the sample mask.
 priv fn Emitter.close_targets(mut e: Emitter) {
+    if e.options.alpha_test is .Some(t) { e.test_alpha(t) }
     let r: u32 = 0
     for t in 0..8u32 {
         let .Some(id) = e.colors[t] else { continue }

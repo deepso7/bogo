@@ -21,9 +21,21 @@ pub struct Gpu {
     known: Map<Texture, u64>
     /// Images that shaders have written, or read without a sampler.
     stored: Set<Texture>
-    /// Images the GPU changed since guest memory last had their contents.
+    /// Images the GPU changed since guest memory last had their contents. Where two of them share
+    /// memory, the later one has what is there now.
     ahead: Vec<u64>
+    /// Those of them that are on their way to guest memory.
+    leaving: Vec<u64>
+    /// Memory the guest doesn't write.
+    quiet: Vec<Span>
+    /// Counts the calls that run commands. The guest only changes memory between them, so copies are
+    /// compared with it once in each.
+    round: u64
     buffers: Vec<Buffer>
+    nothing: Option<StreamBuffer>
+    /// See `moves.blood`: the buffer, and the program.
+    moves: Option<StreamBuffer>
+    mover: Option<u32>
     order: Order
     uniforms: Map<UniformKey, Place>
     /// Descriptor sets of this submission, by what is in them.
@@ -37,6 +49,7 @@ pub struct Gpu {
     state: State
     window: Window
     times: Times
+    work: Work
 }
 
 /// Where the time of the thread that draws went since `open`, in nanoseconds.
@@ -50,7 +63,66 @@ pub struct Times {
     pub waiting: u64 = 0
 }
 
+/// Memory in use, in bytes, and how many pipelines there are. The driver's own isn't known.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub images: u64 = 0
+    /// Also what goes to the GPU with each submission.
+    pub buffers: u64 = 0
+    /// What tells changes in guest memory. The system only backs the parts that were ever read.
+    pub copies: u64 = 0
+    pub pipelines: u64 = 0
+}
+
+pub fn Usage.total(u: Usage) -> u64 { u.images + u.buffers + u.copies }
+
+pub fn Gpu.usage(g: Gpu) -> Usage {
+    let u = Usage { pipelines: g.pipelines.len() }
+    for b in g.heap.blocks { if b.live { if b.images { u.images += b.bytes } else { u.buffers += b.bytes } } }
+    for i in g.images { if i.live && i.texture.samples == 1 { u.copies += i.span.bytes } }
+    for b in g.buffers { if b.live { u.copies += b.span.bytes } }
+    u
+}
+
 pub fn Gpu.times(g: Gpu) -> Times { g.times }
+
+/// What was done since `open`, to find out where the time goes. Bytes and calls don't depend on how fast
+/// the machine is. Times are in nanoseconds, and part of `Times.recording`.
+@derive(Copy, Eq, Show)
+pub struct Work {
+    pub submissions: u64 = 0
+    pub draws: u64 = 0
+    pub passes: u64 = 0
+    pub refused: u64 = 0
+    /// Guest memory looked at for changes.
+    pub compared: u64 = 0
+    pub comparing: u64 = 0
+    /// What of it went to the GPU as textures and as buffers.
+    pub textures: u64 = 0
+    pub texturing: u64 = 0
+    /// Images that went back to guest memory.
+    pub returned: u64 = 0
+    pub returning: u64 = 0
+    /// Images that took over what others left in their memory, on the GPU.
+    pub moved: u64 = 0
+    pub buffers: u64 = 0
+    pub uniforms: u64 = 0
+    pub sets: u64 = 0
+    pub pipelines: u64 = 0
+    pub compiling: u64 = 0
+}
+
+pub fn Gpu.work(g: Gpu) -> Work { g.work }
+
+pub fn Work.since(a: Work, b: Work) -> Work {
+    Work {
+        submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
+        compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
+        returned: a.returned - b.returned, returning: a.returning - b.returning, moved: a.moved - b.moved
+        buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
+        pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
+    }
+}
 
 /// The clock in nanoseconds.
 fn Gpu.now(mut g: Gpu) -> u64 needs { C, std.Unsafe } {
@@ -139,8 +211,8 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], slots: [], submission: 0, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], buffers: [], order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
-        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, buffers: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: []
+        pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}
     }
     for _ in 0..SLOTS {
         let slot = g.d.make_slot()?
@@ -158,39 +230,105 @@ pub fn Gpu.abilities(g: Gpu) -> Abilities { g.d.can }
 pub fn Gpu.is_validating(g: Gpu) -> bool { g.d.log != 0 }
 pub fn Gpu.messages(g: Gpu) -> str needs { C, std.Unsafe } { read_log(g.d.log) }
 
-/// Lets commands use a range of guest memory. Ranges may not overlap, and must stay valid until
-/// `remove_memory` or `close`. Contents are read when a submission first uses them, so the guest may only change what
-/// submitted commands use after `wait`.
+/// Lets commands use a range of guest memory, which must stay valid until `remove_memory` or `close`.
+/// Some of it may be known already, at the same place of the host's. Contents are read when a
+/// submission first uses them, so the guest may only change what submitted commands use after `wait`.
 pub fn Gpu.add_memory(mut g: Gpu, m: Memory) fails { Error } {
-    if m.span.at % MEMORY_STEP != 0 { fail bad("guest memory that doesn't start at a multiple of $MEMORY_STEP") }
+    if m.span.at % MEMORY_STEP != 0 || m.span.bytes % MEMORY_STEP != 0 { fail bad("guest memory that isn't whole steps of $MEMORY_STEP bytes") }
     if m.span.bytes == 0 || m.span.bytes > std.u64.MAX - m.span.at { fail bad("an empty or endless range of memory") }
-    for other in g.memory { if other.span.overlaps(m.span) { fail bad("ranges of guest memory overlap") } }
-    g.memory.push(m)
+    let whole = m
+    for other in g.memory {
+        if other.continues(m) { whole = whole.with(other) } else if other.span.overlaps(m.span) { fail bad("guest memory that is in two places of the host's") }
+    }
+    g.memory = [other for other in g.memory if !other.continues(m)]
+    g.memory.push(whole)
 }
 
-/// Takes back a range given to `add_memory`. Waits for the GPU, and leaves everything it did to the
-/// range in guest memory. What commands had set from the range is no longer set.
+/// Whether both are parts of one range, without a gap between them.
+priv fn Memory.continues(a: Memory, b: Memory) -> bool {
+    a.span.at <= b.span.end() && b.span.at <= a.span.end() && std.u64.wrapping_sub(a.host, a.span.at) == std.u64.wrapping_sub(b.host, b.span.at)
+}
+
+priv fn Memory.with(a: Memory, b: Memory) -> Memory {
+    let at = std.num.min(a.span.at, b.span.at)
+    Memory { span: Span { at, bytes: std.num.max(a.span.end(), b.span.end()) - at }, host: std.num.min(a.host, b.host) }
+}
+
+/// Says which parts of a range the guest promises not to write itself from now on. Copies of them are
+/// only compared with guest memory after commands wrote there. The rest of the range is compared as usual.
+pub fn Gpu.set_quiet(mut g: Gpu, span: Span, parts: [Span]) {
+    let next: Vec<Span> = []
+    for q in g.quiet {
+        if !q.overlaps(span) {
+            next.push(q)
+            continue
+        }
+        if q.at < span.at { next.push(Span { at: q.at, bytes: span.at - q.at }) }
+        if q.end() > span.end() { next.push(Span { at: span.end(), bytes: q.end() - span.end() }) }
+    }
+    for p in parts { next.push(p) }
+    g.quiet = next
+    // Until now it may have been different.
+    g.touch(span)
+}
+
+fn Gpu.is_quiet(g: Gpu, span: Span) -> bool {
+    for q in g.quiet { if q.holds(span) { return true } }
+    false
+}
+
+/// The guest memory that commands may use.
+pub fn Gpu.known_memory(g: Gpu) -> Vec<Span> { [m.span for m in g.memory] }
+
+/// Takes back guest memory, or as much of a range as there is. Everything the GPU did to it is then in
+/// guest memory, for which this waits if the GPU ever used the range. What commands had set from it is
+/// no longer set.
 pub fn Gpu.remove_memory(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
-    let k: u64 = 0
-    while k < g.memory.len() && g.memory[k].span != span { k += 1 }
-    if k == g.memory.len() { fail bad("${span.bytes} bytes at ${span.at} weren't added as one range") }
+    if span.at % MEMORY_STEP != 0 || span.bytes % MEMORY_STEP != 0 || span.bytes > std.u64.MAX - span.at { fail bad("only whole steps of $MEMORY_STEP bytes can be taken back") }
     let left = try g.leave_memory(span)
     // The caller may free it whatever happened, and a lost GPU has nothing more to give.
     if left is .Err(e) && !g.d.lost { fail e.clone() }
     for i in 0..g.images.len() { if g.images[i].live && g.images[i].span.overlaps(span) { g.retire_image(i) } }
     for b in 0..g.buffers.len() { if g.buffers[b].live && g.buffers[b].span.overlaps(span) { g.retire_buffer(b) } }
     g.ahead = [i for i in g.ahead if g.images[i].live]
-    if !g.d.lost { g.destroy_retired(g.slot()) }
+    // If nothing had used the range, nobody waited, and the last submission may still use what it retired.
+    // `finish` destroys that.
+    if !g.d.lost && !g.slots[g.slot()].running { g.destroy_retired(g.slot()) }
     g.state.forget(span)
-    let _ = try g.memory.swap_remove(k)
+    let rest: Vec<Memory> = []
+    for m in g.memory {
+        let (from, to) = (std.num.max(m.span.at, span.at), std.num.min(m.span.end(), span.end()))
+        if from >= to {
+            rest.push(m)
+            continue
+        }
+        if from > m.span.at { rest.push(Memory { span: Span { at: m.span.at, bytes: from - m.span.at }, host: m.host }) }
+        if to < m.span.end() { rest.push(Memory { span: Span { at: to, bytes: m.span.end() - to }, host: m.host + (to - m.span.at) }) }
+    }
+    g.memory = rest
+}
+
+/// Whether there is a copy of anything in a range, or something on its way there.
+priv fn Gpu.has_used(g: Gpu, span: Span) -> bool {
+    for i in g.images { if i.live && i.span.overlaps(span) { return true } }
+    for b in g.buffers { if b.live && b.span.overlaps(span) { return true } }
+    for s in g.slots { for l in s.landings { if l.span.overlaps(span) { return true } } }
+    false
 }
 
 priv fn Gpu.leave_memory(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
+    if !g.has_used(span) { return }
     g.begin()?
-    let result = try g.settle(span, .None)
+    let result = try g.leave_copies(span)
     g.end()?
     result?
     g.finish(g.submission)?
+}
+
+/// A buffer goes as a whole, so what shaders wrote next to the range must get back too.
+priv fn Gpu.leave_copies(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } {
+    for k in 0..g.buffers.len() { if g.buffers[k].live && g.buffers[k].span.overlaps(span) { g.fetch_buffers(g.buffers[k].span)? } }
+    g.settle(span, .None)?
 }
 
 priv fn Device.make_slot(mut d: Device) -> Slot needs { Native } fails { Error } {
@@ -229,13 +367,17 @@ pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fail
 priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
     let spans = [m.span for m in g.memory]
     check(commands, spans)?
+    g.round += 1
     g.begin()?
     let problem: Option<Error> = .None
     for k in 0..commands.len() {
         try { g.run(commands[k])? } catch {
             Error { problem: p, .. } => { problem = .Some(Error { command: .Some(k), problem: p.clone() }) }
         }
-        if problem.is_some() { break }
+        if problem.is_some() {
+            g.work.refused += 1
+            break
+        }
     }
     g.end()?
     if move problem is .Some(e) { fail e }
@@ -243,8 +385,10 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
 
 priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.d.scratch.clear()
-    if c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } | .ClearColor { .. } | .ClearDepth { .. } && !g.is_on() { return }
+    let clears = c is .ClearColor { .. } | .ClearDepth { .. }
+    if clears || c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { if !g.is_on(clears)? { return } }
     if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) { g.do_clears()? }
+    if c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { g.work.draws += 1 }
     match c {
         .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
         .ClearColor { target, value } => { g.clear_color(target, value)? }
@@ -327,6 +471,7 @@ pub fn Gpu.wait_all(mut g: Gpu) needs { Native, Tiling } fails { Error } { g.fin
 pub fn Gpu.read(mut g: Gpu, slice: Slice) -> Vec<u8> needs { Native, Tiling } fails { Error } {
     let spans = [m.span for m in g.memory]
     check([.Present(slice)], spans)?
+    g.round += 1
     g.begin()?
     let result = try g.keep(slice)
     g.end()?
@@ -345,6 +490,11 @@ pub fn Gpu.close(move g: Gpu) needs { Native } {
     for s in g.samplers { g.d.f.destroy_sampler(g.d.at, s.1, 0) }
     g.close_pipelines()
     for k in 0..SLOTS { g.close_slot(k) }
+    for b in [g.nothing, g.moves] {
+        let .Some(n) = b else { continue }
+        g.d.f.destroy_buffer(g.d.at, n.buffer, 0)
+        g.d.release(mut g.heap, n.piece)
+    }
     g.d.close()
 }
 
@@ -373,6 +523,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     let next = (g.submission + 1) % SLOTS
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
     g.submission += 1
+    g.work.submissions += 1
     g.slots[next].submission = g.submission
     g.slots[next].stream_at = 0
     g.slots[next].stream_used = 0
@@ -516,18 +667,48 @@ fn Gpu.finish_landings(mut g: Gpu, span: Span, written: bool) needs { Native, Ti
 }
 
 fn Gpu.settle_images(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
-    let k: u64 = 0
-    while k < g.ahead.len() {
-        let n = g.ahead[k]
-        let i = g.images[n]
-        let same = own is .Some(t) && t == i.texture
-        if same || !i.span.overlaps(span) {
-            k += 1
-            continue
-        }
-        let _ = try g.ahead.swap_remove(k)
-        if !(replaced && span.holds(i.span)) { g.write_back(n)? }
+    if replaced {
+        // What is only partly under the new contents is older than them, and may never be needed.
+        if own is .Some(t) && g.known.lookup(t) is .Some(k) { g.give_up(k, g.ahead.clone()) }
+        return
     }
+    let count = g.ahead.len()
+    let wanted = [g.images[n].span.overlaps(span) for n in g.ahead]
+    if own is .Some(t) {
+        // Contents that nothing else was drawn over since can be used as they are.
+        for k in 0..count {
+            if g.images[g.ahead[k]].texture != t { continue }
+            let newer = false
+            for n in k + 1..count { newer = newer || wanted[n] }
+            if !newer { return }
+        }
+    }
+    // Going from the newest to the oldest finds everything that must be in memory before another is.
+    for k in 0..count {
+        let n = count - 1 - k
+        for later in n + 1..count { if wanted[later] && g.images[g.ahead[n]].span.overlaps(g.images[g.ahead[later]].span) { wanted[n] = true } }
+    }
+    let out = [g.ahead[k] for k in 0..count if wanted[k]]
+    if out.len() == 0 { return }
+    g.ahead = [g.ahead[k] for k in 0..count if !wanted[k]]
+    let result = try g.return_images(out)
+    g.leaving.clear()
+    result?
+}
+
+/// Writes images to guest memory, the oldest first, and waits. What is on its way when one of them
+/// fails still lands here, as nothing keeps the images until later.
+priv fn Gpu.return_images(mut g: Gpu, out: [u64]) needs { Native, Tiling } fails { Error } {
+    let problem: Option<Error> = .None
+    for n in out {
+        g.leaving.push(n)
+        try { g.write_back(n)? } catch { Error { command, problem: p } => { problem = .Some(Error { command, problem: p.clone() }) } }
+        if problem.is_some() { break }
+    }
+    let now = g.submission
+    g.flush()?
+    g.finish(now)?
+    if move problem is .Some(e) { fail e }
 }
 
 /// Everything read from this range so far must be read again.
@@ -570,5 +751,9 @@ priv fn Gpu.land(mut g: Gpu, l: Landing) needs { Native, Tiling } {
             store(at, if adds { std.u32.wrapping_add(load<u32>(at), value) } else { value })
         }
     }
-    if l.span.bytes > 0 { g.touch(l.span) }
+    if l.span.bytes == 0 { return }
+    let own: Option<(u64, u64)> = if l.what is .Level { image, .. } { .Some((image, g.images[image].checked)) } else { .None }
+    g.touch(l.span)
+    // An image has what it wrote itself.
+    if own is .Some(o) { g.images[o.0].checked = o.1 }
 }

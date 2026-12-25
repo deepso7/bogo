@@ -26,8 +26,11 @@ struct State {
     channels: u32
     blends: [Blend; 8]
     blend_constant: [f32; 4]
+    alpha_limit: f32
     restarts: u32
     discards: u32
+    clamps: u32
+    line_width: f32
     /// Whether anything is drawn: one of `RENDER_*`.
     renders: u32
     counting: u32
@@ -277,20 +280,21 @@ priv fn Follower.run(mut f: Follower, kind: u32, more: u32, at: u64, words: u32)
         }
         DISPATCH => {
             if more == 0 { f.dispatch([w.read(), w.read_at(1), w.read_at(2)], .None) } else {
-                let from = address(w.read(), w.read_at(1))
+                let from = f.c.real(address(w.read(), w.read_at(1)), 12)
+                if from == 0 { return true }
                 f.dispatch(host.at<[u32; 3]>(from).read(), .Some(from))
             }
         }
         RESET_COUNTER => { if more == SAMPLES_PASSED { f.count_from_zero() } }
-        REPORT_COUNTER => { f.report(more, address(w.read(), w.read_at(1))) }
+        REPORT_COUNTER => { f.report(more, f.c.real(address(w.read(), w.read_at(1)), 16)) }
         SET_RENDER => { f.set_render(more, address(w.read(), w.read_at(1))) }
         SIGNAL => {
-            let to = address(w.read(), w.read_at(1))
+            let to = f.c.real(address(w.read(), w.read_at(1)), 4)
             f.reserve(1)
             f.to.add(.Announce { at: to, value: w.read_at(2), adds: more != 0 })
             if !f.announced.contains(to) { f.announced.push(to) }
         }
-        WAIT => { f.wait_event(more, address(w.read(), w.read_at(1)), w.read_at(2)) }
+        WAIT => { f.wait_event(more, f.c.real(address(w.read(), w.read_at(1)), 4), w.read_at(2)) }
         FENCE_SYNC => {
             f.turn_over()
             host.at<Sync>(address(w.read(), w.read_at(1))).write(Sync { fence: f.fence })
@@ -307,7 +311,7 @@ priv fn fewest_words(kind: u32, more: u32) -> u32 {
         SET_IMAGE => 1
         CLEAR_DEPTH | DRAW | SET_SEPARATE | REPORT_COUNTER | SET_RENDER | FENCE_SYNC => 2
         SET_STATE => if more == STATE_BLEND || more == STATE_DEPTH { 2 } else { 1 }
-        SET_DYNAMIC => match more { DYNAMIC_BLEND => 4, DYNAMIC_OFFSET => 3, DYNAMIC_DISCARD => 1, _ => 2 }
+        SET_DYNAMIC => match more { DYNAMIC_BLEND => 4, DYNAMIC_OFFSET => 3, DYNAMIC_DISCARD | DYNAMIC_CLAMP | DYNAMIC_LINE_WIDTH | DYNAMIC_ALPHA_LIMIT => 1, _ => 2 }
         SET_UNIFORM | SET_STORAGE | SET_VERTEX_BUFFER | SET_TABLE | DISPATCH | SIGNAL | WAIT | UPDATE => 3
         DRAW_INSTANCES | DRAW_INDEXED | SET_TEXTURE | SET_VIEWPORT | SET_SCISSOR | CLEAR_COLOR => 4
         CLEAR_BUFFER | COPY_BUFFER => 5
@@ -388,6 +392,10 @@ priv fn Follower.set_dynamic(mut f: Follower, which: u32, at: u64) needs { Nativ
             f.s.blend_constant = host.at<[f32; 4]>(at).read()
             f.changed |= BLENDS
         }
+        DYNAMIC_ALPHA_LIMIT => {
+            f.s.alpha_limit = host.at<f32>(at).read()
+            f.changed |= BLENDS
+        }
         DYNAMIC_REFERENCE | DYNAMIC_READ_MASK | DYNAMIC_WRITE_MASK => {
             for k in 0..2u32 {
                 if w.read() >> k & 1 == 0 { continue }
@@ -415,6 +423,15 @@ priv fn Follower.set_dynamic(mut f: Follower, which: u32, at: u64) needs { Nativ
             if w.read() != 0 && w.read_at(1) != 0xFFFF && w.read_at(1) != 0xFFFF_FFFF { f.c.missing(NOTE_STATE, 2) { "strips that start again at index ${host.hex(w.read_at(1).to_u64())}" } }
         }
         DYNAMIC_DISCARD => { f.s.discards = w.read() }
+        DYNAMIC_CLAMP => {
+            f.s.clamps = w.read()
+            f.changed |= RASTER
+        }
+        DYNAMIC_LINE_WIDTH => {
+            // 0 is what queues start with.
+            f.s.line_width = host.at<f32>(at).read()
+            f.changed |= RASTER
+        }
         _ => {}
     }
 }
@@ -468,7 +485,7 @@ fn Follower.is_drawing(f: Follower) -> bool { f.s.renders != RENDER_NEVER }
 /// Commands are in one queue, so what an earlier one announced is there in time. Nobody waits for the
 /// program itself.
 priv fn Follower.wait_event(mut f: Follower, or_more: u32, at: u64, number: u32) needs { Native } {
-    if f.announced.contains(at) { return }
+    if at == 0 || f.announced.contains(at) { return }
     let now = host.at<u32>(at).read()
     let there = now == number || or_more != 0 && std.u32.wrapping_sub(now, number) < 0x8000_0000
     if !there { f.c.missing(NOTE_EVENT, 0) { "a GPU that waits for the program" } }

@@ -60,9 +60,10 @@ static int bad_arguments(void) {
     CHECK(list != GFX_FAILED);
     CHECK(bogo_gfx_memory((u8 *)areas + 8, 4096) == GFX_FAILED && bogo_gfx_memory(areas, 100) == GFX_FAILED);
     CHECK(bogo_gfx_memory(0, 4096) == GFX_FAILED && bogo_gfx_memory((void *)-4096ul, 8192) == GFX_FAILED);
-    // Code, a stack, and memory it already has.
+    // Code.
     CHECK(bogo_gfx_memory((void *)((u64)box_vertex & ~4095ul), 4096) == GFX_FAILED);
-    CHECK(bogo_gfx_memory(areas, 4096) == GFX_FAILED);
+    // Memory it already has.
+    CHECK(bogo_gfx_memory(areas, 4096) == 0);
     CHECK(call_set_permission((u64)areas, 4096, 0, 0) != 0);
     CHECK(bogo_gfx_program(0, 100, 0, 0) == GFX_FAILED && bogo_gfx_program(box_vertex, 0, 0, 0) == GFX_FAILED);
     CHECK(bogo_gfx_program(box_vertex, -1ul, 0, 0) == GFX_FAILED);

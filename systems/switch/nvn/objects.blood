@@ -18,6 +18,15 @@ struct Device {
 @repr(C) @derive(Copy)
 struct Pool { at: u64, bytes: u64, flags: u64 }
 
+/// Without access for the CPU, what is in the memory when the pool is made stays until the GPU writes.
+fn Pool.range(p: Pool) -> switch.graphics.Range { switch.graphics.Range { at: p.at, bytes: p.bytes, quiet: p.flags & POOL_CPU_NO_ACCESS } }
+
+/// Whether the GPU has to know the pool's memory.
+fn Pool.is_for_gpu(p: Pool) -> bool { p.flags & POOL_VIRTUAL == 0 && (p.flags & POOL_GPU_NO_ACCESS == 0 || p.flags & POOL_PHYSICAL != 0) }
+
+/// Whether NVN gives the program an address to use the memory itself. Some tell their pools apart by it.
+fn Pool.is_mapped(p: Pool) -> bool { p.flags & (POOL_CPU_NO_ACCESS | POOL_VIRTUAL) == 0 }
+
 @repr(C) @derive(Copy)
 struct Buffer {
     unused: [u64; 2]
@@ -49,6 +58,8 @@ struct Texture {
     /// A packaged texture's own layout, whose first byte has the block's size. 0 for none, else with
     /// bit 63 on.
     packaged: u64
+    /// In a builder: the address of what the new texture has in it, or 0.
+    data: u64
 }
 
 /// What to see of a texture. `set` has a bit for each part that a program chose.
@@ -223,15 +234,30 @@ struct Sync { fence: u64 }
 struct Event { pool: u64, offset: u64 }
 
 @repr(C) @derive(Copy)
-struct WindowBuilder { device: u64, native: u64, count: u32, interval: u32, textures: [u64; 4] }
+struct WindowBuilder {
+    device: u64
+    native: u64
+    count: u32
+    interval: u32
+    textures: [u64; 4]
+    /// How many of the textures are used, from the first on. 0 for all.
+    active: u32
+    unused: u32
+}
 
-/// `fences` say when each texture was last shown.
+/// How many textures take turns.
+fn WindowBuilder.used(w: WindowBuilder) -> u32 { if w.active != 0 { std.num.min(w.active, w.count) } else { w.count } }
+
+/// `fences` say when each texture was last shown, and `due` when the next picture may come.
 @repr(C) @derive(Copy)
-struct Window { made: WindowBuilder, next: u64, fences: [u64; 4], crop: [u32; 4] }
+struct Window { made: WindowBuilder, next: u64, fences: [u64; 4], crop: [u32; 4], due: u64 }
 
 // Flags and numbers of NVN's.
 
+const POOL_CPU_NO_ACCESS: u64 = 1
 const POOL_GPU_NO_ACCESS: u64 = 8
+/// Memory for virtual pools. The GPU gets to it through those, though its own addresses say no access.
+const POOL_PHYSICAL: u64 = 0x100
 const POOL_VIRTUAL: u64 = 0x200
 
 /// For the display, for images, compressible, and three hints about depth: these change nothing here.
@@ -261,19 +287,19 @@ const FORMATS: [Option<gfx.Format>; 157] = [
     .None, .None, .Some(.Rgb32Float), .Some(.Rgb32Uint), .Some(.Rgb32Sint), .Some(.Rgba8), .Some(.Rgba8Snorm), .Some(.Rgba8Uint)
     .Some(.Rgba8Sint), .Some(.Rgba16Float), .Some(.Rgba16), .Some(.Rgba16Snorm), .Some(.Rgba16Uint), .Some(.Rgba16Sint), .Some(.Rgba32Float), .Some(.Rgba32Uint)
     .Some(.Rgba32Sint), .None, .Some(.D16), .Some(.D24S8), .Some(.D32Float), .Some(.D24S8), .Some(.D32FloatS8), .Some(.Rgba8Srgb)
-    .Some(.Rgba8Srgb), .None, .Some(.B5g5r5a1), .Some(.B5g5r5a1), .Some(.R5g6b5), .Some(.Rgb10a2), .Some(.Rgb10a2Uint), .Some(.R11g11b10Float)
+    .Some(.Rgba8Srgb), .Some(.A4r4g4b4), .Some(.B5g5r5a1), .Some(.B5g5r5a1), .Some(.R5g6b5), .Some(.Rgb10a2), .Some(.Rgb10a2Uint), .Some(.R11g11b10Float)
     .Some(.Rgb9e5Float), .Some(.Bc1), .Some(.Bc1), .Some(.Bc2), .Some(.Bc3), .Some(.Bc1Srgb), .Some(.Bc1Srgb), .Some(.Bc2Srgb)
     .Some(.Bc3Srgb), .Some(.Bc4), .Some(.Bc4Snorm), .Some(.Bc5), .Some(.Bc5Snorm), .Some(.Bc7), .Some(.Bc7Srgb), .Some(.Bc6hSfloat)
     .Some(.Bc6hUfloat), .None, .None, .None, .None, .None, .None, .None
     .None, .None, .None, .None, .None, .None, .None, .None
     .None, .None, .None, .None, .None, .None, .None, .None
-    .None, .None, .None, .None, .None, .Some(.Rgba8), .Some(.Rgba8Snorm), .Some(.Rgba8Uint)
+    .None, .Some(.Rgb10a2Snorm), .None, .None, .None, .Some(.Rgba8), .Some(.Rgba8Snorm), .Some(.Rgba8Uint)
     .Some(.Rgba8Sint), .Some(.Rgba16Float), .Some(.Rgba16), .Some(.Rgba16Snorm), .Some(.Rgba16Uint), .Some(.Rgba16Sint), .Some(.Rgba32Float), .Some(.Rgba32Uint)
     .Some(.Rgba32Sint), .Some(.Astc(.B4x4)), .Some(.Astc(.B5x4)), .Some(.Astc(.B5x5)), .Some(.Astc(.B6x5)), .Some(.Astc(.B6x6)), .Some(.Astc(.B8x5)), .Some(.Astc(.B8x6))
     .Some(.Astc(.B8x8)), .Some(.Astc(.B10x5)), .Some(.Astc(.B10x6)), .Some(.Astc(.B10x8)), .Some(.Astc(.B10x10)), .Some(.Astc(.B12x10)), .Some(.Astc(.B12x12)), .Some(.AstcSrgb(.B4x4))
     .Some(.AstcSrgb(.B5x4)), .Some(.AstcSrgb(.B5x5)), .Some(.AstcSrgb(.B6x5)), .Some(.AstcSrgb(.B6x6)), .Some(.AstcSrgb(.B8x5)), .Some(.AstcSrgb(.B8x6)), .Some(.AstcSrgb(.B8x8)), .Some(.AstcSrgb(.B10x5))
     .Some(.AstcSrgb(.B10x6)), .Some(.AstcSrgb(.B10x8)), .Some(.AstcSrgb(.B10x10)), .Some(.AstcSrgb(.B12x10)), .Some(.AstcSrgb(.B12x12)), .Some(.B5g6r5), .Some(.B5g5r5a1), .Some(.B5g5r5a1)
-    .None, .Some(.Bgra8), .Some(.Bgra8), .Some(.Bgra8Srgb), .Some(.Bgra8Srgb)
+    .Some(.A1b5g5r5), .Some(.Bgra8), .Some(.Bgra8), .Some(.Bgra8Srgb), .Some(.Bgra8Srgb)
 ]
 
 fn format_of(n: u32) -> Option<gfx.Format> { if n.to_u64() < FORMATS.len() { FORMATS[n] } else { .None } }
@@ -284,9 +310,10 @@ fn number_of(f: gfx.Format) -> u32 {
     0
 }
 
-/// What the parts of a format are in ours: `X` has no alpha, and two have red where ours has blue.
+/// What the parts of a format are in ours: `X` has no alpha, two have red where ours has blue, and one starts with red
+/// where ours has alpha.
 /// The order of the bits in 16 is from dm/gfx/tex/nvn_fmt_mtl.c of nxnative; see NOTICE.
 fn parts_of(format: u32) -> [gfx.Part; 4] {
     let alpha: gfx.Part = match format { 0x37 | 0x3A | 0x41 | 0x45 | 0x96 | 0x99 | 0x9B => .One, _ => if format >= 0x6D && format <= 0x78 { .One } else { .A } }
-    if format == 0x3A || format == 0x3B { [.B, .G, .R, alpha] } else { [.R, .G, .B, alpha] }
+    if format == 0x39 { [.A, .R, .G, .B] } else if format == 0x3A || format == 0x3B { [.B, .G, .R, alpha] } else { [.R, .G, .B, alpha] }
 }

@@ -45,6 +45,8 @@ struct State {
 
     /// Whether a render pass is open.
     drawing: bool
+    /// Targets that the open pass's shaders also read, and how.
+    shared: Vec<(u64, Use)>
     /// Whether the last draw's preparation still holds, for the same shape and indices.
     ready: bool
     /// Whether the pipeline and dynamic state still hold, although a shader's resources changed.
@@ -72,7 +74,7 @@ fn State.new() -> State {
         colors: [], depth: .None, viewport: Viewport { width: 1.0, height: 1.0 }, scissor: Area { width: MAX_SIZE, height: MAX_SIZE }
         program: .None, compute: .None, attributes: [], streams: [], vertices: [Option<Span>.None for _ in 0..MAX_STREAMS]
         indices: .None, wide_indices: false, uniforms: [], constants: [], storage: [], textures: [], texels: [], images: [], raster: Raster {}, depth_state: Depth {}
-        blends: [], blend_constant: [0.0; 4], drawing: false, ready: false, steady: false, shape: .Triangles, restart: false, indexed: false
+        blends: [], blend_constant: [0.0; 4], drawing: false, shared: [], ready: false, steady: false, shape: .Triangles, restart: false, indexed: false
         clear_colors: [.None; 8], clear_depth: .None, clear_stencil: .None, counting: false, query: .None, condition: .None, pipeline: 0
         compute_pipeline: 0, sets: unbound()
     }
@@ -87,22 +89,27 @@ fn State.forget_bound(mut s: State) {
     s.sets = unbound()
 }
 
-/// Unsets everything in a range of guest memory that goes away. Nothing reaches from one range into
-/// another, so where something starts is enough.
-fn State.forget(mut s: State, gone: Span) {
-    if [c for c in s.colors if gone.misses(c.texture.at)].len() < s.colors.len() { s.colors = [] }
-    if s.depth is .Some(d) && !gone.misses(d.texture.at) { s.depth = .None }
-    s.vertices = [if v is .Some(x) && gone.misses(x.at) { v } else { .None } for v in s.vertices]
-    if s.indices is .Some(x) && !gone.misses(x.at) { s.indices = .None }
-    s.uniforms = [u for u in s.uniforms if gone.misses(u.span.at)]
-    s.storage = [u for u in s.storage if gone.misses(u.span.at)]
-    s.texels = [t for t in s.texels if gone.misses(t.span.at)]
-    s.textures = [t for t in s.textures if gone.misses(t.view_.texture.at)]
-    s.images = [i for i in s.images if gone.misses(i.view_.texture.at)]
-    if s.condition is .Some(c) && !(gone.misses(c.a) && gone.misses(c.b)) { s.condition = .None }
+/// After something else was bound for compute.
+fn State.forget_compute(mut s: State) {
+    s.compute_pipeline = 0
+    s.sets[Stage.Compute.index()] = Bound { layout: 0, set_: 0, offsets: [] }
 }
 
-priv fn Span.misses(gone: Span, at: u64) -> bool { at < gone.at || at >= gone.end() }
+/// Unsets everything in a range of guest memory that goes away.
+fn State.forget(mut s: State, gone: Span) needs { Tiling } {
+    if [c for c in s.colors if gone.misses(c.texture)].len() < s.colors.len() { s.colors = [] }
+    if s.depth is .Some(d) && !gone.misses(d.texture) { s.depth = .None }
+    s.vertices = [if v is .Some(x) && !gone.overlaps(x) { v } else { .None } for v in s.vertices]
+    if s.indices is .Some(x) && gone.overlaps(x) { s.indices = .None }
+    s.uniforms = [u for u in s.uniforms if !gone.overlaps(u.span)]
+    s.storage = [u for u in s.storage if !gone.overlaps(u.span)]
+    s.texels = [t for t in s.texels if !gone.overlaps(t.span)]
+    s.textures = [t for t in s.textures if gone.misses(t.view_.texture)]
+    s.images = [i for i in s.images if gone.misses(i.view_.texture)]
+    if s.condition is .Some(c) && (gone.overlaps(Span { at: c.a, bytes: 8 }) || gone.overlaps(Span { at: c.b, bytes: 8 })) { s.condition = .None }
+}
+
+priv fn Span.misses(gone: Span, t: Texture) -> bool needs { Tiling } { if (try t.span()) is .Ok(s) { !gone.overlaps(s) } else { false } }
 
 priv fn State.set_texels(mut s: State, new: BoundTexels) {
     for t in mut s.texels {
@@ -120,6 +127,18 @@ priv fn State.drop_constants(mut s: State, stage: Stage, slot: u32) {
         let _ = try s.constants.swap_remove(k)
         return
     }
+}
+
+/// How an image is used that is a texture, a target or both.
+fn State.use_of(s: State, image: u64, otherwise: Use) -> Use {
+    for x in s.shared { if x.0 == image { return x.1 } }
+    otherwise
+}
+
+/// Whether draws can change the depth target.
+fn State.writes_depth(s: State) -> bool {
+    let d = s.depth_state
+    d.on && d.write || d.stencil_on && (d.front.write_mask | d.back.write_mask) != 0
 }
 
 /// Commands that only change what later draws use.

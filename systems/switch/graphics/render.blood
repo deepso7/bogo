@@ -22,12 +22,16 @@ struct Renderer {
     /// The GPU, or nothing while it can't be used. A list, because changes to what a pattern takes out
     /// of an `Option` are lost.
     gpu: Vec<gfx.Gpu>
-    ranges: u32
     /// The numbers pkg/gfx gave, or none for a program that can't be used.
     variants: Map<Variant, Option<u32>>
     /// Programs translated without facts, or none if that was refused, and whether they are compute
     /// shaders. To see which facts matter.
     plain: Map<u32, Option<(Ready, bool)>>
+    /// How much memory was in use when that was last said.
+    told: u64
+    /// Pictures since work was last said, and what had been done by then.
+    pictures: u64
+    last: Counts
     /// For drawing, and for compute shaders.
     draws: Chosen
     dispatches: Chosen
@@ -43,8 +47,16 @@ struct Renderer {
     /// How often the GPU was lost since the last frame that worked.
     losses: u32
     said: Set<str>
+    capture: Capture
 }
 
+@derive(Copy)
+priv struct Counts { at: u64 = 0, times: gfx.Times = gfx.Times {}, work: gfx.Work = gfx.Work {} }
+
+/// How often there is a line about work.
+priv const WORK_NS: u64 = 5_000_000_000
+/// A change in memory that is worth a line in the report.
+priv const MEMORY_NEWS: u64 = 0x400_0000
 /// After this many frames without new programs, what the driver compiled is worth keeping.
 priv const SETTLED: u64 = 60
 priv const MAX_LOSSES: u32 = 3
@@ -53,14 +65,15 @@ priv const MAX_FAILURES: u64 = 16
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], ranges: 0, variants: Map.new(), plain: Map.new(), draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
-        waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new()
+        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
+        waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new(), capture: Capture { text: std.bytes.Bytes.new() }
     }
 }
 
 /// Runs jobs for as long as the process does.
 fn render(g: Graphics) needs { Drawing } {
     let r = Renderer.new(g)
+    r.capture = Capture.of(host.read_c_text(g.cache))
     r.open()
     let (state, floats) = if r.gpu.is_empty() { (STATE_FAILED, 0u32) } else { (STATE_READY, float_bits(r.gpu[0].abilities())) }
     let _ = change(g, { s => Shared { state, floats, ..s } })
@@ -97,6 +110,16 @@ fn Renderer.open(mut r: Renderer) needs { Drawing } {
 // Jobs
 
 fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
+    if j.list == NEW_MEMORY || j.list == OLD_MEMORY {
+        if j.list == NEW_MEMORY { r.add_memory(j.range) } else { r.remove_memory(j.range) }
+        r.waiting.push(j.fence)
+        return
+    }
+    if j.list == CHANGED_MEMORY {
+        r.look_at_promises(j.range)
+        r.waiting.push(j.fence)
+        return
+    }
     let commands: Vec<gfx.Command> = []
     if j.list == NO_LIST { r.show(j.picture, j.upside_down != 0, mut commands) } else {
         commands = r.resolve(read_list(r.g, j.list))
@@ -107,9 +130,12 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
     r.submit(commands)
 }
 
+fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
+    if r.is_captured(commands) { r.submit_captured(commands) } else { r.submit_whole(commands) }
+}
+
 /// Runs what it can of a list. A command that fails is left out and said, and the others still run.
-priv fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
-    r.add_ranges()
+fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
     let rest = commands.clone()
     for tries in 0..=MAX_FAILURES {
         if r.gpu.is_empty() { return }
@@ -120,33 +146,52 @@ priv fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Dra
             r.recover()
             return
         }
-        r.warn(e.problem)
-        let .Some(k) = e.command else { return }
+        let .Some(k) = e.command else {
+            r.warn(e.problem)
+            return
+        }
+        r.warn("${name_of(rest[k])}: ${e.problem}")
         // A list that doesn't pass the check hasn't run at all. Any other ran up to the failure.
-        if (try gfx.check(rest, r.spans())).is_ok() { rest = rest[k + 1..].to_vec() } else { let _ = try rest.remove(k) }
+        // Without its targets, what follows would draw over the ones from before.
+        let sets_targets = rest[k] is .SetTargets { .. }
+        let at = k
+        if (try gfx.check(rest, r.gpu[0].known_memory())).is_ok() {
+            rest = rest[k..].to_vec()
+            at = 0
+        }
+        if sets_targets { rest[at] = .SetTargets { colors: [], depth: .None } } else { let _ = try rest.remove(at) }
         if tries + 1 == MAX_FAILURES { rest = [commands[commands.len() - 1].clone()] }
     }
 }
 
-priv fn Renderer.spans(r: Renderer) -> Vec<gfx.Span> needs { std.Unsafe } {
-    let all: Vec<gfx.Span> = []
-    for i in 0..r.ranges.to_u64() {
-        let m = host.at<Range>(r.g.ranges).read_at(i)
-        all.push(gfx.Span { at: m.at, bytes: m.bytes })
-    }
-    all
+/// Which command it is, without what is in it.
+priv fn name_of(c: gfx.Command) -> str {
+    let text = "$c"
+    let end = text.find(" ") ?? text.len()
+    text[..end].strip_prefix("Command.") ?? text
 }
 
 /// The guest's memory is where the guest says: it runs in this process.
-priv fn Renderer.add_ranges(mut r: Renderer) needs { Drawing } {
-    let count = shared_of(r.g).range_count
-    while r.ranges < count {
-        let m = host.at<Range>(r.g.ranges).read_at(r.ranges.to_u64())
-        r.ranges += 1
-        if !r.gpu.is_empty() && (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at: m.at, bytes: m.bytes }, host: m.at })).is_err() {
-            r.warn("the GPU can't use the memory at ${host.hex(m.at)}")
-        }
-    }
+priv fn Renderer.add_memory(mut r: Renderer, m: Range) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    if (try r.gpu[0].add_memory(gfx.Memory { span: gfx.Span { at: m.at, bytes: m.bytes }, host: m.at })).is_err() { r.warn("the GPU can't use the memory at ${host.hex(m.at)}") }
+}
+
+priv fn Renderer.look_at_promises(mut r: Renderer, m: Range) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    let parts: Vec<gfx.Span> = [gfx.Span { at: p.at, bytes: p.bytes } for p in quiet_parts(r.g, m)]
+    r.gpu[0].set_quiet(gfx.Span { at: m.at, bytes: m.bytes }, parts)
+}
+
+priv fn Renderer.remove_memory(mut r: Renderer, m: Range) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    let failed = false
+    try { r.gpu[0].remove_memory(gfx.Span { at: m.at, bytes: m.bytes })? } catch { gfx.Error { problem, .. } => {
+        r.warn(problem)
+        failed = true
+    } }
+    // The program will get the memory back, so what is left of it here must go.
+    if failed || r.gpu[0].is_lost() { r.recover(m) }
 }
 
 fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
@@ -220,11 +265,12 @@ priv fn Renderer.bind(mut r: Renderer, c: Chosen) -> Chosen needs { Drawing } {
 priv fn Renderer.facts_for(mut r: Renderer, program: u32) -> Vec<Fact> needs { Drawing } {
     if !r.plain.contains(program) {
         let known: Option<(Ready, bool)> = if prepared_program(r.g, program) is .Some(p) {
-            if unpack(host.read_bytes(p.ready.at, p.ready.bytes)) is .Some(ready) { .Some((ready, p.compute != 0)) } else { .None }
+            let packed: Vec<u8> = if p.usable != 0 { translation_of(r.g, p, []) ?? { [] } } else { [] }
+            if unpack(packed) is .Some(ready) { .Some((ready.without_words(), p.compute != 0)) } else { .None }
         } else { .None }
         r.plain.insert(program, move known)
     }
-    let .Some(.Some((ready, compute))) = r.plain.lookup(program) else { return r.facts.clone() }
+    let .Some(.Some((ready, compute))) = r.plain.lookup(program) else { return [f for f in r.facts if f.number != .Float || f.form != .Plane] }
     [f for f in r.facts if matters(f, ready, compute)]
 }
 
@@ -233,16 +279,14 @@ priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawin
         r.warn("there is no program ${v.program}")
         return .None
     }
-    let bytes = host.read_bytes(p.ready.at, p.ready.bytes)
-    if !v.facts.is_empty() {
-        bytes = try { translated(source_of(p), v.facts, shared_of(r.g).floats, host.read_c_text(r.g.cache))?.packed } catch {
-            Refused { why } => {
-                r.warn("shader program ${v.program} was refused for these formats:\n$why")
-                return .None
-            }
+    // Refused already, and the shader thread has said why.
+    if p.usable == 0 && v.facts.is_empty() { return .None }
+    let bytes = try { translation_of(r.g, p, v.facts)? } catch {
+        Refused { why } => {
+            r.warn("shader program ${v.program} was refused for these formats:\n$why")
+            return .None
         }
     }
-    // An empty one was refused, and the shader thread has said why.
     let ready = unpack(bytes)?
     if r.gpu.is_empty() { return .None }
     let result = if p.compute != 0 { try r.gpu[0].add_compute(ready.vertex) } else { try r.gpu[0].add_program(ready.vertex, ready.fragment) }
@@ -268,10 +312,10 @@ priv fn Renderer.remember(mut r: Renderer, c: gfx.Command) {
             r.learn(.Color, .None, found)
         }
         .SetTexture { stage, slot, view_, .. } => {
-            r.learn(texture_of(stage), .Some(slot), [Fact { about: texture_of(stage), index: slot, number: view_.texture.format.storage().number }])
+            r.learn(texture_of(stage), .Some(slot), [Fact { about: texture_of(stage), index: slot, number: view_.texture.format.storage().number, form: form_of(view_.texture) }])
         }
         .SetTexels { stage, slot, format, .. } => {
-            r.learn(texture_of(stage), .Some(slot), [Fact { about: texture_of(stage), index: slot, number: format.storage().number, buffer: true }])
+            r.learn(texture_of(stage), .Some(slot), [Fact { about: texture_of(stage), index: slot, number: format.storage().number, form: .Buffer }])
         }
         .SetImage { stage, slot, view_ } => {
             r.learn(image_of(stage), .Some(slot), [Fact { about: image_of(stage), index: slot, number: view_.texture.format.storage().number }])
@@ -279,6 +323,7 @@ priv fn Renderer.remember(mut r: Renderer, c: gfx.Command) {
         .SetImageTexels { stage, slot, format, .. } => {
             r.learn(image_of(stage), .Some(slot), [Fact { about: image_of(stage), index: slot, number: format.storage().number }])
         }
+        .SetConstants { stage, slot, bytes } => { if stage == .Fragment && slot == ALPHA_TEST { r.learn(.AlphaTest, .None, alpha_test(bytes)) } }
         _ => {}
     }
     for s in mut r.state {
@@ -313,10 +358,10 @@ priv fn part_of(c: gfx.Command) -> Option<u64> {
 }
 
 /// Replaces the facts about one thing, or about the one with number `only`. Those that say nothing
-/// unusual aren't kept.
+/// unusual aren't kept, but for a texture that it's flat may be unusual to the shader.
 priv fn Renderer.learn(mut r: Renderer, about: About, only: Option<u32>, found: [Fact]) {
     let new: Vec<Fact> = [f for f in r.facts if f.about != about || only.is_some() && only != .Some(f.index)]
-    for f in found { if f.number != .Float || f.buffer { new.push(f) } }
+    for f in found { if f.number != .Float || f.form != .Plane || only.is_some() && about is .VertexTexture | .FragmentTexture | .ComputeTexture { new.push(f) } }
     if new == r.facts { return }
     new.sort_by_key({ f => (place_in(ABOUTS, f.about), f.index) })
     if new != r.facts {
@@ -354,6 +399,7 @@ priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, upside_down: bool, mut 
     r.follow_window(false)
     commands.push(move show)
     r.count_frame()
+    r.follow_capture()
     r.losses = 0
     if r.calm < SETTLED {
         r.calm += 1
@@ -364,7 +410,37 @@ priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, upside_down: bool, mut 
 priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
     if r.gpu.is_empty() { return }
     let spent = r.gpu[0].times()
+    let u = r.gpu[0].usage()
+    if u.total() >= r.told + MEMORY_NEWS || u.total() + MEMORY_NEWS <= r.told {
+        r.told = u.total()
+        say(r.g, "graphics memory: images ${u.images >> 20} MB, buffers ${u.buffers >> 20}, copies of the program's memory ${u.copies >> 20}, ${u.pipelines} pipelines of ${r.variants.len()} programs")
+    }
+    r.say_work(spent)
     host.count_picture(host.at<host.Host>(r.g.host).read(), spent.recording + spent.submission)
+}
+
+/// Says every few seconds what a picture costs this thread, and why.
+priv fn Renderer.say_work(mut r: Renderer, spent: gfx.Times) needs { Drawing } {
+    r.pictures += 1
+    let now = host.monotonic()
+    if r.last.at == 0 { r.last.at = now }
+    if now - r.last.at < WORK_NS { return }
+    let (work, last) = (r.gpu[0].work(), r.last)
+    let n = r.pictures
+    r.last = Counts { at: now, times: spent, work }
+    r.pictures = 0
+    // A new device starts counting again.
+    if work.submissions < last.work.submissions || spent.recording < last.times.recording { return }
+    say(r.g, work_line(n, gfx_since(spent, last.times), work.since(last.work)))
+}
+
+priv fn gfx_since(a: gfx.Times, b: gfx.Times) -> gfx.Times {
+    gfx.Times { recording: a.recording - b.recording, submission: a.submission - b.submission, waiting: a.waiting - b.waiting }
+}
+
+/// The averages of `n` pictures.
+fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
+    "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}"
 }
 
 priv fn Renderer.save_pipelines(mut r: Renderer) needs { Drawing } {
@@ -377,7 +453,14 @@ priv fn Renderer.save_pipelines(mut r: Renderer) needs { Drawing } {
 
 /// Starts over with a new device. Pictures that only the GPU had are gone, and the lists that were
 /// under way count as done.
-fn Renderer.recover(mut r: Renderer) needs { Drawing } {
+///
+/// Jobs that still wait in the queue aren't touched: they run next, in their order. So the new device
+/// gets the memory the last one knew, without `gone`, and not what `ranges` has by now. For the same
+/// reason only the fences of jobs that were taken are reached. Behind a later one, somebody may be
+/// waiting to do something else with memory that a waiting list uses.
+fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
+    let last = if r.waiting.is_empty() { 0 } else { r.waiting[r.waiting.len() - 1] }
+    let known = if r.gpu.is_empty() { [] } else { r.gpu[0].known_memory() }
     r.losses += 1
     say(r.g, "warning: graphics: the GPU stopped working, starting it again")
     for old in move std.mem.take(mut r.gpu) {
@@ -385,13 +468,18 @@ fn Renderer.recover(mut r: Renderer) needs { Drawing } {
         old.close()
     }
     r.waiting.retain({ _f => false })
-    r.ranges = 0
     r.variants.clear()
     r.draws = Chosen { program: r.draws.program }
     r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {
         r.open()
+        for m in known {
+            r.add_memory(Range { at: m.at, bytes: m.bytes })
+            r.look_at_promises(Range { at: m.at, bytes: m.bytes })
+        }
+        // Nothing has used it yet, so there is nothing to wait for or to fail.
+        if gone.bytes > 0 && !r.gpu.is_empty() { let _ = try r.gpu[0].remove_memory(gfx.Span { at: gone.at, bytes: gone.bytes }) }
         r.submit([s.1.clone() for s in r.state])
     }
-    reached(r.g, shared_of(r.g).fence)
+    if last != 0 { reached(r.g, last) }
 }

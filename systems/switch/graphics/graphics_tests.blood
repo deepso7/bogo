@@ -35,20 +35,95 @@ priv const BOX: u64 = 0x5_0000
 priv const RESULT: u64 = 0x6_0000
 priv const SIDE: u32 = 64
 
-priv struct Rig { system: System, g: Graphics, memory: u64 }
+priv struct Rig { system: System, g: Graphics, memory: u64, guest: u64, lent: u64 }
+
+/// Stands in for the program's system, which lends each byte only once. `data` is the address of how
+/// many it lent, and of memory that it doesn't lend until it was given back.
+@c_fn("bogo_graphics_test_lend")
+priv fn count_lent(data: u64, at: u64, size: u64) -> u64 {
+    provide { std.Unsafe } {
+        let lent = host.at<u64>(data)
+        if lent.read_at(1) >= at && lent.read_at(1) < at + size { return 0 }
+        lent.write(lent.read() + size)
+        1
+    }
+}
+
+@c_fn("bogo_graphics_test_give_back")
+priv fn count_back(data: u64, at: u64, size: u64) -> u64 {
+    provide { std.Unsafe } {
+        let lent = host.at<u64>(data)
+        lent.write(lent.read() - size)
+        if lent.read_at(1) >= at && lent.read_at(1) < at + size { lent.write_at(1, 0) }
+    }
+    1
+}
+
+/// A thread of the program that adds a range or removes it. `result` is 1 or 2 once it has: whether it
+/// was refused.
+@repr(C) @derive(Copy)
+priv struct Other { g: Graphics, guest: u64, range: Range, adds: u64, result: u64 = 0 }
+
+@c_fn("bogo_graphics_test_other")
+priv fn other(at: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let o = host.at<Other>(at).read()
+        let good = true
+        if o.adds != 0 { good = add_range(o.g, o.guest, o.range) } else { remove_range(o.g, o.guest, o.range) }
+        let _ = change(o.g, { s =>
+            host.at<Other>(at).write(Other { result: if good { 1 } else { 2 }, ..o })
+            s
+        })
+    } }
+    0
+}
+
+priv fn start_other(r: Rig, range: Range, adds: bool) -> u64 needs { host.C, std.Unsafe, TestSystem } fails { host.Error } {
+    let at = host.allocate(std.mem.size_of<Other>())?
+    host.at<Other>(at).write(Other { g: r.g, guest: r.guest, range, adds: if adds { 1 } else { 0 } })
+    let id: u64 = 0
+    assert host.C.pthread_create(mut id, 0, TestSystem.other(), at) == 0
+    at
+}
+
+priv fn result_of(r: Rig, other: u64) -> u64 needs { host.C, std.Unsafe } {
+    let _ = shared_of(r.g)
+    host.at<Other>(other).read().result
+}
+
+/// Gives other threads time to get as far as they can.
+priv fn rest() needs { host.C } { let _ = host.C.nanosleep(host.timespec(100_000_000), 0) }
+
+/// Every range there is now.
+priv fn all_ranges(g: Graphics) -> Vec<Range> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let all: Vec<Range> = [host.at<Range>(g.ranges).read_at(k) for k in 0..host.at<Shared>(g.shared).read().range_count.to_u64()]
+    let _ = host.C.mutex_unlock(g.lock)
+    all
+}
+
+shareable extern service TestSystem {
+    @c_symbol("bogo_graphics_test_lend") fn lend() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_graphics_test_give_back") fn give_back() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_graphics_test_other") fn other() -> std.ffi.CFn<fn(u64) -> u64>
+}
 
 /// Graphics with some memory. Its threads don't run until `start`.
-priv fn rig(cache: str) -> Rig needs { host.Native, host.Entry } fails { host.Error } {
+priv fn rig(cache: str) -> Rig needs { host.Native, host.Entry, TestSystem } fails { host.Error } {
     let system = new_graphics(Options { cache: cache.clone(), validate: true })?
     let g = graphics_at(system.address)
     let h = host.new_host(host.Options { functions: [] })?
+    let (guest, lent) = (host.allocate(image.HOST_PAGE)?, host.allocate(16)?)
+    let known = host.at<host.Host>(h).read()
+    host.at<host.Host>(h).write(host.Host { system: host.System { data: lent, lend: TestSystem.lend().raw(), give_back: TestSystem.give_back().raw(), ..known.system }, ..known })
+    host.at<u64>(guest).write(h)
     host.at<host.Host>(g.host).write(host.at<host.Host>(h).read())
     let memory = host.allocate(MEMORY)?
-    assert add_range(g, Range { at: memory, bytes: MEMORY })
+    assert add_range(g, guest, Range { at: memory, bytes: MEMORY })
     for (k, v) in [(0u64, 0.0f32), (1, 0.0), (2, 1.0), (3, 0.0), (4, 0.0), (5, 1.0), (6, 0.0), (7, 1.0), (8, 1.0), (9, 0.0), (10, 1.0), (11, 1.0)] {
         host.at<f32>(memory + CORNERS).write_at(k, v)
     }
-    Rig { system, g, memory }
+    Rig { system, g, memory, guest, lent }
 }
 
 priv fn put_box(r: Rig, values: [f32; 8]) needs { std.Unsafe } { host.at<[f32; 8]>(r.memory + BOX).write(values) }
@@ -118,10 +193,19 @@ priv fn add_box(r: Rig) -> u32 needs { host.C, std.Unsafe } fails { host.Error }
 
 priv fn host_copy(g: Graphics) -> host.Host needs { std.Unsafe } { host.at<host.Host>(g.host).read() }
 
+/// What the render thread does at first: it opens the GPU and learns of the memory.
+priv fn renderer_of(r: Rig) -> Renderer needs { Drawing } {
+    let render = Renderer.new(r.g)
+    render.open()
+    run_next(mut render)
+    render.pass_fences()
+    render
+}
+
 priv fn run_next(mut r: Renderer) needs { Drawing } { if take_job(r.g, true) is .Some(j) { r.run(j) } }
 
 test "draws what lists say, in the order they were sent" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
         let r = rig("")?
         assert start(r.g, r.system.address, host_copy(r.g))
         let program = add_box(r)?
@@ -129,7 +213,7 @@ test "draws what lists say, in the order they were sent" {
         let list = set_up(r, program)?
         assert paint(r, list)
         let first = send_list(r.g, list) ?? 0
-        assert first == 1 && wait_fence(r.g, first, .None) == .Some(true)
+        assert first == 2 && wait_fence(r.g, first, .None) == .Some(true)
         assert shows(r, RED)
         // A sent list is closed, and state stays for the next one.
         assert !paint(r, list) && send_list(r.g, list) is .None
@@ -190,7 +274,7 @@ priv fn all_records() -> Vec<(Record, gfx.Command)> {
 }
 
 test "a writer's commands come out as they went in" {
-    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
         let r = rig("")?
         let w = new_list(r.system) ?? { fail host.bad("no list") }
         let all = all_records()
@@ -214,7 +298,7 @@ test "a writer's commands come out as they went in" {
             .SetConstants { stage: .Compute, slot: 5, bytes: [1, 2, 3, 4, 5, 6, 7, 8, 9] }
             .Update { at: 0x100, bytes: [9, 8, 7, 6, 5, 4, 3, 2, 1] }, .Update { at: 0x200, bytes: [1, 2, 3, 4, 5, 6, 7, 8, 9] }, .Update { at: 0x300, bytes: [1, 2, 3, 4, 1, 2, 3, 4] }
         ]
-        assert w.send(r.system) == .Some(1)
+        assert w.send(r.system) == .Some(2)
         let got = read_list(r.g, 0)
         assert got.len() == all.len() + rest.len()
         for k in 0..all.len() { assert got[k] == all[k].1 }
@@ -223,18 +307,128 @@ test "a writer's commands come out as they went in" {
     } }
 }
 
-test "memory can be offered again, in whole or in part" {
-    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+priv fn lent_now(r: Rig) -> u64 needs { std.Unsafe } { host.at<u64>(r.lent).read() - MEMORY }
+
+priv fn pages(at: u64, from: u64, count: u64) -> Range { Range { at: at + from * 0x1000, bytes: count * 0x1000 } }
+
+test "memory is lent once, however many ranges share it, until the last one goes" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
         let r = rig("")?
-        for (at, bytes, held) in [(r.memory, MEMORY, true), (r.memory + 0x1000, MEMORY - 0x1000, true), (r.memory + 0x1000, MEMORY, false), (r.memory - 0x1000, 0x2000, false), (r.memory + MEMORY, 0x1000, false)] {
-            assert holds_range(r.g, Range { at, bytes }) == held
+        assert start(r.g, r.system.address, host_copy(r.g))
+        let more = host.allocate(0x8000)?
+        let at = image.align_up(more, 0x1000)
+        for (range, now) in [(pages(at, 1, 2), 0x2000u64), (pages(at, 2, 2), 0x3000), (pages(at, 0, 6), 0x6000), (pages(at, 0, 6), 0x6000)] {
+            assert add_range(r.g, r.guest, range) && lent_now(r) == now
         }
-        assert !add_range(r.g, Range { at: r.memory + 0x1000, bytes: MEMORY })
+        for (range, now) in [(pages(at, 0, 6), 0x6000u64), (pages(at, 1, 3), 0x6000), (pages(at, 0, 6), 0x3000), (pages(at, 0, 6), 0x3000), (pages(at, 2, 2), 0x2000), (pages(at, 1, 2), 0)] {
+            remove_range(r.g, r.guest, range)
+            assert lent_now(r) == now
+        }
+        // What the system refuses isn't lent in part either.
+        assert add_range(r.g, r.guest, pages(at, 2, 1))
+        host.at<u64>(r.lent).write_at(1, at + 0x4000)
+        assert !add_range(r.g, r.guest, pages(at, 0, 6)) && lent_now(r) == 0x1000
+        assert !add_range(r.g, r.guest, Range { at, bytes: std.u64.MAX - 0xFFF }) && lent_now(r) == 0x1000
+        assert all_ranges(r.g).len() == 2
+    } }
+}
+
+priv fn has_range(r: Rig, range: Range) -> bool needs { host.C, std.Unsafe } { all_ranges(r.g).any({ k => k.at == range.at && k.bytes == range.bytes }) }
+
+/// Fills the queue, which nobody empties yet.
+priv fn fill_queue(g: Graphics) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    while host.at<Shared>(g.shared).read().jobs_added - host.at<Shared>(g.shared).read().jobs_taken < MAX_JOBS { let _ = add_job(g, CHANGED_MEMORY) }
+    let _ = host.C.mutex_unlock(g.lock)
+}
+
+test "whoever finds memory in the ranges finds its job in the queue too, also when that was full" {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        let at = image.align_up(host.allocate(0x8000)?, 0x1000)
+        let whole = pages(at, 0, 6)
+        for adds in [true, false] {
+            fill_queue(r.g)
+            // The middle stays in use, so two parts go.
+            let thread = start_other(r, whole, adds)?
+            rest()
+            assert has_range(r, whole) != adds && result_of(r, thread) == 0
+            let jobs: Vec<Job> = []
+            let start = host.monotonic()
+            while result_of(r, thread) == 0 && host.monotonic() - start < 20_000_000_000 {
+                let had = has_range(r, whole)
+                if take_job(r.g, true) is .Some(j) {
+                    if j.list == NEW_MEMORY || j.list == OLD_MEMORY { jobs.push(j) }
+                    reached(r.g, j.fence)
+                }
+                // Once it's seen, the job is there: taken already, or still to come.
+                if adds && had { assert !jobs.is_empty() || shared_of(r.g).jobs_added > shared_of(r.g).jobs_taken }
+            }
+            assert result_of(r, thread) == 1 && has_range(r, whole) == adds
+            while shared_of(r.g).jobs_added > shared_of(r.g).jobs_taken { if take_job(r.g, true) is .Some(j) && (j.list == NEW_MEMORY || j.list == OLD_MEMORY) { jobs.push(j) } }
+            if adds { assert jobs[jobs.len() - 1].range.at == at && add_range(r.g, r.guest, pages(at, 2, 1)) } else {
+                assert [(j.range.at - at, j.range.bytes) for j in jobs] == [(0u64, 0x2000u64), (0x3000, 0x3000)]
+            }
+        }
+    } }
+}
+
+test "memory can be added again while another thread still waits to get it back" {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        let range = pages(image.align_up(host.allocate(0x8000)?, 0x1000), 0, 2)
+        assert add_range(r.g, r.guest, range)
+        host.at<u64>(r.lent).write_at(1, range.at)
+        let leaves = start_other(r, range, false)?
+        rest()
+        let comes = start_other(r, range, true)?
+        rest()
+        assert result_of(r, leaves) == 0 && result_of(r, comes) == 0
+        let kinds: Vec<u64> = []
+        let start = host.monotonic()
+        while (result_of(r, leaves) == 0 || result_of(r, comes) == 0) && host.monotonic() - start < 20_000_000_000 {
+            if take_job(r.g, true) is .Some(j) {
+                kinds.push(j.list)
+                reached(r.g, j.fence)
+            }
+        }
+        while shared_of(r.g).jobs_added > shared_of(r.g).jobs_taken { if take_job(r.g, true) is .Some(j) { kinds.push(j.list) } }
+        // The first two are for the memory of the rig and this one.
+        assert result_of(r, comes) == 1 && kinds == [NEW_MEMORY, NEW_MEMORY, OLD_MEMORY, NEW_MEMORY] && lent_now(r) == range.bytes
+    } }
+}
+
+test "a program gets its memory back with what was drawn, and can use it for something else" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        assert start(r.g, r.system.address, host_copy(r.g))
+        let program = add_box(r)?
+        let own = Range { at: r.memory, bytes: MEMORY }
+        for color in [RIGHT_HALF_RED, RIGHT_HALF_BLUE, RIGHT_HALF_RED] {
+            put_box(r, color)
+            let list = set_up(r, program)?
+            assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [0.0, 0.0, 0.0, 1.0] })
+            assert put(r.g, list, "draw", DrawRecord { shape: 3, first: 0, count: 6, instances: 1, first_instance: 0 })
+            assert send_list(r.g, list) is .Some(_)
+            // Nobody waits for the list or copies the target.
+            remove_range(r.g, r.guest, own)
+            let want: u32 = if color == RIGHT_HALF_RED { RED } else { BLUE }
+            let there = [host.at<u32>(r.memory + TARGET).read_at(k) for k in 0..0x1000u64]
+            assert there.filter({ p => p == want }).len() == 0x800 && there.filter({ p => p == 0xFF00_0000 }).len() == 0x800
+            for k in 0..0x1000u64 { host.at<u32>(r.memory + TARGET).write_at(k, 0x1234_5678) }
+            // A list that still names it draws nothing and changes nothing.
+            let late = begin_list(r.g) ?? 0
+            assert paint(r, late)
+            let fence = send_list(r.g, late) ?? 0
+            assert wait_fence(r.g, fence, .None) == .Some(true)
+            for k in 0..0x1000u64 { assert host.at<u32>(r.memory + TARGET).read_at(k) == 0x1234_5678 }
+            assert add_range(r.g, r.guest, own)
+        }
     } }
 }
 
 test "a program that keeps every list open gets no more" {
-    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
         let r = rig("")?
         for _ in 0..MAX_LISTS { assert begin_list(r.g) is .Some(_) }
         assert begin_list(r.g) is .None
@@ -242,7 +436,7 @@ test "a program that keeps every list open gets no more" {
 }
 
 test "a list that is full takes no more, and still runs" {
-    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call } {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
         let r = rig("")?
         let list = begin_list(r.g) ?? 0
         let place = host.allocate(4096)?
@@ -261,10 +455,9 @@ priv fn wait_done(r: Rig, mut render: Renderer, fence: u64) needs { host.Native,
 }
 
 test "a draw that fails doesn't stop the others" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?
-        let render = Renderer.new(r.g)
-        render.open()
+        let render = renderer_of(r)
         let program = add_box(r)?
         let _ = prepare(r.g, program, "")
         let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
@@ -280,16 +473,15 @@ test "a draw that fails doesn't stop the others" {
         run_next(mut render)
         wait_done(r, mut render, fence)
         assert shared_of(r.g).done == fence && shows(r, RED)
-        assert render.said.contains("there is no program 77")
+        assert render.said.contains("there is no program 77") && render.said.contains("SetVertexBuffer: 64 bytes at 4096 aren't in the guest's memory")
         assert render.gpu[0].messages() == ""
     } }
 }
 
 test "after losing the GPU, state and programs are there again" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?
-        let render = Renderer.new(r.g)
-        render.open()
+        let render = renderer_of(r)
         let program = add_box(r)?
         let _ = prepare(r.g, program, "")
         let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
@@ -318,6 +510,43 @@ test "after losing the GPU, state and programs are there again" {
     } }
 }
 
+priv fn send_copy(r: Rig, from: u64, to: u64) -> u64 needs { host.C, std.Unsafe } {
+    let w = new_list(r.system) ?? { return 0 }
+    w.add(.CopyBuffer { from: gfx.Span { at: from, bytes: 16 }, to })
+    w.send(r.system) ?? 0
+}
+
+test "losing the GPU doesn't overtake jobs that wait" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let more = image.align_up(host.allocate(0x8000)?, 0x1000)
+        let lost = send_copy(r, r.memory + BOX, r.memory + RESULT)
+        let range = pages(more, 0, 2)
+        assert add_range(r.g, r.guest, range)
+        host.at<u64>(r.memory + BOX).write(77)
+        let uses = send_copy(r, r.memory + BOX, range.at)
+        let leaves = start_other(r, range, false)?
+        rest()
+        run_next(mut render)
+        render.recover()
+        // The memory isn't there yet for the new GPU, and nobody gets it back.
+        assert shared_of(r.g).done == lost && !render.gpu[0].known_memory().any({ m => m.at <= range.at && m.end() > range.at })
+        rest()
+        assert result_of(r, leaves) == 0
+        for _ in 0..2u32 { run_next(mut render) }
+        wait_done(r, mut render, uses)
+        assert host.at<u64>(range.at).read() == 77 && result_of(r, leaves) == 0
+        run_next(mut render)
+        wait_done(r, mut render, uses + 1)
+        rest()
+        assert result_of(r, leaves) == 1 && !render.gpu[0].known_memory().any({ m => m.at <= range.at && m.end() > range.at })
+        // What couldn't be taken back from the last one isn't given to the next.
+        render.recover(pages(r.memory, 0, 1))
+        assert !render.gpu[0].known_memory().any({ m => m.at <= r.memory && m.end() > r.memory }) && render.gpu[0].known_memory().len() > 0
+    } }
+}
+
 priv const WINDOW: gfx.Surface = .Headless { width: 64, height: 48 }
 
 /// Closes the window, and fails if that takes longer than a frame may.
@@ -328,7 +557,7 @@ priv fn close_soon(r: Rig) -> bool needs { host.C, gfx.C, std.Unsafe } {
 }
 
 test "a window can be closed whatever the program does" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
         let r = rig("")?
         let screen = gfx.Screen.without_thread()?
         assert use_screen(r.system, screen)? is .None
@@ -366,7 +595,7 @@ test "a window can be closed whatever the program does" {
 }
 
 test "a picture is shown again in the next window, though the program sleeps" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
         let r = rig("")?
         let screen = gfx.Screen.without_thread()?
         let _ = use_screen(r.system, screen)?
@@ -386,8 +615,55 @@ test "a picture is shown again in the next window, though the program sleeps" {
     } }
 }
 
+test "a picture can be captured pass by pass, and only if a file asks for it" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let cache = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-graphics-capture-${host.monotonic()}"
+        std.sys.Fs.create_dir(cache)?
+        assert Capture.of(cache).folder == ""
+        std.sys.Fs.create_dir("$cache/capture")?
+        let when = std.bytes.Bytes.new()
+        when.push_str("0 100000\n")
+        std.sys.Fs.write_atomic("$cache/capture/when", when.into_vec())?
+        let r = rig("")?
+        let screen = gfx.Screen.without_thread()?
+        let _ = use_screen(r.system, screen)?
+        let render = renderer_of(r)
+        render.capture = Capture.of(cache)
+        assert render.capture.times == [0u64, 100000]
+        open_window(r.system, WINDOW)
+        // The first picture starts the clock, so the second is captured. Buffers that are nowhere are no
+        // reason to stop.
+        for _ in 0..2u32 {
+            let list = begin_list(r.g) ?? { fail host.bad("no list") }
+            let t = target(r)
+            assert put(r.g, list, "targets", TargetsRecord { color_count: 1, has_depth: 0, colors: [t; 8], depth: t })
+            for at in [0x10u64, 1 << 46, std.u64.MAX - 0xFF] { let _ = put(r.g, list, "vertex_buffer", BufferRecord { at, bytes: 48, number: 0, slot: 0 }) }
+            assert put(r.g, list, "vertex_buffer", BufferRecord { at: r.memory + CORNERS, bytes: 48, number: 0, slot: 0 })
+            assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [0.0, 0.0, 0.0, 1.0] })
+            let _ = send_list(r.g, list)
+            run_next(mut render)
+            let _ = send_picture(r.g, target(r).slice()?)
+            run_next(mut render)
+        }
+        assert std.text.from_utf8(std.sys.Fs.read("$cache/capture/1.txt")?)?.contains("ClearColor")
+        let raw = std.sys.Fs.read("$cache/capture/1-0-0.raw")?
+        assert raw.len() > SIDE.to_u64() * SIDE.to_u64() * 4 && raw[raw.len() - 4..].to_vec() == [0u8, 0, 0, 255]
+        assert render.capture.times == [100000u64] && render.capture.picture == 0
+
+        // Filling a volume starts one without a time, and a volume that a pass has bound is kept whole.
+        render.capture.fills = 1
+        let box_ = gfx.Texture { at: r.memory + 0x7_0000, format: .Rgba8, form: .Volume, width: 2, height: 2, depth: 2, layout: .Tiled(0) }
+        render.submit([.SetTargets { colors: [gfx.Slice { texture: box_, level: 0, layer: 1 }], depth: .None }, .ClearColor { target: 0, value: [0x3F80_0000, 0, 0, 0x3F80_0000] }])
+        assert render.capture.picture == FIRST_FILL && render.capture.fills == 0
+        render.capture.volumes = [(.Fragment, 5, box_)]
+        render.keep_volumes()
+        let kept = std.sys.Fs.read("$cache/capture/$FIRST_FILL-1-volume-5.raw")?
+        assert kept.len() == "2 4 Format.Rgba8\n".len() + 32 && kept[kept.len() - 32..].to_vec()[..4].to_vec() == [0u8, 0, 0, 0] && kept[kept.len() - 4..].to_vec() == [255u8, 0, 0, 255]
+    } }
+}
+
 test "a program that showed its own pictures can go on with the GPU" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
         let r = rig("")?
         let screen = gfx.Screen.start()?
         let _ = use_screen(r.system, screen)?
@@ -403,12 +679,11 @@ test "a program that showed its own pictures can go on with the GPU" {
 }
 
 test "a window can be closed after the GPU was lost for good" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?
         let screen = gfx.Screen.without_thread()?
         let _ = use_screen(r.system, screen)?
-        let render = Renderer.new(r.g)
-        render.open()
+        let render = renderer_of(r)
         open_window(r.system, WINDOW)
         let _ = send_picture(r.g, target(r).slice()?)
         run_next(mut render)
@@ -437,10 +712,9 @@ priv fn next_random(mut seed: u64) -> u64 {
 }
 
 test "nothing a program records can stop the host" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?
-        let render = Renderer.new(r.g)
-        render.open()
+        let render = renderer_of(r)
         let program = add_box(r)?
         let _ = prepare(r.g, program, "")
         let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
@@ -465,5 +739,21 @@ test "nothing a program records can stop the host" {
         }
         assert taken > 300
         assert new_messages(render.gpu[0].messages()).is_empty()
+    } }
+}
+
+test "a promise not to write memory only holds where no other range allows it" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        assert start(r.g, r.system.address, host_copy(r.g))
+        let more = host.allocate(0x8000)?
+        let at = image.align_up(more, 0x1000)
+        let quiet = Range { quiet: 1, ..pages(at, 0, 4) }
+        assert add_range(r.g, r.guest, quiet) && quiet_parts(r.g, pages(at, 1, 6)).filter({ p => p.at == at + 0x1000 && p.bytes == 0x3000 }).len() == 1
+        assert add_range(r.g, r.guest, pages(at, 1, 1)) && quiet_parts(r.g, pages(at, 0, 4)).len() == 2
+        remove_range(r.g, r.guest, pages(at, 1, 1))
+        assert quiet_parts(r.g, pages(at, 0, 4)).len() == 1
+        remove_range(r.g, r.guest, quiet)
+        assert quiet_parts(r.g, pages(at, 0, 4)).len() == 0 && lent_now(r) == 0
     } }
 }

@@ -204,3 +204,35 @@ static int check_filled(void) {
     say("found", n);
     return 1;
 }
+
+// Commits when nothing has changed, with room for more and more open files until one works. Each fails at another
+// step, and the next mount must give the last commit.
+static int commit_without_files(void) {
+    static u64 files[1024];
+    char name[] = "device:/x/y/0";
+    u64 failed = 0;
+    CHECK(rom_cache_size(files) == 0 && mount_rom("rom", piece, sizeof piece) == 0);
+    CHECK(mount_device_save("device") == 0 && create_folder("device:/x") == 0 && create_folder("device:/x/y") == 0);
+    for (u32 i = 0; i < 4; i++) { name[12] = (char)('0' + i); CHECK(write_big_file(name, 1, i, 1024) == 0); }
+    CHECK(write_big_file("device:/head", 1, 25, 1024) == 0 && commit_many(BIG, 1) == 0);
+    for (u32 room = 0;; room++) {
+        u32 open = 0, stored;
+        while (open < 1024 && open_file(&files[open], "rom:/folder/hello.txt", READ) == 0) open++;
+        CHECK(open > room);
+        for (u32 i = 0; i < room; i++) close_file(files[--open]);
+        stored = commit_many(BIG, 1);
+        while (open > 0) close_file(files[--open]);
+        CHECK(stored == 0 || stored == NO_SPACE);
+        for (int i = 0; i < 3; i++) {
+            unmount("device");
+            CHECK(mount_device_save("device") == 0);
+            for (u32 f = 0; f < 4; f++) { name[12] = (char)('0' + f); CHECK(is_big_file(name, 1, f, 1024)); }
+            CHECK(is_big_file("device:/head", 1, 25, 1024));
+        }
+        if (stored == 0) break;
+        failed++;
+    }
+    say("commits that failed", failed);
+    call_print((u64)"failed well\n", 12, 0, 0);
+    return 1;
+}

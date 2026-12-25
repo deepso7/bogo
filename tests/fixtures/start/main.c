@@ -2,7 +2,7 @@
 // means nothing, so it says how it went. The argument 1 saves until something kills the program, 2
 // checks what that left, 3 says what the controller does, and 4 saves five times a second. 5 and 6 are 1 and
 // 2 with a big save. 7 and 8 time a big and a full one. 9 fills the disk, which must be a small one made for
-// that, and 10 checks what that left.
+// that, and 10 checks what that left. 11 commits without files to spare.
 #define MEMORY_FUNCTIONS
 #include "both.h"
 #include "newer.h"
@@ -45,6 +45,7 @@ EXPORT void nnMain(void) {
     if (what == 7 || what == 8) { time_big_save(what == 8); return; }
     if (what == 9) { fill(); return; }
     if (what == 10) { check_filled(); return; }
+    if (what == 11) { commit_without_files(); return; }
     if (what >= 100) {
         dice += what * 0x9e3779b97f4a7c15ul;
         if (get_ready() == 0 && each_change() && random_work(3000)) call_print((u64)"worked well\n", 12, 0, 0);

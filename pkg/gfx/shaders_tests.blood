@@ -445,3 +445,52 @@ fn noting_fragment() -> Shader {
     w.write(0, color)
     w.finish(.Fragment)
 }
+
+/// Looks into a texture if the first word of uniform 2 isn't 0, and gives what it finds there, else `other`.
+priv fn Writer.maybe_sample(mut w: Writer, slot: TextureSlot, other: spirv.Id, act: (mut Writer, spirv.Id) -> ()) {
+    let row = w.uniform(2, 5, 1, 0)
+    let (f, of, yes) = (w.m.f32_type(), w.vec4(), w.m.bool_type())
+    let (half, zero) = (w.m.f32(0.5), w.m.f32(0.0))
+    let flag = w.m.extract(f, row, 0)
+    let looks = w.m.op(.FOrdNotEqual, yes, [flag, zero])
+    let place = w.m.composite(of, [half, half, half, half])
+    let branch = w.m.begin_if(looks)
+    let found = w.sample(slot, place, if slot.compares { .Some(half) } else { .None })
+    if slot.compares { found = w.m.op(.CompositeConstruct, of, [found, found, found, found]) }
+    act(mut w, found)
+    w.m.begin_else(mut branch)
+    act(mut w, other)
+    w.m.end_if(move branch)
+}
+
+/// Paints the varying, or what is in texture 7 if uniform 2 says so.
+fn maybe_fragment(slot: TextureSlot) -> Shader {
+    let w = Writer.new(1)
+    let color = w.read(0)
+    let (id, _) = w.port(.Output, 0)
+    w.maybe_sample(slot, color) { w, v => w.m.act(.Store, [id, v]) }
+    w.finish(.Fragment)
+}
+
+/// Writes `i + 1` to word `i` of storage 1 for each workgroup. Word `i + 64` gets the first part of what is in texture 7
+/// if uniform 2 says so, else 0.5.
+fn maybe_compute(slot: TextureSlot) -> Shader {
+    let w = Writer.new(0)
+    let (u, f, of) = (w.m.u32_type(), w.m.f32_type(), w.vec4())
+    let group = w.group()
+    let i = w.m.extract(u, group, 0)
+    let to = w.words(StorageSlot { slot: 1, binding: 1, written: true })
+    let (one, far, half) = (w.m.u32(1), w.m.u32(64), w.m.f32(0.5))
+    let next = w.m.op(.IAdd, u, [i, one])
+    let first = w.word(to, i)
+    w.m.act(.Store, [first, next])
+    let at = w.m.op(.IAdd, u, [i, far])
+    let second = w.word(to, at)
+    let other = w.m.composite(of, [half, half, half, half])
+    w.maybe_sample(slot, other) { w, v =>
+        let part = w.m.extract(f, v, 0)
+        let bits = w.m.op(.Bitcast, u, [part])
+        w.m.act(.Store, [second, bits])
+    }
+    w.finish_compute()
+}

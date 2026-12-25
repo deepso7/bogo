@@ -552,6 +552,10 @@ priv fn Gpu.bound_texels(g: Gpu, stage: Stage, slot: u32, image: bool) -> BoundT
 fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: TextureSlot) -> BoundTexture fails { Error } {
     for t in g.state.textures {
         if t.stage != stage || t.slot != slot.slot { continue }
+        if misfit(t.view_, slot).is_some() {
+            // Without a comparison in the sampler, comparing is undefined in Vulkan. This gives 1.
+            return BoundTexture { view_: stand_in(slot), sampler: Sampler { compare: .Some(t.sampler.compare ?? .Always), ..t.sampler }, ..t }
+        }
         let format = t.view_.texture.format
         // Games copy depth to colour textures and compare with those. Vulkan only does it with depth.
         let depth: Format = if format is .R32Float { .D32Float } else if format is .R16 { .D16 } else { format }
@@ -560,6 +564,19 @@ fn Gpu.bound_texture(g: Gpu, stage: Stage, slot: TextureSlot) -> BoundTexture fa
     }
     fail bad("no texture is bound to slot ${slot.slot} of the $stage shader")
 }
+
+/// What is wrong with a texture if the shader gets another in its place. Programs leave any texture where a shader has
+/// one that it then doesn't look into, so that mustn't cost the draw.
+priv fn misfit(v: View, s: TextureSlot) -> Option<str> {
+    let t = v.texture
+    if s.compares && !(t.format.is_depth() || t.format is .R32Float | .R16) { return .Some("the shader compares with a ${t.format} texture, which has no depth") }
+    let left = t.layers - v.layer
+    if t.form is .Plane && s.shape is .Cube | .Cubes && (!t.can_be_cube() || left < 6) { return .Some("a texture of ${t.width} by ${t.height} with ${t.layers} layers isn't a cube") }
+    .None
+}
+
+/// Which textures didn't fit the shader that has them, since the last time somebody asked.
+pub fn Gpu.take_stand_ins(mut g: Gpu) -> Vec<str> { std.mem.take(mut g.stand_ins) }
 
 /// Finds what a shader uses, and makes its images ready.
 priv fn Gpu.find_slots(mut g: Gpu, program: u32, stage: Stage) -> Found needs { Native, Tiling } fails { Error } {
@@ -608,6 +625,12 @@ fn Gpu.bound_range(g: Gpu, stage: Stage, slot: TextureSlot) -> Range fails { Err
 
 priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled needs { Native, Tiling } fails { Error } {
     let t = g.bound_texture(stage, slot)?
+    if t.view_.texture.at == NOT_GUEST {
+        for own in g.state.textures {
+            if own.stage != stage || own.slot != slot.slot { continue }
+            if misfit(own.view_, slot) is .Some(problem) { g.stand_ins.push("slot ${slot.slot} of the $stage shader: $problem, so it gets a stand-in") }
+        }
+    }
     let range_ = g.bound_range(stage, slot)?
     let k = g.image(t.view_.texture)?
     let how = g.state.use_of(k, SAMPLED)
@@ -676,7 +699,6 @@ priv fn Gpu.bind_vertices(mut g: Gpu, commands: u64, indexed: bool) needs { Nati
 priv fn sampled_range(v: View, s: TextureSlot) -> Range fails { Error } {
     let t = v.texture
     if t.format.storage().number != s.number { fail bad("a texture is ${t.format}, but the shader reads ${s.number}") }
-    if s.compares && !t.format.is_depth() { fail bad("the shader compares with a ${t.format} texture, which has no depth") }
     if s.multisampled != (t.samples > 1) { fail bad("a texture has ${t.samples} samples, and the shader expects ${if s.multisampled { "several" } else { "one" }}") }
     shape_range(v, s.shape)?
 }

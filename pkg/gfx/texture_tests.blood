@@ -376,3 +376,45 @@ test "comparing with a depth texture, as shadows do" {
         b.close()?
     } }
 }
+
+test "a texture that doesn't fit its shader costs nothing but what is looked up there" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        // Colours where a shader compares, in the shapes that shadows come in, and a plane where it wants a cube.
+        let compares = TextureSlot { slot: 7, binding: 4, compares: true }
+        let slots: [TextureSlot; 5] = [compares, TextureSlot { shape: .Layers, ..compares }, TextureSlot { shape: .Cube, ..compares }, TextureSlot { shape: .Cubes, ..compares }, TextureSlot { shape: .Cube, compares: false, ..compares }]
+        // The stand-in for depth is as far away as can be, and anything else is 0.
+        let samplers: [(Option<Compare>, f32); 3] = [(.Some(.LessEqual), 1.0), (.Some(.Greater), 0.0), (.None, 1.0)]
+        for slot in slots {
+            let (paint, count) = (b.g.add_program(plain_vertex(), .Some(maybe_fragment(slot)))?, b.g.add_compute(maybe_compute(slot))?)
+            for looks in [false, true] {
+                for s in samplers {
+                    let want = if !looks { 0.5f32 } else if slot.compares { s.1 } else { 0.0 }
+                    b.write(UNIFORMS, floats([if looks { 1.0f32 } else { 0.0 }]))
+                    b.write(COPY, [0u8; 512])
+                    let commands = setup(target(), paint, 192)
+                    for stage in [Stage.Fragment, .Compute] {
+                        add(mut commands, [
+                            .SetTexture { stage, slot: 7, view_: View { texture: target(PICTURE) }, sampler: Sampler { compare: s.0 } }
+                            .SetUniform { stage, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }
+                        ])
+                    }
+                    add(mut commands, [
+                        .ClearColor { target: 0, value: BLACK }, draw(0, 6), .SetComputeProgram(count)
+                        .SetStorage { stage: .Compute, slot: 1, span: Span { at: COPY, bytes: 512 } }, .Dispatch([64, 1, 1]), .Signal(1)
+                    ])
+                    b.g.submit(commands)?
+                    b.g.wait_all()?
+                    let (image, out) = (b.g.read(Slice { texture: target() })?, b.read(COPY, 512))
+                    let part: u8 = if want > 0.0 { 255 } else { 0 }
+                    for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == (if looks { [part; 4] } else { [0u8, 255, 0, 255] }) } }
+                    for i in 0..64u64 { assert out[i * 4..i * 4 + 4].to_vec() == words([i.to_u32() + 1]) && out[i * 4 + 256..i * 4 + 260].to_vec() == words([want.to_bits()]) }
+                    let said = b.g.take_stand_ins()
+                    assert said.len() == 2 && said[0].contains(if slot.compares { "has no depth" } else { "isn't a cube" }) && said[0].contains("stand-in")
+                }
+            }
+        }
+        b.close()?
+    } }
+}

@@ -39,6 +39,9 @@ struct Files {
     damaged: u32
     /// The working copy holds the last commit and nothing else.
     unchanged: u32
+    /// What the program is told that its save can hold, and the journal behind it.
+    size: u64
+    journal: u64
     mounts: [Mount; 16]
     open: [OpenFile; 1024]
     lists: [List; 64]
@@ -63,10 +66,10 @@ priv const FILES: u32 = 2
 enum FileCall {
     MountRom, RomCacheSize, MountSave, MountDeviceSave, SaveExists, Unmount, IsMounted, IsPathMounted, LengthMax, Commit, CommitMany
     Open, Close, Size, SetSize, Mode, Read, ReadAll, Write, Flush
-    EntryType, CreateFile, DeleteFile, CreateFolder, DeleteFolder, DeleteAll, Clean, Rename, OpenFolder, ReadFolder, CountFolder, CloseFolder, FreeSpace, SaveSize, WasRestored, MountAddOn, AddOnCacheSize
+    EntryType, CreateFile, DeleteFile, CreateFolder, DeleteFolder, DeleteAll, Clean, Rename, OpenFolder, ReadFolder, CountFolder, CloseFolder, FreeSpace, SaveSize, ExtendSave, ExtendDeviceSave, WasRestored, MountAddOn, AddOnCacheSize
 }
 
-const FILE_CALLS: [(str, FileCall); 46] = [
+const FILE_CALLS: [(str, FileCall); 48] = [
     ("_ZN2nn2fs8MountRomEPKcPvm", .MountRom), ("_ZN2nn2fs8MountRomEPKc", .MountRom), ("_ZN2nn2fs22QueryMountRomCacheSizeEPm", .RomCacheSize)
     ("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", .MountSave), ("_ZN2nn2fs19MountDeviceSaveDataEPKc", .MountDeviceSave)
     ("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", .SaveExists), ("_ZN2nn2fs7UnmountEPKc", .Unmount)
@@ -91,6 +94,7 @@ const FILE_CALLS: [(str, FileCall); 46] = [
     ("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", .CloseFolder)
     ("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", .FreeSpace), ("_ZN2nn2fs17GetTotalSpaceSizeEPlPKc", .FreeSpace)
     ("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", .SaveSize), ("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", .SaveSize)
+    ("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", .ExtendSave), ("_ZN2nn2fs20ExtendDeviceSaveDataEll", .ExtendDeviceSave)
     ("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", .WasRestored), ("_ZN2nn2fs17MountAddOnContentEPKciPvm", .MountAddOn)
     ("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", .AddOnCacheSize)
 ]
@@ -127,19 +131,33 @@ fn Call.files(c: Call, what: FileCall) -> u64 needs { host.Native, host.Entry } 
         // From a backup on Nintendo's servers.
         .WasRestored => c.give(0, 0u8)
         .MountAddOn => TARGET_NOT_FOUND
-        .FreeSpace => c.give(0, SAVE_BYTES)
-        .SaveSize => if c.put(c.arg(0), SAVE_BYTES) && c.put(c.arg(1), SAVE_BYTES) { SUCCESS } else { c.bad_pointer() }
+        .FreeSpace => c.give(0, c.save_size())
+        .ExtendSave => c.extend_save(c.arg(1), c.arg(2))
+        .ExtendDeviceSave => c.extend_save(c.arg(0), c.arg(1))
+        .SaveSize => if c.put(c.arg(0), c.save_size()) && c.put(c.arg(1), host.at<u64>(c.s.files + JOURNAL).read()) { SUCCESS } else { c.bad_pointer() }
     }
 }
 
-/// What a program is told that its save and the journal behind it can hold. Nothing is reserved.
+/// What a program is told at first that its save and the journal behind it can hold. Nothing is reserved.
 priv const SAVE_BYTES: u64 = 0x1000_0000
+priv const MOST_SAVE_BYTES: u64 = 0x1_0000_0000
+
+priv fn Call.save_size(c: Call) -> u64 needs { std.Unsafe } { host.at<u64>(c.s.files + SIZE).read() }
+
+/// Programs ask for the size again afterwards, to see whether it was enough. Only this run remembers it.
+priv fn Call.extend_save(c: Call, size: u64, journal: u64) -> u64 needs { host.C, std.Unsafe } {
+    if size > MOST_SAVE_BYTES || journal > MOST_SAVE_BYTES { return NO_SPACE }
+    c.locked() {
+        for (at, wanted) in [(c.s.files + SIZE, size), (c.s.files + JOURNAL, journal)] { host.at<u64>(at).write(std.num.max(host.at<u64>(at).read(), wanted)) }
+    }
+    SUCCESS
+}
 
 fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
     let nothing = Mount { kind: NOTHING, unused: 0, name: [0; 16] }
     let closed = OpenFile { descriptor: -1, generation: 0, mode: 0, kind: 0, users: 0, closing: 0 }
     host.at<Files>(s.files).write(Files {
-        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unchanged: 0
+        rom: host.NO_ROOT, beside_save: host.NO_ROOT, damaged: 0, unchanged: 0, size: SAVE_BYTES, journal: SAVE_BYTES
         mounts: [nothing; 16], open: [closed; 1024], lists: [List { entries: 0, count: 0, next: 0, generation: 0 }; 64]
     })
 }
@@ -148,7 +166,9 @@ fn set_up_files(s: Fixed) needs { host.C, std.Unsafe } {
 
 priv const DAMAGED: u64 = 16
 priv const UNCHANGED: u64 = 20
-priv const MOUNTS: u64 = 24
+priv const SIZE: u64 = 24
+priv const JOURNAL: u64 = 32
+priv const MOUNTS: u64 = 40
 priv const OPEN: u64 = MOUNTS + 16 * 24
 priv const LISTS: u64 = OPEN + 1024 * 24
 
@@ -256,8 +276,9 @@ priv fn Call.open_save(c: Call) -> bool needs { host.Native, host.Entry } {
         let root = c.open_folder(beside(path)) ?? return false
         host.at<host.Root>(c.s.files).write_at(1, root)
     }
-    // Some programs mount for every file that they look at.
-    if host.at<u32>(c.s.files + UNCHANGED).read() != 0 && host.at<host.Root>(c.s.files).read_at(1).look(c.save().work()) == .Folder { return true }
+    // Some programs mount for every file that they look at. A file that is still open from an earlier mount
+    // has to lose its way into the save, which a fresh copy does.
+    if host.at<u32>(c.s.files + UNCHANGED).read() != 0 && c.count_open(READ | WRITE) == 0 && host.at<host.Root>(c.s.files).read_at(1).look(c.save().work()) == .Folder { return true }
     c.set_damaged(false)
     let ready = c.begin_save()
     if !ready { c.log("warning: the save in $path can't be prepared: is the storage full?") }
@@ -329,7 +350,7 @@ priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native } {
             if ready { c.set_damaged(false) }
             return NO_SPACE
         }
-        if c.count_writers() > 0 { c.once("the program commits its save while a file in it is still open for writing") }
+        if c.count_open(WRITE) > 0 { c.once("the program commits its save while a file in it is still open for writing") }
         let start = host.monotonic()
         let stored = c.settled() { c.save().commit() }
         if !stored {
@@ -343,12 +364,13 @@ priv fn Call.commit(c: Call, name: str) -> u64 needs { host.Native } {
     }
 }
 
-priv fn Call.count_writers(c: Call) -> u64 needs { host.C, std.Unsafe } {
+/// Files of the save that are open for any of `modes`.
+priv fn Call.count_open(c: Call, modes: u32) -> u64 needs { host.C, std.Unsafe } {
     c.locked() {
         let n: u64 = 0
         for i in 0..MAX_OPEN {
             let f = c.open_at(i)
-            if f.descriptor >= 0 && f.kind == SAVE && f.mode & WRITE != 0 { n += 1 }
+            if f.descriptor >= 0 && f.kind == SAVE && f.mode & modes != 0 { n += 1 }
         }
         n
     }
@@ -424,7 +446,7 @@ priv fn Call.change_entry(c: Call, what: FileCall) -> u64 needs { host.Native } 
         } else if found == .Nothing || is_file != (what is .DeleteFile) { return PATH_NOT_FOUND }
         let done = match what {
             .CreateFile => {
-                if c.arg(1) > SAVE_BYTES { return NO_SPACE }
+                if c.arg(1) > c.save_size() { return NO_SPACE }
                 p.root.make_file(p.parts, c.arg(1))
             }
             .CreateFolder => p.root.make_folder(p.parts)
@@ -603,7 +625,7 @@ priv fn Call.write_file(c: Call) -> u64 needs { host.Native } {
     if size > 0 && !host.can_read(c.guest, from, size) { return c.bad_pointer() }
     c.with_file(c.arg(0)) { f =>
         if f.mode & WRITE == 0 { return WRONG_MODE }
-        if offset > SAVE_BYTES || size > SAVE_BYTES - offset { return BAD_OFFSET }
+        if offset > c.save_size() || size > c.save_size() - offset { return BAD_OFFSET }
         c.with_change() {
             if offset + size > size_of_file(f) && f.mode & APPEND == 0 { return NO_APPEND }
             let done: u64 = 0
@@ -620,7 +642,7 @@ priv fn Call.write_file(c: Call) -> u64 needs { host.Native } {
 priv fn Call.set_file_size(c: Call) -> u64 needs { host.Native } {
     c.with_file(c.arg(0)) { f =>
         if f.mode & WRITE == 0 { return WRONG_MODE }
-        if c.arg(1) > SAVE_BYTES { return NO_SPACE }
+        if c.arg(1) > c.save_size() { return NO_SPACE }
         c.with_change() { if host.C.ftruncate(f.descriptor, c.arg(1).to_i64()) == 0 { SUCCESS } else { c.write_failed() } }
     }
 }

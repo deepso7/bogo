@@ -1,9 +1,13 @@
 // A program that starts at `nnMain`, as those made with the Switch's SDK do. What `nnMain` returns
 // means nothing, so it says how it went. The argument 1 saves until something kills the program, 2
-// checks what that left, 3 says what the controller does, and 4 saves five times a second.
+// checks what that left, 3 says what the controller does, and 4 saves five times a second. 5 and 6 are 1 and
+// 2 with a big save. 7 and 8 time a big and a full one. 9 fills the disk, which must be a small one made for
+// that, and 10 checks what that left.
 #define MEMORY_FUNCTIONS
 #include "both.h"
 #include "newer.h"
+#include "big.h"
+#include "model.h"
 
 HIDDEN void _init(void) { sdk_note('m'); }
 
@@ -36,7 +40,12 @@ EXPORT void nnMain(void) {
     if (what == 1 || what == 4) { save_until_killed(what == 4 ? 200 * MILLISECOND : 0); return; }
     if (what == 2) { check_killed_save(); return; }
     if (what == 3) { watch(); return; }
-    if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && one_mount_for_each_call() && applet_and_pad() && sound() && rarer() && online_library() && others() && newer()) call_print((u64)"started well\n", 13, 0, 0);
+    if (what == 5) { save_big_until_killed(); return; }
+    if (what == 6) { check_big_save(); return; }
+    if (what == 7 || what == 8) { time_big_save(what == 8); return; }
+    if (what == 9) { fill(); return; }
+    if (what == 10) { check_filled(); return; }
+    if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && one_mount_for_each_call() && random_work(3000) && applet_and_pad() && sound() && rarer() && online_library() && others() && newer()) call_print((u64)"started well\n", 13, 0, 0);
 }
 
 // Offset 0 of the module, where a program without `nnMain` would start.

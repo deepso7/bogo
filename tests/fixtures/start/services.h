@@ -110,7 +110,13 @@ static int one_mount_for_each_call(void) {
     struct user user;
     u64 file;
     u32 kind, flush = 1;
+    s64 size, journal;
     unmount("save");
+    // It makes its save larger, and looks whether that was enough.
+    CHECK(device_save_size(&size, &journal) == 0 && extend_device_save(size + 0x4000000, 0x4000000) == 0);
+    CHECK(device_save_size(&size, &size) == 0 && size == journal && device_save_size(&size, &journal) == 0 && size == journal + 0x4000000);
+    CHECK(last_user(&user) == 0 && extend_save(&user, 1, size) == 0 && device_save_size(&size, &journal) == 0 && journal == size);
+    CHECK(extend_device_save(-1, 0) != 0 && device_save_size(NOWHERE, &journal) != 0);
     CHECK(mount_device_save("device") == 0 && create_folder("device:/day") == 0 && create_file("device:/day/one", 0) == 0 && write_some("device:/day/one", "good", 4) == 0);
     CHECK(commit_many(names, 1) == 0);
     unmount("device");

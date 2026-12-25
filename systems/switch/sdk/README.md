@@ -48,7 +48,7 @@ Names go through `host.Root`, which opens one folder at a time and follows no li
 
 A save is worked on in `save.work`, a copy. `Commit` copies that to `save.part` and renames it to `save.new.`, a growing number, and a digest of every name and byte in it. From then on the new save counts, and the program goes on. If a write fails, the next commit fails too, instead of storing half of it.
 
-The copy is made again only if something may have changed since the last commit: some programs mount and unmount their save for every file they look at. Unmounting without a commit gives up what was written since.
+The copy is made again only if something may have changed since the last commit, or if a file of the save is still open: some programs mount and unmount their save for every file they look at. Every call that can change the copy goes through `with_change`, which notes it first, under the lock that a commit and a mount take too. Unmounting without a commit gives up what was written since.
 
 What is promised once `Commit` has answered that it worked:
 

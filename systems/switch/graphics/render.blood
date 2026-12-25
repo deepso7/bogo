@@ -157,9 +157,9 @@ fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing 
 
 /// Runs what it can of a list. A command that fails is left out and said, and the others still run.
 fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
-    let rest = commands.clone()
+    if r.gpu.is_empty() { return }
+    let rest = r.with_targets(commands)
     for tries in 0..=MAX_FAILURES {
-        if r.gpu.is_empty() { return }
         let failed: Option<gfx.Error> = .None
         try { r.gpu[0].submit(rest)? } catch { gfx.Error { command, problem } => { failed = .Some(gfx.Error { command, problem: problem.clone() }) } }
         let .Some(e) = failed else { return }
@@ -180,9 +180,39 @@ fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Dr
             rest = rest[k..].to_vec()
             at = 0
         }
-        if sets_targets { rest[at] = .SetTargets { colors: [], depth: .None } } else { let _ = try rest.remove(at) }
-        if tries + 1 == MAX_FAILURES { rest = [commands[commands.len() - 1].clone()] }
+        if sets_targets {
+            rest[at] = .SetTargets { colors: [], depth: .None }
+            rest = r.with_targets(rest)
+        } else { let _ = try rest.remove(at) }
+        if tries + 1 == MAX_FAILURES {
+            let last = commands[commands.len() - 1].clone()
+            // The next list may count on targets from this one.
+            let new_targets = rest.any({ c => c is .SetTargets { .. } })
+            rest = if new_targets { [.SetTargets { colors: [], depth: .None }, last] } else { [last] }
+            rest = r.with_targets(rest)
+        }
     }
+}
+
+/// The commands without the draws and clears that have no targets. Programs may set none: a console then runs the
+/// shaders and writes no pixels. Here, what else those shaders would write is lost too.
+priv fn Renderer.with_targets(mut r: Renderer, commands: [gfx.Command]) -> Vec<gfx.Command> needs { Drawing } {
+    let out: Vec<gfx.Command> = []
+    let some = r.gpu[0].has_targets()
+    for c in commands {
+        match c {
+            .SetTargets { colors, depth } => { some = !colors.is_empty() || depth.is_some() }
+            .ClearColor { .. } | .ClearDepth { .. } | .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => {
+                if !some {
+                    r.warn("${name_of(c)}: there are no targets, so it was left out")
+                    continue
+                }
+            }
+            _ => {}
+        }
+        out.push(c.clone())
+    }
+    out
 }
 
 /// Which command it is, without what is in it.

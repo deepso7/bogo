@@ -481,6 +481,88 @@ test "a draw that fails doesn't stop the others" {
     } }
 }
 
+/// Two pictures: a clear and the box in the usual target, before and after something else in the same list. The
+/// first is read back to `EARLIER`, and the second to `RESULT`.
+priv const EARLIER: u64 = 0x7_0000
+
+/// What is where a picture was read back to: its left and right halves, or nothing if they aren't even.
+priv fn halves(r: Rig, at: u64) -> Option<(u32, u32)> needs { std.Unsafe } {
+    let pixels = host.at<u32>(r.memory + at)
+    let (left, right) = (pixels.read(), pixels.read_at(SIDE.to_u64() - 1))
+    for k in 0..SIDE.to_u64() * SIDE.to_u64() { if pixels.read_at(k) != (if k % SIDE.to_u64() < SIDE.to_u64() / 2 { left } else { right }) { return .None } }
+    .Some((left, right))
+}
+
+/// How a list goes on after its first picture.
+@derive(Copy, Eq, Show)
+priv enum Lost { OutsideMemory, NoTargets, FoundLate }
+
+test "without targets nothing is drawn, and what comes after still is" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let program = add_box(r)?
+        let _ = prepare(r.g, program, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        let ways: [Lost; 3] = [.OutsideMemory, .NoTargets, .FoundLate]
+        for way in ways {
+            let _ = host.C.set(r.memory + RESULT, 0, 0x1_8000)
+            put_box(r, RIGHT_HALF_RED)
+            let list = set_up(r, program)?
+            let one = DrawRecord { shape: 3, first: 0, count: 6, instances: 1, first_instance: 0 }
+            let read = ReadRecord { texture: target(r), to: r.memory + EARLIER, stride: SIDE * 4, unused: 0 }
+            assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [0.0, 0.0, 0.0, 1.0] }) && put(r.g, list, "draw", one) && put(r.g, list, "read_texture", read)
+            // A command that only fails when it runs, so that the list has run in part.
+            if way is .FoundLate { assert put(r.g, list, "draw_indexed", IndexedRecord { shape: 3, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: 0 }) }
+            let far = TextureRecord { at: 0x1000, ..target(r) }
+            let count: u32 = if way is .NoTargets { 0 } else { 1 }
+            assert put(r.g, list, "targets", TargetsRecord { color_count: count, has_depth: 0, colors: [far; 8], depth: far })
+            for _ in 0..40 { assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [1.0, 1.0, 1.0, 1.0] }) && put(r.g, list, "draw", one) }
+            // The same target as before still has its first picture, and then gets another.
+            assert put(r.g, list, "read_texture", ReadRecord { to: r.memory + EARLIER + 0x4000, ..read })
+            assert put(r.g, list, "targets", TargetsRecord { color_count: 1, has_depth: 0, colors: [target(r); 8], depth: target(r) })
+            assert put(r.g, list, "clear_color", ClearRecord { target: 0, color: [0.0, 0.0, 1.0, 1.0] }) && put(r.g, list, "draw", one)
+            assert put(r.g, list, "targets", TargetsRecord { color_count: count, has_depth: 0, colors: [far; 8], depth: far })
+            assert send_list(r.g, list).is_some()
+            run_next(mut render)
+            // The next list starts without targets.
+            let next = begin_list(r.g) ?? { fail host.bad("no list") }
+            for _ in 0..40 { assert put(r.g, next, "clear_color", ClearRecord { target: 0, color: [1.0, 1.0, 1.0, 1.0] }) && put(r.g, next, "draw", one) }
+            assert put(r.g, next, "read_texture", ReadRecord { to: r.memory + RESULT, ..read })
+            let fence = send_list(r.g, next) ?? 0
+            run_next(mut render)
+            wait_done(r, mut render, fence)
+            let (before, still, after) = (halves(r, EARLIER), halves(r, EARLIER + 0x4000), halves(r, RESULT))
+            assert "$way $before $still $after" == "$way ${Option.Some((0xFF00_0000u32, RED))} ${Option.Some((0xFF00_0000u32, RED))} ${Option.Some((BLUE, RED))}"
+            assert render.gpu[0].messages() == ""
+        }
+    } }
+}
+
+test "a list that was given up doesn't leave the next one with older targets" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let program = add_box(r)?
+        let _ = prepare(r.g, program, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        put_box(r, RIGHT_HALF_RED)
+        let list = set_up(r, program)?
+        assert paint(r, list)
+        for _ in 0..20 { assert put(r.g, list, "draw_indexed", IndexedRecord { shape: 3, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: 0 }) }
+        let other = TextureRecord { at: r.memory + EARLIER, ..target(r) }
+        assert put(r.g, list, "targets", TargetsRecord { color_count: 1, has_depth: 0, colors: [other; 8], depth: other }) && send_list(r.g, list).is_some()
+        run_next(mut render)
+        let next = begin_list(r.g) ?? { fail host.bad("no list") }
+        assert put(r.g, next, "clear_color", ClearRecord { target: 0, color: [1.0, 1.0, 1.0, 1.0] })
+        assert put(r.g, next, "read_texture", ReadRecord { texture: target(r), to: r.memory + RESULT, stride: SIDE * 4, unused: 0 })
+        let fence = send_list(r.g, next) ?? 0
+        run_next(mut render)
+        wait_done(r, mut render, fence)
+        assert shared_of(r.g).done == fence && shows(r, RED) && render.gpu[0].messages() == ""
+    } }
+}
+
 test "after losing the GPU, state and programs are there again" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?

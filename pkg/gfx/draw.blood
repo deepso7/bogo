@@ -352,7 +352,11 @@ priv struct TexelsFound { buffer: u64, span: Span, format: Format, binding: u32,
 @derive(Copy)
 priv struct ImageFound { image: u64, format: Format, range_: Range, slot: ImageSlot }
 @derive(Copy)
-priv struct Sampled { image: u64, view_: View, range_: Range, sampler: u64, slot: TextureSlot }
+priv struct Sampled {
+    image: u64, view_: View, range_: Range, sampler: u64, slot: TextureSlot
+    /// It's the draw's own target, of which there should have been a copy.
+    uncopied: bool
+}
 
 /// Gets everything ready for a draw. `indices` is how many the index buffer must have, and `records`
 /// is where an indirect draw reads its numbers.
@@ -745,12 +749,18 @@ priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled
     let range_ = g.bound_range(stage, slot)?
     let k = g.image(t.view_.texture)?
     let view_ = t.view_
+    let uncopied = false
     if !(stage is .Compute) && g.state.own_target(view_.texture, range_) is .Some(n) {
-        // If this fails, the draw is refused below, by name.
+        // If this fails, `check_feedback` refuses the draw, by name.
         try {
             k = g.copy_target(n, k)?
             range_ = Range { layer: 0, level: 0 }
-        } catch { Error { problem, .. } => { g.no_copy = problem.clone() } }
+        } catch {
+            Error { problem, .. } => {
+                g.no_copy = problem.clone()
+                uncopied = true
+            }
+        }
     }
     let how = g.state.use_of(k, SAMPLED)
     if !g.images[k].is_ready(range_, how) || how.writes && !g.state.drawing {
@@ -759,7 +769,7 @@ priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled
     }
     g.images[k].used = g.submission
     let s = if slot.compares { t.sampler } else { Sampler { compare: .None, ..t.sampler } }
-    Sampled { image: k, view_, range_, sampler: g.sampler(s, g.images[k].format, t.instead_of.is_some() && slot.number != .Float)?, slot }
+    Sampled { image: k, view_, range_, sampler: g.sampler(s, g.images[k].format, t.instead_of.is_some() && slot.number != .Float)?, slot, uncopied }
 }
 
 priv fn Gpu.find_image(mut g: Gpu, stage: Stage, slot: ImageSlot) -> ImageFound needs { Native, Tiling } fails { Error } {
@@ -901,7 +911,8 @@ priv fn Gpu.check_feedback(mut g: Gpu, program: u32, stages: [Stage], found: [Fo
     let problem = ""
     for n in 0..found.len() {
         for t in found[n].textures {
-            if g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { continue }
+            // Another slot that sees several levels may have put the target into a layout that fits both.
+            if !t.uncopied && g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { continue }
             g.note_loop(program, stages[n], "texture", t.slot.slot, t.image, t.view_.texture.format, t.range_, found)
             if problem.is_empty() { problem = "a draw reads the texture it draws to" }
         }

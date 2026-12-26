@@ -151,3 +151,135 @@ test "a dispatch and what the GPU writes come after a clear of the same memory" 
         b.close()?
     } }
 }
+
+/// Two layers of 32 by 32 pixels, and three levels in the same memory: the first where the first layer is, and the
+/// others in the second.
+priv fn two_layers() -> Texture { Texture { at: CLEARED, format: .Rg16Float, width: 32, height: 32, layers: 2, layout: .Tiled(0) } }
+priv fn three_levels() -> Texture { Texture { format: .R11g11b10Float, layers: 1, levels: 3, ..two_layers() } }
+priv const LAYER: u64 = 4096
+priv const HALF_AND_QUARTER: [u8; 4] = [0, 0x38, 0, 0x34]
+
+/// What clears the first layer, or seems to.
+@derive(Copy, Eq, Show)
+priv enum LayerClear { All, Twice, OnlyIfNot, IfNotThenAll, AllThenIfNot, Part, SmallerTarget, InPass, OtherLayer, BothLayers }
+
+/// Whether nothing of the first layer is moved. The other layer always is, but for one of these that is the other
+/// way round.
+priv fn LayerClear.is_left(c: LayerClear) -> bool { c is .All | .Twice | .IfNotThenAll | .AllThenIfNot | .OtherLayer | .BothLayers }
+
+/// What uses the memory next.
+@derive(Copy, Eq, Show)
+priv enum Next { Reads, Copies, UsesLevels, DrawsLevel }
+
+/// Both layers after a clear and what comes next, what they must be, how much was moved for the clear, and what
+/// `Covering.Check` found.
+priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<u8>, Vec<u8>, u64, str) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open()?
+    b.g.set_covering(how)
+    let (layers, levels) = (two_layers(), three_levels())
+    let guest: Vec<u8> = [(k % 251).to_u8() for k in 0..LAYER * 2]
+    b.write(CLEARED, guest)
+    b.write(RESULT + 0x4000, words([1, 0, 2, 0]))
+    let small = Texture { at: OTHER_TARGET, format: .Rgba8, width: 16, height: 16, layout: .Tiled(0) }
+    let start: Vec<Command> = [.SetScissor(Area { width: 32, height: 32 })]
+    for level in 0..3u32 { add(mut start, [.SetTargets { colors: [Slice { texture: levels, level }], depth: .None }, .ClearColor { target: 0, value: color(1.0, level.to_f32(), 0.25, 0.0) }]) }
+    b.g.submit(start)?
+    // Only the GPU has these.
+    let want: Vec<u8> = []
+    for level in 0..3u32 { for x in b.g.read(Slice { texture: levels, level })? { want.push(x) } }
+    assert b.read(CLEARED, LAYER * 2) == guest
+    for k in want.len()..LAYER * 2 { want.push(guest[k]) }
+    let before = b.g.work().moved
+    let value = color(0.5, 0.25, 0.0, 0.0)
+    let all: Command = .ClearColor { target: 0, value }
+    let other: Command = .ClearColor { target: 0, value: color(4.0, 4.0, 0.0, 0.0) }
+    let fails_: Command = .SetCondition(.Some(Condition { a: RESULT + 0x4000, b: RESULT + 0x4008, same: true }))
+    let first = Slice { texture: layers }
+    let commands: Vec<Command> = [.SetTargets { colors: [first], depth: .None }]
+    match clear {
+        .All => { commands.push(all) }
+        .Twice => { add(mut commands, [other, all]) }
+        .OnlyIfNot => { add(mut commands, [fails_, other, .SetCondition(.None)]) }
+        .IfNotThenAll => { add(mut commands, [fails_, other, .SetCondition(.None), all]) }
+        .AllThenIfNot => { add(mut commands, [all, fails_, other, .SetCondition(.None)]) }
+        .Part => { add(mut commands, [.SetScissor(Area { width: 32, height: 31 }), all]) }
+        // The clear only reaches as far as all targets do.
+        .SmallerTarget => { commands = [.SetTargets { colors: [first, Slice { texture: small }], depth: .None }, all] }
+        .InPass => { add(mut commands, [.SetScissor(Area { width: 1, height: 1 }), other, .SetScissor(Area { width: 32, height: 32 }), all]) }
+        .OtherLayer => { commands = [.SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, all] }
+        .BothLayers => { commands = [.SetTargets { colors: [first, Slice { layer: 1, ..first }], depth: .None }, all, .ClearColor { target: 1, value }] }
+    }
+    b.g.submit(commands)?
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let is_in = match clear {
+                .OnlyIfNot | .OtherLayer => false
+                .Part => y < 31
+                .SmallerTarget => x < 16 && y < 16
+                _ => true
+            }
+            if is_in { for k in 0..4u64 { want[(y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
+            if clear is .OtherLayer | .BothLayers { for k in 0..4u64 { want[LAYER + (y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
+        }
+    }
+    // Every clear happens now, and what it needs is there.
+    let _ = b.g.read(Slice { layer: 1, ..first })?
+    let moved = b.g.work().moved - before
+    let got: Vec<u8> = []
+    match next {
+        .Reads => {}
+        .Copies => {
+            b.g.submit([.CopyBuffer { from: Span { at: CLEARED, bytes: LAYER * 2 }, to: RESULT }, .Signal(1)])?
+            b.g.wait(1)?
+            got = b.read(RESULT, LAYER * 2)
+            assert got == b.read(CLEARED, LAYER * 2)
+        }
+        .UsesLevels => {
+            // The same bytes as levels, and then as layers again.
+            for level in 0..3u32 { for x in b.g.read(Slice { texture: levels, level })? { got.push(x) } }
+            if got == want[..got.len()].to_vec() { got = [] }
+        }
+        .DrawsLevel => {
+            b.g.submit([.SetTargets { colors: [Slice { texture: levels, level: 2 }], depth: .None }, .SetScissor(Area { width: 32, height: 32 }), .ClearColor { target: 0, value: [0; 4] }])?
+            for k in 0..256u64 { want[LAYER + 1024 + k] = 0 }
+        }
+    }
+    if got.is_empty() { for layer in 0..2u32 { for x in b.g.read(Slice { layer, ..first })? { got.push(x) } } }
+    let said = std.text.join(b.g.take_uncovered(), ", ")
+    b.close()?
+    (got, want, moved, said)
+}
+
+test "clearing a layer needs nothing of what was there, and leaves the other as it was" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let wrong: Vec<str> = []
+        for clear in [LayerClear.All, .Twice, .OnlyIfNot, .IfNotThenAll, .AllThenIfNot, .Part, .SmallerTarget, .InPass, .OtherLayer, .BothLayers] {
+            for next in [Next.Reads, .Copies, .UsesLevels, .DrawsLevel] {
+                for how in [Covering.Skip, .Check] {
+                    let (got, want, moved, said) = after_layer_clear(clear, next, how)?
+                    if got != want { wrong.push("$clear, $next, $how: other pixels") }
+                    if !said.is_empty() { wrong.push("$clear, $next: $said") }
+                    // Checking moves everything as well.
+                    let most = if clear.is_left() { LAYER } else { LAYER * 2 }
+                    if how is .Skip && moved != most { wrong.push("$clear, $next: moved $moved bytes, not $most") }
+                }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    } }
+}
+
+test "clearing a slice of a volume leaves the others as they were" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let volume = Texture { form: .Volume, depth: 2, layers: 1, ..two_layers() }
+        let flat = Texture { layers: 1, height: 64, format: .Rgba8, ..two_layers() }
+        b.g.submit([
+            .SetTargets { colors: [Slice { texture: flat }], depth: .None }, .SetScissor(Area { width: 32, height: 64 }), .ClearColor { target: 0, value: color(1.0, 0.0, 1.0, 0.0) }
+            .SetTargets { colors: [Slice { texture: volume }], depth: .None }, .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }
+        ])?
+        assert pixel(b.g.read(Slice { texture: volume })?, 9, 9) == HALF_AND_QUARTER
+        assert pixel(b.g.read(Slice { texture: volume, layer: 1 })?, 9, 9) == [255, 0, 255, 0]
+        b.close()?
+    } }
+}

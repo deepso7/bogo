@@ -160,6 +160,30 @@ static int refused_target(void) {
     return 1;
 }
 
+static u64 add_filler(u64 list) { return GFX(uniform, list, .at = areas[2].box, .size = 32, .stage = GFX_VERTEX, .slot = 1); }
+
+// A list that takes no more still runs. Then a picture that comes last in a list which is nearly full, and one in a
+// short list right after it.
+static int full_lists(void) {
+    u64 list = bogo_gfx_begin(), most = 0;
+    CHECK(list != GFX_FAILED);
+    CHECK(add_picture(list, &areas[0], 70) == 0 && add_result(list, &areas[0]) == 0);
+    while (add_filler(list) != GFX_FAILED) most++;
+    CHECK(most > 1000 && add_picture(list, &areas[1], 10) != 0);
+    u64 fence = bogo_gfx_submit(list);
+    CHECK(fence != GFX_FAILED && bogo_gfx_wait(fence, 60 * SECOND) == 0);
+    CHECK(is_painted(&areas[0], 70));
+    list = bogo_gfx_begin();
+    CHECK(list != GFX_FAILED);
+    for (u64 i = 0; i < most - 100; i++) CHECK(add_filler(list) == 0);
+    CHECK(add_picture(list, &areas[1], 90) == 0 && add_result(list, &areas[1]) == 0);
+    CHECK(bogo_gfx_submit(list) != GFX_FAILED);
+    fence = paint(&areas[0], 110);
+    CHECK(fence != GFX_FAILED && bogo_gfx_wait(fence, 60 * SECOND) == 0);
+    CHECK(is_painted(&areas[1], 90) && is_painted(&areas[0], 110));
+    return 1;
+}
+
 static void show(void) {
     struct gfx_texture t = target_of(&areas[0]);
     paint(&areas[0], 200);
@@ -194,7 +218,7 @@ HIDDEN int fixture_entry(void) {
     }
     if (bogo_gfx_memory(areas, sizeof areas) != 0 || bogo_gfx_memory(corners, sizeof corners) != 0) return 1;
     if (bogo_host_argument() != 0) return be_difficult(bogo_host_argument());
-    int (*const tests[])(void) = {bad_arguments, draws, presents, many_threads, refused_shader, refused_target};
+    int (*const tests[])(void) = {bad_arguments, draws, presents, many_threads, refused_shader, refused_target, full_lists};
     for (u32 i = 0; i < sizeof tests / sizeof tests[0]; i++) if (!tests[i]()) return (int)i + 2;
     return 0;
 }

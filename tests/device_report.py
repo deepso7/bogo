@@ -38,7 +38,7 @@ def check_shaders(log, folder):
         print("the device didn't say which shaders its driver takes")
         return 1
     highest, lacking = int(offer[1]), {int(n) for n in re.findall(r"\((\d+)\)", offer[2])}
-    everything = [m for f in glob.glob(os.path.join(folder, "*.shader")) for m in modules(open(f, "rb").read())]
+    everything = [m for f in glob.glob(os.path.join(folder, "shaders-*", "*.shader")) for m in modules(open(f, "rb").read())]
     if not everything:
         print(f"no translated shaders in {folder}")
         return 1

@@ -239,25 +239,32 @@ priv fn Renderer.sound(mut r: Renderer, commands: [gfx.Command]) -> Vec<gfx.Comm
     r.with_targets(out)
 }
 
-/// Drops what is left of a list, apart from the signal at its end, which tells that the list is done. The targets are
-/// then the ones that the list would have left, or none if those can't be used, but never older ones: the next list
-/// may count on them. Each runs by itself, so that none can stop another.
+/// Drops what is left of a list, apart from the signal at its end, which tells that the list is done. The state is
+/// then the one that the list would have left, with no targets if those can't be used, as the next list may count
+/// on it. Each command runs by itself, so that none can stop another.
 priv fn Renderer.give_up(mut r: Renderer, rest: [gfx.Command]) needs { Drawing } {
     let losses = r.losses
-    let targets: Option<u64> = .None
-    for k in 0..rest.len() { if rest[k] is .SetTargets { .. } { targets = .Some(k) } }
-    // What stands for bad targets isn't a command that was lost.
+    let state: Vec<(u64, gfx.Command)> = []
     let lost: u64 = 0
-    for k in 0..rest.len() { if k + 1 < rest.len() && targets != .Some(k) && rest[k] != no_targets() { lost += 1 } }
-    if lost > 0 { count_in(mut r.left_out, "rest of a list that was given up", lost) }
-    if targets is .Some(k) {
-        if r.attempt([rest[k].clone()]) is .Some(e) {
-            r.leave_out(rest[k], e.problem)
-            if r.attempt([no_targets()]) is .Some(e) { r.warn(e.problem) }
-        }
+    for k in 0..rest.len() {
+        // The last start and the last stop, in their order, leave the count as all of them would. A new GPU has no
+        // count to go on with, so they aren't parts of the state.
+        let part: Option<u64> = if rest[k] is .StartCounting { .Some(0) } else if rest[k] is .StopCounting { .Some(1) } else { part_of(rest[k]) }
+        if part is .Some(about) {
+            state.retain({ s => s.0 != about })
+            state.push((about, rest[k].clone()))
+        } else if k + 1 < rest.len() { lost += 1 }
     }
-    // A new GPU has the targets already, and nobody waits for the old one.
-    if rest.is_empty() || r.losses != losses { return }
+    if lost > 0 { count_in(mut r.left_out, "rest of a list that was given up", lost) }
+    for s in state {
+        if r.attempt([s.1.clone()]) is .Some(e) {
+            r.leave_out(s.1, e.problem)
+            if s.1 is .SetTargets { .. } && r.attempt([no_targets()]) is .Some(e) { r.warn(e.problem) }
+        }
+        // A new GPU has the state already, and nobody waits for the old one.
+        if r.losses != losses { return }
+    }
+    if rest.is_empty() { return }
     let last = rest[rest.len() - 1].clone()
     if last is .Signal(_) && r.attempt([last.clone()]) is .Some(e) { r.leave_out(last, e.problem) }
 }
@@ -480,13 +487,16 @@ priv fn part_of(c: gfx.Command) -> Option<u64> {
         .SetVertexBuffer { index, .. } => (5, .Vertex, index)
         .SetIndexBuffer { .. } => (6, .Vertex, 0)
         .SetUniform { stage, slot, .. } | .SetConstants { stage, slot, .. } => (7, stage, slot)
-        .SetTexture { stage, slot, .. } | .SetTexels { stage, slot, .. } => (8, stage, slot)
+        .SetTexture { stage, slot, .. } => (8, stage, slot)
         .SetRaster(_) => (9, .Vertex, 0)
         .SetDepth(_) => (10, .Vertex, 0)
         .SetBlend { .. } => (11, .Vertex, 0)
         .SetStorage { stage, slot, .. } => (12, stage, slot)
-        .SetImage { stage, slot, .. } | .SetImageTexels { stage, slot, .. } => (13, stage, slot)
+        .SetImage { stage, slot, .. } => (13, stage, slot)
         .SetCondition(_) => (14, .Vertex, 0)
+        // A slot can have one of these as well as a texture or an image.
+        .SetTexels { stage, slot, .. } => (15, stage, slot)
+        .SetImageTexels { stage, slot, .. } => (16, stage, slot)
         _ => return .None
     }
     .Some(kind << 40 | place_in(STAGES, stage).to_u64() << 32 | slot.to_u64())

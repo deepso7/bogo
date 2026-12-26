@@ -38,7 +38,7 @@ static int user_and_rom(void) {
     close_folder(folder);
     CHECK(found == 1 && read_folder(&count, entries, folder, 1) != 0);
 
-    CHECK(open_file(&file, "rom:/folder/nothing", READ) == NOT_FOUND && open_file(&file, "rom:/folder", READ) == NOT_FOUND);
+    CHECK(open_file(&file, "rom:/folder/nothing", READ) == NOT_FOUND && open_file(&file, "rom:/folder//nothing", READ) == NOT_FOUND && entry_type(&kind, "rom:/folder/nothing") == NOT_FOUND && open_file(&file, "rom:/folder", READ) == NOT_FOUND);
     CHECK(open_file(&file, "rom:/folder/hello.txt", WRITE) == READ_ONLY && create_file("rom:/new", 1) == READ_ONLY);
     CHECK(open_file(&file, "rom:/../secret.txt", READ) == BAD_PATH && open_file(&file, "rom:/folder/../../secret.txt", READ) == BAD_PATH);
     // Links that lead out of the folder.

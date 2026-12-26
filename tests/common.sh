@@ -275,6 +275,11 @@ test_report() {
     read_report "$1"
     case $output in *"started well"*) fail "$1 report: it has the program's own words" "$output" ;; esac
     case $output in *"module: main, build "*": only a stand-in: "*"result: returned 0"*) ;; *) fail "$1 report: a run that ends well" "$output" ;; esac
+    # Asked for three times, a folder, and in the save. What is there isn't named.
+    absent=$(echo "$output" | sed -n 's/^[^ ]* sdk: not found: //p')
+    for name in "folder/nothing" "linked" "Profile1.sav in the save"; do [ "$(echo "$absent" | grep -cFx "$name")" = 1 ] || fail "$1 report: $name isn't there, which it must say once" "$absent"; done
+    [ -z "$(echo "$absent" | sort | uniq -d)" ] || fail "$1 report: names more than once" "$absent"
+    ! echo "$absent" | grep -qFx "folder" || fail "$1 report: a folder that is there" "$absent"
     expect "$1" endings 11 71 '*result: crashed: *' || return 0
     read_report "$1"
     case $output in *"last calls of guest thread 0:"*"  bogo_host_call"*"crash: invalid memory access"*"which returns to main+0x"*"result: crashed: "*) ;; *) fail "$1 report: a crash" "$output" ;; esac

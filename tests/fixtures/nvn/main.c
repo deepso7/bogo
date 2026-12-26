@@ -778,6 +778,62 @@ static int copies_pieces(void) {
     return 1;
 }
 
+// So many commands at once that bogo needs several of its own lists for them. Each pixel is drawn by itself, with a
+// scissor and a uniform buffer of its own, so whatever is lost between two lists is missing in the picture. Then
+// again with other colours.
+static int fills_lists(void) {
+    static u8 list_memory[0x100000] __attribute__((aligned(4096)));
+    static u64 list_control[0x1000 / 8];
+    texture painted;
+    const texture *colors[] = {&painted};
+    builder b;
+    pool lists;
+    small_state polygon;
+    u64 at = nvnMemoryPoolGetBufferAddress(&memory);
+    if (!make_texture(&painted, SIDE, 0, R11G11B10F)) return 0;
+    nvnMemoryPoolBuilderSetDefaults(&b);
+    nvnMemoryPoolBuilderSetDevice(&b, &the_device);
+    nvnMemoryPoolBuilderSetFlags(&b, POOL_CPU_UNCACHED | POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&b, list_memory, sizeof list_memory);
+    CHECK(nvnMemoryPoolInitialize(&lists, &b));
+    nvnPolygonStateSetDefaults(&polygon);
+    nvnPolygonStateSetCullFace(&polygon, 0);
+    for (u32 i = 0; i < 6; i++) shared.indices[i] = (unsigned short)"\0\1\2\2\3\0"[i];
+    u32 wrong = 0;
+    for (u32 round = 0; round < 2; round++) {
+        commands c;
+        for (u32 z = 0; z < SLICES; z++) shared.slice_blue[z][0] = (round * SLICES + z + 1) / 16.0f;
+        nvnCommandBufferInitialize(&c, &the_device);
+        nvnCommandBufferAddCommandMemory(&c, &lists, 0, sizeof list_memory);
+        nvnCommandBufferAddControlMemory(&c, list_control, sizeof list_control);
+        nvnCommandBufferBeginRecording(&c);
+        nvnCommandBufferBindPolygonState(&c, &polygon);
+        nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferSetRenderTargets(&c, 1, colors, 0, 0, 0);
+        nvnCommandBufferClearColor(&c, 0, (float[4]){0, 0, 0, 1}, 15);
+        nvnCommandBufferBindProgram(&c, &slice_programs[0], 31);
+        for (u32 i = 0; i < SIDE * SIDE; i++) {
+            nvnCommandBufferSetScissor(&c, (int)(i % SIDE), (int)(i / SIDE), 1, 1);
+            // The draw hides these. They are there for their size: each takes a few hundred bytes in bogo's list.
+            for (u32 k = 0; k < 8; k++) nvnCommandBufferClearColor(&c, 0, (float[4]){(float)k, 1, 1, 1}, 15);
+            nvnCommandBufferBindUniformBuffer(&c, FRAGMENT, 0, at + PLACE(slice_blue) + i % 7 * sizeof shared.slice_blue[0], sizeof shared.slice_blue[0]);
+            nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 6, at + PLACE(indices));
+        }
+        nvnCommandBufferCopyTextureToBuffer(&c, &painted, 0, &(struct region){.width = SIDE, .height = SIDE, .depth = 1}, at + PLACE(result), 0);
+        u64 list = nvnCommandBufferEndRecording(&c);
+        nvnQueueSubmitCommands(&the_queue, 1, &list);
+        nvnQueueFinish(&the_queue);
+        nvnCommandBufferFinalize(&c);
+        for (u32 i = 0; i < SIDE * SIDE; i++) wrong += shared.result[i] != packed_sixteenths(i % SIDE * 2 + 1, i / SIDE * 2 + 1, round * SLICES + i % 7 + 1);
+    }
+    nvnMemoryPoolFinalize(&lists);
+    put_shapes();
+    if (wrong) say("nvn check: pixels of a submission that needs several lists are wrong\n");
+    CHECK(!wrong);
+    return 1;
+}
+
 // Without a window, showing a picture only waits its turn.
 static int shows(void) {
     builder b;
@@ -818,7 +874,7 @@ static int turns_around(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, covers_all_or_most, clears_one_layer, leaves_out_comparing, reads_its_own_target, draws_depth_first, copies_pieces, shows, turns_around};
+    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, covers_all_or_most, clears_one_layer, leaves_out_comparing, reads_its_own_target, draws_depth_first, copies_pieces, fills_lists, shows, turns_around};
     int (*const far_plane[])(void) = {finds_functions, starts, makes_textures, makes_programs, covers_on_the_far_plane};
     if (bogo_host_argument() == 2) {
         for (u32 i = 0; i < sizeof far_plane / sizeof far_plane[0]; i++) if (!far_plane[i]()) return (int)i + 1;

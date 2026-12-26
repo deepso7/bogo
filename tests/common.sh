@@ -160,10 +160,11 @@ check_android() {
     case $(on_device 'getprop ro.product.cpu.abilist') in *arm64-v8a*) ;; *) stop "this device can't run arm64 programs" ;; esac
 }
 
+# Never uninstalls anything: the app may hold somebody's game and saves.
 install_app() {
     said=$("$ADB" install -r "$1" 2>&1) && return
     case $said in
-    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*) stop "$app is installed with another key. 'adb -s $ANDROID_SERIAL uninstall $app' removes it with its files" ;;
+    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*) stop "$app is installed with another key. 'adb ${ANDROID_SERIAL:+-s $ANDROID_SERIAL }uninstall $app' removes it with its files" ;;
     *) stop "the app can't be installed: $said" ;;
     esac
 }
@@ -217,13 +218,7 @@ check_folder() {
 
 prepare_app() {
     check_folder
-    "$ADB" install -r "$WORK/bogo.apk" >/dev/null 2>&1 || {
-        # Signed with another key.
-        "$ADB" uninstall "$app" >/dev/null || true
-        # Android removes the old app's folder a little later, and would take the new one's rights too.
-        sleep 3
-        "$ADB" install "$WORK/bogo.apk" >/dev/null
-    }
+    install_app "$WORK/bogo.apk"
     push_files
 }
 

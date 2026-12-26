@@ -18,6 +18,8 @@ priv enum Step {
     /// All of `common_depth`, next to a target. Only this uses it, as most bytes aren't a depth.
     ClearDepth { to: Spot, value: u32 }
     Paint { to: Spot, area: Area, value: u32 }
+    /// Draws all of `common_depth` next to a target that it leaves alone, and perhaps the target after that.
+    Deepen { to: Spot, value: u32, paints: bool }
     Sample { to: Spot, area: Area, from: Spot }
     /// The colour is the word there, as a buffer of texels or as a vertex attribute.
     Texel { to: Spot, area: Area, at: u64 }
@@ -120,7 +122,7 @@ priv fn Step.makes(s: Step) -> Vec<Span> needs { Tiling } fails { Error } {
         .PairAndWords { one, two, at, to, .. } => ([one, two], [at, to])
         .NoteSamples { at, .. } | .Announce { at, .. } => ([], [at])
         .ResolveSamples => ([Spot { n: 4 }], [])
-        .ClearDepth { to, .. } => return [common_textures()[to.n].span()?, common_depth().span()?]
+        .ClearDepth { to, .. } | .Deepen { to, .. } => return [common_textures()[to.n].span()?, common_depth().span()?]
         .Add { to, .. } | .FromTexture { to, .. } | .Move { to, .. } => return [Span { at: COMMON + to, bytes: COMMON_BYTES - to }]
         .Samples { .. } | .Update { .. } | .Read(_) | .Send | .Guest { .. } => ([], [])
     }
@@ -220,6 +222,10 @@ priv fn Model.run(mut m: Model, s: Step) needs { Tiling } fails { Error } {
     match s {
         .Clear { to, area, value } | .Paint { to, area, value } => { m.fill(to, area, value)? }
         .ClearDepth { value, .. } => { for k in 0..512u64 { m.put_word(0x200 + k * 4, depth_value(value).to_bits()) } }
+        .Deepen { to, value, paints } => {
+            m.run(.ClearDepth { to, value })?
+            if paints { m.fill(to, Area { width: 32, height: 16 }, value)? }
+        }
         .Sample { to, area, from } => {
             let ((w, h), (from_w, from_h)) = (to.size(), from.size())
             for y in area.y..area.y + area.height { for x in area.x..area.x + area.width { m.put(to, x, y, old.color(from, x * from_w / w, y * from_h / h)?)? } }
@@ -327,6 +333,19 @@ priv fn Programs.commands(p: Programs, s: Step) -> Vec<Command> needs { Tiling }
             .SetTargets { colors: [to.slice()], depth: .Some(Slice { texture: common_depth() }) }, .SetScissor(Area { width: 32, height: 16 })
             .ClearDepth { depth: .Some(depth_value(value)), stencil: .None }
         ]
+        .Deepen { to, value, paints } => {
+            let c = unpacked(value)
+            let out = set_draw(to, Area { width: 32, height: 16 }, p.flat, VERTICES)
+            add(mut out, [
+                .SetTargets { colors: [to.slice()], depth: .Some(Slice { texture: common_depth() }) }
+                .SetViewport(Viewport { width: 32.0, height: 16.0, near: depth_value(value), far: depth_value(value) })
+                .SetConstants { stage: .Fragment, slot: 3, bytes: floats([0.0, 0.0, 0.0, 0.0, c[0], c[1], c[2], c[3]]) }
+                .SetBlend { targets: [Blend { write_mask: 0 }], constant: [0.0; 4] }, .SetDepth(Depth { on: true, write: true, compare: .Always }), draw(0, 6), .SetBlend { targets: [], constant: [0.0; 4] }
+            ])
+            if paints { out.push(draw(0, 6)) }
+            out.push(.SetDepth(Depth {}))
+            out
+        }
         .Paint { to, area, value } => {
             let c = unpacked(value)
             let out = set_draw(to, area, p.flat, VERTICES)
@@ -579,7 +598,7 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
             0 | 1 | 2 => .Some(.Clear { to: bound, area, value })
             3 => {
                 let apart = !common_textures()[one.n].span()?.overlaps(common_depth().span()?)
-                if apart && one.size().0 >= 32 && one.size().1 >= 16 { .Some(.ClearDepth { to: one, value }) } else { .None }
+                if apart && one.size().0 >= 32 && one.size().1 >= 16 { .Some(if d.roll(2) == 0 { .ClearDepth { to: one, value } } else { .Deepen { to: one, value, paints: d.roll(2) == 0 } }) } else { .None }
             }
             4 | 5 => .Some(.Paint { to: bound, area, value })
             6 | 7 | 8 => {

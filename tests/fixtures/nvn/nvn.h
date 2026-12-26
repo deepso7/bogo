@@ -86,6 +86,8 @@ typedef void memory_callback(commands *, int event, u64 at_least, void *data);
     F(void, PolygonStateSetCullFace, small_state *, int)                                           \
     F(void, DepthStencilStateSetDefaults, depth_state *)                                           \
     F(void, DepthStencilStateSetDepthTestEnable, depth_state *, u8)                                \
+    F(void, ChannelMaskStateSetDefaults, small_state *)                                            \
+    F(void, ChannelMaskStateSetChannelMask, small_state *, int, u8, u8, u8, u8)                    \
     F(void, VertexAttribStateSetDefaults, small_state *)                                           \
     F(void, VertexAttribStateSetFormat, small_state *, int, s64)                                   \
     F(void, VertexAttribStateSetStreamIndex, small_state *, int)                                   \
@@ -101,6 +103,7 @@ typedef void memory_callback(commands *, int event, u64 at_least, void *data);
     F(u64, CommandBufferEndRecording, commands *)                                                  \
     F(void, CommandBufferBindPolygonState, commands *, const small_state *)                        \
     F(void, CommandBufferBindDepthStencilState, commands *, const depth_state *)                   \
+    F(void, CommandBufferBindChannelMaskState, commands *, const small_state *)                    \
     F(void, CommandBufferBindVertexAttribState, commands *, int, const small_state *)              \
     F(void, CommandBufferBindVertexStreamState, commands *, int, const stream_state *)             \
     F(void, CommandBufferBindProgram, commands *, const program *, int)                            \

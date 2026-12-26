@@ -105,7 +105,8 @@ test "packed, sRGB and whole number formats keep their parts in order" {
         }
         let whole_ = Texture { at: PICTURE, format: .Rgba8Uint, width: 1, height: 1, layout: .Linear { stride: 4 } }
         assert seen(Options {}, whole_, [1, 2, 3, 200], .Rgba8Uint, .Uint)? == [1, 2, 3, 200]
-        assert (try seen(Options {}, whole_, [1, 2, 3, 200], .Rgba8)).is_err()
+        // Another kind of number than the shader has there.
+        assert seen(Options {}, whole_, [1, 2, 3, 200], .Rgba8)? == [0, 0, 0, 0]
     } }
 }
 
@@ -373,6 +374,139 @@ test "comparing with a depth texture, as shadows do" {
         ])?
         image = b.g.read(Slice { texture: target() })?
         for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == (if x < 16 { [255u8; 4] } else { [0u8; 4] }) } }
+        b.close()?
+    } }
+}
+
+/// Every texture slot that Vulkan allows in a shader. Comparing always gives floats, and never looks into a volume.
+priv fn all_slots() -> Vec<TextureSlot> {
+    let out: Vec<TextureSlot> = []
+    let shapes: [TextureShape; 7] = [.Line, .Lines, .Plane, .Layers, .Volume, .Cube, .Cubes]
+    for shape in shapes {
+        let numbers: [Number; 3] = [.Float, .Int, .Uint]
+        for number in numbers {
+            let s = TextureSlot { slot: 7, binding: 4, shape, number }
+            out.push(s)
+            if shape is .Plane | .Layers { out.push(TextureSlot { multisampled: true, ..s }) }
+        }
+        if shape != .Volume { out.push(TextureSlot { slot: 7, binding: 4, shape, compares: true }) }
+    }
+    out
+}
+
+/// One texture of each form, number and count of samples, with and without depth, and with enough layers for a cube.
+priv fn all_kinds() -> Vec<View> {
+    let out: Vec<View> = []
+    let formats: [Format; 7] = [.Rgba8, .Rgba8Sint, .R32Uint, .R32Float, .R16, .D32Float, .D24S8]
+    let forms: [Form; 3] = [.Line, .Plane, .Volume]
+    for format in formats {
+        for form in forms {
+            for layers in [1u32, 6, 13] {
+                let t = Texture { format, form, layers, height: if form is .Line { 1 } else { SIDE }, ..target(PICTURE) }
+                for layer in [0u32, layers - 1] { out.push(View { texture: t, layer }) }
+                if form is .Plane { out.push(View { texture: Texture { samples: 4, ..t } }) }
+                if form is .Plane { out.push(View { texture: Texture { height: 16, ..t } }) }
+            }
+        }
+    }
+    out
+}
+
+test "every slot can show every texture that fits it, and its stand-in otherwise" {
+    let compares: [Option<Compare>; 2] = [.None, .Some(.Greater)]
+    for s in all_slots() {
+        for compare in compares {
+            let (v, sampler) = stand_in(s, compare, vk.PhysicalDeviceLimits {})
+            assert misfit(v, s).is_none() && (try shape_range(v, s.shape)).is_ok()
+            assert sampler.compare.is_some() == s.compares
+            assert v.texture.format.storage().number == s.number && (s.compares || v.texture.format.all_parts() == 15)
+        }
+        let fits: u64 = 0
+        for v in all_kinds() {
+            if misfit(v, s).is_some() { continue }
+            fits += 1
+            assert (try shape_range(v, s.shape)).is_ok()
+        }
+        assert "$s ${fits > 0}" == "$s true"
+    }
+}
+
+test "a stand-in with several samples has as many as the GPU can do" {
+    let slot = TextureSlot { slot: 7, binding: 4, shape: .Plane, number: .Uint, multisampled: true }
+    for c in [(1u32 | 2, 2u32), (1 | 4, 4), (1 | 8, 8), (1 | 2 | 4 | 8, 4)] {
+        let (v, _) = stand_in(slot, .None, vk.PhysicalDeviceLimits { sampled_image_integer_sample_counts: c.0 })
+        assert v.texture.samples == c.1
+    }
+    // Without any, only this draw is lost, and it says why.
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        b.g.d.limits.sampled_image_integer_sample_counts = 1
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        b.write(UNIFORMS, floats([0.0f32]))
+        let commands = setup(target(), b.g.add_program(plain_vertex(), .Some(maybe_fragment(slot)))?, 192)
+        add(mut commands, [
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: target(PICTURE) }, sampler: Sampler {} }
+            .SetUniform { stage: .Fragment, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }, draw(0, 6)
+        ])
+        assert (try b.g.submit(commands)) is .Err(e) && e.problem.contains("samples")
+        b.close()?
+    } }
+}
+
+test "a texture that doesn't fit its shader costs nothing but what is looked up there" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        b.write(PICTURE, [255u8; 0x4000])
+        let samplers: [(Option<Compare>, f32); 3] = [(.Some(.LessEqual), 1.0), (.Some(.Greater), 0.0), (.None, 1.0)]
+        let (plane, volume) = (target(PICTURE), Texture { at: PICTURE, format: .Rgba8, form: .Volume, width: 8, height: 1, depth: 1, layout: .Linear { stride: 256 } })
+        let many = Texture { samples: 4, layout: .Linear { stride: SIDE * 8 }, ..target(PICTURE) }
+        for slot in all_slots() {
+            // What Vulkan doesn't promise.
+            if slot.compares && slot.shape is .Line | .Lines && !b.g.has_depth_as(.Line) { continue }
+            if slot.multisampled && slot.number != .Float && b.g.d.limits.sampled_image_integer_sample_counts < 2 { continue }
+            // The program's sampler, with a border that must never be seen: it isn't what the stand-in gives.
+            let bordered = Sampler { wrap_x: .Border, wrap_y: .Border, wrap_z: .Border, border: if slot.compares { .Transparent } else { .White } }
+            let (paint, count) = (b.g.add_program(plain_vertex(), .Some(maybe_fragment(slot)))?, b.g.add_compute(maybe_compute(slot))?)
+            for t in [plane, volume, many] {
+                // Said here once more, so that the test doesn't believe what it tests.
+                let shown = if t.form is .Volume { slot.shape is .Volume } else { slot.shape is .Plane | .Layers }
+                if shown && slot.number is .Float && !slot.compares && slot.multisampled == (t.samples > 1) { continue }
+                for looks in [false, true] {
+                    for s in samplers {
+                        if !slot.compares && s.0.is_some() { continue }
+                        let want: f32 = if !looks { 0.5 } else if slot.compares { s.1 } else { 0.0 }
+                        b.write(UNIFORMS, floats([if looks { 1.0f32 } else { 0.0 }]))
+                        b.write(COPY, [0u8; 320])
+                        let commands = setup(target(), paint, 192)
+                        for stage in [Stage.Fragment, .Compute] {
+                            add(mut commands, [
+                                .SetTexture { stage, slot: 7, view_: View { texture: t }, sampler: Sampler { compare: s.0, ..bordered } }
+                                .SetUniform { stage, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }
+                            ])
+                        }
+                        add(mut commands, [
+                            .ClearColor { target: 0, value: BLACK }, draw(0, 6), .SetComputeProgram(count)
+                            .SetStorage { stage: .Compute, slot: 1, span: Span { at: COPY, bytes: 320 } }, .Dispatch([16, 1, 1]), .Signal(1)
+                        ])
+                        b.g.submit(commands) catch { Error { problem, .. } => { assert "$slot ${t.form}: $problem" == "" } }
+                        b.g.wait_all()?
+                        let (image, out) = (b.g.read(Slice { texture: target() })?, b.read(COPY, 320))
+                        let part: u8 = if want > 0.0 { 255 } else { 0 }
+                        let color: [u8; 4] = if looks { [part; 4] } else { [0, 255, 0, 255] }
+                        for y in 0..SIDE { for x in 0..SIDE { assert pixel(image, x, y) == color } }
+                        let all: Vec<u32> = [i + 1 for i in 0..16u32]
+                        for _ in 0..64 { all.push(want.to_bits()) }
+                        assert "$slot $looks ${out == words(all)}" == "$slot $looks true"
+                    }
+                }
+            }
+        }
+        // Each kind was said once for each stage, however often it was drawn, and the list has an end.
+        let said = b.g.take_stand_ins()
+        let ends: u64 = if b.g.noted.len() == MOST_NOTES { 1 } else { 0 }
+        assert b.g.noted.len() <= MOST_NOTES && said.len() == b.g.noted.len() + ends && b.g.take_stand_ins().is_empty()
+        for k in 0..b.g.noted.len() { for n in 0..k { assert b.g.noted[k] != b.g.noted[n] } }
         b.close()?
     } }
 }

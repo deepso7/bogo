@@ -33,41 +33,87 @@ priv fn is_file_name(name: str) -> bool {
     true
 }
 
-/// `ended` if everything old was looked at.
-struct Cleared { files: u64, bytes: u64, ended: bool }
+/// `ended` if it wasn't told to stop. `problem` is the first thing that went wrong, if anything did.
+struct Cleared { files: u64, bytes: u64, ended: bool, problem: str }
+
+priv fn Cleared.note(mut c: Cleared, what: str) { if c.problem.is_empty() { c.problem = what.clone() } }
 
 /// Removes what other versions left in the cache folder, newer ones too: ordinary files with the names above, there
 /// and in folders with the name above, and such a folder once it's empty. All else stays. Asks `goes_on` before
-/// each file.
-fn clear_old(cache: str, version: u32, goes_on: || -> bool) -> Cleared needs { std.sys.Fs } {
-    let out = Cleared { files: 0, bytes: 0, ended: false }
-    let own = folder_name(version)
-    // Versions up to 12 had no folders.
-    let folders: Vec<str> = [cache.clone()]
-    for e in std.sys.Fs.list(cache) ?? [] { if e.kind is .Dir && is_folder_name(e.name) && e.name != own { folders.push("$cache/${e.name}") } }
-    for k in 0..folders.len() {
-        for e in std.sys.Fs.list(folders[k]) ?? [] {
-            if !(e.kind is .File) || !is_file_name(e.name) { continue }
-            let path = "${folders[k]}/${e.name}"
-            // Others may call a file that too, and the cache folder can be any.
-            if e.name == "pipelines" && !gfx.is_pipeline_cache(path) { continue }
-            if !goes_on() { return out }
-            let bytes = if (try std.sys.Fs.stat(path)) is .Ok(s) { s.len } else { 0 }
-            if (try std.sys.Fs.remove(path)) is .Err(_) { continue }
-            out.files += 1
-            out.bytes += bytes
-        }
-        // Only works if nothing is left in it.
-        if k > 0 { let _ = try std.sys.Fs.remove(folders[k]) }
+/// each file. This goes through `host.Root`, as `std.sys.Fs` can't list a folder where the app is translated.
+fn clear_old(cache: str, version: u32, goes_on: || -> bool) -> Cleared needs { host.Disk, host.C, host.Entry, std.Unsafe } {
+    let out = Cleared { files: 0, bytes: 0, ended: false, problem: "" }
+    let root = host.try_root(cache)
+    if root.exists() { out.ended = clear_below(root, folder_name(version), mut out, goes_on) } else {
+        out.ended = true
+        if !root.is_missing() { out.note("can't open the cache folder") }
     }
-    out.ended = true
+    root.close()
     out
+}
+
+/// False if `goes_on` said so.
+priv fn clear_below(root: host.Root, own: str, mut out: Cleared, goes_on: || -> bool) -> bool needs { host.Disk } {
+    let top = root.names([]) ?? {
+        out.note("can't list the cache folder")
+        return true
+    }
+    // Versions up to 12 had no folders.
+    if !clear_folder(root, [], top, mut out, goes_on) { return false }
+    for folder in top {
+        if !is_folder_name(folder) || folder == own { continue }
+        let found = root.look([folder.clone()])
+        if found is .Unknown { out.note("can't look at $folder") }
+        if !(found is .Folder) { continue }
+        let names = root.names([folder.clone()]) ?? {
+            out.note("can't list $folder")
+            continue
+        }
+        if !clear_folder(root, [folder.clone()], names, mut out, goes_on) { return false }
+        // Only works if nothing is left in it.
+        let _ = root.remove([folder.clone()])
+    }
+    true
+}
+
+/// The files in one folder. False if `goes_on` said so.
+priv fn clear_folder(root: host.Root, folder: [str], names: [str], mut out: Cleared, goes_on: || -> bool) -> bool needs { host.Disk } {
+    for name in names {
+        if !is_file_name(name) { continue }
+        let path = host.below(folder, name)
+        match root.look(path) {
+            .File(bytes) => {
+                // Others may call a file that too, and the cache folder can be any.
+                if name == "pipelines" && !is_ours(root, path, mut out) { continue }
+                if !goes_on() { return false }
+                if root.remove(path) {
+                    out.files += 1
+                    out.bytes += bytes
+                } else { out.note("can't remove ${std.text.join(path, "/")}") }
+            }
+            .Unknown => { out.note("can't look at ${std.text.join(path, "/")}") }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn is_ours(root: host.Root, path: Vec<str>, mut out: Cleared) -> bool needs { host.Disk } {
+    let file = root.open(path, .Read)
+    if file < 0 {
+        out.note("can't read ${std.text.join(path, "/")}")
+        return false
+    }
+    let start: [u8; 8] = [0; 8]
+    let n = host.Disk.read(file, mut start)
+    host.Disk.close(file)
+    n == 8 && gfx.is_pipeline_cache(start)
 }
 
 /// Clears once the program has had `after` nanoseconds to start. Stands still while the app is in the background, and
 /// ends with the graphics; the next start goes on then. If they end in the background, it sleeps until the process
 /// ends: nobody waits for it, and what it uses is never freed.
-fn clear_later(g: Graphics, after: u64) needs { host.Native, std.sys.Fs } {
+fn clear_later(g: Graphics, after: u64) needs { host.Native, host.Entry, std.sys.Fs } {
     let cache = host.read_c_text(g.cache)
     if cache.is_empty() { return }
     host.set_own_nice(19)
@@ -78,15 +124,18 @@ fn clear_later(g: Graphics, after: u64) needs { host.Native, std.sys.Fs } {
     let clock = host.at<host.Host>(g.host).read().clock
     // The time it takes, without that in the background.
     let (spent, since) = (0u64, host.monotonic())
-    let done = clear_old(cache, VERSION) {
-        spent += host.monotonic() - since
-        host.wait_while_paused(clock)
-        since = host.monotonic()
-        shared_of(g).quit == 0
+    let done = provide { host.Disk.System } {
+        clear_old(cache, VERSION) {
+            spent += host.monotonic() - since
+            host.wait_while_paused(clock)
+            since = host.monotonic()
+            shared_of(g).quit == 0
+        }
     }
     spent += host.monotonic() - since
     // On a full disk there was no room for it at the start.
     make_own_folder(g)
+    if !done.problem.is_empty() { say(g, "warning: files of other versions may stay in the cache folder: ${done.problem}") }
     if done.files > 0 {
         say(g, "graphics: removed ${done.files} files of other versions, ${host.tenths(done.bytes * 10 / 0x10_0000)} MB, in ${host.milliseconds(spent)} ms${if done.ended { "" } else { ", and the rest next time" }}")
     }

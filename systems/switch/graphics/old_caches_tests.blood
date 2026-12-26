@@ -18,7 +18,9 @@ priv fn full_cache(name: str) -> str needs { std.sys.Fs, std.sys.Env, host.C } f
         std.sys.Fs.make_dir_all(std.path.parent("$cache/$path") ?? cache)?
         std.sys.Fs.write("$cache/$path", [1])?
     }
-    // Names that fit, but no ordinary files.
+    // Names that fit, but no ordinary files. Removing an empty folder would work.
+    std.sys.Fs.create_dir("$cache/${hash_name(8)}")?
+    std.sys.Fs.create_dir("$cache/shaders-9/${hash_name(8)}")?
     std.sys.Fs.symlink("$cache/capture/when", "$cache/${hash_name(9)}")?
     std.sys.Fs.symlink("$cache/capture", "$cache/shaders-8")?
     cache
@@ -41,10 +43,13 @@ priv fn foreign_files() -> Vec<str> {
     ]
 }
 
+/// Sets the mode of an open folder. One that is shut can't be opened again.
+priv fn set_mode(folder: std.os.Fd, mode: u32) needs { std.os.Libc } { std.os.fchmod(folder.borrow().raw_fd(), mode) catch { _ => assert false } }
+
 priv fn missing(cache: str, paths: [str]) -> Vec<str> needs { std.sys.Fs } { [p.clone() for p in paths if !(std.sys.Fs.exists("$cache/$p") ?? false)] }
 
 test "only files of other versions are removed, newer ones too" {
-    provide { std.sys.Host, host.C } {
+    provide { std.sys.Host, host.C, host.Entry, std.Unsafe } { provide { host.Disk.System } {
         // An app that was replaced by an older one treats the newer one's folder the same.
         for version in [12u32, 11, 13] {
             let cache = full_cache("some")?
@@ -53,17 +58,44 @@ test "only files of other versions are removed, newer ones too" {
             for v in [11u32, 12, 13] { assert std.sys.Fs.exists("$cache/shaders-$v")? == (v == version) }
             assert std.sys.Fs.list("$cache/shaders-$version")?.len() == 4
             assert !std.sys.Fs.exists("$cache/${hash_name(7)}")? && !std.sys.Fs.exists("$cache/pipelines")?
-            let links = [hash_name(9), "shaders-8"]
+            let links = [hash_name(9), "shaders-8", hash_name(8), "shaders-9/${hash_name(8)}"]
             assert missing(cache, foreign_files()) == [] && missing(cache, links) == []
             // There is nothing to do the next time.
-            assert clear_old(cache, version) { true }.files == 0
+            let again = clear_old(cache, version) { true }
+            assert again.files == 0 && done.problem == "" && again.problem == ""
             std.sys.Fs.remove_tree(cache)?
         }
-    }
+    } }
+}
+
+test "a folder that can't be read is named, and the others are cleared" {
+    provide { std.sys.Host, host.C, host.Entry, std.os.Libc, std.Unsafe } { provide { host.Disk.System } {
+        // Without the right to list it, and without the right to look at what is in it.
+        for (mode, problem) in [(0o300u32, "can't list shaders-11"), (0o600, "can't look at shaders-11/")] {
+            let cache = full_cache("shut")?
+            let whole = std.sys.Fs.open(cache, .Read)?
+            defer std.sys.Fs.close_quiet(move whole)
+            let old = std.sys.Fs.open("$cache/shaders-11", .Read)?
+            defer std.sys.Fs.close_quiet(move old)
+            set_mode(old, mode)
+            let done = clear_old(cache, 12) { true }
+            set_mode(old, 0o700)
+            assert done.problem.starts_with(problem) && done.ended
+            assert (done.files, std.sys.Fs.exists("$cache/shaders-13")?) == (6, false)
+            assert std.sys.Fs.list("$cache/shaders-11")?.len() == 4 && missing(cache, foreign_files()) == []
+            set_mode(whole, 0o300)
+            let shut = clear_old(cache, 12) { true }
+            set_mode(whole, 0)
+            let closed = clear_old("$cache/shaders-12", 12) { true }
+            set_mode(whole, 0o700)
+            assert (shut.files, closed.files) == (0, 0) && !shut.problem.is_empty() && closed.problem == "can't open the cache folder"
+            std.sys.Fs.remove_tree(cache)?
+        }
+    } }
 }
 
 test "clearing that was interrupted goes on the next time" {
-    provide { std.sys.Host, host.C } {
+    provide { std.sys.Host, host.C, host.Entry, std.Unsafe } { provide { host.Disk.System } {
         let cache = full_cache("interrupted")?
         let (left, files) = (3u64, 0u64)
         let runs: u64 = 0
@@ -83,20 +115,20 @@ test "clearing that was interrupted goes on the next time" {
         assert files == 10 && runs == 4
         assert std.sys.Fs.list("$cache/shaders-12")?.len() == 4 && missing(cache, foreign_files()) == []
         std.sys.Fs.remove_tree(cache)?
-    }
+    } }
 }
 
 test "without a cache folder there is nothing to clear" {
-    provide { std.sys.Host } {
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Disk.System } {
         assert own_folder("") == "" && own_folder("/a") == "/a/shaders-$VERSION"
         let done = clear_old("/no/such/folder", VERSION) { true }
-        assert done.files == 0 && done.ended
-    }
+        assert done.files == 0 && done.ended && done.problem == ""
+    } }
 }
 
 @c_fn("bogo_graphics_test_clear")
 priv fn clear_now(address: u64) -> u64 {
-    provide { host.C, std.Unsafe } { provide { host.Call, std.sys.Host } { clear_later(graphics_at(address), 0) } }
+    provide { host.C, host.Entry, std.Unsafe } { provide { host.Call, std.sys.Host } { clear_later(graphics_at(address), 0) } }
     0
 }
 

@@ -361,7 +361,7 @@ priv fn Gpu.get_ready(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], r
     if !g.state.drawing { for k in g.covered { g.state.clear_colors[k] = .Some([0; 4]) } }
     g.work.covered += g.covered.len()
     g.enter_pass()?
-    g.check_feedback(found)?
+    g.check_feedback(program, new, found)?
     found
 }
 
@@ -403,7 +403,7 @@ priv fn Gpu.prepare_compute(mut g: Gpu, records: Option<Span>) needs { Native, T
     g.leave_pass()?
     let found = [g.find_slots(program, .Compute)?]
     g.put_resources_in_order(found, reads)?
-    g.check_feedback(found)?
+    g.check_feedback(program, [.Compute], found)?
     let commands = g.commands()
     if g.state.compute_pipeline != g.programs[program].pipeline {
         g.state.compute_pipeline = g.programs[program].pipeline
@@ -748,14 +748,49 @@ priv fn State.how_shared(s: State, t: Texture, r: Range) -> Option<Use> {
 }
 
 /// A shader can't sample what the same draw or dispatch writes.
-priv fn Gpu.check_feedback(g: Gpu, found: [Found]) fails { Error } {
-    for f in found {
-        for t in f.textures { if !g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { fail bad("a draw reads the texture it draws to") } }
-        for i in f.images {
+priv fn Gpu.check_feedback(mut g: Gpu, program: u32, stages: [Stage], found: [Found]) fails { Error } {
+    let problem = ""
+    for n in 0..found.len() {
+        for t in found[n].textures {
+            if g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { continue }
+            g.note_loop(program, stages[n], "texture", t.slot.slot, t.image, t.range_)
+            if problem.is_empty() { problem = "a draw reads the texture it draws to" }
+        }
+        for i in found[n].images {
             let l = i.range_.layer * g.images[i.image].texture.levels + i.range_.level
-            if g.images[i.image].uses[l].layout != STORED.layout { fail bad("a draw uses an image it also draws to") }
+            if g.images[i.image].uses[l].layout == STORED.layout { continue }
+            g.note_loop(program, stages[n], "image", i.slot.slot, i.image, i.range_)
+            if problem.is_empty() { problem = "a draw uses an image it also draws to" }
         }
     }
+    if !problem.is_empty() { fail bad(problem) }
+}
+
+/// A shader that reads what its draw writes. The error only says that much, so that callers can count it.
+pub struct Loop { pub program: u32, pub what: str }
+
+/// How many of them are told.
+priv const MOST_LOOPS: u64 = 16
+
+/// Those that are new since the last time somebody asked.
+pub fn Gpu.take_loops(mut g: Gpu) -> Vec<Loop> { std.mem.take(mut g.loops) }
+
+/// Programs may give a target another address in each picture, so that alone makes no new one.
+priv fn Gpu.note_loop(mut g: Gpu, program: u32, stage: Stage, what: str, slot: u32, image: u64, r: Range) {
+    if g.known_loops.len() >= MOST_LOOPS { return }
+    let t = g.images[image].texture
+    let targets: Vec<str> = []
+    for k in 0..g.state.colors.len() {
+        let c = g.state.colors[k]
+        if c.texture.is_plain(t) && r.has(c) { targets.push("color target $k (${c.texture.format}, level ${c.level}, layer ${c.layer})") }
+    }
+    if g.state.depth is .Some(d) && d.texture.is_plain(t) && r.has(d) { targets.push("the depth target (level ${d.level}, layer ${d.layer})") }
+    let own = if targets.is_empty() { "something it writes" } else { std.text.join(targets, " and ") }
+    let seen = "levels ${r.level} to ${r.level + r.levels - 1}, layers ${r.layer} to ${r.layer + r.layers - 1}"
+    let kind = "$program $stage $what $slot ${Texture { at: 0, ..t }.short()} $seen $own"
+    if g.known_loops.contains(kind) { return }
+    g.known_loops.push(kind)
+    g.loops.push(Loop { program, what: "$stage $what slot $slot reads ${t.short()}, $seen, which is also $own" })
 }
 
 priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Native } fails { Error } {

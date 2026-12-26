@@ -416,7 +416,7 @@ test "every slot can show every texture that fits it, and its stand-in otherwise
     let compares: [Option<Compare>; 2] = [.None, .Some(.Greater)]
     for s in all_slots() {
         for compare in compares {
-            let (v, sampler) = stand_in(s, compare)
+            let (v, sampler) = stand_in(s, compare, vk.PhysicalDeviceLimits {})
             assert misfit(v, s).is_none() && (try shape_range(v, s.shape)).is_ok()
             assert sampler.compare.is_some() == s.compares
             assert v.texture.format.storage().number == s.number && (s.compares || v.texture.format.all_parts() == 15)
@@ -431,6 +431,28 @@ test "every slot can show every texture that fits it, and its stand-in otherwise
     }
 }
 
+test "a stand-in with several samples has as many as the GPU can do" {
+    let slot = TextureSlot { slot: 7, binding: 4, shape: .Plane, number: .Uint, multisampled: true }
+    for c in [(1u32 | 2, 2u32), (1 | 4, 4), (1 | 8, 8), (1 | 2 | 4 | 8, 4)] {
+        let (v, _) = stand_in(slot, .None, vk.PhysicalDeviceLimits { sampled_image_integer_sample_counts: c.0 })
+        assert v.texture.samples == c.1
+    }
+    // Without any, only this draw is lost, and it says why.
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        b.g.d.limits.sampled_image_integer_sample_counts = 1
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        b.write(UNIFORMS, floats([0.0f32]))
+        let commands = setup(target(), b.g.add_program(plain_vertex(), .Some(maybe_fragment(slot)))?, 192)
+        add(mut commands, [
+            .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: target(PICTURE) }, sampler: Sampler {} }
+            .SetUniform { stage: .Fragment, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }, draw(0, 6)
+        ])
+        assert (try b.g.submit(commands)) is .Err(e) && e.problem.contains("samples")
+        b.close()?
+    } }
+}
+
 test "a texture that doesn't fit its shader costs nothing but what is looked up there" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?
@@ -440,6 +462,9 @@ test "a texture that doesn't fit its shader costs nothing but what is looked up 
         let (plane, volume) = (target(PICTURE), Texture { at: PICTURE, format: .Rgba8, form: .Volume, width: 8, height: 1, depth: 1, layout: .Linear { stride: 256 } })
         let many = Texture { samples: 4, layout: .Linear { stride: SIDE * 8 }, ..target(PICTURE) }
         for slot in all_slots() {
+            // What Vulkan doesn't promise.
+            if slot.compares && slot.shape is .Line | .Lines && !b.g.has_depth_as(.Line) { continue }
+            if slot.multisampled && slot.number != .Float && b.g.d.limits.sampled_image_integer_sample_counts < 2 { continue }
             // The program's sampler, with a border that must never be seen: it isn't what the stand-in gives.
             let bordered = Sampler { wrap_x: .Border, wrap_y: .Border, wrap_z: .Border, border: if slot.compares { .Transparent } else { .White } }
             let (paint, count) = (b.g.add_program(plain_vertex(), .Some(maybe_fragment(slot)))?, b.g.add_compute(maybe_compute(slot))?)
@@ -479,7 +504,8 @@ test "a texture that doesn't fit its shader costs nothing but what is looked up 
         }
         // Each kind was said once for each stage, however often it was drawn, and the list has an end.
         let said = b.g.take_stand_ins()
-        assert said.len() == MOST_NOTES + 1 && b.g.take_stand_ins().is_empty()
+        let ends: u64 = if b.g.noted.len() == MOST_NOTES { 1 } else { 0 }
+        assert b.g.noted.len() <= MOST_NOTES && said.len() == b.g.noted.len() + ends && b.g.take_stand_ins().is_empty()
         for k in 0..b.g.noted.len() { for n in 0..k { assert b.g.noted[k] != b.g.noted[n] } }
         b.close()?
     } }

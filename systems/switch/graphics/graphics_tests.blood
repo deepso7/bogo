@@ -607,6 +607,60 @@ test "a list that is given up leaves the targets it would have had, or none" {
     } }
 }
 
+test "a list that is given up leaves the state it would have had" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let draw: gfx.Command = .Draw { shape: .Triangles, first: 0, count: 6, instances: 1, first_instance: 0 }
+        let wrong: Vec<str> = []
+        // With 20 commands that fail the list is given up, and without any it runs.
+        for fails in [0u64, 20] {
+            for what in ["uniform", "viewport", "vertices"] {
+                let r = rig("")?
+                let render = renderer_of(r)
+                let program = add_box(r)?
+                let _ = prepare(r.g, program, "")
+                let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+                put_box(r, RIGHT_HALF_RED)
+                host.at<[f32; 8]>(r.memory + BOX + 0x100).write(RIGHT_HALF_BLUE)
+                let _ = send_list(r.g, set_up(r, program)?)
+                let start = read_list(r.g, 0)
+                let old: Option<gfx.Command> = .None
+                let to: Option<gfx.Slice> = .None
+                for c in start {
+                    match c {
+                        .SetTargets { colors, .. } => { to = .Some(colors[0]) }
+                        .SetUniform { .. } => { if what == "uniform" { old = .Some(c.clone()) } }
+                        .SetViewport(_) => { if what == "viewport" { old = .Some(c.clone()) } }
+                        .SetVertexBuffer { .. } => { if what == "vertices" { old = .Some(c.clone()) } }
+                        _ => {}
+                    }
+                }
+                let (.Some(before), .Some(target_)) = (old, to) else { fail host.bad("the list sets too little") }
+                start.push(draw.clone())
+                render.submit(render.resolve(start))
+                let commands: Vec<gfx.Command> = []
+                for _ in 0..fails { commands.push(.ClearColor { target: 5, value: [0; 4] }) }
+                // The last one counts.
+                commands.push(before)
+                commands.push(match what {
+                    "uniform" => gfx.Command.SetUniform { stage: .Vertex, slot: 1, span: gfx.Span { at: r.memory + BOX + 0x100, bytes: 32 } }
+                    "viewport" => .SetViewport(gfx.Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, near: 0.0, far: 1.0 })
+                    _ => .SetVertexBuffer { index: 0, span: gfx.Span { at: r.memory + BOX + 0x1000, bytes: 48 } }
+                })
+                commands.push(.StopCounting)
+                render.submit(render.resolve(commands))
+                render.submit(render.resolve([.ClearColor { target: 0, value: [0; 4] }, draw.clone()]))
+                let pixels = render.gpu[0].read(target_)?
+                let corner = (SIDE - 1).to_u64() * 4
+                // The box is blue, too small to reach the corner, or has no corners at all.
+                let seen = [pixels[corner], pixels[corner + 2]]
+                if seen != (if what == "uniform" { [0u8, 255] } else { [0u8, 0] }) { wrong.push("$fails $what: ${seen[0]} ${seen[1]}") }
+                assert render.gpu[0].messages() == ""
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    } }
+}
+
 test "a list can be given up at its last command" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?

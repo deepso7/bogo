@@ -753,13 +753,13 @@ priv fn Gpu.check_feedback(mut g: Gpu, program: u32, stages: [Stage], found: [Fo
     for n in 0..found.len() {
         for t in found[n].textures {
             if g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { continue }
-            g.note_loop(program, stages[n], "texture", t.slot.slot, t.image, t.range_)
+            g.note_loop(program, stages[n], "texture", t.slot.slot, t.image, t.view_.texture.format, t.range_, found)
             if problem.is_empty() { problem = "a draw reads the texture it draws to" }
         }
         for i in found[n].images {
             let l = i.range_.layer * g.images[i.image].texture.levels + i.range_.level
             if g.images[i.image].uses[l].layout == STORED.layout { continue }
-            g.note_loop(program, stages[n], "image", i.slot.slot, i.image, i.range_)
+            g.note_loop(program, stages[n], "image", i.slot.slot, i.image, i.format, i.range_, found)
             if problem.is_empty() { problem = "a draw uses an image it also draws to" }
         }
     }
@@ -776,21 +776,31 @@ priv const MOST_LOOPS: u64 = 16
 pub fn Gpu.take_loops(mut g: Gpu) -> Vec<Loop> { std.mem.take(mut g.loops) }
 
 /// Programs may give a target another address in each picture, so that alone makes no new one.
-priv fn Gpu.note_loop(mut g: Gpu, program: u32, stage: Stage, what: str, slot: u32, image: u64, r: Range) {
+priv fn Gpu.note_loop(mut g: Gpu, program: u32, stage: Stage, what: str, slot: u32, image: u64, format: Format, r: Range, found: [Found]) {
     if g.known_loops.len() >= MOST_LOOPS { return }
     let t = g.images[image].texture
     let targets: Vec<str> = []
+    // A dispatch leaves the targets of the draws before it set.
+    let draws = !(stage is .Compute)
     for k in 0..g.state.colors.len() {
         let c = g.state.colors[k]
-        if c.texture.is_plain(t) && r.has(c) { targets.push("color target $k (${c.texture.format}, level ${c.level}, layer ${c.layer})") }
+        if draws && c.texture.is_plain(t) && r.has(c) { targets.push("color target $k (${c.texture.format}, level ${c.level}, layer ${c.layer})") }
     }
-    if g.state.depth is .Some(d) && d.texture.is_plain(t) && r.has(d) { targets.push("the depth target (level ${d.level}, layer ${d.layer})") }
-    let own = if targets.is_empty() { "something it writes" } else { std.text.join(targets, " and ") }
+    if draws && g.state.depth is .Some(d) && d.texture.is_plain(t) && r.has(d) { targets.push("the depth target (level ${d.level}, layer ${d.layer})") }
+    for f in found {
+        for i in f.images {
+            let o = i.range_
+            let meets = o.level >= r.level && o.level < r.level + r.levels && o.layer < r.layer + r.layers && r.layer < o.layer + o.layers
+            if what != "image" && i.image == image && meets { targets.push("image slot ${i.slot.slot}") }
+        }
+    }
+    let own = if targets.is_empty() { "in another use" } else { std.text.join(targets, " and ") }
     let seen = "levels ${r.level} to ${r.level + r.levels - 1}, layers ${r.layer} to ${r.layer + r.layers - 1}"
-    let kind = "$program $stage $what $slot ${Texture { at: 0, ..t }.short()} $seen $own"
+    let shown = Texture { format, ..t }
+    let kind = "$program $stage $what $slot ${Texture { at: 0, ..shown }.short()} $seen $own"
     if g.known_loops.contains(kind) { return }
     g.known_loops.push(kind)
-    g.loops.push(Loop { program, what: "$stage $what slot $slot reads ${t.short()}, $seen, which is also $own" })
+    g.loops.push(Loop { program, what: "$stage $what slot $slot reads ${shown.short()}, $seen, which is also $own" })
 }
 
 priv fn Gpu.sampler(mut g: Gpu, s: Sampler, format: Format) -> u64 needs { Native } fails { Error } {

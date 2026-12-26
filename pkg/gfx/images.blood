@@ -129,6 +129,8 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false, level: Option<u32> 
 /// Where textures are that the guest doesn't have: at an address it can't have either. That isn't 0, because programs
 /// ask how large a texture will be before they give it a place.
 const NOT_GUEST: u64 = 0xFFFF_FFFF_FFFF_0000
+/// The same for copies of targets: one address for each target a draw can have.
+const OWN_COPIES: u64 = 0xFFFF_FFFF_FFFE_0000
 
 /// Whether shaders can look into depth of this shape. Vulkan promises it only for planes.
 fn Gpu.has_depth_as(mut g: Gpu, form: Form) -> bool needs { Native } {
@@ -189,8 +191,8 @@ priv fn Device.check_size(d: Device, t: Texture, format: Format) fails { Error }
     if std.num.max(t.width, t.height) > side || t.depth > depth || t.layers > layers {
         fail bad("this GPU has no textures of ${t.width} by ${t.height} by ${t.depth} with ${t.layers} layers")
     }
-    // Nothing draws to a stand-in.
-    let drawn = if t.at == NOT_GUEST { 0xFFFF_FFFF } else if format.is_depth() { l.framebuffer_depth_sample_counts } else { l.framebuffer_color_sample_counts }
+    // Nothing draws to these.
+    let drawn = if t.at >= OWN_COPIES { 0xFFFF_FFFF } else if format.is_depth() { l.framebuffer_depth_sample_counts } else { l.framebuffer_color_sample_counts }
     let samples = drawn & l.sampled_counts(format)
     if t.samples > 1 && samples & t.samples == 0 { fail bad("this GPU has no $format textures with ${t.samples} samples") }
 }
@@ -207,7 +209,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     let v = format.storage().vk
     let usage = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
     let flags: u32 = 0
-    if t.at == NOT_GUEST {} else if format.is_depth() { usage |= vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else if t.form != .Line && g.d.supports(v, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+    if t.at >= OWN_COPIES {} else if format.is_depth() { usage |= vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else if t.form != .Line && g.d.supports(v, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
         usage |= vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
         if t.form is .Volume { flags |= vk.IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT }
     }
@@ -238,8 +240,20 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     ok(g.d.f.create_image(g.d.at, info, 0, out), "making an image")?
     let handle: u64 = load(out)
     g.d.f.get_image_memory_requirements(g.d.at, handle, out)
-    let piece = g.d.allocate(mut g.heap, load(out), vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true)?
-    ok(g.d.f.bind_image_memory(g.d.at, handle, piece.memory, piece.offset), "making an image")?
+    // Whoever asked may ask again with each draw, so a failure must leave nothing behind.
+    let piece = g.d.allocate(mut g.heap, load(out), vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true) catch {
+        e => {
+            g.d.f.destroy_image(g.d.at, handle, 0)
+            fail e
+        }
+    }
+    ok(g.d.f.bind_image_memory(g.d.at, handle, piece.memory, piece.offset), "making an image") catch {
+        e => {
+            g.d.f.destroy_image(g.d.at, handle, 0)
+            g.d.release(mut g.heap, piece)
+            fail e
+        }
+    }
     let shadow = zeroed(if t.samples == 1 { span.bytes } else { 1 }) catch {
         e => {
             g.retire(.Image { handle, piece })
@@ -283,6 +297,44 @@ fn Gpu.retire_image(mut g: Gpu, k: u64) needs { Native } {
     g.moment += 1
     C.free(g.images[k].shadow)
     g.images[k].live = false
+}
+
+/// Copies what the draw being recorded reads of its own colour target `n`, whose image is `k`, and answers the copy.
+/// Fails before anything is recorded.
+fn Gpu.copy_target(mut g: Gpu, n: u64, k: u64) -> u64 needs { Native, Tiling } fails { Error } {
+    for c in g.own_copies { if c.0 == n { return c.1 } }
+    let slice = g.state.colors[n]
+    let l = slice.texture.level(slice.level)
+    let texture = Texture { at: OWN_COPIES + n, format: slice.texture.format.plain(), width: l.width, height: l.height, layout: .Linear { stride: 256 } }
+    let known = g.known.lookup(texture)
+    let copy = if known is .Some(c) { c } else {
+        let v = g.images[k].format.storage().vk
+        if !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_SRC_BIT) || !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_DST_BIT) { fail bad("this GPU can't copy ${texture.format}") }
+        let c = g.add_image(texture)?
+        g.copies.push(c)
+        c
+    }
+    g.end_pass()
+    let commands = g.commands()
+    g.use_image(commands, k, Range { layer: slice.layer, level: slice.level }, COPIED_FROM)
+    g.use_image(commands, copy, Range { layer: 0, level: 0 }, COPIED_TO)
+    let part = g.d.scratch.put(vk.ImageCopy {
+        src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, slice.level, slice.layer), dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0)
+        extent: vk.Extent3D { width: l.width, height: l.height, depth: 1 }
+    })
+    g.d.f.cmd_copy_image(commands, g.images[k].handle, COPIED_FROM.layout, g.images[copy].handle, COPIED_TO.layout, 1, part)
+    g.use_image(commands, copy, Range { layer: 0, level: 0 }, SAMPLED)
+    g.own_copies.push((n, copy))
+    g.work.own_copies += 1
+    copy
+}
+
+/// Frees copies of targets that no draw needed for a while.
+fn Gpu.drop_copies(mut g: Gpu) needs { Native } {
+    let old = [k for k in g.copies if g.images[k].used + OLD < g.submission]
+    if old.is_empty() { return }
+    for k in old { g.retire_image(k) }
+    g.copies = [k for k in g.copies if !old.contains(k)]
 }
 
 /// The image for a texture that shaders write without a render pass. Images don't start out able to

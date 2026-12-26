@@ -11,6 +11,8 @@ struct Image {
     piece: Piece
     /// How the GPU has it, if it can't use the guest's format.
     format: Format
+    /// Vulkan's formats that views of it can have, its own first. None if they can have any of its size.
+    seen_as: Vec<u32>
     /// By layer, then level.
     uses: Vec<Use>
     views: Vec<(ViewKey, u64)>
@@ -103,6 +105,7 @@ fn Device.stored(mut d: Device, f: Format) -> Format needs { Native } fails { Er
 /// The image for a texture, with the contents it should have now. With `replaced`, the contents are
 /// about to be overwritten and don't matter. With a `level` as well, that is only so for this one.
 fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false, level: Option<u32> = .None) -> u64 needs { Native, Tiling } fails { Error } {
+    if t.at == NOT_GUEST { return g.stand_in_image(t)? }
     let texture = Texture { format: t.format.plain(), ..t }
     let known = g.known.lookup(texture)
     let k = if known is .Some(n) { n } else { g.add_image(texture)? }
@@ -120,6 +123,27 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false, level: Option<u32> 
     g.state.clear_stencil = stencil
     result?
     if !all && but is .None { g.images[k].seen = g.moment }
+    k
+}
+
+/// Where textures are that the guest doesn't have: at an address it can't have either. That isn't 0, because programs
+/// ask how large a texture will be before they give it a place.
+const NOT_GUEST: u64 = 0xFFFF_FFFF_FFFF_0000
+
+/// Whether shaders can look into depth of this shape. Vulkan promises it only for planes.
+fn Gpu.has_depth_as(mut g: Gpu, form: Form) -> bool needs { Native } {
+    if form is .Plane { return true }
+    let kind = if form is .Line { vk.IMAGE_TYPE_1D } else { vk.IMAGE_TYPE_3D }
+    let usage = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    g.d.f.get_physical_device_image_format_properties(g.d.physical, Format.D16.storage().vk, kind, 0, usage, 0, g.d.scratch.put(vk.ImageFormatProperties {})) == vk.SUCCESS
+}
+
+priv fn Gpu.stand_in_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fails { Error } {
+    if g.known.lookup(t) is .Some(k) { return k }
+    if t.format.is_depth() && !g.has_depth_as(t.form) { fail bad("this GPU has no depth in the shape of a ${t.form}") }
+    let k = g.add_image(t)?
+    g.clear_new(k, if t.format.is_depth() { 1.0f32.to_bits() } else { 0 })
+    g.use_image(g.slots[g.slot()].uploads, k, Range { layer: 0, layers: t.layers, level: 0, levels: t.levels }, SAMPLED)
     k
 }
 
@@ -150,6 +174,11 @@ fn Texture.array_layer(t: Texture, layer: u32) -> u32 { if t.form is .Volume { 0
 /// Whether the GPU's contents can become the guest's again.
 fn Image.can_return(i: Image) -> bool { i.texture.samples == 1 && (i.format == i.texture.format || i.format.is_depth()) }
 
+/// The counts of samples that every texture of this kind can have, as bits.
+fn vk.PhysicalDeviceLimits.sampled_counts(l: vk.PhysicalDeviceLimits, format: Format) -> u32 {
+    if format.is_depth() { l.sampled_image_depth_sample_counts } else if format.storage().number is .Float { l.sampled_image_color_sample_counts } else { l.sampled_image_integer_sample_counts }
+}
+
 priv fn Device.check_size(d: Device, t: Texture, format: Format) fails { Error } {
     let l = d.limits
     let (side, depth, layers): (u32, u32, u32) = match t.form {
@@ -160,9 +189,9 @@ priv fn Device.check_size(d: Device, t: Texture, format: Format) fails { Error }
     if std.num.max(t.width, t.height) > side || t.depth > depth || t.layers > layers {
         fail bad("this GPU has no textures of ${t.width} by ${t.height} by ${t.depth} with ${t.layers} layers")
     }
-    let samples = if format.is_depth() { l.framebuffer_depth_sample_counts & l.sampled_image_depth_sample_counts } else {
-        l.framebuffer_color_sample_counts & (if format.storage().number is .Float { l.sampled_image_color_sample_counts } else { l.sampled_image_integer_sample_counts })
-    }
+    // Nothing draws to a stand-in.
+    let drawn = if t.at == NOT_GUEST { 0xFFFF_FFFF } else if format.is_depth() { l.framebuffer_depth_sample_counts } else { l.framebuffer_color_sample_counts }
+    let samples = drawn & l.sampled_counts(format)
     if t.samples > 1 && samples & t.samples == 0 { fail bad("this GPU has no $format textures with ${t.samples} samples") }
 }
 
@@ -177,10 +206,17 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     g.d.check_size(t, format)?
     let v = format.storage().vk
     let usage = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
-    let flags: u32 = if format.is_depth() { 0 } else { vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT }
-    if format.is_depth() { usage |= vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else if t.form != .Line && g.d.supports(v, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+    let flags: u32 = 0
+    if t.at == NOT_GUEST {} else if format.is_depth() { usage |= vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else if t.form != .Line && g.d.supports(v, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
         usage |= vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
         if t.form is .Volume { flags |= vk.IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT }
+    }
+    // GPUs may not compress an image that can be seen as any format. Only shaders that write one need that.
+    let seen_as: Vec<u32> = if g.stored.contains(t) { [] } else { t.format.seen_as(format) }
+    if seen_as.len() != 1 { flags |= vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT }
+    let next: u64 = 0
+    if seen_as.len() > 1 && g.d.can.format_lists {
+        next = g.d.scratch.put(vk.ImageFormatListCreateInfo { view_format_count: seen_as.len().to_u32(), p_view_formats: g.d.scratch.list(seen_as) })
     }
     if t.can_be_cube() { flags |= vk.IMAGE_CREATE_CUBE_COMPATIBLE_BIT }
     let storage = g.stored.contains(t)
@@ -190,7 +226,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
         if !g.d.supports(v, vk.FORMAT_FEATURE_STORAGE_IMAGE_BIT) { flags |= vk.IMAGE_CREATE_EXTENDED_USAGE_BIT }
     }
     let info = g.d.scratch.put(vk.ImageCreateInfo {
-        flags, image_type: match t.form {
+        p_next: next, flags, image_type: match t.form {
             .Line => vk.IMAGE_TYPE_1D
             .Plane => vk.IMAGE_TYPE_2D
             .Volume => vk.IMAGE_TYPE_3D
@@ -212,7 +248,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     }
     let count = t.layers.to_u64() * t.levels.to_u64()
     let image = Image {
-        live: true, texture: t, places, span, handle, piece, format, uses: [UNUSED for _ in 0..count], views: [], storage
+        live: true, texture: t, places, span, handle, piece, format, seen_as, uses: [UNUSED for _ in 0..count], views: [], storage
         shadow, fresh: true, lost: false, copied: false, checked: 0, used: 0, seen: 0
     }
     let k: u64 = 0
@@ -356,12 +392,12 @@ priv fn one_layer(aspect_mask: u32, level: u32, layer: u32) -> vk.ImageSubresour
     vk.ImageSubresourceLayers { aspect_mask, mip_level: level, base_array_layer: layer, layer_count: 1 }
 }
 
-/// Fills an image that guest memory has no contents for with 0.
-priv fn Gpu.clear_new(mut g: Gpu, k: u64) needs { Native } {
+/// Fills an image that guest memory has no contents for. `first` is the depth, or the first part of a colour.
+priv fn Gpu.clear_new(mut g: Gpu, k: u64, first: u32 = 0) needs { Native } {
     let commands = g.slots[g.slot()].uploads
     let t = g.images[k].texture
     g.use_image(commands, k, Range { layer: 0, layers: t.layers, level: 0, levels: t.levels }, COPIED_TO)
-    let value = g.d.scratch.put([0u32, 0, 0, 0])
+    let value = g.d.scratch.put([first, 0, 0, 0])
     let range = g.d.scratch.put(vk.ImageSubresourceRange {
         aspect_mask: aspects(g.images[k].format), level_count: t.levels, layer_count: t.layers
     })
@@ -439,10 +475,25 @@ fn Gpu.mark_ahead(mut g: Gpu, k: u64) {
 @derive(Copy, Eq)
 enum Purpose { Sample, Target, Store }
 
+/// Vulkan's formats that an image for textures of this plain format is seen as, if the GPU has it as `stored`:
+/// that and its sRGB form. A texture of any other format has an image of its own.
+fn Format.seen_as(f: Format, stored: Format) -> Vec<u32> {
+    let out = [stored.storage().vk]
+    if f.gamma() is .Some(other) { out.push((if stored == f { other } else { other.replacement() }).storage().vk) }
+    out
+}
+
+/// Whether Vulkan lets it be seen as a format.
+priv fn Image.allows(i: Image, f: Format) -> bool {
+    if i.seen_as.is_empty() { i.format.storage().bytes == f.storage().bytes } else { i.seen_as.contains(f.storage().vk) }
+}
+
 /// A Vulkan view, made on first use. `format` is the guest's. For slices of a volume as targets,
 /// layers are slices.
 fn Gpu.view_of(mut g: Gpu, k: u64, format: Format, shape: TextureShape, r: Range, parts: [Part; 4], purpose: Purpose) -> u64 needs { Native } fails { Error } {
     let stored = if g.images[k].format == g.images[k].texture.format { format } else { format.replacement() }
+    // `known` finds images by their plain format, so nothing asks for this. Vulkan wouldn't say what happens.
+    if !g.images[k].allows(stored) { fail bad("a ${g.images[k].texture.format} image can't be seen as $format") }
     let aspect = if purpose is .Target || !stored.is_depth() { aspects(stored) } else { vk.IMAGE_ASPECT_DEPTH_BIT }
     let usage = match purpose {
         .Sample => vk.IMAGE_USAGE_SAMPLED_BIT

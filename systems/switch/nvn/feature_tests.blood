@@ -211,6 +211,72 @@ test "a stencil decides where later draws go" {
     } }
 }
 
+test "what is drawn after targets that can't be used never reaches the ones from before" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        let odd = r.view(23) { v => r.run("nvnTextureViewSetFormat", [v, 0x31]) }
+        for way in 0..3u32 {
+            r.forget_notes()
+            s.finish() {
+                s.box([-1.0, -1.0, 1.0, 2.0], RED)
+                // A view with a format that isn't supported, more targets than there can be, and a depth target that
+                // isn't supported, without which a draw would have no depth test.
+                if way == 0 { s.set_target(s.target, odd, 0) }
+                if way == 1 { r.run("nvnCommandBufferSetRenderTargets", [b, 9, r.memory + LISTS + 0x2800, 0, 0, 0]) }
+                if way == 2 { r.run("nvnCommandBufferSetRenderTargets", [b, 1, r.memory + LISTS + 0x2800, 0, s.depth, odd]) }
+                s.clear(BLUE)
+                s.box(EVERYWHERE, BLUE)
+            }
+            assert r.said(NOTE_FORMAT)
+            assert s.wrong({ x, _y => bytes_of(if x < TINY / 2 { RED } else { BLACK }) }) == 0
+            // The next list starts without targets too, until it sets some.
+            s.go() {
+                s.box(EVERYWHERE, BLUE)
+                s.set_target(s.target, 0, 0)
+                s.box([0.0, -1.0, 1.0, 2.0], BLUE)
+                s.read_back(s.target, 0, WHOLE, 0)
+            }
+            assert s.wrong({ x, _y => bytes_of(if x < TINY / 2 { RED } else { BLUE }) }) == 0
+        }
+        switch.graphics.end(r.c.graphics())
+    } }
+}
+
+/// Draws everything green with program `stored`, and has `numbers` write to `out`.
+priv fn Scene.use_both(s: Scene, stored: u64, numbers: u64, out: u64) needs { Native } {
+    let (r, b) = (s.r, s.r.buffer)
+    r.run("nvnCommandBufferBindStorageBuffer", [b, 1, 1, r.memory + NUMBERS_AT, 16])
+    s.draw(stored, EVERYWHERE, 0.0, BLACK)
+    r.run("nvnCommandBufferBindProgram", [b, numbers, 0x20])
+    for k in 0..2u64 { r.run("nvnCommandBufferBindUniformBuffer", [b, 5, k, r.memory + UNIFORMS + 0x400, 64]) }
+    r.run("nvnCommandBufferBindStorageBuffer", [b, 5, 1, out, 0x200])
+    r.run("nvnCommandBufferDispatchCompute", [b, 1, 1, 1])
+}
+
+test "programs from a list that was given up are bound by the next" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b, out) = (s.r, s.r.buffer, s.r.memory + NUMBERS_AT + 0x400)
+        let (stored, numbers) = (r.program(23, 1, STORED_COLOR), r.compute_program(24, 2, NUMBERS, 0xC0FFEE))
+        r.put<f32>(NUMBERS_AT, GREEN)
+        // An older program, which would paint in its own colour.
+        s.finish() { s.box(EVERYWHERE, RED) }
+        assert s.wrong({ _x, _y => bytes_of(RED) }) == 0
+        s.finish() {
+            // With one target, each of these fails when it runs. That uses up what may fail in a list.
+            for _ in 0..20 { r.run("nvnCommandBufferClearColor", [b, 5, r.memory + LISTS + 0x2900, 15]) }
+            s.use_both(stored, numbers, out)
+        }
+        assert host.at<u32>(out + 32).read() == 0
+        s.finish() { s.use_both(stored, numbers, out) }
+        let seen = [host.at<u32>(r.memory + RESULT).read(), host.at<u32>(out + 32).read()]
+        assert seen == [bytes_of(GREEN), 0xC0FFEE]
+        assert s.wrong({ _x, _y => bytes_of(GREEN) }) == 0
+        switch.graphics.end(r.c.graphics())
+    } }
+}
+
 test "samples are counted, and a count can switch draws off" {
     provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
         let s = scene()?
@@ -577,6 +643,10 @@ test "samplers: borders, comparing, and a shader's own choice of level" {
         // The target is twice as wide as what the lookups cover: outside is the border.
         let color = r.texture(30, TEXTURES, RGBA8) { _ => {} }
         r.fill(color, 0, WHOLE, spot)
+        // Colours have no depth to compare with, but that mustn't cost the draw.
+        let no_depth = s.use_texture(color, 0) { t => r.run("nvnSamplerBuilderSetCompare", [t, 1, 2]) }
+        s.show_texture(shadow, no_depth, [0.5, 0.0, 0.0, 0.0])
+        assert s.wrong() { _, _ => 0xFFFF_FFFF } == 0
         let plane = r.program(24, 2, PLANE)
         r.put<f32>(LISTS + 0x3000, [1.0, 1.0, 1.0, 1.0])
         let bordered = s.use_texture(color, 0) { t =>

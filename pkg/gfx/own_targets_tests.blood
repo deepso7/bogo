@@ -1,0 +1,254 @@
+/// Draws that read their own colour target. They see what was there before them.
+namespace gfx
+
+/// Two colours next to each other, by the texture's red, green and blue as parts: each draw moves every part on by one.
+priv const TURNED: [Part; 4] = [.B, .R, .G, .A]
+
+/// Two textures at the place in the varying, the first to one target and the second to another.
+priv fn two_textures_fragment() -> Shader {
+    let w = Writer.new(1)
+    let place = w.read(0)
+    let one = w.sample(TextureSlot { slot: 7, binding: 4 }, place)
+    let two = w.sample(TextureSlot { slot: 6, binding: 5 }, place)
+    w.write(0, one)
+    w.write(1, two)
+    w.finish(.Fragment)
+}
+
+/// Texture 7 at the place in the varying, and the second row of uniform 3 added to it.
+priv fn adding_fragment() -> Shader {
+    let w = Writer.new(1)
+    let place = w.read(0)
+    let color = w.sample(TextureSlot { slot: 7, binding: 4 }, place)
+    let more = w.uniform(3, 0, 2, 1)
+    let of = w.vec4()
+    let sum = w.m.op(.FAdd, of, [color, more])
+    w.write(0, sum)
+    w.finish(.Fragment)
+}
+
+priv fn looks_at(s: Slice, slot: u32 = 7, parts: [Part; 4] = TURNED) -> Command {
+    .SetTexture {
+        stage: .Fragment, slot, view_: View { texture: s.texture, layer: s.layer, first_level: s.level, levels: 1, parts }
+        sampler: Sampler { shrink: .Nearest, grow: .Nearest, mix: .Nearest, wrap_x: .Edge, wrap_y: .Edge }
+    }
+}
+
+/// Red on the left and green on the right. The first clear waits for a pass when a draw follows.
+priv fn halves(s: Slice) -> Vec<Command> {
+    let l = s.texture.level(s.level)
+    let (w, h) = (l.width, l.height)
+    [
+        .SetTargets { colors: [s], depth: .None }, .SetViewport(Viewport { width: w.to_f32(), height: h.to_f32() }), .SetScissor(Area { width: w, height: h })
+        .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }, .SetScissor(Area { x: w / 2, width: w - w / 2, height: h }), .ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 1.0) }
+        .SetScissor(Area { width: w, height: h })
+    ]
+}
+
+priv fn both(image: [u8], side: u32) -> [[u8; 4]; 2] { [pixel(image, 0, side - 1, side), pixel(image, side - 1, 0, side)] }
+
+test "a draw reads its own target as it was, once and again" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let whole_one = target()
+        let many = Texture { levels: 3, layers: 2, layout: .Tiled(0), ..target(PICTURE) }
+        for s in [Slice { texture: whole_one }, Slice { texture: many, level: 1 }, Slice { texture: many, layer: 1 }, Slice { texture: many, level: 2, layer: 1 }] {
+            let b = Bench.open()?
+            let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, picture_box())
+            let side = s.texture.level(s.level).width
+            let commands = setup(s.texture, p, 192)
+            // What is next to it keeps its bytes.
+            let others: Vec<Slice> = []
+            for layer in 0..s.texture.layers { for level in 0..s.texture.levels { if level != s.level || layer != s.layer { others.push(Slice { texture: s.texture, layer, level }) } } }
+            for o in others { add(mut commands, [.SetTargets { colors: [o], depth: .None }, .SetScissor(Area { width: 32, height: 32 }), .ClearColor { target: 0, value: color(0.0, 0.0, 0.0, 1.0) }]) }
+            add(mut commands, halves(s))
+            add(mut commands, [looks_at(s), draw(0, 6), draw(0, 6)])
+            b.g.submit(commands)?
+            // Red went to green and to blue, and green to blue and to red.
+            assert both(b.g.read(s)?, side) == [[0u8, 0, 255, 255], [255u8, 0, 0, 255]]
+            assert b.g.work().own_copies == 2
+            for o in others { assert both(b.g.read(o)?, o.texture.level(o.level).width) == [[0u8, 0, 0, 255], [0u8, 0, 0, 255]] }
+            // Only a clear, which waits when the draw comes, and in a submission of its own.
+            b.g.submit([.SetTargets { colors: [s], depth: .None }, .ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 0.0) }, draw(0, 6)])?
+            assert both(b.g.read(s)?, side) == [[0u8, 0, 255, 0], [0u8, 0, 255, 0]]
+            assert b.g.take_loops().is_empty()
+            b.close()?
+        }
+    } }
+}
+
+test "a draw reads its own target in the format it asks for" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        b.write(VERTICES, picture_box())
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .ClearColor { target: 0, value: color(0.5, 0.5, 0.5, 0.5) }
+            looks_at(Slice { texture: target(TARGET, .Rgba8Srgb) }, 7, [.R, .G, .B, .A]), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let got = pixel(b.g.read(Slice { texture: target() })?, 9, 9)
+        assert got[0] >= 54 && got[0] <= 56 && got[3] >= 127 && got[3] <= 128
+        b.close()?
+    } }
+}
+
+test "a target with ten bits for a colour keeps all of them" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        b.write(VERTICES, picture_box())
+        let t = target(TARGET, .Rgb10a2)
+        // Red is 301 of 1023 and blue is 2, which eight bits can't tell from others.
+        b.write(TARGET, words([0xC020_012Du32; 1024]))
+        let commands = setup(t, p, 192)
+        add(mut commands, [looks_at(Slice { texture: t }), draw(0, 6)])
+        b.g.submit(commands)?
+        // Blue went to red, and red to green.
+        assert pixel(b.g.read(Slice { texture: t })?, 7, 9).to_vec() == words([0xC004_B402u32])
+        b.g.submit([draw(0, 6)])?
+        assert pixel(b.g.read(Slice { texture: t })?, 7, 9).to_vec() == words([0xD2D0_0800u32])
+        assert b.g.work().own_copies == 2 && b.g.take_loops().is_empty()
+        b.close()?
+    } }
+}
+
+test "two targets that are read by the draw to them keep a copy each" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(two_textures_fragment()))?
+        b.write(VERTICES, picture_box())
+        let (one, two) = (Slice { texture: target() }, Slice { texture: target(OTHER_TARGET) })
+        let plain: [Part; 4] = [.R, .G, .B, .A]
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .SetTargets { colors: [one, two], depth: .None }, .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }, .ClearColor { target: 1, value: color(0.0, 0.0, 1.0, 1.0) }
+            // Each gets what the other had.
+            looks_at(two, 7, plain), looks_at(one, 6, plain), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        assert pixel(b.g.read(one)?, 3, 3) == [0, 0, 255, 255] && pixel(b.g.read(two)?, 3, 3) == [255, 0, 0, 255]
+        // One target in both slots needs one copy.
+        let before = b.g.work().own_copies
+        b.g.submit([looks_at(one, 7, plain), looks_at(one, 6, plain), draw(0, 6)])?
+        assert pixel(b.g.read(two)?, 3, 3) == [0, 0, 255, 255]
+        assert (before, b.g.work().own_copies) == (2, 3)
+        b.close()?
+    } }
+}
+
+priv fn adds(k: u64) -> Command { .SetUniform { stage: .Fragment, slot: 3, span: Span { at: UNIFORMS + k * 256, bytes: 32 } } }
+
+test "only a draw that reads its own target pays for a copy" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(adding_fragment()))?
+        b.write(VERTICES, picture_box())
+        for k in 0..4u64 { b.write(UNIFORMS + k * 256, floats([0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0])) }
+        let (own, other) = (Slice { texture: target() }, Slice { texture: target(PICTURE) })
+        let plain: [Part; 4] = [.R, .G, .B, .A]
+        let commands = setup(target(), p, 192)
+        add(mut commands, [.ClearColor { target: 0, value: color(0.0, 0.0, 0.0, 1.0) }, looks_at(own, 7, plain)])
+        // Only the uniforms change, and then nothing does.
+        for k in 0..4u64 { add(mut commands, [adds(k), draw(0, 6)]) }
+        commands.push(draw(0, 6))
+        let start = b.g.work()
+        b.g.submit(commands)?
+        assert pixel(b.g.read(own)?, 5, 5) == [255, 0, 0, 255] && b.g.work().since(start).own_copies == 5
+        // The same program with another texture, and with only other uniforms after that, in one pass.
+        let (before, last) = (b.g.work(), b.g.images[b.g.copies[0]].used)
+        b.g.submit([.ClearColor { target: 0, value: BLACK }, looks_at(other, 7, plain), adds(1), draw(0, 6), adds(2), draw(0, 6), draw(0, 6)])?
+        let w = b.g.work().since(before)
+        assert (w.own_copies, w.passes) == (0, 1) && b.g.images[b.g.copies[0]].used == last
+        assert pixel(b.g.read(own)?, 5, 5) == [51, 0, 0, 0]
+        // Back in the open pass, which a copy ends once.
+        let again = b.g.work()
+        b.g.submit([looks_at(other, 7, plain), draw(0, 6), looks_at(own, 7, plain), draw(0, 6), looks_at(other, 7, plain), draw(0, 6), adds(3), draw(0, 6)])?
+        let more = b.g.work().since(again)
+        assert (more.own_copies, more.passes) == (1, 2)
+        // Nobody needs the copy any more.
+        assert b.g.copies.len() == 1
+        for _ in 0..62u32 { b.g.submit([])? }
+        assert b.g.copies.is_empty()
+        b.g.submit([looks_at(own, 7, plain), draw(0, 6)])?
+        assert pixel(b.g.read(own)?, 5, 5) == [102, 0, 0, 0]
+        b.close()?
+    } }
+}
+
+test "without a copy only the draw that needs it is left out" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for no_room in [false, true] {
+            let b = Bench.open()?
+            let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, picture_box())
+            let own = Slice { texture: target() }
+            b.write(PICTURE, words([0xFF00_00FFu32; 1024]))
+            let commands = setup(target(), p, 192)
+            add(mut commands, [.ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 1.0) }, looks_at(Slice { texture: target(PICTURE) }), .SetScissor(Area { width: 16, height: 32 }), draw(0, 6)])
+            b.g.submit(commands)?
+            let format = Format.Rgba8.storage().vk
+            let most = b.g.d.limits.max_image_dimension2_d
+            let can = b.forget_copies(.Rgba8)
+            if no_room {
+                b.g.d.features.insert(format, can)
+                b.g.d.limits.max_image_dimension2_d = 16
+            }
+            for again in [false, true] {
+                let result = try b.g.submit([looks_at(own), .SetScissor(whole()), draw(0, 6)])
+                assert result is .Err(gfx.Error { problem, .. }) && problem == "a draw reads the texture it draws to"
+                let told = b.g.take_loops()
+                assert told.len() == (if again { 0 } else { 1 })
+                for l in told { assert l.what.ends_with("which is also color target 0 (${Format.Rgba8}, level 0, layer 0), and there is no copy of it: ${if no_room { "this GPU has no textures of 32 by 32 by 1 with 1 layers" } else { "this GPU can't copy ${Format.Rgba8}" }}") }
+            }
+            // The next draw is as good as ever, and what was there still is.
+            b.g.submit([looks_at(Slice { texture: target(PICTURE) }), .SetScissor(Area { x: 24, width: 8, height: 32 }), draw(0, 6)])?
+            let image = b.g.read(own)?
+            assert [pixel(image, 2, 2), pixel(image, 20, 2), pixel(image, 28, 2)] == [[0u8, 255, 0, 255], [0u8, 255, 0, 255], [0u8, 255, 0, 255]]
+            b.g.d.limits.max_image_dimension2_d = most
+            b.g.d.features.insert(format, can)
+            b.g.submit([looks_at(own), .SetScissor(whole()), draw(0, 6)])?
+            assert pixel(b.g.read(own)?, 20, 2) == [0, 0, 255, 255]
+            b.close()?
+        }
+    } }
+}
+
+test "a slice of a volume and depth that is written too are still refused" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        b.write(VERTICES, picture_box())
+        let volume = Slice { texture: Texture { form: .Volume, depth: 2, layout: .Tiled(0), ..target(PICTURE) } }
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment(TextureSlot { slot: 7, binding: 4, shape: .Volume })))?
+        let commands = setup(volume.texture, p, 192)
+        add(mut commands, [looks_at(volume), draw(0, 6)])
+        assert (try b.g.submit(commands)) is .Err(_) && b.g.take_loops().len() == 1
+        let depth = Slice { texture: target(DEPTH_TARGET, .D32Float) }
+        let q = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        let more = setup(target(), q, 192)
+        add(mut more, [.SetTargets { colors: [Slice { texture: target() }], depth: .Some(depth) }, .SetDepth(Depth { on: true, write: true, compare: .Always }), looks_at(depth, 7, [.R, .R, .R, .R]), draw(0, 6)])
+        assert (try b.g.submit(more)) is .Err(_) && b.g.take_loops().len() == 1 && b.g.work().own_copies == 0
+        b.close()?
+    } }
+}
+
+test "a triangle over everything that reads its own target doesn't cover it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for how in [Covering.Skip, .Check] {
+            let b = Bench.open()?
+            b.g.set_covering(how)
+            let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, floats([-1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, -1.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, -1.0, 3.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0]))
+            let own = Slice { texture: target() }
+            // Its memory has something newer as another texture, which the draw must get.
+            let commands: Vec<Command> = [.SetTargets { colors: [Slice { texture: target(TARGET, .Bgra8) }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }]
+            add(mut commands, setup(target(), p, 96))
+            add(mut commands, [looks_at(own), draw(0, 3)])
+            b.g.submit(commands)?
+            assert pixel(b.g.read(own)?, 9, 9) == [255, 0, 0, 255]
+            assert b.g.work().covered == 0 && std.text.join(b.g.take_uncovered(), "\n") == ""
+            b.close()?
+        }
+    } }
+}

@@ -58,6 +58,11 @@ pub struct Gpu {
     noted: Vec<(Stage, TextureSlot, Misfit, Format)>
     /// See `Loop`: new ones, and all so far without their addresses.
     loops: Vec<Loop>
+    /// The colour targets that the draw being recorded reads, and the image each was copied to.
+    own_copies: Vec<(u64, u64)>
+    /// All images for such copies, and why the last one couldn't be made.
+    copies: Vec<u64>
+    no_copy: str
     known_loops: Vec<str>
     buffers: Vec<Buffer>
     /// Those that shaders wrote and guest memory doesn't have yet.
@@ -146,6 +151,8 @@ pub struct Work {
     /// Targets for which that wasn't needed, as a draw covered them, and those where `Covering.Check` disagrees.
     pub covered: u64 = 0
     pub uncovered: u64 = 0
+    /// Targets that were copied for draws that read them.
+    pub own_copies: u64 = 0
     pub buffers: u64 = 0
     pub uniforms: u64 = 0
     pub sets: u64 = 0
@@ -160,7 +167,7 @@ pub fn Work.since(a: Work, b: Work) -> Work {
         submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
         compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
         returned: a.returned - b.returned, returning: a.returning - b.returning, moved: a.moved - b.moved, gathered: a.gathered - b.gathered
-        covered: a.covered - b.covered, uncovered: a.uncovered - b.uncovered
+        covered: a.covered - b.covered, uncovered: a.uncovered - b.uncovered, own_copies: a.own_copies - b.own_copies
         buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
         pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
     }
@@ -259,7 +266,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], covering: .Skip, uncovered: [], stand_ins: [], noted: [], buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: [], loops: [], known_loops: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], covering: .Skip, uncovered: [], stand_ins: [], noted: [], buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -455,6 +462,8 @@ priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error }
     g.written_spans.clear()
     g.few = .None
     g.covered.clear()
+    g.own_copies.clear()
+    g.no_copy = ""
     let clears = c is .ClearColor { .. } | .ClearDepth { .. }
     if clears || c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { if !g.is_on(clears)? { return } }
     if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .Dispatch(_) | .DispatchIndirect { .. } { g.do_clears()? }
@@ -639,6 +648,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     ok(g.d.f.begin_command_buffer(g.slots[next].uploads, info), "recording")?
     ok(g.d.f.begin_command_buffer(g.slots[next].commands, info), "recording")?
     for q in g.slots[next].queries { g.d.f.cmd_reset_query_pool(g.slots[next].uploads, q, 0, QUERIES_IN_POOL) }
+    g.drop_copies()
     g.start_marks()
     g.mark(g.slots[next].commands, "uploads")
     g.uniforms.clear()

@@ -309,6 +309,8 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     let news = g.state.news
     let moment = g.moment
     let new = [s for s in stages if news.resources[s.index()]]
+    // A copy ends the pass, so everything is looked at again anyway, and once is enough for the copy.
+    if quick && g.reads_own_target(program, new)? { quick = false }
     let found: Vec<Found> = []
     if quick {
         let passes = g.work.passes
@@ -340,14 +342,16 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     for k in 0..new.len() { g.bind_set(commands, program, new[k], found[k])? }
     for s in stages { if news.uniforms[s.index()] && !news.resources[s.index()] { g.move_uniforms(commands, program, s)? } }
     g.state.news = News {}
-    g.state.prepared = .Some(program)
+    // What the next draw reads of its own target isn't what this one read.
+    let copied = !g.own_copies.is_empty()
+    g.state.prepared = if copied { .None } else { .Some(program) }
     g.state.prepared_at = moment
     g.state.shape = shape
     g.state.restart = restart
     g.state.indexed = indices.is_some()
     // What it writes, the next draw may have to wait for. If its target became newer than something, that may be
     // what the next draw looks at, even if it's the same one.
-    g.state.ready = !g.programs[program].writes && g.moment == moment
+    g.state.ready = !g.programs[program].writes && !copied && g.moment == moment
 }
 
 /// Brings everything a draw uses up to date, and opens the pass. Only the stages in `new` have other textures,
@@ -670,6 +674,14 @@ priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled
     if t.instead_of is .Some(v) { g.note_stand_in(stage, slot, v) }
     let range_ = g.bound_range(stage, slot)?
     let k = g.image(t.view_.texture)?
+    let view_ = t.view_
+    if !(stage is .Compute) && g.state.own_target(view_.texture, range_) is .Some(n) {
+        // If this fails, the draw is refused below, by name.
+        try {
+            k = g.copy_target(n, k)?
+            range_ = Range { layer: 0, level: 0 }
+        } catch { Error { problem, .. } => { g.no_copy = problem.clone() } }
+    }
     let how = g.state.use_of(k, SAMPLED)
     if !g.images[k].is_ready(range_, how) || how.writes && !g.state.drawing {
         g.end_pass()
@@ -677,7 +689,7 @@ priv fn Gpu.find_texture(mut g: Gpu, stage: Stage, slot: TextureSlot) -> Sampled
     }
     g.images[k].used = g.submission
     let s = if slot.compares { t.sampler } else { Sampler { compare: .None, ..t.sampler } }
-    Sampled { image: k, view_: t.view_, range_, sampler: g.sampler(s, g.images[k].format, t.instead_of.is_some() && slot.number != .Float)?, slot }
+    Sampled { image: k, view_, range_, sampler: g.sampler(s, g.images[k].format, t.instead_of.is_some() && slot.number != .Float)?, slot }
 }
 
 priv fn Gpu.find_image(mut g: Gpu, stage: Stage, slot: ImageSlot) -> ImageFound needs { Native, Tiling } fails { Error } {
@@ -779,6 +791,27 @@ priv fn Range.has(r: Range, s: Slice) -> bool {
     s.level >= r.level && s.level < r.level + r.levels && layer >= r.layer && layer < r.layer + r.layers
 }
 
+/// The colour target that is all a shader sees of a texture. Its hardware lets a draw read what was there before; Vulkan
+/// doesn't, so the draw gets a copy. With more levels or layers, it's taken to look at the others: see `share_targets`.
+priv fn State.own_target(s: State, t: Texture, r: Range) -> Option<u64> {
+    if r.levels * r.layers != 1 || t.form != .Plane || t.samples > 1 { return .None }
+    let plain = Texture { format: t.format.plain(), ..t }
+    for k in 0..s.colors.len() { if s.colors[k].texture.is_plain(plain) && r.has(s.colors[k]) { return .Some(k) } }
+    .None
+}
+
+/// Whether one of these stages has such a texture.
+priv fn Gpu.reads_own_target(g: Gpu, program: u32, stages: [Stage]) -> bool fails { Error } {
+    for stage in stages {
+        for n in 0..g.programs[program].shaders[stage.set_index()].shader.textures.len() {
+            let slot = g.programs[program].shaders[stage.set_index()].shader.textures[n]
+            if slot.shape is .Buffer { continue }
+            if g.state.own_target(g.bound_texture(stage, slot)?.view_.texture, g.bound_range(stage, slot)?) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
 /// Not at all, or as both a texture and a target.
 priv fn State.how_shared(s: State, t: Texture, r: Range) -> Option<Use> {
     let whole = Texture { format: t.format.plain(), ..t }
@@ -846,7 +879,7 @@ priv fn Gpu.note_loop(mut g: Gpu, program: u32, stage: Stage, what: str, slot: u
     let kind = "$program $stage $what $slot ${Texture { at: 0, ..shown }.short()} $seen $own"
     if g.known_loops.contains(kind) { return }
     g.known_loops.push(kind)
-    g.loops.push(Loop { program, what: "$stage $what slot $slot reads ${shown.short()}, $seen, which is also $own" })
+    g.loops.push(Loop { program, what: "$stage $what slot $slot reads ${shown.short()}, $seen, which is also $own${if g.no_copy.is_empty() { "" } else { ", and there is no copy of it: ${g.no_copy}" }}" })
 }
 
 /// Vulkan has other borders for whole numbers. By the letter, the kind has to be right even if no border is ever read.

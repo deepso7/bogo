@@ -18,8 +18,8 @@ priv const MOST_MOVED: u64 = 0x800_0000
 priv const COPY_STEP: u64 = 48
 
 /// Brings image `k` up to date with images that are newer than it. If that needs guest memory, it does
-/// nothing and says no. The level `but` is about to be overwritten, so it's left as it is.
-fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<u32>) -> bool needs { Native, Tiling } fails { Error } {
+/// nothing and says no. The piece `but` is about to be overwritten, so it's left as it is.
+fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<ImagePiece>) -> bool needs { Native, Tiling } fails { Error } {
     let span = g.images[k].span
     let from: Vec<u64> = []
     for n in g.ahead {
@@ -28,31 +28,25 @@ fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<u32>) -> bool needs { Native, T
     if from.is_empty() || !g.can_move(k) { return false }
     let covered = false
     let older = from.clone()
-    if but is .Some(l) {
-        span = g.images[k].without(l)
+    if but is .Some(p) {
+        span = g.images[k].without(p)
         from = [n for n in older if g.images[n].span.overlaps(span)]
     }
     for n in from {
         if !g.can_move(n) || !g.has_guests(n) { return false }
         covered = covered || g.images[n].covers(g.images[k])
     }
-    let packed = up_to(span.bytes, 4)
-    for n in from { packed = std.num.max(packed, g.images[n].packed_bytes()) }
-    let whole = up_to(span.bytes, COPY_STEP) + std.num.max(packed, g.images[k].packed_bytes())
-    if whole > MOST_MOVED { return false }
+    if g.room_for(k, from, span) > MOST_MOVED { return false }
 
     // A new one gets guest memory once even if nothing of it will be left, for the bytes between rows.
     g.refresh_image(k, covered && !g.images[k].fresh)?
     if !from.is_empty() {
         g.leave_pass()?
         g.mark(g.commands(), "between passes")
-        let mirror = g.mirror(whole)?
-        g.between_moves()
-        let _ = g.move_image(mirror, span, k, false, but)?
-        for n in from { g.work.gathered += g.move_image(mirror, span, n, false)? }
-        let _ = g.move_image(mirror, span, k, true, but)?
+        g.gather(k, from, span, but)?
     }
     if g.timer.on && !from.is_empty() { g.mark(g.commands(), "move to ${g.images[k].texture.short()} from ${std.text.join([g.images[n].texture.short() for n in from], ", ")}") }
+    if but is .Some(p) && g.covering is .Check { g.check_left_out(k, p, older)? }
     // A target is likely drawn to again, and what else the same draw needs must stay as it is. So the contents
     // stay where they are and this is a copy, only good for now. Unless something is only here, it must be read
     // again after that. Nothing gets old by it, which is why `moment` is still the same.
@@ -70,14 +64,42 @@ fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<u32>) -> bool needs { Native, T
     true
 }
 
-/// Where all levels but one are.
-priv fn Image.without(i: Image, level: u32) -> Span {
+/// How large the buffer for a move must be.
+priv fn Gpu.room_for(g: Gpu, k: u64, from: [u64], span: Span) -> u64 {
+    let packed = std.num.max(up_to(span.bytes, 4), g.images[k].packed_bytes())
+    for n in from { packed = std.num.max(packed, g.images[n].packed_bytes()) }
+    up_to(span.bytes, COPY_STEP) + packed
+}
+
+/// Puts what the images `from` have in `span` over what image `k` has there, apart from its piece `but`.
+priv fn Gpu.gather(mut g: Gpu, k: u64, from: [u64], span: Span, but: Option<ImagePiece>) needs { Native, Tiling } fails { Error } {
+    let mirror = g.mirror(g.room_for(k, from, span))?
+    g.between_moves()
+    let _ = g.move_image(mirror, span, k, false, but)?
+    for n in from { g.work.gathered += g.move_image(mirror, span, n, false)? }
+    let _ = g.move_image(mirror, span, k, true, but)?
+}
+
+/// For `check_left_out`: all of a move. Says no if it can't be done on the GPU.
+fn Gpu.gather_all(mut g: Gpu, k: u64, from: [u64]) -> bool needs { Native, Tiling } fails { Error } {
+    for n in from { if !g.can_move(n) || !g.has_guests(n) { return false } }
+    let span = g.images[k].span
+    if g.room_for(k, from, span) > MOST_MOVED { return false }
+    g.gather(k, from, span, .None)?
+    true
+}
+
+/// Where all of an image but one piece is.
+priv fn Image.without(i: Image, p: ImagePiece) -> Span {
     let (from, to) = (i.span.bytes, 0u64)
-    for k in 0..i.places.levels.len() {
-        if k == level.to_u64() { continue }
-        let l = i.places.levels[k]
-        from = std.num.min(from, l.offset)
-        to = std.num.max(to, l.offset + l.bytes)
+    for layer in 0..i.texture.layers {
+        for level in 0..i.texture.levels {
+            if p == (ImagePiece { level, layer }) { continue }
+            let l = i.places.levels[level]
+            let at = layer.to_u64() * i.places.layer_bytes + l.offset
+            from = std.num.min(from, at)
+            to = std.num.max(to, at + l.bytes)
+        }
     }
     // What makes moves needs whole words.
     let start = from / 4 * 4
@@ -185,8 +207,8 @@ priv fn Steps.rows_in(s: Steps, l: Level, start: u64, span: Span) -> (u32, u32) 
 }
 
 /// Puts an image into the buffer, of which the first part is the guest memory `span`, or takes it out.
-/// Answers how many bytes of it went. The level `but` doesn't.
-priv fn Gpu.move_image(mut g: Gpu, mirror: u64, span: Span, k: u64, out: bool, but: Option<u32> = .None) -> u64 needs { Native, Tiling } fails { Error } {
+/// Answers how many bytes of it went. The piece `but` doesn't.
+priv fn Gpu.move_image(mut g: Gpu, mirror: u64, span: Span, k: u64, out: bool, but: Option<ImagePiece> = .None) -> u64 needs { Native, Tiling } fails { Error } {
     let commands = g.commands()
     let t = g.images[k].texture
     let whole = Range { layer: 0, layers: t.layers, level: 0, levels: t.levels }
@@ -197,7 +219,7 @@ priv fn Gpu.move_image(mut g: Gpu, mirror: u64, span: Span, k: u64, out: bool, b
     let texel = t.format.storage()
     for layer in 0..t.layers {
         for level in 0..t.levels {
-            if but == .Some(level) { continue }
+            if but == .Some(ImagePiece { level, layer }) { continue }
             let l = g.images[k].places.levels[level]
             let step = g.images[k].row_step(l)
             let s = steps(t, l) ?? { fail bad("a layout the GPU doesn't know") }

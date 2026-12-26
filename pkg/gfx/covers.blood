@@ -522,6 +522,15 @@ priv fn Gpu.can_bind(mut g: Gpu, program: u32) -> bool needs { Native, Tiling } 
     true
 }
 
+/// Whether another image has something newer in a texture's memory.
+priv fn Gpu.has_newer(g: Gpu, t: Texture) -> bool needs { Tiling } fails { Error } {
+    let span = t.span()?
+    let own = g.known.lookup(Texture { format: t.format.plain(), ..t })
+    let newer = false
+    for n in g.ahead { newer = if own == .Some(n) { false } else { newer || g.images[n].span.overlaps(span) } }
+    newer
+}
+
 /// Whether nothing but the shape of a draw keeps it from replacing all of a target, and that would save a move.
 priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Native, Tiling } fails { Error } {
     let target = g.state.colors[k]
@@ -531,11 +540,8 @@ priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Nativ
     let parts = t.format.all_parts()
     if b.on || b.write_mask & parts != parts { return false }
     let span = t.span()?
-    // Without anything newer there is nothing to move.
-    let own = g.known.lookup(Texture { format: t.format.plain(), ..t })
-    let newer = false
-    for n in g.ahead { newer = if own == .Some(n) { false } else { newer || g.images[n].span.overlaps(span) } }
-    if !newer { return false }
+    // Then there is nothing to move.
+    if !g.has_newer(t)? { return false }
     // What shaders wrote there or is on its way may be all there is of something between the rows.
     for s in g.slots { for l in s.landings { if l.span.overlaps(span) { return false } } }
     for w in g.writers { for s in g.buffers[w].written { if s.overlaps(span) { return false } } }
@@ -698,4 +704,85 @@ priv fn Gpu.contents(mut g: Gpu, slice: Slice) -> Vec<u8> needs { Native, Tiling
     g.flush()?
     g.finish(now)?
     std.mem.take(mut g.kept)
+}
+
+/// Does a clear of one piece of an image at once, if a move leaves that piece out. Then again, over another colour
+/// than `check_left_out` put there. What is there afterwards must be the same, or the clear needs what was left out.
+fn Gpu.check_clear(mut g: Gpu, target: u32, value: [u32; 4]) needs { Native, Tiling } fails { Error } {
+    let slice = g.state.colors[target]
+    let t = slice.texture
+    if t.levels * t.layers == 1 || t.depth > 1 || t.samples > 1 || !g.has_newer(t)? { return }
+    g.left_piece = false
+    g.do_clears()?
+    if !g.left_piece { return }
+    let first = g.contents(slice)?
+    g.fill_piece(g.image(t)?, slice.piece(), 0)
+    g.state.clear_colors[target] = .Some(value)
+    g.do_clears()?
+    if g.contents(slice)? == first { return }
+    g.work.uncovered += 1
+    g.uncovered.push("a clear doesn't cover level ${slice.level}, layer ${slice.layer} of ${t.short()}, but it looked like it")
+}
+
+/// Once a move left out a piece of image `k`: does all of the move, and gives the piece another colour. The other
+/// pieces must keep what they have. A GPU may change what isn't a number when it copies, and all of the move copies
+/// pieces that the smaller one left alone. So they are copied without anything over them first.
+fn Gpu.check_left_out(mut g: Gpu, k: u64, p: ImagePiece, from: [u64]) needs { Native, Tiling } fails { Error } {
+    g.left_piece = true
+    let name = g.images[k].texture.short()
+    let moved = g.contents_without(k, p)?
+    if g.gather_all(k, [])? {
+        let copied = g.contents_without(k, p)?
+        if copied != moved { g.uncovered.push("copying $name changes it: ${difference(moved, copied)}") }
+        if g.gather_all(k, from)? {
+            let all = g.contents_without(k, p)?
+            if all != copied {
+                g.work.uncovered += 1
+                let names = std.text.join([g.images[n].texture.short() for n in from], ", ")
+                g.uncovered.push("what replaces level ${p.level}, layer ${p.layer} of $name doesn't cover all that a move left out of $names: ${difference(copied, all)}")
+            }
+        }
+    }
+    g.fill_piece(k, p, 0x3F80_0000)
+}
+
+/// How two contents of the same size differ.
+priv fn difference(a: [u8], b: [u8]) -> str {
+    let words = 0u64
+    let first: Option<u64> = .None
+    for k in 0..a.len() / 4 {
+        if a[k * 4..k * 4 + 4] == b[k * 4..k * 4 + 4] { continue }
+        words += 1
+        if first is .None { first = .Some(k * 4) }
+    }
+    let at = first ?? 0
+    "$words words, the first at byte $at from ${a[at..at + 4].to_vec()} to ${b[at..at + 4].to_vec()}"
+}
+
+/// What all pieces of an image but one have now.
+priv fn Gpu.contents_without(mut g: Gpu, k: u64, p: ImagePiece) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+    let out: Vec<u8> = []
+    let t = g.images[k].texture
+    for layer in 0..t.layers {
+        for level in 0..t.levels {
+            if p == (ImagePiece { level, layer }) { continue }
+            g.keep_part(k, level, layer)?
+            let now = g.submission
+            g.flush()?
+            g.finish(now)?
+            out.append_copy(g.kept)
+            g.kept.clear()
+        }
+    }
+    out
+}
+
+priv fn Gpu.fill_piece(mut g: Gpu, k: u64, p: ImagePiece, first: u32) needs { Native } {
+    let commands = g.commands()
+    g.use_image(commands, k, p.range(), COPIED_TO)
+    let value = g.d.scratch.put([first, 0, 0, 0])
+    let range = g.d.scratch.put(vk.ImageSubresourceRange {
+        aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, base_mip_level: p.level, level_count: 1, base_array_layer: p.layer, layer_count: 1
+    })
+    g.d.f.cmd_clear_color_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range)
 }

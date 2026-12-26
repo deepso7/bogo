@@ -61,7 +61,7 @@ priv enum Step {
 }
 
 /// The number of the last one, which isn't written.
-priv const ONLY_READ: u64 = 12
+priv const ONLY_READ: u64 = 13
 
 priv fn common_textures() -> Vec<Texture> {
     let t = target(COMMON)
@@ -80,6 +80,8 @@ priv fn common_textures() -> Vec<Texture> {
         Texture { at: COMMON + 0x2010, width: 16, height: 8, ..t }
         // Several levels but one layer, so that each can be covered by itself.
         Texture { at: COMMON + 0x400, levels: 3, layout: .Tiled(0), ..t }
+        // Layers that lie one after another, so that what is newer can be under one of them only.
+        Texture { at: COMMON + 0x800, height: 16, layers: 2, layout: .Tiled(0), ..t }
         // Where `common_samples` is; only read.
         Texture { at: COMMON + 0x2800, width: 16, height: 16, ..t }
     ]
@@ -497,9 +499,10 @@ priv fn Programs.commands(p: Programs, s: Step) -> Vec<Command> needs { Tiling }
 }
 
 /// The first step after which something is wrong, and what.
-priv fn first_wrong(steps: [Step], patience: u64) -> Option<(u64, str)> needs { Native, Tiling } fails { Error } {
+priv fn first_wrong(steps: [Step], patience: u64, how: Covering = .Skip) -> Option<(u64, str)> needs { Native, Tiling } fails { Error } {
     let b = Bench.open()?
     b.g.patience = patience
+    b.g.set_covering(how)
     let p = Programs {
         flat: b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?, textured: b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
         texels: b.g.add_program(plain_vertex(), .Some(fetching_fragment(TextureSlot { slot: 7, binding: 1, shape: .Buffer })))?
@@ -526,6 +529,8 @@ priv fn first_wrong(steps: [Step], patience: u64) -> Option<(u64, str)> needs { 
             }
             if (try b.g.submit(sent)) is .Err(e) { out = .Some((k, "refused: ${e.problem}")) }
         }
+        let found = b.g.take_uncovered()
+        if out is .None && !found.is_empty() { out = .Some((k, std.text.join(found, ", "))) }
         if out is .None && s is .Read(from) {
             let image = b.g.read(from.slice())?
             let (width, height) = from.size()
@@ -673,13 +678,13 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
 }
 
 /// The steps without those that a mistake happens without.
-priv fn fewest(move steps: Vec<Step>, patience: u64) -> Vec<Step> needs { Native, Tiling } fails { Error } {
+priv fn fewest(move steps: Vec<Step>, patience: u64, how: Covering) -> Vec<Step> needs { Native, Tiling } fails { Error } {
     let size = steps.len() / 2
     while size > 0 {
         let at: u64 = 0
         while at < steps.len() {
             let fewer = [steps[k] for k in 0..steps.len() if k < at || k >= at + size]
-            if fewer.len() > 0 && first_wrong(fewer, patience)? is .Some(w) { steps = [fewer[k] for k in 0..=w.0] } else { at += size }
+            if fewer.len() > 0 && first_wrong(fewer, patience, how)? is .Some(w) { steps = [fewer[k] for k in 0..=w.0] } else { at += size }
         }
         size /= 2
     }
@@ -689,12 +694,12 @@ priv fn fewest(move steps: Vec<Step>, patience: u64) -> Vec<Step> needs { Native
 test "random commands on shared memory do what they do one after another" (seed: u64) {
     provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
         let d = Dice { r: seed * 2 + 1 }
-        for patience in [30_000_000_000u64, 0] {
+        for (patience, how) in [(30_000_000_000u64, Covering.Skip), (0, .Skip), (0, .Check)] {
             let steps = d.steps(150)?
-            if first_wrong(steps, patience)? is .Some(w) {
-                let few = fewest([steps[k] for k in 0..=w.0], patience)?
-                let what = first_wrong(few, patience)?
-                let said = "seed $seed, patience $patience: ${if what is .Some(x) { x.1 } else { "" }}\n${std.text.join(["$s" for s in few], "\n")}"
+            if first_wrong(steps, patience, how)? is .Some(w) {
+                let few = fewest([steps[k] for k in 0..=w.0], patience, how)?
+                let what = first_wrong(few, patience, how)?
+                let said = "seed $seed, patience $patience, $how: ${if what is .Some(x) { x.1 } else { "" }}\n${std.text.join(["$s" for s in few], "\n")}"
                 assert said == ""
             }
         }

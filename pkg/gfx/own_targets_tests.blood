@@ -286,21 +286,72 @@ test "a slice of a volume and depth that is written too are still refused" {
     } }
 }
 
+/// How a list ends, with a target that its draws can read and leave alone.
+@derive(Copy, Eq, Show)
+priv enum Passes { OnlyDepth, WritesLater, WritesFirst, WritesBetween }
+
+test "a draw that fills only depth can read the target, and one after it still gets its colours" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for (how, writes, copies, colorless) in [(Passes.OnlyDepth, 0u32, 0u64, 1u64), (.WritesLater, 1, 2, 0), (.WritesFirst, 1, 2, 0), (.WritesBetween, 1, 3, 0)] {
+            let b = Bench.open()?
+            let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, picture_box())
+            let (own, depth) = (Slice { texture: target() }, Slice { texture: target(DEPTH_TARGET, .D32Float) })
+            let commands = setup(target(), p, 192)
+            // The clears are done before the pass that this is about.
+            add(mut commands, [
+                .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }, .SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .Some(depth) }
+                .ClearDepth { depth: .Some(1.0), stencil: .None }, .SetTargets { colors: [own], depth: .Some(depth) }
+                .SetDepth(Depth { on: true, write: true, compare: .Always }), looks_at(own)
+            ])
+            let fills: [Command] = [.SetBlend { targets: [Blend { write_mask: 0 }], constant: [0.0; 4] }, draw(0, 6)]
+            let paints: [Command] = [.SetBlend { targets: [Blend {}], constant: [0.0; 4] }, draw(0, 6)]
+            match how {
+                .OnlyDepth => { add(mut commands, fills) }
+                .WritesLater => {
+                    add(mut commands, fills)
+                    add(mut commands, paints)
+                }
+                .WritesFirst => {
+                    add(mut commands, paints)
+                    add(mut commands, fills)
+                }
+                .WritesBetween => {
+                    add(mut commands, fills)
+                    add(mut commands, paints)
+                    add(mut commands, fills)
+                }
+            }
+            b.g.submit(commands)?
+            let w = b.g.work()
+            assert "$how ${w.own_copies} ${w.colorless} ${w.split} ${b.g.take_loops().len()}" == "$how $copies $colorless 0 0"
+            assert pixel(b.g.read(own)?, 4, 4) == (if writes == 0 { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] })
+            // The triangles are at depth 0, and it was cleared to 1.
+            b.g.submit([.CopyFromTexture { from: depth, area: Area { width: 32, height: 32 }, to: Pixels { at: RESULT + 0x1000, stride: 128 } }, .Signal(1)])?
+            b.g.wait(1)?
+            assert pixel(b.read(RESULT + 0x1000, 4096), 4, 4) == [0, 0, 0, 0]
+            b.close()?
+        }
+    } }
+}
+
 test "a triangle over everything that reads its own target doesn't cover it" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
-        for how in [Covering.Skip, .Check] {
+        // With the position from the vertices alone, and with a uniform in it. A draw that reads another texture does cover it.
+        for (how, moved, reads) in [(Covering.Skip, false, true), (.Check, false, true), (.Skip, true, true), (.Check, true, true), (.Skip, false, false), (.Skip, true, false)] {
             let b = Bench.open()?
             b.g.set_covering(how)
-            let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            let p = b.g.add_program(if moved { adding_vertex(false) } else { plain_vertex() }, .Some(texture_fragment()))?
             b.write(VERTICES, floats([-1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, -1.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, -1.0, 3.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0]))
             let own = Slice { texture: target() }
             // Its memory has something newer as another texture, which the draw must get.
             let commands: Vec<Command> = [.SetTargets { colors: [Slice { texture: target(TARGET, .Bgra8) }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }]
             add(mut commands, setup(target(), p, 96))
-            add(mut commands, [looks_at(own), draw(0, 3)])
+            add(mut commands, [.SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS, bytes: 64 } }, .SetUniform { stage: .Vertex, slot: 9, span: Span { at: UNIFORMS, bytes: 64 } }, looks_at(if reads { own } else { Slice { texture: target(PICTURE) } }), draw(0, 3)])
             b.g.submit(commands)?
-            assert pixel(b.g.read(own)?, 9, 9) == [255, 0, 0, 255]
-            assert b.g.work().covered == 0 && std.text.join(b.g.take_uncovered(), "\n") == ""
+            assert pixel(b.g.read(own)?, 9, 9) == (if reads { [255u8, 0, 0, 255] } else { [0u8; 4] })
+            assert "$how $moved $reads ${b.g.work().covered}" == "$how $moved $reads ${if reads { 0u64 } else { 1 }}"
+            assert std.text.join(b.g.take_uncovered(), "\n") == ""
             b.close()?
         }
     } }

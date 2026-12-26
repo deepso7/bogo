@@ -532,3 +532,75 @@ test "a texture that doesn't fit its shader costs nothing but what is looked up 
         b.close()?
     } }
 }
+
+priv const FORMATS: [Format; 78] = [
+    .R8, .R8Snorm, .R8Uint, .R8Sint, .Rg8, .Rg8Snorm, .Rg8Uint, .Rg8Sint, .Rgba8, .Rgba8Srgb, .Rgba8Snorm, .Rgba8Uint, .Rgba8Sint, .Bgra8, .Bgra8Srgb
+    .R16, .R16Snorm, .R16Uint, .R16Sint, .R16Float, .Rg16, .Rg16Snorm, .Rg16Uint, .Rg16Sint, .Rg16Float, .Rgba16, .Rgba16Snorm, .Rgba16Uint, .Rgba16Sint, .Rgba16Float
+    .R32Uint, .R32Sint, .R32Float, .Rg32Uint, .Rg32Sint, .Rg32Float, .Rgb32Uint, .Rgb32Sint, .Rgb32Float, .Rgb10a2Snorm, .Rgba32Uint, .Rgba32Sint, .Rgba32Float
+    .Rgb10a2, .Rgb10a2Uint, .R11g11b10Float, .Rgb9e5Float, .B5g6r5, .R5g6b5, .B5g5r5a1, .A1b5g5r5, .A4r4g4b4, .D16, .D24S8, .D32Float, .D32FloatS8
+    .Bc1, .Bc1Srgb, .Bc2, .Bc2Srgb, .Bc3, .Bc3Srgb, .Bc4, .Bc4Snorm, .Bc5, .Bc5Snorm, .Bc6hUfloat, .Bc6hSfloat, .Bc7, .Bc7Srgb
+    .Astc(.B4x4), .AstcSrgb(.B4x4), .Astc(.B5x4), .AstcSrgb(.B5x4), .Astc(.B8x8), .AstcSrgb(.B8x8), .Astc(.B12x12), .AstcSrgb(.B12x12)
+]
+
+test "textures that share an image differ in sRGB at most, and the image allows both" {
+    let wrong: Vec<str> = []
+    for f in FORMATS {
+        for other in FORMATS {
+            if f.plain() != other.plain() { continue }
+            let p = f.plain()
+            // As the GPU has them, or as what replaces them.
+            if f != other && p.gamma() != .Some(if f == p { other } else { f }) { wrong.push("$f and $other") }
+            if !p.seen_as(p).contains(f.storage().vk) { wrong.push("$f") }
+            if !p.seen_as(p.replacement()).contains(f.replacement().storage().vk) { wrong.push("$f, replaced") }
+        }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "an image isn't seen as a format it wasn't made for" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let purposes: [Purpose; 3] = [.Sample, .Target, .Store]
+        let shown: [Format; 4] = [.Rgba8, .R32Float, .D32Float, .Rgba16Float]
+        for f in shown {
+            b.g.begin()?
+            let k = b.g.image(target(TARGET, f))?
+            b.g.end()?
+            let wrong: Vec<str> = []
+            for other in FORMATS {
+                if other.plain() == f { continue }
+                for p in purposes {
+                    if (try b.g.view_of(k, other, .Plane, Range { layer: 0, level: 0 }, PLAIN_PARTS, p)) is .Ok(_) { wrong.push("$f as $other") }
+                }
+            }
+            assert std.text.join(wrong, "; ") == "" && b.g.images[k].views.is_empty()
+        }
+        // One that shaders write can be any format of its size.
+        b.g.begin()?
+        let k = b.g.storage_image(target(OTHER_TARGET, .Rgba8))?
+        b.g.end()?
+        let _ = b.g.view_of(k, .R32Uint, .Plane, Range { layer: 0, level: 0 }, PLAIN_PARTS, .Store)?
+        assert (try b.g.view_of(k, .Rg32Uint, .Plane, Range { layer: 0, level: 0 }, PLAIN_PARTS, .Store)) is .Err(_)
+        assert b.g.images[k].views.len() == 1
+        // The validation layer has nothing to say of any of it.
+        b.close()?
+    } }
+}
+
+test "an image is drawn to and read with and without sRGB" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        let (plain, gamma) = (target(TARGET, .Rgba8), target(TARGET, .Rgba8Srgb))
+        let half = color(0.5, 0.5, 0.5, 1.0)
+        // The same memory each time, and never another image.
+        b.g.submit([.SetTargets { colors: [Slice { texture: gamma }], depth: .None }, .ClearColor { target: 0, value: half }])?
+        let bytes = b.g.read(Slice { texture: plain })?
+        // Drivers may round either way, and come only close to sRGB.
+        assert bytes[0] >= 186 && bytes[0] <= 190 && bytes[3] == 255
+        b.g.submit([.SetTargets { colors: [Slice { texture: plain }], depth: .None }, .ClearColor { target: 0, value: half }])?
+        let plain_byte = b.g.read(Slice { texture: gamma })?[0]
+        assert plain_byte == 127 || plain_byte == 128
+        assert b.g.images.len() == 1
+        b.close()?
+    } }
+}

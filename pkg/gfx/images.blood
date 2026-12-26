@@ -11,6 +11,8 @@ struct Image {
     piece: Piece
     /// How the GPU has it, if it can't use the guest's format.
     format: Format
+    /// Vulkan's formats that views of it can have, its own first. None if they can have any of its size.
+    seen_as: Vec<u32>
     /// By layer, then level.
     uses: Vec<Use>
     views: Vec<(ViewKey, u64)>
@@ -204,10 +206,17 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     g.d.check_size(t, format)?
     let v = format.storage().vk
     let usage = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
-    let flags: u32 = if format.is_depth() { 0 } else { vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT }
+    let flags: u32 = 0
     if t.at == NOT_GUEST {} else if format.is_depth() { usage |= vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else if t.form != .Line && g.d.supports(v, vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
         usage |= vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
         if t.form is .Volume { flags |= vk.IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT }
+    }
+    // GPUs may not compress an image that can be seen as any format. Only shaders that write one need that.
+    let seen_as: Vec<u32> = if g.stored.contains(t) { [] } else { t.format.seen_as(format) }
+    if seen_as.len() != 1 { flags |= vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT }
+    let next: u64 = 0
+    if seen_as.len() > 1 && g.d.can.format_lists {
+        next = g.d.scratch.put(vk.ImageFormatListCreateInfo { view_format_count: seen_as.len().to_u32(), p_view_formats: g.d.scratch.list(seen_as) })
     }
     if t.can_be_cube() { flags |= vk.IMAGE_CREATE_CUBE_COMPATIBLE_BIT }
     let storage = g.stored.contains(t)
@@ -217,7 +226,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
         if !g.d.supports(v, vk.FORMAT_FEATURE_STORAGE_IMAGE_BIT) { flags |= vk.IMAGE_CREATE_EXTENDED_USAGE_BIT }
     }
     let info = g.d.scratch.put(vk.ImageCreateInfo {
-        flags, image_type: match t.form {
+        p_next: next, flags, image_type: match t.form {
             .Line => vk.IMAGE_TYPE_1D
             .Plane => vk.IMAGE_TYPE_2D
             .Volume => vk.IMAGE_TYPE_3D
@@ -239,7 +248,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     }
     let count = t.layers.to_u64() * t.levels.to_u64()
     let image = Image {
-        live: true, texture: t, places, span, handle, piece, format, uses: [UNUSED for _ in 0..count], views: [], storage
+        live: true, texture: t, places, span, handle, piece, format, seen_as, uses: [UNUSED for _ in 0..count], views: [], storage
         shadow, fresh: true, lost: false, copied: false, checked: 0, used: 0, seen: 0
     }
     let k: u64 = 0
@@ -466,10 +475,25 @@ fn Gpu.mark_ahead(mut g: Gpu, k: u64) {
 @derive(Copy, Eq)
 enum Purpose { Sample, Target, Store }
 
+/// Vulkan's formats that an image for textures of this plain format is seen as, if the GPU has it as `stored`:
+/// that and its sRGB form. A texture of any other format has an image of its own.
+fn Format.seen_as(f: Format, stored: Format) -> Vec<u32> {
+    let out = [stored.storage().vk]
+    if f.gamma() is .Some(other) { out.push((if stored == f { other } else { other.replacement() }).storage().vk) }
+    out
+}
+
+/// Whether Vulkan lets it be seen as a format.
+priv fn Image.allows(i: Image, f: Format) -> bool {
+    if i.seen_as.is_empty() { i.format.storage().bytes == f.storage().bytes } else { i.seen_as.contains(f.storage().vk) }
+}
+
 /// A Vulkan view, made on first use. `format` is the guest's. For slices of a volume as targets,
 /// layers are slices.
 fn Gpu.view_of(mut g: Gpu, k: u64, format: Format, shape: TextureShape, r: Range, parts: [Part; 4], purpose: Purpose) -> u64 needs { Native } fails { Error } {
     let stored = if g.images[k].format == g.images[k].texture.format { format } else { format.replacement() }
+    // `known` finds images by their plain format, so nothing asks for this. Vulkan wouldn't say what happens.
+    if !g.images[k].allows(stored) { fail bad("a ${g.images[k].texture.format} image can't be seen as $format") }
     let aspect = if purpose is .Target || !stored.is_depth() { aspects(stored) } else { vk.IMAGE_ASPECT_DEPTH_BIT }
     let usage = match purpose {
         .Sample => vk.IMAGE_USAGE_SAMPLED_BIT

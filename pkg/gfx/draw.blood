@@ -26,6 +26,68 @@ fn Gpu.set_targets(mut g: Gpu, colors: [Slice], depth: Option<Slice>) needs { Na
     g.state.steady = false
 }
 
+/// Whether a draw with this program and these blend states changes any colour target.
+priv fn Gpu.writes_color(g: Gpu, program: u32, blends: [Blend]) -> bool {
+    if program >= g.programs.len() || g.programs[program].shaders.len() < 2 { return false }
+    for o in g.programs[program].shaders[1].shader.outputs {
+        let k = o.location.to_u64()
+        if k >= g.state.colors.len() { continue }
+        let mask = if k < blends.len() { blends[k].write_mask } else { 15 }
+        if mask & g.state.colors[k].texture.format.all_parts() != 0 { return true }
+    }
+    false
+}
+
+/// Whether the pass that a draw is about to open can do without the colour targets. They would be loaded and
+/// stored for nothing, and a GPU draws only depth faster.
+priv fn Gpu.can_leave_colors(g: Gpu, program: u32) -> bool {
+    if g.state.depth is .None || g.state.colors.is_empty() || g.writes_color(program, g.state.blends) { return false }
+    for k in 0..g.state.colors.len() { if g.state.clear_colors[k].is_some() { return false } }
+    g.at < g.colorless_until
+}
+
+/// Looks ahead from a draw that writes no colour, to know whether one after it does before the pass must end
+/// anyway. Then the pass needs the colour targets from the start, or it would have to end for them. Conditions
+/// count as met. Each command is looked at once.
+fn Gpu.look_ahead(mut g: Gpu, commands: [Command]) {
+    if g.at < g.looked_until || g.state.depth is .None || g.state.colors.is_empty() || g.writes_color(g.state.program ?? 0, g.state.blends) { return }
+    let program = g.state.program ?? 0
+    let blends = g.state.blends.clone()
+    let k = g.at
+    let written = false
+    while k < commands.len() && !written {
+        match commands[k] {
+            .SetTargets { colors, depth } => { if !(g.state.colors.view_of().eq(colors) && g.state.depth == depth) { break } }
+            .Dispatch(_) | .DispatchIndirect { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) => { break }
+            .SetProgram(p) => { program = p }
+            .SetBlend { targets, .. } => { blends = targets.clone() }
+            .ClearColor { .. } => { written = true }
+            .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => { written = g.writes_color(program, blends) }
+            _ => {}
+        }
+        k += 1
+    }
+    g.looked_until = k
+    if !written { g.colorless_until = k }
+}
+
+priv fn State.leave_colors(mut s: State, yes: bool) {
+    // The pipeline is for the targets of its pass.
+    if s.colorless != yes { s.steady = false }
+    s.colorless = yes
+}
+
+/// Ends a pass without colours for something that needs them. `look_ahead` keeps this from happening, but the
+/// picture doesn't depend on it.
+priv fn Gpu.need_colors(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if !g.state.colorless { return }
+    if g.state.drawing {
+        g.work.split += 1
+        g.leave_pass()?
+    }
+    g.state.leave_colors(false)
+}
+
 /// Whether an area is the whole slice.
 fn Slice.is_all(s: Slice, a: Area) -> bool { a.x == 0 && a.y == 0 && (a.width, a.height) == s.size() }
 
@@ -67,6 +129,7 @@ fn State.covers(s: State, target: Slice) -> bool {
 
 fn Gpu.clear_color(mut g: Gpu, target: u32, value: [u32; 4]) needs { Native, Tiling } fails { Error } {
     if target >= g.state.colors.len() { fail bad("colour target $target isn't there to clear") }
+    g.need_colors()?
     if !g.state.drawing && g.state.covers(g.state.colors[target]) {
         g.state.clear_colors[target] = .Some(value)
         return
@@ -125,7 +188,7 @@ fn Gpu.check_pass(mut g: Gpu) needs { Native } fails { Error } {
 /// Opens a render pass for the current targets, with the clears that wait for it.
 fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.state.drawing { return }
-    let colors = g.state.colors.clone()
+    let colors = if g.state.colorless { [] } else { g.state.colors.clone() }
     if colors.len() == 0 && g.state.depth is .None { fail bad("there is no target to draw to") }
     g.check_pass()?
     // Finding the images can end the submission, so all of them come before anything is recorded.
@@ -165,6 +228,7 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
         clear_value_count: clears.len().to_u32(), p_clear_values: g.d.scratch.list(clears)
     })
     g.work.passes += 1
+    if g.state.colorless { g.work.colorless += 1 }
     g.mark(commands, "between passes")
     g.d.f.cmd_begin_render_pass(commands, info, 0)
     g.state.drawing = true
@@ -246,6 +310,7 @@ priv fn Gpu.used_spans(mut g: Gpu, program: u32, stages: [Stage], reads: [Access
 /// Does the clears that still wait for a pass.
 fn Gpu.do_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if !g.clears_wait() { return }
+    g.state.leave_colors(false)
     // If this can't be done, it can't be done later either.
     try { g.enter_pass()? } catch {
         e => {
@@ -303,6 +368,7 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     if program >= g.programs.len() || g.programs[program].pipeline != 0 { fail bad("there is no program $program") }
     let stages: Vec<Stage> = if g.programs[program].shaders.len() > 1 { [.Vertex, .Fragment] } else { [.Vertex] }
 
+    if g.state.colorless && g.state.drawing && g.writes_color(program, g.state.blends) { g.need_colors()? }
     // Most draws only have other uniforms or vertices than the last one. If getting those ready turns out
     // to change more, everything is looked at after all.
     let quick = same && records is .None && g.state.drawing && g.state.prepared == .Some(program) && g.state.prepared_at == g.moment && !g.programs[program].writes
@@ -353,6 +419,8 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
 /// Brings everything a draw uses up to date, and opens the pass. Only the stages in `new` have other textures,
 /// images or storage buffers than before; answers theirs. `shares` says whether to look for targets among them.
 priv fn Gpu.get_ready(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], reads: [Access], shares: bool) -> Vec<Found> needs { Native, Tiling } fails { Error } {
+    let colorless = if g.state.drawing { g.state.colorless } else { g.can_leave_colors(program) }
+    g.state.leave_colors(colorless)
     g.bring_up_to_date(program, stages, new, reads, true)?
     if shares { g.share_targets(program, stages)? }
     let found = [g.find_slots(program, s)? for s in new]
@@ -360,6 +428,8 @@ priv fn Gpu.get_ready(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], r
     // For a target that the draw covers, a clear is as good as what is there.
     if !g.state.drawing { for k in g.covered { g.state.clear_colors[k] = .Some([0; 4]) } }
     g.work.covered += g.covered.len()
+    // Something before this may have opened a pass for a clear.
+    if !g.state.drawing { g.state.leave_colors(colorless) }
     g.enter_pass()?
     g.check_feedback(program, new, found)?
     found
@@ -447,7 +517,7 @@ priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [St
         g.covered.clear()
         if draws && !g.state.drawing {
             if g.few.is_some() && g.covering != .Move { g.covered = g.covered_targets(program, g.used_spans(program, stages, reads)?)? }
-            for k in 0..g.state.colors.len() {
+            for k in 0..(if g.state.colorless { 0 } else { g.state.colors.len() }) {
                 let (t, level) = (g.state.colors[k].texture, g.state.colors[k].level)
                 if g.covered.contains(k) {
                     if t.levels == 1 {
@@ -923,8 +993,8 @@ fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) -> Pipe
     PipelineKey {
         program, shape, restart, attributes, streams
         cull: g.state.raster.cull, front_clockwise: g.state.raster.front_clockwise
-        clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, depth: s, blends: g.state.blends.clone()
-        colors: [c.texture.format.storage().vk for c in g.state.colors]
+        clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, depth: s, blends: if g.state.colorless { [] } else { g.state.blends.clone() }
+        colors: if g.state.colorless { [] } else { [c.texture.format.storage().vk for c in g.state.colors] }
         depth_format: if g.state.depth is .Some(d) { (g.d.stored(d.texture.format) ?? d.texture.format).storage().vk } else { 0 }
         samples: g.state.samples()
     }

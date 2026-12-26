@@ -56,6 +56,11 @@ pub struct Gpu {
     /// Textures that didn't fit their shader, since somebody asked.
     stand_ins: Vec<str>
     noted: Vec<(Stage, TextureSlot, Misfit, Format)>
+    /// The place in the list of the command that runs now, up to where `look_ahead` looked, and up to where no
+    /// command writes colour.
+    at: u64
+    looked_until: u64
+    colorless_until: u64
     /// See `Loop`: new ones, and all so far without their addresses.
     loops: Vec<Loop>
     known_loops: Vec<str>
@@ -146,6 +151,10 @@ pub struct Work {
     /// Targets for which that wasn't needed, as a draw covered them, and those where `Covering.Check` disagrees.
     pub covered: u64 = 0
     pub uncovered: u64 = 0
+    /// Passes for depth alone, with colour targets bound that nothing writes.
+    pub colorless: u64 = 0
+    /// Passes for depth alone that ended early, as something wrote colour after all. There should be none.
+    pub split: u64 = 0
     pub buffers: u64 = 0
     pub uniforms: u64 = 0
     pub sets: u64 = 0
@@ -160,7 +169,7 @@ pub fn Work.since(a: Work, b: Work) -> Work {
         submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
         compared: a.compared - b.compared, comparing: a.comparing - b.comparing, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
         returned: a.returned - b.returned, returning: a.returning - b.returning, moved: a.moved - b.moved, gathered: a.gathered - b.gathered
-        covered: a.covered - b.covered, uncovered: a.uncovered - b.uncovered
+        covered: a.covered - b.covered, uncovered: a.uncovered - b.uncovered, colorless: a.colorless - b.colorless, split: a.split - b.split
         buffers: a.buffers - b.buffers, uniforms: a.uniforms - b.uniforms, sets: a.sets - b.sets
         pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
     }
@@ -259,7 +268,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], covering: .Skip, uncovered: [], stand_ins: [], noted: [], buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: [], loops: [], known_loops: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: NOWHERE, apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], covering: .Skip, uncovered: [], stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), sets: Map.new(), samplers: [], programs: [], loops: [], known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -426,7 +435,11 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
     g.moment += 1
     g.begin()?
     let problem: Option<Error> = .None
+    g.looked_until = 0
+    g.colorless_until = 0
     for k in 0..commands.len() {
+        g.at = k
+        if !g.state.drawing && (commands[k] is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. }) { g.look_ahead(commands) }
         try { g.run(commands[k])? } catch {
             Error { problem: p, .. } => { problem = .Some(Error { command: .Some(k), problem: p.clone() }) }
         }
@@ -447,7 +460,7 @@ fn Gpu.say_what_is_lost(mut g: Gpu) {
     }
 }
 
-priv fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
+fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.d.scratch.clear()
     // If the last one was refused, nothing was written.
     g.needed.clear()

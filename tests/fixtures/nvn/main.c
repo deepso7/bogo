@@ -27,7 +27,8 @@ static struct __attribute__((aligned(4096))) {
     float slice_blue[SLICES][64];
     u8 pieces[PIECES][LARGEST * LARGEST], sheet[SHEET * SHEET];
     unsigned short indices[12];
-    float triangle[3][3];
+    float triangle[6][3];
+    u32 before[SIDE * SIDE];
 } shared;
 #define PLACE(member) ((u64)&shared.member - (u64)&shared)
 
@@ -517,6 +518,78 @@ static int leaves_out_comparing(void) {
     return 1;
 }
 
+// Two triangles, and the near one on one side of a diagonal only draws depth, so the other one, over everything,
+// must stop at it. The texture was blue before. First a copy between the two ends the pass, so that nothing in it
+// writes the colours that are bound: `tests/common.sh` looks for bogo's line about it, and the copy must be blue.
+// Then both are in one pass.
+static int draws_depth_first(void) {
+    const texture *colors[] = {&targets[0]};
+    small_state polygon, attribute, masks[2];
+    depth_state nearer;
+    stream_state stream;
+    const struct region all = {.width = SIDE, .height = SIDE, .depth = 1};
+    u64 at = nvnMemoryPoolGetBufferAddress(&memory);
+    nvnPolygonStateSetDefaults(&polygon);
+    nvnPolygonStateSetCullFace(&polygon, 0);
+    nvnDepthStencilStateSetDefaults(&nearer);
+    nvnDepthStencilStateSetDepthTestEnable(&nearer, 1);
+    for (u32 i = 0; i < 2; i++) nvnChannelMaskStateSetDefaults(&masks[i]);
+    nvnChannelMaskStateSetChannelMask(&masks[0], 0, 0, 0, 0, 0);
+    nvnVertexAttribStateSetDefaults(&attribute);
+    nvnVertexAttribStateSetFormat(&attribute, RGB32F, 0);
+    nvnVertexAttribStateSetStreamIndex(&attribute, 0);
+    nvnVertexStreamStateSetDefaults(&stream);
+    nvnVertexStreamStateSetStride(&stream, sizeof shared.triangle[0]);
+    for (u32 i = 0; i < 6; i++) {
+        // The near one's long side goes just past the pixels whose x and y make 63.
+        float far = i < 3 ? 64.5f / 32 - 1 : 3;
+        shared.indices[i] = (unsigned short)i;
+        shared.triangle[i][0] = i % 3 == 1 ? far : -1, shared.triangle[i][1] = i % 3 == 2 ? far : -1, shared.triangle[i][2] = i < 3 ? -0.5f : 0;
+    }
+    for (u32 together = 0; together < 2; together++) {
+        commands c;
+        u32 changed = 0, wrong = 0;
+        command_pieces = control_pieces = 0;
+        nvnCommandBufferInitialize(&c, &the_device);
+        nvnCommandBufferSetMemoryCallback(&c, more_memory);
+        nvnCommandBufferSetMemoryCallbackData(&c, &control);
+        nvnCommandBufferBeginRecording(&c);
+        nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferSetRenderTargets(&c, 1, colors, 0, 0, 0);
+        nvnCommandBufferClearColor(&c, 0, (float[4]){0, 0, 1, 1}, 15);
+        nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &all, at + PLACE(before), 0);
+        nvnCommandBufferSetRenderTargets(&c, 1, colors, 0, &depth, 0);
+        nvnCommandBufferClearDepthStencil(&c, 1, 1, 0, 0);
+        nvnCommandBufferBindPolygonState(&c, &polygon);
+        nvnCommandBufferBindDepthStencilState(&c, &nearer);
+        nvnCommandBufferBindProgram(&c, &whole, 31);
+        nvnCommandBufferBindVertexAttribState(&c, 1, &attribute);
+        nvnCommandBufferBindVertexStreamState(&c, 1, &stream);
+        nvnCommandBufferBindVertexBuffer(&c, 0, at + PLACE(triangle), sizeof shared.triangle);
+        nvnCommandBufferBindChannelMaskState(&c, &masks[0]);
+        nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 3, at + PLACE(indices));
+        if (!together) nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &all, at + PLACE(before), 0);
+        nvnCommandBufferBindChannelMaskState(&c, &masks[1]);
+        nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 3, at + PLACE(indices[3]));
+        nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &all, at + PLACE(result), 0);
+        u64 list = nvnCommandBufferEndRecording(&c);
+        nvnQueueSubmitCommands(&the_queue, 1, &list);
+        nvnQueueFinish(&the_queue);
+        nvnCommandBufferFinalize(&c);
+        for (u32 y = 0; y < SIDE; y++)
+            for (u32 x = 0; x < SIDE; x++) {
+                changed += shared.before[y * SIDE + x] != 0xffff0000;
+                wrong += !is_near(shared.result[y * SIDE + x], x + y < SIDE ? 0xffff0000 : 0xff000000 | (y * 4 + 2) << 8 | (x * 4 + 2));
+            }
+        if (changed) say("nvn check: a draw of depth alone changed the colours\n");
+        if (wrong) say(together ? "nvn check: pixels drawn after depth in the same pass are wrong\n" : "nvn check: pixels drawn after a pass for depth are wrong\n");
+        CHECK(!changed && !wrong);
+    }
+    put_shapes();
+    return 1;
+}
+
 static u32 random_below(u32 end) {
     static u32 state = 1;
     state = state * 1664525 + 1013904223;
@@ -617,7 +690,7 @@ static int turns_around(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, paints_over, leaves_out_comparing, copies_pieces, shows, turns_around};
+    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, paints_over, leaves_out_comparing, draws_depth_first, copies_pieces, shows, turns_around};
     for (u32 i = 0; i < sizeof tests / sizeof tests[0]; i++) if (!tests[i]()) return (int)i + 1;
     return 0;
 }

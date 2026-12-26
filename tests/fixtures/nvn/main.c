@@ -85,15 +85,15 @@ static int starts(void) {
     return 1;
 }
 
-// `slices` is 0 for a flat one.
-static int make_texture(texture *t, int side, int slices, int format) {
+// `deep` is how many slices or layers it has, if `target` has any.
+static int make_deep_texture(texture *t, int side, int target, int deep, int format) {
     builder b;
     nvnTextureBuilderSetDevice(&b, &the_device);
     nvnTextureBuilderSetDefaults(&b);
     nvnTextureBuilderSetSize2D(&b, side, side);
-    if (slices) {
-        nvnTextureBuilderSetTarget(&b, TARGET_3D);
-        nvnTextureBuilderSetSize3D(&b, side, side, slices);
+    if (deep) {
+        nvnTextureBuilderSetTarget(&b, target);
+        nvnTextureBuilderSetSize3D(&b, side, side, deep);
     }
     nvnTextureBuilderSetFormat(&b, format);
     u64 step = nvnTextureBuilderGetStorageAlignment(&b);
@@ -104,6 +104,9 @@ static int make_texture(texture *t, int side, int slices, int format) {
     CHECK(nvnTextureInitialize(t, &b));
     return 1;
 }
+
+// `slices` is 0 for a flat one.
+static int make_texture(texture *t, int side, int slices, int format) { return make_deep_texture(t, side, TARGET_3D, slices, format); }
 
 // Four texels: red, green, blue and white, from the first row on.
 static int makes_textures(void) {
@@ -486,6 +489,74 @@ static int covers_all_or_most(void) { return paints_over(&whole, 3, 0, 2 * SIDE,
 // lies just past it and covers nothing.
 static int covers_on_the_far_plane(void) { return paints_over(&halfway, 3, 1, 2 * SIDE, 5) && paints_over(&halfway, 3, 0x1.001p0f, 0, 9); }
 
+// One of two layers is cleared, right after another texture in the same memory was drawn to, both layers of it. What
+// that one left need only be moved for the other layer, which must keep it. Then the same again, but the clear leaves
+// out the last row: that must keep what it had as well. Other colours each time, so that nothing old looks right.
+static int clears_one_layer(void) {
+    texture layered, older;
+    texture_view views[2];
+    small_state polygon;
+    u64 at = nvnMemoryPoolGetBufferAddress(&memory), place = texture_bytes;
+    if (!make_deep_texture(&layered, SIDE, TARGET_2D_ARRAY, 2, RGBA8)) return 0;
+    texture_bytes = place;
+    if (!make_deep_texture(&older, SIDE, TARGET_2D_ARRAY, 2, R11G11B10F)) return 0;
+    const texture *colors[2][1] = {{&older}, {&layered}};
+    const u64 results[2] = {at + PLACE(result), at + PLACE(before)};
+    nvnPolygonStateSetDefaults(&polygon);
+    nvnPolygonStateSetCullFace(&polygon, 0);
+    for (u32 i = 0; i < 6; i++) shared.indices[i] = (unsigned short)"\0\1\2\2\3\0"[i];
+    for (u32 i = 0; i < 2; i++) {
+        nvnTextureViewSetDefaults(&views[i]);
+        nvnTextureViewSetLayers(&views[i], (int)i, 1);
+    }
+    u32 uncleared = 0, lost = 0, rest = 0;
+    for (u32 run = 0; run < 4; run++) {
+        commands c;
+        u32 layer = run & 1, rows = run < 2 ? SIDE : SIDE - 1;
+        for (u32 i = 0; i < 2; i++) shared.slice_blue[i][0] = (run * 2 + i + 1) / 16.0f;
+        command_pieces = control_pieces = 0;
+        nvnCommandBufferInitialize(&c, &the_device);
+        nvnCommandBufferSetMemoryCallback(&c, more_memory);
+        nvnCommandBufferSetMemoryCallbackData(&c, &control);
+        nvnCommandBufferBeginRecording(&c);
+        nvnCommandBufferBindPolygonState(&c, &polygon);
+        nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferBindProgram(&c, &slice_programs[0], 31);
+        for (u32 i = 0; i < 2; i++) {
+            const void *seen[] = {&views[i]};
+            nvnCommandBufferSetRenderTargets(&c, 1, colors[0], seen, 0, 0);
+            nvnCommandBufferBindUniformBuffer(&c, FRAGMENT, 0, at + PLACE(slice_blue) + i * sizeof shared.slice_blue[0], sizeof shared.slice_blue[0]);
+            nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 6, at + PLACE(indices));
+        }
+        const void *cleared[] = {&views[layer]};
+        nvnCommandBufferSetRenderTargets(&c, 1, colors[1], cleared, 0, 0);
+        nvnCommandBufferSetScissor(&c, 0, 0, SIDE, (int)rows);
+        nvnCommandBufferClearColor(&c, 0, (float[4]){(float)(run & 1), 1, (float)(run >> 1), 1}, 15);
+        for (u32 i = 0; i < 2; i++)
+            nvnCommandBufferCopyTextureToBuffer(&c, &layered, 0, &(struct region){.layer = i, .width = SIDE, .height = SIDE, .depth = 1}, results[i], 0);
+        u64 list = nvnCommandBufferEndRecording(&c);
+        nvnQueueSubmitCommands(&the_queue, 1, &list);
+        nvnQueueFinish(&the_queue);
+        nvnCommandBufferFinalize(&c);
+        u32 color = 0xff00ff00 | (run & 1) * 0xff | (run >> 1) * 0xff0000;
+        for (u32 i = 0; i < 2; i++)
+            for (u32 y = 0; y < SIDE; y++)
+                for (u32 x = 0; x < SIDE; x++) {
+                    u32 got = (i ? shared.before : shared.result)[y * SIDE + x], had = packed_sixteenths(x * 2 + 1, y * 2 + 1, run * 2 + i + 1);
+                    if (i != layer) lost += got != had;
+                    else if (y < rows) uncleared += got != color;
+                    else rest += got != had;
+                }
+    }
+    if (uncleared) say("nvn check: pixels of a cleared layer are wrong\n");
+    if (lost) say("nvn check: what the layer beside a cleared one had is lost\n");
+    if (rest) say("nvn check: what a clear left out of its layer is lost\n");
+    put_shapes();
+    CHECK(!uncleared && !lost && !rest);
+    return 1;
+}
+
 // A shader that could compare with a texture's depth, but is told not to, as games leave their shadows off. There is
 // a colour texture where the depth would be, which Vulkan doesn't allow, and yet every pixel must be drawn.
 // `tests/common.sh` looks for the line that says what the shader gets instead.
@@ -747,7 +818,7 @@ static int turns_around(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, covers_all_or_most, leaves_out_comparing, reads_its_own_target, draws_depth_first, copies_pieces, shows, turns_around};
+    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, covers_all_or_most, clears_one_layer, leaves_out_comparing, reads_its_own_target, draws_depth_first, copies_pieces, shows, turns_around};
     int (*const far_plane[])(void) = {finds_functions, starts, makes_textures, makes_programs, covers_on_the_far_plane};
     if (bogo_host_argument() == 2) {
         for (u32 i = 0; i < sizeof far_plane / sizeof far_plane[0]; i++) if (!far_plane[i]()) return (int)i + 1;

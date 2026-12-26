@@ -211,9 +211,31 @@ test "levels are drawn from the others of a texture that is bound as a whole" {
                 assert "$level $x $got" == "$level $x $want"
             }
         }
-        // Only the level itself, which nothing defines.
-        let result = try b.g.submit([.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: chain, first_level: 1, levels: 1 }, sampler: Sampler {} }, draw(0, 6)])
-        assert result is .Err(gfx.Error { problem, .. }) && problem.contains("it draws to")
+        assert b.g.take_loops().is_empty()
+        // Only the level itself, which nothing defines. It's told once, with all that is needed to find it, even if
+        // the next picture has it elsewhere.
+        for (again, t) in [(false, chain), (true, chain), (true, Texture { at: chain.at + 0x4000, ..chain })] {
+            let result = try b.g.submit([
+                .SetTargets { colors: [Slice { texture: t, level: 1 }], depth: .None }
+                .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: Texture { format: .Rgba8Srgb, ..t }, first_level: 1, levels: 1 }, sampler: Sampler {} }, draw(0, 6)
+            ])
+            assert result is .Err(gfx.Error { problem, .. }) && problem == "a draw reads the texture it draws to"
+            let told = ["${l.program == p} ${l.what}" for l in b.g.take_loops()]
+            let want: Vec<str> = if again { [] } else { ["true Stage.Fragment texture slot 7 reads ${Texture { format: .Rgba8Srgb, ..chain }.short()}, levels 1 to 1, layers 0 to 0, which is also color target 0 (${chain.format}, level 1, layer 0)"] }
+            assert std.text.join(told, "\n") == std.text.join(want, "\n")
+        }
+        // A dispatch has no targets, even if the last draw's are still set.
+        let both = painting_compute(.Plane)
+        both.textures.push(TextureSlot { slot: 7, binding: 1 })
+        let c = b.g.add_compute(both)?
+        let v = View { texture: chain, levels: 1 }
+        let result = try b.g.submit([
+            .SetTargets { colors: [Slice { texture: chain }], depth: .None }, .SetComputeProgram(c), .SetImage { stage: .Compute, slot: 4, view_: v }
+            .SetTexture { stage: .Compute, slot: 7, view_: v, sampler: Sampler {} }, .Dispatch([1, 1, 1])
+        ])
+        assert result is .Err(_)
+        let told = ["${l.program == c} ${l.what}" for l in b.g.take_loops()]
+        assert std.text.join(told, "\n") == "true Stage.Compute texture slot 7 reads ${chain.short()}, levels 0 to 0, layers 0 to 0, which is also image slot 4"
         b.close()?
     } }
 }

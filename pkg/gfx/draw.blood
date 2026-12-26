@@ -361,7 +361,7 @@ priv fn Gpu.get_ready(mut g: Gpu, program: u32, stages: [Stage], new: [Stage], r
     if !g.state.drawing { for k in g.covered { g.state.clear_colors[k] = .Some([0; 4]) } }
     g.work.covered += g.covered.len()
     g.enter_pass()?
-    g.check_feedback(found)?
+    g.check_feedback(program, new, found)?
     found
 }
 
@@ -403,7 +403,7 @@ priv fn Gpu.prepare_compute(mut g: Gpu, records: Option<Span>) needs { Native, T
     g.leave_pass()?
     let found = [g.find_slots(program, .Compute)?]
     g.put_resources_in_order(found, reads)?
-    g.check_feedback(found)?
+    g.check_feedback(program, [.Compute], found)?
     let commands = g.commands()
     if g.state.compute_pipeline != g.programs[program].pipeline {
         g.state.compute_pipeline = g.programs[program].pipeline
@@ -794,14 +794,59 @@ priv fn State.how_shared(s: State, t: Texture, r: Range) -> Option<Use> {
 }
 
 /// A shader can't sample what the same draw or dispatch writes.
-priv fn Gpu.check_feedback(g: Gpu, found: [Found]) fails { Error } {
-    for f in found {
-        for t in f.textures { if !g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { fail bad("a draw reads the texture it draws to") } }
-        for i in f.images {
+priv fn Gpu.check_feedback(mut g: Gpu, program: u32, stages: [Stage], found: [Found]) fails { Error } {
+    let problem = ""
+    for n in 0..found.len() {
+        for t in found[n].textures {
+            if g.images[t.image].is_ready(t.range_, g.state.use_of(t.image, SAMPLED)) { continue }
+            g.note_loop(program, stages[n], "texture", t.slot.slot, t.image, t.view_.texture.format, t.range_, found)
+            if problem.is_empty() { problem = "a draw reads the texture it draws to" }
+        }
+        for i in found[n].images {
             let l = i.range_.layer * g.images[i.image].texture.levels + i.range_.level
-            if g.images[i.image].uses[l].layout != STORED.layout { fail bad("a draw uses an image it also draws to") }
+            if g.images[i.image].uses[l].layout == STORED.layout { continue }
+            g.note_loop(program, stages[n], "image", i.slot.slot, i.image, i.format, i.range_, found)
+            if problem.is_empty() { problem = "a draw uses an image it also draws to" }
         }
     }
+    if !problem.is_empty() { fail bad(problem) }
+}
+
+/// A shader that reads what its draw writes. The error only says that much, so that callers can count it.
+pub struct Loop { pub program: u32, pub what: str }
+
+/// How many of them are told.
+priv const MOST_LOOPS: u64 = 16
+
+/// Those that are new since the last time somebody asked.
+pub fn Gpu.take_loops(mut g: Gpu) -> Vec<Loop> { std.mem.take(mut g.loops) }
+
+/// Programs may give a target another address in each picture, so that alone makes no new one.
+priv fn Gpu.note_loop(mut g: Gpu, program: u32, stage: Stage, what: str, slot: u32, image: u64, format: Format, r: Range, found: [Found]) {
+    if g.known_loops.len() >= MOST_LOOPS { return }
+    let t = g.images[image].texture
+    let targets: Vec<str> = []
+    // A dispatch leaves the targets of the draws before it set.
+    let draws = !(stage is .Compute)
+    for k in 0..g.state.colors.len() {
+        let c = g.state.colors[k]
+        if draws && c.texture.is_plain(t) && r.has(c) { targets.push("color target $k (${c.texture.format}, level ${c.level}, layer ${c.layer})") }
+    }
+    if draws && g.state.depth is .Some(d) && d.texture.is_plain(t) && r.has(d) { targets.push("the depth target (level ${d.level}, layer ${d.layer})") }
+    for f in found {
+        for i in f.images {
+            let o = i.range_
+            let meets = o.level >= r.level && o.level < r.level + r.levels && o.layer < r.layer + r.layers && r.layer < o.layer + o.layers
+            if what != "image" && i.image == image && meets { targets.push("image slot ${i.slot.slot}") }
+        }
+    }
+    let own = if targets.is_empty() { "in another use" } else { std.text.join(targets, " and ") }
+    let seen = "levels ${r.level} to ${r.level + r.levels - 1}, layers ${r.layer} to ${r.layer + r.layers - 1}"
+    let shown = Texture { format, ..t }
+    let kind = "$program $stage $what $slot ${Texture { at: 0, ..shown }.short()} $seen $own"
+    if g.known_loops.contains(kind) { return }
+    g.known_loops.push(kind)
+    g.loops.push(Loop { program, what: "$stage $what slot $slot reads ${shown.short()}, $seen, which is also $own" })
 }
 
 /// Vulkan has other borders for whole numbers. By the letter, the kind has to be right even if no border is ever read.

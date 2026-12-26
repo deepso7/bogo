@@ -283,3 +283,40 @@ test "clearing a slice of a volume leaves the others as they were" {
         b.close()?
     } }
 }
+
+/// Moves on a GPU that doesn't copy every bit as it is. Like one that knows only one NaN, it changes some words the
+/// first time, and then never again: the shader treats colours as depth.
+priv fn moves_that_change() -> Shader {
+    let words = MOVES.to_vec()
+    let changed = 0u64
+    for k in 0..words.len() - 5 {
+        // `depth != 0`, right before what makes depth usable.
+        if words[k] == 0x0005_00AB && words[k + 5] == 0x0003_00F7 && words[k + 14] == 0x0005_00AC {
+            words[k] = 0x0005_00AA
+            changed += 1
+        }
+    }
+    assert changed == 1
+    Shader { words, uniforms: [UniformSlot { slot: 0, binding: 0, bytes: 48 }], storage: [StorageSlot { slot: 0, binding: 1, written: true }] }
+}
+
+test "what copying changes isn't blamed on a piece that a move left out" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.open()?
+        b.g.set_covering(.Check)
+        b.g.mover = .Some(b.g.put_compute(moves_that_change())?)
+        let layers = two_layers()
+        // NaNs, all in the layer that stays.
+        b.write(CLEARED + LAYER, words([0xFE01_7E01u32; 1024]))
+        b.g.submit([
+            .SetTargets { colors: [Slice { texture: Texture { layers: 1, ..layers } }], depth: .None }, .SetScissor(Area { width: 32, height: 32 }), .ClearColor { target: 0, value: color(4.0, 4.0, 0.0, 0.0) }
+            .SetTargets { colors: [Slice { texture: layers }], depth: .None }, .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }
+        ])?
+        assert pixel(b.g.read(Slice { texture: layers })?, 9, 9) == HALF_AND_QUARTER
+        // It says what it is, and nothing about the piece.
+        let said = b.g.take_uncovered()
+        assert said.len() == 1 && said[0].starts_with("copying Format.Rg16Float 32x32*2 at 0x0080300000 changes it: 1024 words, the first at byte 0 from [1, 126, 1, 254]")
+        assert b.g.work().uncovered == 0
+        b.close()?
+    } }
+}

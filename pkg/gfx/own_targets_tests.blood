@@ -177,6 +177,59 @@ test "only a draw that reads its own target pays for a copy" {
     } }
 }
 
+test "without a copy a draw is left out even if another slot sees more levels of its target" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        for refused in [false, true] {
+            let b = Bench.open()?
+            let p = b.g.add_program(plain_vertex(), .Some(two_textures_fragment()))?
+            b.write(VERTICES, picture_box())
+            let chain = Texture { levels: 2, layout: .Tiled(0), ..target() }
+            let own = Slice { texture: chain }
+            let commands = setup(chain, p, 192)
+            add(mut commands, [
+                .SetTargets { colors: [own, Slice { texture: target(OTHER_TARGET) }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }
+                .ClearColor { target: 1, value: color(0.0, 0.0, 1.0, 1.0) }, looks_at(own), .SetTexture { stage: .Fragment, slot: 6, view_: View { texture: chain }, sampler: Sampler {} }
+            ])
+            b.g.submit(commands)?
+            if refused { let _ = b.forget_copies(.Rgba8) }
+            let result = try b.g.submit([draw(0, 6)])
+            let told = b.g.take_loops()
+            if refused {
+                assert result is .Err(gfx.Error { problem, .. }) && problem == "a draw reads the texture it draws to"
+                assert told.len() == 1 && told[0].what.contains("texture slot 7") && told[0].what.ends_with("there is no copy of it: this GPU can't copy ${Format.Rgba8}")
+            } else { assert result is .Ok(_) && told.is_empty() }
+            assert b.g.work().own_copies == (if refused { 0 } else { 1 })
+            assert pixel(b.g.read(own)?, 5, 5) == (if refused { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] })
+            b.close()?
+        }
+    } }
+}
+
+test "an image that gets no memory leaves nothing behind" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for binding in [false, true] {
+            let b = Bench.open()?
+            let (allocate, bind) = (b.g.d.f.allocate_memory_at, b.g.d.f.bind_image_memory_at)
+            // Any function that does nothing and doesn't answer 0 will do for a failure.
+            let fails = C.dlsym(0, c"getppid")
+            assert fails != 0
+            if binding { b.g.d.f.bind_image_memory_at = fails } else { b.g.d.f.allocate_memory_at = fails }
+            let clear: [Command] = [.SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }]
+            for _ in 0..3 {
+                assert (try b.g.submit(clear)) is .Err(_)
+                // The validation layer says at the end if a handle is left.
+                assert b.g.images.is_empty()
+                for h in b.g.heap.blocks { assert !(h.live && h.images) }
+            }
+            b.g.d.f.allocate_memory_at = allocate
+            b.g.d.f.bind_image_memory_at = bind
+            b.g.submit(clear)?
+            assert pixel(b.g.read(Slice { texture: target() })?, 5, 5) == [255, 0, 0, 255]
+            b.close()?
+        }
+    } }
+}
+
 test "without a copy only the draw that needs it is left out" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         for no_room in [false, true] {

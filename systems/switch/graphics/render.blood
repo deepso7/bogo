@@ -192,10 +192,20 @@ fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing 
 /// Runs what it can of a list. A command that fails is left out and said, and the others still run.
 fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
     if r.gpu.is_empty() { return }
-    let rest = r.with_targets(commands)
+    if r.lacks_targets(commands) {
+        r.submit_what_works(r.with_targets(commands), .None)
+        return
+    }
+    // Copying a long list takes time, and nearly every one runs as it is.
+    if r.attempt(commands) is .Some(e) { r.submit_what_works([c.clone() for c in commands], .Some(e)) }
+}
+
+/// Runs a list without what fails in it. `failed` is what went wrong if it has been tried already.
+priv fn Renderer.submit_what_works(mut r: Renderer, move rest: Vec<gfx.Command>, move failed: Option<gfx.Error>) needs { Drawing } {
     let failures: u64 = 0
     while failures < MAX_FAILURES {
-        let .Some(e) = r.attempt(rest) else { return }
+        let known = std.mem.take(mut failed)
+        let .Some(e) = (if known.is_some() { known } else { r.attempt(rest) }) else { return }
         // Nor is it sure that its programs were bound, so the next draw and dispatch bind theirs again.
         r.draws = Chosen { program: r.draws.program }
         r.dispatches = Chosen { program: r.dispatches.program }
@@ -291,6 +301,19 @@ priv fn Renderer.miss_program(mut r: Renderer, c: gfx.Command, program: Option<u
     if r.gpu.is_empty() { return }
     let problem = if program is .Some(n) { if prepared_program(r.g, n).is_some() { "shader program $n can't be used" } else { "there is no program $n" } } else { "no program is set" }
     count_in(mut r.left_out, "${name_of(c)}: $problem", 1)
+}
+
+/// Whether there is a draw or clear without targets.
+priv fn Renderer.lacks_targets(r: Renderer, commands: [gfx.Command]) -> bool {
+    let some = r.gpu[0].has_targets()
+    for c in commands {
+        match c {
+            .SetTargets { colors, depth } => { some = !colors.is_empty() || depth.is_some() }
+            .ClearColor { .. } | .ClearDepth { .. } | .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => { if !some { return true } }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The commands without the draws and clears that have no targets. Programs may set none: a console then runs the

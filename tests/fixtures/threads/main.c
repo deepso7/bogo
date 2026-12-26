@@ -579,10 +579,48 @@ static int many_threads(void) {
     return 1;
 }
 
+static u32 free_lock, mark, about_to_wait, enough;
+
+static void waits_again_and_again(void *argument) {
+    set_self(argument);
+    u32 me = self();
+    for (u32 round = 1;; round++) {
+        lock(&free_lock, me);
+        if (load(&enough)) break;
+        store(&about_to_wait, round);
+        wait_on(&mark, &free_lock, me, -1);
+        unlock(&free_lock, me);
+    }
+    unlock(&free_lock, me);
+}
+
+// A thread that waits on a condition variable must be marked there before its lock is free. Whoever takes the lock
+// then would otherwise see nobody waiting, and never wake it. Programs rarely hang from that, so this looks for the
+// moment itself: the lock is free, and there is no mark yet.
+static int marked_before_unlocked(void) {
+    u32 missed = 0;
+    enough = about_to_wait = 0;
+    CHECK(start(0, waits_again_and_again, 0));
+    u64 end = read_clock() + 300 * TICKS_PER_MILLISECOND;
+    for (u32 round = 1; !enough; round++) {
+        // It has the lock when it says so, and only its wait frees it.
+        while (load(&about_to_wait) != round) {}
+        while (load(&free_lock) != 0) {}
+        if (load(&mark) == 0) missed++;
+        // It is woken in any case, so nothing hangs.
+        while (load(&mark) == 0) {}
+        if (read_clock() >= end || missed) store(&enough, 1);
+        wake(&mark, 1);
+    }
+    CHECK(join(1));
+    CHECK(missed == 0);
+    return 1;
+}
+
 HIDDEN int fixture_entry(u64 zero, u32 handle) {
     static int (*volatile const tests[])(void) = {
         creation, properties, contention, conditions, wake_order, timeouts, events,
-        cancelling, address_waits, small_stacks, thread_local_regions, clock_loops, many_threads,
+        cancelling, address_waits, small_stacks, thread_local_regions, clock_loops, many_threads, marked_before_unlocked,
     };
     main_handle = handle;
     if (zero != 0) return 100;

@@ -1,0 +1,132 @@
+namespace switch.graphics
+
+priv fn hash_name(n: u32) -> str { "${std.enc.hex_32(std.crypto.sha256([n.to_u8()]))}.shader" }
+
+/// A cache folder with files of versions 11, 12 and 13, of one before there were folders, and much that isn't ours
+/// to remove. Answers its path.
+priv fn full_cache(name: str) -> str needs { std.sys.Fs, std.sys.Env, host.C } fails { std.sys.IoError } {
+    let cache = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-old-caches-$name-${host.monotonic()}"
+    std.sys.Fs.create_dir(cache)?
+    for version in [11u32, 12, 13] {
+        std.sys.Fs.create_dir("$cache/shaders-$version")?
+        for n in 0..3u32 { std.sys.Fs.write("$cache/shaders-$version/${hash_name(n)}", [0u8; 100].to_vec())? }
+        std.sys.Fs.write("$cache/shaders-$version/pipelines", [0u8; 50].to_vec())?
+    }
+    std.sys.Fs.write("$cache/${hash_name(7)}", [0u8; 100].to_vec())?
+    std.sys.Fs.write("$cache/pipelines", [0u8; 50].to_vec())?
+    for path in foreign_files() {
+        std.sys.Fs.make_dir_all(std.path.parent("$cache/$path") ?? cache)?
+        std.sys.Fs.write("$cache/$path", [1])?
+    }
+    // Names that fit, but no ordinary files.
+    std.sys.Fs.symlink("$cache/capture/when", "$cache/${hash_name(9)}")?
+    std.sys.Fs.symlink("$cache/capture", "$cache/shaders-8")?
+    cache
+}
+
+/// None of these has a name and a place that fit.
+priv fn foreign_files() -> Vec<str> {
+    [
+        "capture/when", "capture/${hash_name(1)}", "vulkan-pipelines", "settings.json", "pipelines.old", "short.shader", "X${hash_name(1)}"
+        "${hash_name(1)}.tmp", "0${hash_name(2)}", "${std.enc.hex_32(std.crypto.sha256([2])).upper()}.shader", "${std.enc.hex_32(std.crypto.sha256([3])).replace("0", "g")}.shader", "shaders-/${hash_name(1)}", "shaders-12b/${hash_name(1)}", "shaders-x/pipelines", "old-shaders-3/pipelines"
+        "shaders/${hash_name(1)}", "${hash_name(5)}/pipelines", "shaders-9/pipelines/inside", "shaders-9/notes.txt", "shaders-9/shaders-3/pipelines"
+    ]
+}
+
+priv fn missing(cache: str, paths: [str]) -> Vec<str> needs { std.sys.Fs } { [p.clone() for p in paths if !(std.sys.Fs.exists("$cache/$p") ?? false)] }
+
+test "only files of other versions are removed, newer ones too" {
+    provide { std.sys.Host, host.C } {
+        // An app that was replaced by an older one treats the newer one's folder the same.
+        for version in [12u32, 11, 13] {
+            let cache = full_cache("some")?
+            let done = clear_old(cache, version) { true }
+            assert (done.files, done.bytes, done.ended) == (10, 850, true)
+            for v in [11u32, 12, 13] { assert std.sys.Fs.exists("$cache/shaders-$v")? == (v == version) }
+            assert std.sys.Fs.list("$cache/shaders-$version")?.len() == 4
+            assert !std.sys.Fs.exists("$cache/${hash_name(7)}")? && !std.sys.Fs.exists("$cache/pipelines")?
+            let links = [hash_name(9), "shaders-8"]
+            assert missing(cache, foreign_files()) == [] && missing(cache, links) == []
+            // There is nothing to do the next time.
+            assert clear_old(cache, version) { true }.files == 0
+            std.sys.Fs.remove_tree(cache)?
+        }
+    }
+}
+
+test "clearing that was interrupted goes on the next time" {
+    provide { std.sys.Host, host.C } {
+        let cache = full_cache("interrupted")?
+        let (left, files) = (3u64, 0u64)
+        let runs: u64 = 0
+        loop {
+            left = 3
+            let done = clear_old(cache, 12) {
+                if left == 0 { false } else {
+                    left -= 1
+                    true
+                }
+            }
+            files += done.files
+            runs += 1
+            if done.ended { break }
+            assert done.files == 3
+        }
+        assert files == 10 && runs == 4
+        assert std.sys.Fs.list("$cache/shaders-12")?.len() == 4 && missing(cache, foreign_files()) == []
+        std.sys.Fs.remove_tree(cache)?
+    }
+}
+
+test "without a cache folder there is nothing to clear" {
+    provide { std.sys.Host } {
+        assert own_folder("") == "" && own_folder("/a") == "/a/shaders-$VERSION"
+        let done = clear_old("/no/such/folder", VERSION) { true }
+        assert done.files == 0 && done.ended
+    }
+}
+
+@c_fn("bogo_graphics_test_clear")
+priv fn clear_now(address: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call, std.sys.Host } { clear_later(graphics_at(address), 0) } }
+    0
+}
+
+shareable extern service TestClearing { @c_symbol("bogo_graphics_test_clear") fn clear() -> std.ffi.CFn<fn(u64) -> u64> }
+
+/// How many of the files that may go are still there.
+priv fn left_in(cache: str) -> u64 needs { std.sys.Fs } {
+    let out: u64 = 0
+    for f in ["", "shaders-11/", "shaders-13/"] {
+        for n in [0u32, 1, 2, 7] { if std.sys.Fs.exists("$cache/$f${hash_name(n)}") ?? false { out += 1 } }
+        if std.sys.Fs.exists("$cache/${f}pipelines") ?? false { out += 1 }
+    }
+    out
+}
+
+test "nothing is cleared while the app is in the background, or once the graphics end" {
+    provide { host.C, host.Entry, TestSystem, TestClearing, std.Unsafe } { provide { host.Call, std.sys.Host } {
+        for ends in [false, true] {
+            let cache = full_cache("paused")?
+            // The version that runs has its folder too.
+            let _ = try std.sys.Fs.rename("$cache/shaders-12", "$cache/shaders-$VERSION")
+            let before = left_in(cache)
+            let r = rig(cache)?
+            let clock = host.at<host.Host>(r.g.host).read().clock
+            host.pause(clock)
+            let id: u64 = 0
+            assert host.C.pthread_create(mut id, 0, TestClearing.clear(), r.system.address) == 0
+            rest()
+            assert left_in(cache) == before && before > 0
+            if ends { let _ = change(r.g, { s => Shared { quit: 1, ..s } }) }
+            host.resume(clock)
+            rest()
+            for _ in 0..50 { if !ends && left_in(cache) == before { rest() } }
+            rest()
+            let own = if VERSION == 11 || VERSION == 13 { 4u64 } else { 0 }
+            assert "$ends ${left_in(cache)}" == "$ends ${if ends { before } else { own }}"
+            assert missing(cache, foreign_files()) == []
+            std.sys.Fs.remove_tree(cache)?
+        }
+    } }
+}

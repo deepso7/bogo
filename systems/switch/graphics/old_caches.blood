@@ -1,0 +1,88 @@
+/// Each version of the translator keeps its files in a folder of its own. This finds that folder, and clears those of
+/// other versions, which nothing reads again.
+namespace switch.graphics
+
+/// How long after the start the clearing begins, in nanoseconds.
+const LATER: u64 = 60_000_000_000
+
+/// The folder of this version, inside the app's cache folder. Empty if there is none.
+fn own_folder(cache: str) -> str { if cache.is_empty() { "" } else { "$cache/${folder_name(VERSION)}" } }
+
+priv fn folder_name(version: u32) -> str { "shaders-$version" }
+
+/// Makes it. Without one, everything is translated in each run.
+fn make_own_folder(g: Graphics) needs { std.Unsafe, std.sys.Fs } {
+    let folder = own_folder(host.read_c_text(g.cache))
+    if !folder.is_empty() { let _ = try std.sys.Fs.create_dir(folder) }
+}
+
+priv fn is_folder_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    let first = "shaders-".len()
+    if !name.starts_with("shaders-") || b.len() == first { return false }
+    for k in first..b.len() { if b[k] < 48 || b[k] > 57 { return false } }
+    true
+}
+
+/// A translated shader, or what the driver compiled.
+priv fn is_file_name(name: str) -> bool {
+    if name == "pipelines" { return true }
+    let b = std.bytes.of_str(name)
+    if !name.ends_with(".shader") || b.len() != 64 + ".shader".len() { return false }
+    for k in 0..64u64 { if !(b[k] >= 48 && b[k] <= 57 || b[k] >= 97 && b[k] <= 102) { return false } }
+    true
+}
+
+/// `ended` if everything old was looked at.
+struct Cleared { files: u64, bytes: u64, ended: bool }
+
+/// Removes what other versions left in the cache folder, newer ones too: ordinary files with the names above, there
+/// and in folders with the name above, and such a folder once it's empty. All else stays. Asks `goes_on` before
+/// each file.
+fn clear_old(cache: str, version: u32, goes_on: || -> bool) -> Cleared needs { std.sys.Fs } {
+    let out = Cleared { files: 0, bytes: 0, ended: false }
+    let own = folder_name(version)
+    // Versions up to 12 had no folders.
+    let folders: Vec<str> = [cache.clone()]
+    for e in std.sys.Fs.list(cache) ?? [] { if e.kind is .Dir && is_folder_name(e.name) && e.name != own { folders.push("$cache/${e.name}") } }
+    for k in 0..folders.len() {
+        for e in std.sys.Fs.list(folders[k]) ?? [] {
+            if !(e.kind is .File) || !is_file_name(e.name) { continue }
+            if !goes_on() { return out }
+            let path = "${folders[k]}/${e.name}"
+            let bytes = if (try std.sys.Fs.stat(path)) is .Ok(s) { s.len } else { 0 }
+            if (try std.sys.Fs.remove(path)) is .Err(_) { continue }
+            out.files += 1
+            out.bytes += bytes
+        }
+        // Only works if nothing is left in it.
+        if k > 0 { let _ = try std.sys.Fs.remove(folders[k]) }
+    }
+    out.ended = true
+    out
+}
+
+/// Clears once the program has had `after` nanoseconds to start. Stands still while the app is in the background, and ends with
+/// the graphics; the next start goes on then.
+fn clear_later(g: Graphics, after: u64) needs { host.Native, std.sys.Fs } {
+    let cache = host.read_c_text(g.cache)
+    if cache.is_empty() { return }
+    host.set_own_nice(19)
+    let _ = host.C.mutex_lock(g.lock)
+    let quits = wait_until(g, .Some(host.monotonic() + after), { s => s.quit != 0 })
+    let _ = host.C.mutex_unlock(g.lock)
+    if quits { return }
+    let clock = host.at<host.Host>(g.host).read().clock
+    // The time it takes, without that in the background.
+    let (spent, since) = (0u64, host.monotonic())
+    let done = clear_old(cache, VERSION) {
+        spent += host.monotonic() - since
+        host.wait_while_paused(clock)
+        since = host.monotonic()
+        shared_of(g).quit == 0
+    }
+    spent += host.monotonic() - since
+    if done.files > 0 {
+        say(g, "graphics: removed ${done.files} files of other versions, ${host.tenths(done.bytes * 10 / 0x10_0000)} MB, in ${host.milliseconds(spent)} ms${if done.ended { "" } else { ", and the rest next time" }}")
+    }
+}

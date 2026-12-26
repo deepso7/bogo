@@ -75,10 +75,9 @@ run_once() {
     expect "$where" memory 0 0 '*result: returned 0' || true
     test_endings "$where"
     expect "$where" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
-    test_threads "$where" 1
+    repeat "$where" threads 1
     expect "$where" functions 0 0 '*result: returned 0' || true
     if [ "$where" = app ]; then test_graphics app && test_vulkan app; else expect shell graphics 0 0 '*result: returned 0' || true; fi
-    judge_threads "$where"
     echo "$where: $((failures - before)) failures"
 }
 

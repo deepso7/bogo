@@ -237,10 +237,6 @@ push_files() {
 # where there is one.
 expect() {
     "start_$1" "$2" "$3"
-    ended_as "$@"
-}
-
-ended_as() {
     case $output in $5) ;; *) fail "$1 $2 $3: expected '$5'" "$output"; return 1 ;; esac
     if [ -n "$status" ] && [ "$status" != "$4" ]; then
         fail "$1 $2 $3: exit status $status, not $4" "$output"
@@ -332,25 +328,13 @@ found    $there"
 
 repeat() {
     place=$1 fixture=$2 rounds=$3 bad=0
-    for _ in $(seq "$rounds"); do expect "$place" "$fixture" 0 0 '*result: returned 0' || bad=$((bad + 1)); done
+    for _ in $(seq "$rounds"); do
+        expect "$place" "$fixture" 0 0 '*result: returned 0' || bad=$((bad + 1))
+        # What `threads` can't tell from a busy machine.
+        echo "$output" | sed -n "s/^clock loops: \(.* loses as much .*\)/$place: $fixture: \1/p"
+    done
     echo "$place: $fixture failed $bad of $rounds times"
 }
-
-# On a busy machine `threads` can't always tell whether bogo or somebody else slows a loop down.
-test_threads() {
-    bad=0 not_judged=0
-    for _ in $(seq "$2"); do
-        "start_$1" threads 0 || true
-        case $output in
-        *"not judged"*"result: returned 99"*) not_judged=$((not_judged + 1)) && echo "$1: threads: $(echo "$output" | grep -c "not judged") loops not judged, so it runs again at the end" ;;
-        *) ended_as "$1" threads 0 0 '*result: returned 0' || bad=$((bad + 1)) ;;
-        esac
-    done
-    echo "$1: threads failed $bad of $2 times"
-}
-
-# Then it has to. If not, its output has the numbers.
-judge_threads() { [ "$not_judged" = 0 ] || { expect "$1" threads 0 0 '*result: returned 0' && echo "$1: threads: all loops judged now"; } || true; }
 
 clear_cache() {
     if [ "$1" = qemu ]; then rm -rf "$WORK/files/cache" && mkdir -p "$WORK/files/cache"; else "$ADB" shell "rm -rf $app_files/cache"; fi

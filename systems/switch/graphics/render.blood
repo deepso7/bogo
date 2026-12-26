@@ -40,6 +40,11 @@ struct Renderer {
     facts: Vec<Fact>
     /// The last command of each kind that sets something, by what it sets.
     state: Vec<(u64, gfx.Command)>
+    /// While a list is read: for each of `state`, the place after the last command that sets it, or 0. Only that one
+    /// is copied, when the whole list is there.
+    newest: Vec<u64>
+    /// For each of `SMALL_PARTS`, its place in `state` and 1, or 0.
+    places: [u32; 2048]
     /// Fences the GPU hasn't reached, oldest first.
     waiting: Vec<u64>
     /// The last picture, for a window that opens while the program shows nothing new.
@@ -73,7 +78,7 @@ const MOST_KINDS: u64 = 8
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: []
+        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048]
         waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new(), covers: false, colorless: false, capture: Capture { text: std.bytes.Bytes.new() }
     }
 }
@@ -152,7 +157,9 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
     }
     let commands: Vec<gfx.Command> = []
     if j.list == NO_LIST { r.show(j.picture, j.upside_down != 0, mut commands) } else {
-        commands = r.resolve(read_list(r.g, j.list))
+        let g = r.g
+        each_command(g, j.list) { move c => r.take(move c, mut commands) }
+        r.keep_state(commands)
         free_list(r.g, j.list)
     }
     commands.push(.Signal(j.fence))
@@ -393,33 +400,43 @@ fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
 /// Replaces the guest's programs with pkg/gfx's, and leaves out draws whose program can't be used.
 fn Renderer.resolve(mut r: Renderer, commands: Vec<gfx.Command>) -> Vec<gfx.Command> needs { Drawing } {
     let out: Vec<gfx.Command> = []
-    for c in commands {
-        match c {
-            .SetProgram(n) => { r.draws = Chosen { program: .Some(n), stale: true, ..r.draws } }
-            .SetComputeProgram(n) => { r.dispatches = Chosen { program: .Some(n), stale: true, ..r.dispatches } }
-            .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => {
-                let before = r.draws.bound
-                r.draws = r.bind(r.draws)
-                if r.draws.bound is .Some(n) {
-                    if before != r.draws.bound { out.push(.SetProgram(n)) }
-                    out.push(c.clone())
-                } else { r.miss_program(c, r.draws.program) }
-            }
-            .Dispatch(_) | .DispatchIndirect { .. } => {
-                let before = r.dispatches.bound
-                r.dispatches = r.bind(r.dispatches)
-                if r.dispatches.bound is .Some(n) {
-                    if before != r.dispatches.bound { out.push(.SetComputeProgram(n)) }
-                    out.push(c.clone())
-                } else { r.miss_program(c, r.dispatches.program) }
-            }
-            _ => {
-                r.remember(c)
-                out.push(c.clone())
-            }
-        }
-    }
+    for c in commands { r.take(c.clone(), mut out) }
+    r.keep_state(out)
     out
+}
+
+/// The same for the next command of a list. After the last one, `keep_state` must see them all.
+priv fn Renderer.take(mut r: Renderer, move c: gfx.Command, mut out: Vec<gfx.Command>) needs { Drawing } {
+    match c {
+        .SetProgram(n) => {
+            r.draws = Chosen { program: .Some(n), stale: true, ..r.draws }
+            return
+        }
+        .SetComputeProgram(n) => {
+            r.dispatches = Chosen { program: .Some(n), stale: true, ..r.dispatches }
+            return
+        }
+        .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => {
+            let before = r.draws.bound
+            if r.draws.stale { r.draws = r.bind(r.draws) }
+            let .Some(n) = r.draws.bound else {
+                r.miss_program(c, r.draws.program)
+                return
+            }
+            if before != r.draws.bound { out.push(.SetProgram(n)) }
+        }
+        .Dispatch(_) | .DispatchIndirect { .. } => {
+            let before = r.dispatches.bound
+            if r.dispatches.stale { r.dispatches = r.bind(r.dispatches) }
+            let .Some(n) = r.dispatches.bound else {
+                r.miss_program(c, r.dispatches.program)
+                return
+            }
+            if before != r.dispatches.bound { out.push(.SetComputeProgram(n)) }
+        }
+        _ => { r.remember(c, out.len()) }
+    }
+    out.push(move c)
 }
 
 /// Finds the program to use next, and makes it the first time it is used this way.
@@ -472,8 +489,8 @@ priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawin
     }
 }
 
-/// Keeps a command for `recover`, and notes what it says about whole numbers.
-priv fn Renderer.remember(mut r: Renderer, c: gfx.Command) {
+/// Notes that a command which sets something will be number `k` of its list, and what it says about whole numbers.
+priv fn Renderer.remember(mut r: Renderer, c: gfx.Command, k: u64) {
     let about = part_of(c) ?? { return }
     match c {
         .SetVertexLayout { attributes, .. } => {
@@ -499,13 +516,35 @@ priv fn Renderer.remember(mut r: Renderer, c: gfx.Command) {
         .SetConstants { stage, slot, bytes } => { if stage == .Fragment && slot == ALPHA_TEST { r.learn(.AlphaTest, .None, alpha_test(bytes)) } }
         _ => {}
     }
-    for s in mut r.state {
-        if s.0 == about {
-            s.1 = c.clone()
-            return
-        }
+    let place = r.place_of(about) ?? {
+        r.state.push((about, c.clone()))
+        r.newest.push(0)
+        if small_part(about) is .Some(n) { r.places[n] = r.state.len().to_u32() }
+        r.state.len() - 1
     }
-    r.state.push((about, c.clone()))
+    r.newest[place] = k + 1
+}
+
+/// Where a part of the state is in `state`.
+priv fn Renderer.place_of(r: Renderer, about: u64) -> Option<u64> {
+    if small_part(about) is .Some(n) { return if r.places[n] == 0 { .None } else { .Some(r.places[n].to_u64() - 1) } }
+    for k in 0..r.state.len() { if r.state[k].0 == about { return .Some(k) } }
+    .None
+}
+
+/// A number below 2048 for most parts of the state: 5 bits of kind, 2 of stage and 4 of slot. The others are searched for.
+priv fn small_part(about: u64) -> Option<u64> {
+    let (kind, stage, slot) = (about >> 40, about >> 32 & 0xFF, about & 0xFFFF_FFFF)
+    if kind < 32 && stage < 4 && slot < 16 { .Some(kind << 6 | stage << 4 | slot) } else { .None }
+}
+
+/// Keeps what a list has set for `recover`.
+priv fn Renderer.keep_state(mut r: Renderer, commands: [gfx.Command]) {
+    for k in 0..r.newest.len() {
+        if r.newest[k] == 0 { continue }
+        r.state[k].1 = commands[r.newest[k] - 1].clone()
+        r.newest[k] = 0
+    }
 }
 
 /// Which part of the state a command sets. `.None` if it does something at once.
@@ -535,9 +574,10 @@ priv fn part_of(c: gfx.Command) -> Option<u64> {
 
 /// Replaces the facts about one thing, or about the one with number `only`. Those that say nothing
 /// unusual aren't kept, but for a texture that it's flat may be unusual to the shader.
-priv fn Renderer.learn(mut r: Renderer, about: About, only: Option<u32>, found: [Fact]) {
+fn Renderer.learn(mut r: Renderer, about: About, only: Option<u32>, found: [Fact]) {
+    if r.knows(about, only, found) { return }
     let new: Vec<Fact> = [f for f in r.facts if f.about != about || only.is_some() && only != .Some(f.index)]
-    for f in found { if f.number != .Float || f.form != .Plane || only.is_some() && about is .VertexTexture | .FragmentTexture | .ComputeTexture { new.push(f) } }
+    for f in found { if is_unusual(f, only.is_some()) { new.push(f) } }
     if new == r.facts { return }
     new.sort_by_key({ f => (place_in(ABOUTS, f.about), f.index) })
     if new != r.facts {
@@ -545,6 +585,24 @@ priv fn Renderer.learn(mut r: Renderer, about: About, only: Option<u32>, found: 
         r.dispatches.stale = true
     }
     r.facts = new
+}
+
+priv fn is_unusual(f: Fact, alone: bool) -> bool { f.number != .Float || f.form != .Plane || alone && f.about is .VertexTexture | .FragmentTexture | .ComputeTexture }
+
+/// Whether `learn` would change nothing, as nearly always. It may say no although it is so.
+priv fn Renderer.knows(r: Renderer, about: About, only: Option<u32>, found: [Fact]) -> bool {
+    let next: u64 = 0
+    for f in r.facts {
+        if f.about != about || only.is_some() && only != .Some(f.index) { continue }
+        while next < found.len() && !is_unusual(found[next], only.is_some()) { next += 1 }
+        if next == found.len() || found[next] != f { return false }
+        next += 1
+    }
+    while next < found.len() {
+        if is_unusual(found[next], only.is_some()) { return false }
+        next += 1
+    }
+    true
 }
 
 // The window

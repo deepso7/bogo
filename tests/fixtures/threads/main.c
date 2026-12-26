@@ -1,5 +1,5 @@
 // Threads, locks, condition variables, events, timeouts and address waits. Returns 0, or the number
-// of the first test that failed, or 99 if the machine was too busy to judge the loops that read the clock.
+// of the first test that failed.
 #define MEMORY_FUNCTIONS
 #include "sync.h"
 

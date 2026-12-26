@@ -183,7 +183,7 @@ priv fn Call.list_at(c: Call, i: u64) -> List needs { std.Unsafe } { host.at<Lis
 priv fn Call.set_list(c: Call, i: u64, l: List) needs { std.Unsafe } { host.at<List>(c.s.files + LISTS).write_at(i, l) }
 
 /// Runs `f` while nothing else changes the records.
-priv fn Call.locked<T>(c: Call, f: || -> T) -> T needs { host.C } {
+fn Call.locked<T>(c: Call, f: || -> T) -> T needs { host.C } {
     let _ = host.C.mutex_lock(c.s.files_lock)
     let out = f()
     let _ = host.C.mutex_unlock(c.s.files_lock)
@@ -433,11 +433,20 @@ priv fn Call.entry_type(c: Call) -> u64 needs { host.Native, host.Disk } {
         .Err(e) => return e
     }
     match p.root.look(p.parts) {
-        .Nothing => PATH_NOT_FOUND
+        .Nothing => c.nothing_at(p)
         .Unknown => c.cannot_look()
         .Folder => c.give(0, 0u32)
         .File(_) => c.give(0, 1u32)
     }
+}
+
+/// The answer to a program that looks for something that isn't there.
+priv fn Call.nothing_at(c: Call, p: Place) -> u64 needs { host.Native } {
+    // The parts in the save start with those of its working copy.
+    let own = if p.kind == SAVE { c.save().work().len() } else { 0 }
+    let name = std.text.join([x.clone() for x in p.parts[own..]], "/")
+    c.not_found(if p.kind == SAVE { "$name in the save" } else { name })
+    PATH_NOT_FOUND
 }
 
 /// Not that nothing is there: a program could begin a new file in its place.
@@ -559,6 +568,7 @@ priv fn Call.open_place(c: Call, p: Place, mode: u32) -> u64 needs { host.Native
     if p.kind == ROM && mode != READ { return READ_ONLY }
     let found = p.root.look(p.parts)
     if found == .Unknown { return c.cannot_look() }
+    if found == .Nothing { return c.nothing_at(p) }
     if !(found is .File(_)) { return PATH_NOT_FOUND }
     let descriptor = p.root.open(p.parts, if mode & WRITE != 0 { .Change } else { .Read })
     if descriptor < 0 { return c.cannot_look() }
@@ -699,7 +709,8 @@ priv fn Call.open_list(c: Call) -> u64 needs { host.Native, host.Disk } {
     if what == 0 { return BAD_PATH }
     if !host.can_write(c.guest, c.arg(0), 8) { return c.bad_pointer() }
     let found = p.root.look(p.parts)
-    if found == .Nothing || found is .File(_) { return PATH_NOT_FOUND }
+    if found == .Nothing { return c.nothing_at(p) }
+    if found is .File(_) { return PATH_NOT_FOUND }
     let items = p.root.list(p.parts) ?? return c.cannot_look()
     let wanted = [i.clone() for i in items if i.name.len() < ENTRY_NAME_BYTES && what & (if i.found == .Folder { FOLDERS } else { FILES }) != 0]
     let entries = host.allocate((wanted.len() + 1) * ENTRY_BYTES) ?? return TOO_MANY_OPEN

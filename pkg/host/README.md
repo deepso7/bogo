@@ -65,10 +65,11 @@ In an app, `picture_done` tells Android how long the program's busiest thread wo
 
 - each module's name and build ID
 - functions that nobody provides, by readable name, and those that are only stand-ins, once each when they are first called
+- files and folders that the program asked for and that aren't there, by name
 - every five seconds: the frames' times, memory, and how many pipelines were made in how long
 - when there has been no picture for ten seconds, and when the run ends: the last calls of each thread
 
-Lines are written at once, with the time in UTC, so a killed run leaves a report too. Nothing the program prints goes in, nor any of its files. Registers do, in a crash. It stops growing at 4 MB.
+Lines are written at once, with the time in UTC, so a killed run leaves a report too. Nothing the program prints goes in, nor anything that is in its files. Registers do, in a crash. It stops growing at 4 MB.
 
 Remembering a call costs a few loads and stores in the thread's own memory; calls that only read the clock aren't remembered.
 

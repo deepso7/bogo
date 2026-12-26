@@ -6,6 +6,7 @@ What the Switch's SDK would ask the system's services for: files, saves, control
 |---|---|
 | `sdk.blood` | The records, how a call finds its answer, and what the answers share |
 | `files.blood`, `paths.blood` | `nn::fs`: mounts, files, folders |
+| `missing.blood` | What the program asked for that isn't there, for the report |
 | `saves.blood` | Saves that are always whole |
 | `applet.blood` | `nn::oe`: news, focus, operation mode, language |
 | `controllers.blood` | `nn::hid`: the one controller, and vibration |
@@ -45,6 +46,8 @@ Everything in `STAND_INS` and `offline.blood` does nothing. The log says so once
 Names go through `host.Root`, which opens one folder at a time and follows no link. `..` above the root is refused.
 
 `rom` is read where it is. Many threads can read at once: the lock is only held to find the file.
+
+A file or folder that the program asks for and that isn't there is named in the report, `sdk: not found: NAME`, once. After 256 names only their number is noted, each time it has doubled, with the last name. Such lines are normal, since programs try names that never were. They matter if the program crashes: its files may not be complete.
 
 A save is worked on in `save.work`, a copy. `Commit` copies that to `save.part` and renames it to `save.new.`, a number from the clock, and a digest of every name and byte in it. From then on the new save counts, and the program goes on. If a write fails, the next commit fails too, instead of storing half of it.
 

@@ -37,3 +37,41 @@ test "random use of a free list never hands out memory twice" (seed: u64) {
     for h in held { f.give(h.at, h.bytes) }
     assert [(g.at, g.bytes) for g in f.gaps] == [(0u64, 4096u64)]
 }
+
+/// What is in use of the memory for buffers.
+priv fn Heap.used_by_buffers(h: Heap) -> u64 {
+    let used: u64 = 0
+    for b in h.blocks {
+        if !b.live || b.images { continue }
+        used += b.bytes
+        for g in b.free.gaps { used -= g.bytes }
+    }
+    used
+}
+
+test "a buffer that gets no memory leaves nothing behind" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        for binding in [false, true] {
+            let b = Bench.open()?
+            let (allocate, bind) = (b.g.d.f.allocate_memory_at, b.g.d.f.bind_buffer_memory_at)
+            // Any function that does nothing and doesn't answer 0 will do for a failure.
+            let fails = C.dlsym(0, c"getppid")
+            assert fails != 0
+            if binding { b.g.d.f.bind_buffer_memory_at = fails } else { b.g.d.f.allocate_memory_at = fails }
+            // More than any block has room for.
+            let bytes = HEAP_BLOCK * 3 / 2
+            let before = b.g.heap.used_by_buffers()
+            for _ in 0..3 {
+                assert (try b.g.make_buffer(bytes, vk.BUFFER_USAGE_TRANSFER_DST_BIT, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) is .Err(_)
+                // The validation layer says at the end if a handle is left.
+                assert b.g.heap.used_by_buffers() == before
+            }
+            b.g.d.f.allocate_memory_at = allocate
+            b.g.d.f.bind_buffer_memory_at = bind
+            let (handle, piece) = b.g.make_buffer(bytes, vk.BUFFER_USAGE_TRANSFER_DST_BIT, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+            assert b.g.heap.used_by_buffers() >= before + bytes
+            b.g.retire(.Buffer { handle, piece })
+            b.close()?
+        }
+    } }
+}

@@ -26,7 +26,7 @@ struct region { u32 x, y, layer, width, height, depth; };
 enum { ORIGIN_LOWER_LEFT, ORIGIN_UPPER_LEFT };
 enum { POOL_CPU_UNCACHED = 2, POOL_GPU_CACHED = 0x20 };
 enum { R8 = 1, RG32F = 0x16, RGB32F = 0x22, RGBA8 = 0x25, D32F = 0x34, R11G11B10F = 0x3F };
-enum { TARGET_3D = 2 };
+enum { TARGET_3D = 2, TARGET_2D_ARRAY = 4 };
 enum { VERTEX, FRAGMENT };
 enum { TRIANGLES = 4 };
 enum { INDEX_SHORT = 1 };

@@ -170,7 +170,7 @@ A program records flat structs into command lists from any of its threads. One r
 
 - The program's numbers get a meaning in one function, `decode`. A bad number is answered when the command is recorded; a bad range is logged when the list runs, and only that command is left out.
 - The GPU reads the program's memory after the call that used it has returned. So that memory is lent: no system call can unmap or protect it until the program gives up its last pool there. Giving one up waits for the GPU, whose results are then in the memory.
-- A translated shader is cached under a hash of its code, everything else that changes the result, and a version number that a test guards.
+- A translated shader is cached under a hash of its code, everything else that changes the result, and a version number that a test guards. Each version has a folder of its own, with what the driver compiled. A minute after the start, a thread removes the files of all others, never while the app is in the background.
 
 ## Milestones
 

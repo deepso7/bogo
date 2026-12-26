@@ -1135,3 +1135,121 @@ test "after the end, nothing draws and the window is free" {
         assert screen.stop() == ""
     } }
 }
+
+test "what runs before a failing command runs once, and nothing of a list is left for the next" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let at = r.memory + RESULT
+        for round in 1..4u32 {
+            let w = new_list(r.system) ?? { fail host.bad("no list") }
+            w.add(.Announce { at, value: 1, adds: true })
+            w.targets([gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }], .None)
+            // This fails, because there is only one target.
+            w.add(.ClearColor { target: 7, value: [0; 4] })
+            w.add(.Announce { at: at + 4, value: 1, adds: true })
+            let fence = w.send(r.system) ?? 0
+            run_next(mut render)
+            wait_done(r, mut render, fence)
+            assert host.at<[u32; 2]>(at).read() == [round, round]
+            assert render.spare.is_empty()
+        }
+        assert left_out_line(render.left_out, 1).contains("3 x ClearColor")
+    } }
+}
+
+// What the render thread keeps from list to list.
+
+/// The next number of a row that always is the same.
+priv fn next_number(mut seed: u64, below: u64) -> u64 {
+    seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    (seed >> 33) % below
+}
+
+/// A command that sets something, often the same thing as one before with another value.
+priv fn some_setting(mut seed: u64) -> gfx.Command {
+    let stage = STAGES[next_number(mut seed, 3)]
+    // Slots that a shader loads by itself have large numbers.
+    let slots: [u32; 7] = [0, 1, 15, 16, 31, 0x1003_0020, 0x1003_0120]
+    let slot = slots[next_number(mut seed, 7)]
+    let span = gfx.Span { at: next_number(mut seed, 5) * 256, bytes: 256 }
+    let formats: [gfx.Format; 4] = [.Rgba8, .Rgba8Uint, .R32Sint, .R16Float]
+    let format = formats[next_number(mut seed, 4)]
+    let forms: [gfx.Form; 3] = [.Plane, .Plane, .Volume]
+    let texture = gfx.Texture { at: span.at, format, form: forms[next_number(mut seed, 3)], width: 4, height: 4, layout: .Tiled(0) }
+    match next_number(mut seed, 13) {
+        0 => .SetUniform { stage, slot, span }
+        1 => .SetConstants { stage, slot: if slot == 16 { ALPHA_TEST } else { slot }, bytes: [0, 0, 0, 0, (span.at / 256).to_u8(), 0, 0, 0] }
+        2 | 3 => .SetTexture { stage, slot, view_: gfx.View { texture }, sampler: gfx.Sampler {} }
+        4 => .SetTexels { stage, slot, span, format }
+        5 => .SetImage { stage, slot, view_: gfx.View { texture } }
+        6 => .SetImageTexels { stage, slot, span, format }
+        7 => .SetStorage { stage, slot, span }
+        8 => .SetVertexBuffer { index: slot & 15, span }
+        9 => .SetIndexBuffer { span, wide: slot == 0 }
+        10 => .SetVertexLayout { attributes: [gfx.Attribute { location: slot & 3, format }, gfx.Attribute { location: next_number(mut seed, 3).to_u32(), format: formats[next_number(mut seed, 4)] }], streams: [] }
+        11 => .SetTargets { colors: [gfx.Slice { texture } for _ in 0..next_number(mut seed, 3)], depth: .None }
+        _ => .SetScissor(gfx.Area { width: slot & 63, height: 1 })
+    }
+}
+
+/// What a command says about whole numbers, put together anew.
+priv fn learnt_plainly(facts: Vec<Fact>, about: About, only: Option<u32>, found: [Fact]) -> Vec<Fact> {
+    let new: Vec<Fact> = [f for f in facts if f.about != about || only.is_some() && only != .Some(f.index)]
+    for f in found { if f.number != .Float || f.form != .Plane || only.is_some() && about is .VertexTexture | .FragmentTexture | .ComputeTexture { new.push(f) } }
+    if new == facts { return new }
+    new.sort_by_key({ f => (place_in(ABOUTS, f.about), f.index) })
+    new
+}
+
+test "the state kept from lists is the last of each kind, whatever came before" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = Renderer.new(r.g)
+        let seed: u64 = 7
+        let state: Vec<(u64, gfx.Command)> = []
+        for round in 0..200u64 {
+            // Some lists are empty, and some set hardly anything.
+            let list: Vec<gfx.Command> = [some_setting(mut seed) for _ in 0..next_number(mut seed, if round % 3 == 0 { 3 } else { 60 })]
+            for c in list {
+                let about = part_of(c) ?? 0
+                let known = false
+                for s in mut state {
+                    if s.0 == about {
+                        s.1 = c.clone()
+                        known = true
+                    }
+                }
+                if !known { state.push((about, c.clone())) }
+            }
+            assert render.resolve(list) == list
+            assert render.state == state
+        }
+        assert state.len() > 60
+    } }
+}
+
+test "facts that a command repeats change nothing, and others make programs stale" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = Renderer.new(r.g)
+        let seed: u64 = 3
+        let numbers: [gfx.Number; 4] = [.Float, .Float, .Int, .Uint]
+        let forms: [BoundForm; 3] = [.Plane, .Plane, .Volume]
+        let (changed, same) = (0u64, 0u64)
+        for _ in 0..5000u64 {
+            let about = ABOUTS[next_number(mut seed, ABOUTS.len())]
+            let only: Option<u32> = if about is .Attribute | .Color | .AlphaTest { .None } else { .Some(next_number(mut seed, 3).to_u32()) }
+            let count = if only.is_some() { 1 } else { next_number(mut seed, 4) }
+            let found: Vec<Fact> = [Fact { about, index: only ?? next_number(mut seed, 4).to_u32(), number: numbers[next_number(mut seed, 4)], form: if only.is_some() { forms[next_number(mut seed, 3)] } else { .Plane } } for _ in 0..count]
+            let want = learnt_plainly(render.facts, about, only, found)
+            let changes = want != render.facts
+            render.draws = Chosen { stale: false }
+            render.dispatches = Chosen { stale: false }
+            render.learn(about, only, found)
+            assert render.facts == want && render.draws.stale == changes && render.dispatches.stale == changes
+            if changes { changed += 1 } else { same += 1 }
+        }
+        assert changed > 500 && same > 500
+    } }
+}

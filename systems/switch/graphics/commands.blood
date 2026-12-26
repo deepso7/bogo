@@ -89,6 +89,21 @@ priv const BLENDS: u64 = 103
 priv const CONSTANTS: u64 = 104
 priv const UPDATE: u64 = 105
 
+// Nearly all of a long list. A `Record` has room for the largest command, which is five times as much.
+priv const UNIFORM: u64 = 106
+priv const VERTEX_BUFFER: u64 = 107
+priv const INDEX_BUFFER: u64 = 108
+priv const DRAW_INDEXED: u64 = 109
+
+@derive(Copy)
+priv struct SmallUniform { stage: gfx.Stage, slot: u32, span: gfx.Span }
+
+@derive(Copy)
+priv struct SmallBuffer { span: gfx.Span, number: u32 }
+
+@derive(Copy)
+priv struct SmallDraw { shape: gfx.Shape, count: u32, base: i32, instances: u32, first_instance: u32, restart: bool }
+
 /// Two numbers that say what the array is for.
 @repr(C) @derive(Copy)
 priv struct Ahead { a: u64, b: u64 }
@@ -120,7 +135,15 @@ priv fn Writer.next(mut w: Writer, kind: u64, bytes: u64) -> u64 needs { std.Uns
     at
 }
 
-pub fn Writer.add(mut w: Writer, r: Record) needs { std.Unsafe } { host.at<Record>(w.next(RECORD, std.mem.size_of<Record>())).write(r) }
+pub fn Writer.add(mut w: Writer, r: Record) needs { std.Unsafe } {
+    match r {
+        .Uniform { stage, slot, span } => { host.at<SmallUniform>(w.next(UNIFORM, std.mem.size_of<SmallUniform>())).write(SmallUniform { stage, slot, span }) }
+        .VertexBuffer { index, span } => { host.at<SmallBuffer>(w.next(VERTEX_BUFFER, std.mem.size_of<SmallBuffer>())).write(SmallBuffer { span, number: index }) }
+        .IndexBuffer { span, wide } => { host.at<SmallBuffer>(w.next(INDEX_BUFFER, std.mem.size_of<SmallBuffer>())).write(SmallBuffer { span, number: if wide { 1 } else { 0 } }) }
+        .DrawIndexed { shape, count, base, instances, first_instance, restart } => { host.at<SmallDraw>(w.next(DRAW_INDEXED, std.mem.size_of<SmallDraw>())).write(SmallDraw { shape, count, base, instances, first_instance, restart }) }
+        _ => { host.at<Record>(w.next(RECORD, std.mem.size_of<Record>())).write(r) }
+    }
+}
 
 /// Starts a command with `count` items after two numbers, and answers the address of the first.
 priv fn Writer.array(mut w: Writer, kind: u64, ahead: Ahead, bytes: u64) -> u64 needs { std.Unsafe } {
@@ -181,7 +204,26 @@ pub fn Writer.send(w: Writer, s: System) -> Option<u64> needs { host.C, std.Unsa
 
 /// The command of kind `kind` whose `bytes` bytes are at `at`.
 fn decode_record(kind: u64, at: u64, bytes: u64) -> gfx.Command needs { host.C, std.Unsafe } fails { gfx.Error } {
-    if kind == RECORD { return host.at<Record>(at).read().command() }
+    match kind {
+        RECORD => return host.at<Record>(at).read().command()
+        UNIFORM => {
+            let u = host.at<SmallUniform>(at).read()
+            return .SetUniform { stage: u.stage, slot: u.slot, span: u.span }
+        }
+        VERTEX_BUFFER => {
+            let b = host.at<SmallBuffer>(at).read()
+            return .SetVertexBuffer { index: b.number, span: b.span }
+        }
+        INDEX_BUFFER => {
+            let b = host.at<SmallBuffer>(at).read()
+            return .SetIndexBuffer { span: b.span, wide: b.number != 0 }
+        }
+        DRAW_INDEXED => {
+            let d = host.at<SmallDraw>(at).read()
+            return .DrawIndexed { shape: d.shape, first: 0, count: d.count, base: d.base, instances: d.instances, first_instance: d.first_instance, restart: d.restart }
+        }
+        _ => {}
+    }
     let n = host.at<Ahead>(at).read()
     let data = at + AHEAD
     match kind {

@@ -2,7 +2,8 @@
 // card in front of it. The command buffer gets its memory in small pieces, from a callback. Returns 0,
 // or the number of the first test that failed.
 //
-// With 1 as the host's argument it goes on showing the picture, to look at.
+// With 1 as the host's argument it goes on showing the picture, to look at. With 2 it only draws on the far plane, so
+// that what bogo says about covered targets is about that.
 #define MEMORY_FUNCTIONS
 #include "nvn.h"
 #include "places.h"
@@ -20,21 +21,22 @@
 
 // What the GPU uses, all in one memory pool.
 static struct __attribute__((aligned(4096))) {
-    u8 code[0xB000], commands[0x4000], textures[0x40000];
+    u8 code[0xC000], commands[0x4000], textures[0x40000];
     u8 texture_table[HANDLES * 32], sampler_table[HANDLES * 32];
     float vertices[8][8], camera[16], toward_light[4];
     u32 result[SIDE * SIDE], slices[SLICES][SLICES][SLICES];
     float slice_blue[SLICES][64];
     u8 pieces[PIECES][LARGEST * LARGEST], sheet[SHEET * SHEET];
     unsigned short indices[12];
-    float triangle[3][3];
+    float triangle[6][3];
+    u32 before[SIDE * SIDE];
 } shared;
 #define PLACE(member) ((u64)&shared.member - (u64)&shared)
 
 static device the_device;
 static pool memory;
 static queue the_queue;
-static program lit, corners, whole, unused_compare, own_target, slice_programs[4];
+static program lit, corners, whole, halfway, unused_compare, own_target, slice_programs[4];
 static table textures, samplers;
 static texture targets[WINDOW_TEXTURES], depth, picture, volume;
 static u64 handle, volume_handle, target_handle, texture_bytes;
@@ -145,7 +147,7 @@ static struct shader_data put_shader(u8 *to, u32 *control_section, const void *w
 }
 
 static int makes_programs(void) {
-    static u32 control_sections[11][0x800 / 4];
+    static u32 control_sections[12][0x800 / 4];
     static const float ambient[4] = {0.5f, 0.5f, 0.5f, 0};
     // A corner in the first two of four. The other number is a little under a quarter.
     static const float places[4][4] = {{-1, -1, 0x1.fffffcp-3f}, {1, -1}, {1, 1}, {-1, 1}};
@@ -159,9 +161,11 @@ static int makes_programs(void) {
     CHECK(nvnProgramSetShaders(&lit, 2, shaders) && nvnProgramSetShaders(&corners, 2, shaders + 2));
     struct shader_data simple[2] = {put_shader(shared.code + 0x8000, control_sections[8], whole_vert, sizeof whole_vert, 0, 0), shaders[3]};
     CHECK(nvnProgramInitialize(&whole, &the_device) && nvnProgramSetShaders(&whole, 2, simple));
+    simple[0] = put_shader(shared.code + 0xA000, control_sections[10], halfway_vert, sizeof halfway_vert, 0, 0);
+    CHECK(nvnProgramInitialize(&halfway, &the_device) && nvnProgramSetShaders(&halfway, 2, simple));
     shaders[3] = put_shader(shared.code + 0x9000, control_sections[9], unused_compare_frag, sizeof unused_compare_frag, 0, 0);
     CHECK(nvnProgramInitialize(&unused_compare, &the_device) && nvnProgramSetShaders(&unused_compare, 2, shaders + 2));
-    shaders[3] = put_shader(shared.code + 0xA000, control_sections[10], own_target_frag, sizeof own_target_frag, 0, 0);
+    shaders[3] = put_shader(shared.code + 0xB000, control_sections[11], own_target_frag, sizeof own_target_frag, 0, 0);
     CHECK(nvnProgramInitialize(&own_target, &the_device) && nvnProgramSetShaders(&own_target, 2, shaders + 2));
     static const struct { const u32 *words; u32 bytes; } more[4] = {
         {one_slice_frag, sizeof one_slice_frag}, {slices_at_once_frag, sizeof slices_at_once_frag},
@@ -412,10 +416,10 @@ static int draws_slices(void) {
 }
 
 // One large triangle over a texture, each pixel in the colour of its place. Another texture in the same memory
-// has just been drawn to, so its contents would have to be moved there first. The first triangle covers every
-// pixel, and then bogo leaves that out; `tests/common.sh` looks for its line about it. The second one looks the
-// same but leaves ten pixels in a corner free, which must show what was in the memory.
-static int paints_over(void) {
+// has just been drawn to, so its contents would have to be moved there first. If the triangle covers every pixel,
+// bogo leaves that out; `tests/common.sh` looks for its line about it. Where x + y isn't below `end`, no pixel is
+// covered, and what was in the memory must show. `far` is where the long side ends, and `z` the corners' depth.
+static int paints_over(const program *way, float far, float z, u32 end, u32 blue) {
     texture painted, older;
     const texture *colors[2][1] = {{&older}, {&painted}};
     small_state polygon, attribute;
@@ -434,50 +438,53 @@ static int paints_over(void) {
     nvnVertexStreamStateSetDefaults(&stream);
     nvnVertexStreamStateSetStride(&stream, sizeof shared.triangle[0]);
     for (u32 i = 0; i < 6; i++) shared.indices[i] = (unsigned short)"\0\1\2\2\3\0"[i];
-    for (u32 free = 0; free < 2; free++) {
-        commands c;
-        u32 blue = 5 + free * 4, wrong = 0, lost = 0;
-        // Its long side goes through the corner at 1, 1 at least, or just past the pixels whose x and y make 122.
-        float far = free ? 123.5f / 32 - 1 : 3;
-        for (u32 i = 0; i < 3; i++) shared.triangle[i][0] = i == 1 ? far : -1, shared.triangle[i][1] = i == 2 ? far : -1;
-        shared.slice_blue[0][0] = blue / 16.0f;
-        command_pieces = control_pieces = 0;
-        nvnCommandBufferInitialize(&c, &the_device);
-        nvnCommandBufferSetMemoryCallback(&c, more_memory);
-        nvnCommandBufferSetMemoryCallbackData(&c, &control);
-        nvnCommandBufferBeginRecording(&c);
-        nvnCommandBufferBindPolygonState(&c, &polygon);
-        nvnCommandBufferBindDepthStencilState(&c, &no_test);
-        nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
-        nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
-        nvnCommandBufferSetRenderTargets(&c, 1, colors[0], 0, 0, 0);
-        nvnCommandBufferBindProgram(&c, &slice_programs[0], 31);
-        nvnCommandBufferBindUniformBuffer(&c, FRAGMENT, 0, at + PLACE(slice_blue), sizeof shared.slice_blue[0]);
-        nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 6, at + PLACE(indices));
-        nvnCommandBufferSetRenderTargets(&c, 1, colors[1], 0, 0, 0);
-        nvnCommandBufferBindProgram(&c, &whole, 31);
-        nvnCommandBufferBindVertexAttribState(&c, 1, &attribute);
-        nvnCommandBufferBindVertexStreamState(&c, 1, &stream);
-        nvnCommandBufferBindVertexBuffer(&c, 0, at + PLACE(triangle), sizeof shared.triangle);
-        nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 3, at + PLACE(indices));
-        nvnCommandBufferCopyTextureToBuffer(&c, &painted, 0, &(struct region){.width = SIDE, .height = SIDE, .depth = 1}, at + PLACE(result), 0);
-        u64 list = nvnCommandBufferEndRecording(&c);
-        nvnQueueSubmitCommands(&the_queue, 1, &list);
-        nvnQueueFinish(&the_queue);
-        nvnCommandBufferFinalize(&c);
-        for (u32 y = 0; y < SIDE; y++)
-            for (u32 x = 0; x < SIDE; x++) {
-                u32 got = shared.result[y * SIDE + x];
-                if (free && x + y > 122) lost += got != packed_sixteenths(x * 2 + 1, y * 2 + 1, blue);
-                else wrong += !is_near(got, 0xff000000 | (y * 4 + 2) << 8 | (x * 4 + 2));
-            }
-        if (wrong) say(free ? "nvn check: pixels of a triangle that leaves a corner free are wrong\n" : "nvn check: pixels of a triangle over everything are wrong\n");
-        if (lost) say("nvn check: what was in a free corner is lost\n");
-        CHECK(!wrong && !lost);
-    }
+    commands c;
+    u32 wrong = 0, lost = 0;
+    for (u32 i = 0; i < 3; i++) shared.triangle[i][0] = i == 1 ? far : -1, shared.triangle[i][1] = i == 2 ? far : -1, shared.triangle[i][2] = z;
+    shared.slice_blue[0][0] = blue / 16.0f;
+    command_pieces = control_pieces = 0;
+    nvnCommandBufferInitialize(&c, &the_device);
+    nvnCommandBufferSetMemoryCallback(&c, more_memory);
+    nvnCommandBufferSetMemoryCallbackData(&c, &control);
+    nvnCommandBufferBeginRecording(&c);
+    nvnCommandBufferBindPolygonState(&c, &polygon);
+    nvnCommandBufferBindDepthStencilState(&c, &no_test);
+    nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
+    nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
+    nvnCommandBufferSetRenderTargets(&c, 1, colors[0], 0, 0, 0);
+    nvnCommandBufferBindProgram(&c, &slice_programs[0], 31);
+    nvnCommandBufferBindUniformBuffer(&c, FRAGMENT, 0, at + PLACE(slice_blue), sizeof shared.slice_blue[0]);
+    nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 6, at + PLACE(indices));
+    nvnCommandBufferSetRenderTargets(&c, 1, colors[1], 0, 0, 0);
+    nvnCommandBufferBindProgram(&c, way, 31);
+    nvnCommandBufferBindVertexAttribState(&c, 1, &attribute);
+    nvnCommandBufferBindVertexStreamState(&c, 1, &stream);
+    nvnCommandBufferBindVertexBuffer(&c, 0, at + PLACE(triangle), sizeof shared.triangle);
+    nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 3, at + PLACE(indices));
+    nvnCommandBufferCopyTextureToBuffer(&c, &painted, 0, &(struct region){.width = SIDE, .height = SIDE, .depth = 1}, at + PLACE(result), 0);
+    u64 list = nvnCommandBufferEndRecording(&c);
+    nvnQueueSubmitCommands(&the_queue, 1, &list);
+    nvnQueueFinish(&the_queue);
+    nvnCommandBufferFinalize(&c);
+    for (u32 y = 0; y < SIDE; y++)
+        for (u32 x = 0; x < SIDE; x++) {
+            u32 got = shared.result[y * SIDE + x];
+            if (x + y >= end) lost += got != packed_sixteenths(x * 2 + 1, y * 2 + 1, blue);
+            else wrong += !is_near(got, 0xff000000 | (y * 4 + 2) << 8 | (x * 4 + 2));
+        }
+    if (wrong) say("nvn check: pixels of a triangle over another texture's memory are wrong\n");
+    if (lost) say("nvn check: what such a triangle doesn't cover is lost\n");
     put_shapes();
+    CHECK(!wrong && !lost);
     return 1;
 }
+
+// One triangle over everything, and one that looks the same but leaves ten pixels in a corner free.
+static int covers_all_or_most(void) { return paints_over(&whole, 3, 0, 2 * SIDE, 5) && paints_over(&whole, 123.5f / 32 - 1, 0, 123, 9); }
+
+// The first one's depth is (1 + 1) * 0.5, so it lies exactly on the far plane and covers everything. The second one
+// lies just past it and covers nothing.
+static int covers_on_the_far_plane(void) { return paints_over(&halfway, 3, 1, 2 * SIDE, 5) && paints_over(&halfway, 3, 0x1.001p0f, 0, 9); }
 
 // A shader that could compare with a texture's depth, but is told not to, as games leave their shadows off. There is
 // a colour texture where the depth would be, which Vulkan doesn't allow, and yet every pixel must be drawn.
@@ -565,6 +572,78 @@ static int reads_its_own_target(void) {
     if (first) say("nvn check: pixels are as only one of two draws that read their own target leaves them\n");
     if (neither) say("nvn check: pixels of draws that read their own target are wrong\n");
     CHECK(!first && !neither);
+    return 1;
+}
+
+// Two triangles, and the near one on one side of a diagonal only draws depth, so the other one, over everything,
+// must stop at it. The texture was blue before. First a copy between the two ends the pass, so that nothing in it
+// writes the colours that are bound: `tests/common.sh` looks for bogo's line about it, and the copy must be blue.
+// Then both are in one pass.
+static int draws_depth_first(void) {
+    const texture *colors[] = {&targets[0]};
+    small_state polygon, attribute, masks[2];
+    depth_state nearer;
+    stream_state stream;
+    const struct region all = {.width = SIDE, .height = SIDE, .depth = 1};
+    u64 at = nvnMemoryPoolGetBufferAddress(&memory);
+    nvnPolygonStateSetDefaults(&polygon);
+    nvnPolygonStateSetCullFace(&polygon, 0);
+    nvnDepthStencilStateSetDefaults(&nearer);
+    nvnDepthStencilStateSetDepthTestEnable(&nearer, 1);
+    for (u32 i = 0; i < 2; i++) nvnChannelMaskStateSetDefaults(&masks[i]);
+    nvnChannelMaskStateSetChannelMask(&masks[0], 0, 0, 0, 0, 0);
+    nvnVertexAttribStateSetDefaults(&attribute);
+    nvnVertexAttribStateSetFormat(&attribute, RGB32F, 0);
+    nvnVertexAttribStateSetStreamIndex(&attribute, 0);
+    nvnVertexStreamStateSetDefaults(&stream);
+    nvnVertexStreamStateSetStride(&stream, sizeof shared.triangle[0]);
+    for (u32 i = 0; i < 6; i++) {
+        // The near one's long side goes just past the pixels whose x and y make 63.
+        float far = i < 3 ? 64.5f / 32 - 1 : 3;
+        shared.indices[i] = (unsigned short)i;
+        shared.triangle[i][0] = i % 3 == 1 ? far : -1, shared.triangle[i][1] = i % 3 == 2 ? far : -1, shared.triangle[i][2] = i < 3 ? -0.5f : 0;
+    }
+    for (u32 together = 0; together < 2; together++) {
+        commands c;
+        u32 changed = 0, wrong = 0;
+        command_pieces = control_pieces = 0;
+        nvnCommandBufferInitialize(&c, &the_device);
+        nvnCommandBufferSetMemoryCallback(&c, more_memory);
+        nvnCommandBufferSetMemoryCallbackData(&c, &control);
+        nvnCommandBufferBeginRecording(&c);
+        nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
+        nvnCommandBufferSetRenderTargets(&c, 1, colors, 0, 0, 0);
+        nvnCommandBufferClearColor(&c, 0, (float[4]){0, 0, 1, 1}, 15);
+        nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &all, at + PLACE(before), 0);
+        nvnCommandBufferSetRenderTargets(&c, 1, colors, 0, &depth, 0);
+        nvnCommandBufferClearDepthStencil(&c, 1, 1, 0, 0);
+        nvnCommandBufferBindPolygonState(&c, &polygon);
+        nvnCommandBufferBindDepthStencilState(&c, &nearer);
+        nvnCommandBufferBindProgram(&c, &whole, 31);
+        nvnCommandBufferBindVertexAttribState(&c, 1, &attribute);
+        nvnCommandBufferBindVertexStreamState(&c, 1, &stream);
+        nvnCommandBufferBindVertexBuffer(&c, 0, at + PLACE(triangle), sizeof shared.triangle);
+        nvnCommandBufferBindChannelMaskState(&c, &masks[0]);
+        nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 3, at + PLACE(indices));
+        if (!together) nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &all, at + PLACE(before), 0);
+        nvnCommandBufferBindChannelMaskState(&c, &masks[1]);
+        nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 3, at + PLACE(indices[3]));
+        nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &all, at + PLACE(result), 0);
+        u64 list = nvnCommandBufferEndRecording(&c);
+        nvnQueueSubmitCommands(&the_queue, 1, &list);
+        nvnQueueFinish(&the_queue);
+        nvnCommandBufferFinalize(&c);
+        for (u32 y = 0; y < SIDE; y++)
+            for (u32 x = 0; x < SIDE; x++) {
+                changed += shared.before[y * SIDE + x] != 0xffff0000;
+                wrong += !is_near(shared.result[y * SIDE + x], x + y < SIDE ? 0xffff0000 : 0xff000000 | (y * 4 + 2) << 8 | (x * 4 + 2));
+            }
+        if (changed) say("nvn check: a draw of depth alone changed the colours\n");
+        if (wrong) say(together ? "nvn check: pixels drawn after depth in the same pass are wrong\n" : "nvn check: pixels drawn after a pass for depth are wrong\n");
+        CHECK(!changed && !wrong);
+    }
+    put_shapes();
     return 1;
 }
 
@@ -668,7 +747,12 @@ static int turns_around(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, paints_over, leaves_out_comparing, reads_its_own_target, copies_pieces, shows, turns_around};
+    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, covers_all_or_most, leaves_out_comparing, reads_its_own_target, draws_depth_first, copies_pieces, shows, turns_around};
+    int (*const far_plane[])(void) = {finds_functions, starts, makes_textures, makes_programs, covers_on_the_far_plane};
+    if (bogo_host_argument() == 2) {
+        for (u32 i = 0; i < sizeof far_plane / sizeof far_plane[0]; i++) if (!far_plane[i]()) return (int)i + 1;
+        return 0;
+    }
     for (u32 i = 0; i < sizeof tests / sizeof tests[0]; i++) if (!tests[i]()) return (int)i + 1;
     return 0;
 }

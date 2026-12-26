@@ -364,6 +364,13 @@ test_nvn() {
         case $output in *"a draw covers its target"*) ;; *) fail "$1 nvn, $how: no draw covered its target, so nothing tests that" "$output" ;; esac
         [ "$(echo "$output" | grep -c "so it gets a stand-in")" = 1 ] || fail "$1 nvn, $how: one line must say that a texture has a stand-in" "$output"
         case $output in *"doesn't cover"*) fail "$1 nvn, $how: a draw doesn't cover its target" "$output" ;; esac
+        case $output in *"a pass draws only depth"*) ;; *) fail "$1 nvn, $how: no pass left out its colours, so nothing tests that" "$output" ;; esac
+        case $output in *"had to end early"*) fail "$1 nvn, $how: a pass without its colours had to end early" "$output" ;; esac
+        # The same for a triangle whose calculated depth is exactly that of the far plane.
+        expect "$1" nvn 2 0 "*result: returned 0" || break
+        case $output in *"Validation Error"*) fail "$1 nvn 2, $how: Vulkan's validation layer" "$output" ;; esac
+        case $output in *"a draw covers its target"*) ;; *) fail "$1 nvn 2, $how: a triangle on the far plane didn't cover its target" "$output" ;; esac
+        case $output in *"doesn't cover"*) fail "$1 nvn 2, $how: a draw doesn't cover its target" "$output" ;; esac
     done
     capture "$1" usual
 }

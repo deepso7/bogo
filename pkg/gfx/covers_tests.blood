@@ -16,18 +16,27 @@ priv enum Twist {
     WritesOne
     /// One of two targets is covered, and the draw is added to the other.
     AddsToOther
+    // With a depth that the shader calculates. These end on the far plane, on a zero of either sign, and there with
+    // a difference.
+    OnFar, OnNear, BelowZero, Difference
+    // Just past the far plane, for one corner or because `w` is just less, and where the depth or `w` may be off:
+    // a sum or a product that doesn't fit a float, an operation without the mark, one that isn't correctly
+    // rounded, and floats that a GPU may take for 0 or that aren't numbers.
+    PastFar, CornerPastFar, LessW, SumOff, FarSumOff, ProductOff, WOff, Unmarked, UnmarkedZero, Fused, Divided, Denormal, DenormalInput, Infinite, NotANumber
 }
 
 /// Whether the move is skipped.
 priv fn Twist.is_covered(t: Twist) -> bool {
     t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .AddsToOther | .FirstLevel | .SecondLevel
+    | .OnFar | .OnNear | .BelowZero | .Difference
 }
 
-priv const ALL_TWISTS: [Twist; 52] = [
+priv const ALL_TWISTS: [Twist; 71] = [
     .None, .Indexed, .WideIndices, .Base, .Doubled, .UpsideDown, .CullsBack, .OtherBuffer, .Counted, .NoAlpha, .GuestVertices, .LaterVertices
     .Shifted, .Slanted, .Small, .Culled, .TooNear, .TooFar, .Behind, .Blended, .Masked, .Scissored, .SmallViewport, .DepthTested, .StencilTested
     .Discards, .BranchDiscards, .WritesBuffer, .Instances, .TwoTriangles, .Strip, .Uniform, .Branches, .PerInstance, .ShortFormat
     .ReadsTarget, .VerticesInTarget, .GpuVertices, .GpuIndices, .TwoTargets, .FirstLevel, .SecondLevel, .SecondLevelScissored, .SecondLayer, .Mirrored, .ClippedAway, .CopyLands, .ShaderWrites, .SharesDepth, .WritesInBranch, .WritesOne, .AddsToOther
+    .OnFar, .OnNear, .BelowZero, .Difference, .PastFar, .CornerPastFar, .LessW, .SumOff, .FarSumOff, .ProductOff, .WOff, .Unmarked, .UnmarkedZero, .Fused, .Divided, .Denormal, .DenormalInput, .Infinite, .NotANumber
 ]
 
 priv const INDICES: u64 = VERTICES + 0x1000
@@ -46,9 +55,72 @@ priv fn doubling_vertex() -> Shader {
     let (of, two, one) = (w.vec4(), w.m.f32(2.0), w.m.f32(1.0))
     let by = w.m.composite(of, [two, two, one, one])
     let more_place = w.m.op(.FMul, of, [place, by])
+    w.m.decorate(more_place, .NoContraction)
     w.position(more_place)
     w.write(0, more)
     w.finish(.Vertex)
+}
+
+/// The bits of what a shader adds to a vertex's depth and multiplies the sum with, and what it multiplies `w` with.
+priv fn Twist.sums(t: Twist) -> Option<[u32; 3]> {
+    let (one, half, third) = (0x3F80_0000u32, 0x3F00_0000u32, 0x3EAA_AAABu32)
+    .Some(match t {
+        .OnFar | .Unmarked | .Fused | .Divided | .CornerPastFar | .LessW => [one, half, one]
+        .OnNear | .UnmarkedZero => [0xBF80_0000, one, one]
+        .BelowZero => [0, 0x8000_0000, one]
+        .Difference => [0xBF80_0000, half, one]
+        // Two and the next float, so half of that is the one after 1.
+        .PastFar => [0x3F80_0002, half, one]
+        // A quarter of the way from 1 to the next float, and so little that 64 bits lose it as well.
+        .SumOff => [0x3300_0000, one, one]
+        .FarSumOff => [0x0D80_0000, one, one]
+        .ProductOff => [0, third, one]
+        .WOff => [one, half, third]
+        // Half of a normal float is one that isn't, and it would fit.
+        .Denormal => [0, 0x0080_0002, one]
+        .DenormalInput | .Infinite | .NotANumber => [0, one, one]
+        _ => return .None
+    })
+}
+
+/// Leaves x and y as they are.
+priv fn calculating_vertex(t: Twist, by: [u32; 3]) -> Shader {
+    let w = Writer.new(0)
+    let (place, more) = (w.read(0), w.read(1))
+    let (f, of) = (w.m.f32_type(), w.vec4())
+    let part = [w.m.extract(f, place, k) for k in 0..4u32]
+    let (a, b, c) = (w.m.f32(std.f32.from_bits(by[0])), w.m.f32(std.f32.from_bits(by[1])), w.m.f32(std.f32.from_bits(by[2])))
+    let all = w.m.op(.FAdd, f, [part[2], a])
+    let z = match t {
+        .Fused => {
+            let zero = w.m.f32(0.0)
+            w.m.math(.Fma, f, [all, b, zero])
+        }
+        .Divided => {
+            let two = w.m.f32(2.0)
+            w.m.op(.FDiv, f, [all, two])
+        }
+        _ => w.m.op(.FMul, f, [all, b])
+    }
+    let last = w.m.op(.FMul, f, [part[3], c])
+    if !(t is .Unmarked | .UnmarkedZero) { for id in [all, z, last] { w.m.decorate(id, .NoContraction) } }
+    let result = w.m.op(.CompositeConstruct, of, [part[0], part[1], z, last])
+    w.position(result)
+    w.write(0, more)
+    let out = w.finish(.Vertex)
+    if t is .Difference { out.words = with_subtraction(out.words) }
+    out
+}
+
+/// The words of a shader that subtracts where it added. Our own shaders add what they negated.
+priv fn with_subtraction(words: [u32]) -> Vec<u32> {
+    let out = words.to_vec()
+    let at: u64 = 5
+    while at < out.len() {
+        if out[at] & 0xFFFF == 129 { out[at] += 2 }
+        at += (out[at] >> 16).to_u64()
+    }
+    out
 }
 
 /// The same as `plain_vertex`, but only for vertices with a red below 1.
@@ -67,7 +139,7 @@ priv fn branching_vertex() -> Shader {
 }
 
 /// Leaves out all pixels, or those in the left half.
-priv fn leaving_fragment(half: bool) -> Shader {
+fn leaving_fragment(half: bool) -> Shader {
     let w = Writer.new(1)
     let color = w.read(0)
     w.write(0, color)
@@ -103,7 +175,7 @@ priv fn branching_fragment() -> Shader {
 }
 
 /// Gives a second target a quarter of everything.
-priv fn two_colors_fragment() -> Shader {
+fn two_colors_fragment() -> Shader {
     let w = Writer.new(1)
     let color = w.read(0)
     w.write(0, color)
@@ -129,7 +201,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .Doubled => doubling_vertex()
         .Uniform => moving_vertex()
         .Branches => branching_vertex()
-        _ => plain_vertex()
+        _ => if t.sums() is .Some(by) { calculating_vertex(t, by) } else { plain_vertex() }
     }
     let fragment = match t {
         .Discards => leaving_fragment(false)
@@ -154,8 +226,19 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .Mirrored => large(0.0, 0.0, 0.0, -1.0, -1.0)
         .ClippedAway => large(1.0, 1.0, 0.0, 1.0, 2.0)
         .Behind => large(0.0, 0.0, 0.0, -1.0, 1.0)
+        .LessW => large(0.0, 0.0, 1.0, std.f32.from_bits(0x3F7F_FFFF), 1.0)
+        .ProductOff | .WOff => large(0.0, 0.0, if t is .WOff { 1.0 } else { 3.0 }, if t is .WOff { 3.0 } else { 1.0 }, 1.0)
+        .DenormalInput => large(0.0, 0.0, std.f32.from_bits(1), 1.0, 1.0)
+        .Infinite => large(0.0, 0.0, std.f32.from_bits(0x7F80_0000), 1.0, 1.0)
+        .NotANumber => large(0.0, 0.0, std.f32.from_bits(0x7FC0_0000), 1.0, 1.0)
+        .Denormal => large(0.0, 0.0, 0.5, 1.0, 1.0)
+        .CornerPastFar => {
+            let out = large(0.0, 0.0, 1.0, 1.0, 1.0)
+            for k in 0..4u64 { out[2 * 32 + 8 + k] = words([0x3F80_0002])[k] }
+            out
+        }
         .TwoTriangles | .Strip => box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0])
-        _ => large()
+        _ => if t.sums().is_some() { large(0.0, 0.0, 1.0, 1.0, 1.0) } else { large() }
     }
     b.write(VERTICES, vertices)
     if t is .Base { b.write(VERTICES + 32, large()) }
@@ -367,6 +450,23 @@ test "a vertex shader whose floats may be less exact proves nothing" {
     for d in rough { assert !can_follow(with_decoration(plain, d)) }
     // One that says nothing about that.
     assert can_follow(with_decoration(plain, [71 | 3 << 16, 1, 42]))
+}
+
+test "a calculated zero is known as a number, not by its bits" {
+    // 1 - 1, and 1 times -0. Either sign is right for a GPU, and as whole numbers they are far apart.
+    let zeros: [Twist; 2] = [.OnNear, .BelowZero]
+    let one = Known.Exact(0x3F80_0000)
+    for t in zeros {
+        let z = position_from(calculating_vertex(t, t.sums() ?? [0; 3]).words, [(0, [one, one, one, one])])[2]
+        assert "$t ${z is .Exact(_)} ${z.float() == .Some((0.0, 0.0))}" == "$t false true"
+    }
+}
+
+test "a float that a GPU may take for 0 isn't exact, even if the result fits" {
+    let large_ = Known.Exact(0x7000_0000)
+    let (_, normal) = product(.Exact(0x0080_0002), large_, true).float() ?? (0.0, 1.0)
+    let (_, denormal) = product(.Exact(0x0040_0000), large_, true).float() ?? (0.0, 0.0)
+    assert normal == 0.0 && denormal > 0.0
 }
 
 test "an extended instruction with a variable's number still lets a position be followed" {

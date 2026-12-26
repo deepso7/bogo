@@ -15,7 +15,8 @@ enum Known {
     Nothing
     /// Its bits.
     Exact(u32)
-    /// A float at most `off` from `value` on any GPU, whichever way it rounds.
+    /// A float at most `off` from `value` on any GPU, whichever way it rounds. Even if `off` is 0 the bits aren't
+    /// known, as a zero can have either sign.
     Near { value: f64, off: f64 }
 }
 
@@ -61,22 +62,35 @@ fn Known.float(k: Known) -> Option<(f64, f64)> {
 priv fn size_of(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
 
 /// The result of an operation on floats that are off by some, which makes it off by `off` before rounding.
-priv fn rounded(value: f64, off: f64) -> Known {
-    // Only an exact 0 stays exact.
-    if value == 0.0 && off == 0.0 { return .Exact(0) }
+///
+/// Vulkan has 32-bit sums, differences and products "correctly rounded": the infinitely precise result, rounded so
+/// as to be representable (Precision of Core SPIR-V Instructions, in the appendix Vulkan Environment for SPIR-V).
+/// So one that fits a float is that float. That is for `kept` operations, which have `NoContraction`: a GPU may
+/// calculate others together, or in another order.
+priv fn rounded(value: f64, off: f64, kept: bool) -> Known {
+    if kept && off == 0.0 && fits(value) { return .Near { value, off: 0.0 } }
     .Near { value, off: off + (size_of(value) + off) * ROUNDING + TINY }
 }
 
-priv fn sum(a: Known, b: Known, sign: f64) -> Known {
+/// Whether it's a float that no GPU changes.
+priv fn fits(v: f64) -> bool { v == 0.0 || size_of(v) >= TINY && size_of(v) < 1.0e30 && v.to_f32().to_f64() == v }
+
+priv fn sum(a: Known, b: Known, sign: f64, kept: bool) -> Known {
     let .Some(x) = a.float() else { return .Nothing }
     let .Some(y) = b.float() else { return .Nothing }
-    rounded(x.0 + y.0 * sign, x.1 + y.1)
+    let more = y.0 * sign
+    let all = x.0 + more
+    // What was lost here, if one is much smaller than the other.
+    let part = all - x.0
+    let lost = (x.0 - (all - part)) + (more - part)
+    rounded(all, x.1 + y.1, kept && lost == 0.0)
 }
 
-priv fn product(a: Known, b: Known) -> Known {
+fn product(a: Known, b: Known, kept: bool) -> Known {
     let .Some(x) = a.float() else { return .Nothing }
     let .Some(y) = b.float() else { return .Nothing }
-    rounded(x.0 * y.0, size_of(x.0) * y.1 + size_of(y.0) * x.1 + x.1 * y.1)
+    // Two floats have 48 bits together, so nothing is lost here.
+    rounded(x.0 * y.0, size_of(x.0) * y.1 + size_of(y.0) * x.1 + x.1 * y.1, kept)
 }
 
 priv fn negative(a: Known) -> Known {
@@ -129,6 +143,8 @@ fn position_from(words: [u32], inputs: [(u32, [Known; 4])]) -> [Known; 4] {
     let sizes = [0u32 for _ in 0..ids]
     let pointees = [0u64 for _ in 0..ids]
     let held = [NOTHING for _ in 0..ids]
+    // Results with `NoContraction`.
+    let kept = [false for _ in 0..ids]
     let locations: Vec<(u64, u32)> = []
     let builtins: Vec<(u64, u32)> = []
     let position: Option<u64> = .None
@@ -145,6 +161,7 @@ fn position_from(words: [u32], inputs: [(u32, [Known; 4])]) -> [Known; 4] {
             71 => {
                 if w[2] == 30 { locations.push((of, w[3])) }
                 if w[2] == 11 { builtins.push((of, w[3])) }
+                if w[2] == 42 { kept[of] = true }
             }
             // Whole numbers and floats of 32 bits.
             21 | 22 => { sizes[of] = if w[2] == 32 { 1 } else { 0 } }
@@ -193,9 +210,9 @@ fn position_from(words: [u32], inputs: [(u32, [Known; 4])]) -> [Known; 4] {
             81 => { if n == 5 && w[4] < 4 { known[id][0] = known[w[3].to_u64()][w[4].to_u64()] } }
             124 => { if sizes[of] > 0 && sizes[of] <= 4 { known[id] = known[w[3].to_u64()] } }
             127 => { for k in 0..4u64 { known[id][k] = negative(known[w[3].to_u64()][k]) } }
-            129 => { for k in 0..4u64 { known[id][k] = sum(known[w[3].to_u64()][k], known[w[4].to_u64()][k], 1.0) } }
-            131 => { for k in 0..4u64 { known[id][k] = sum(known[w[3].to_u64()][k], known[w[4].to_u64()][k], -1.0) } }
-            133 => { for k in 0..4u64 { known[id][k] = product(known[w[3].to_u64()][k], known[w[4].to_u64()][k]) } }
+            129 => { for k in 0..4u64 { known[id][k] = sum(known[w[3].to_u64()][k], known[w[4].to_u64()][k], 1.0, kept[id]) } }
+            131 => { for k in 0..4u64 { known[id][k] = sum(known[w[3].to_u64()][k], known[w[4].to_u64()][k], -1.0, kept[id]) } }
+            133 => { for k in 0..4u64 { known[id][k] = product(known[w[3].to_u64()][k], known[w[4].to_u64()][k], kept[id]) } }
             253 => { return if position is .Some(p) { held[p] } else { NOTHING } }
             248 | 56 => {}
             _ => {
@@ -244,6 +261,29 @@ fn always_written(words: [u32]) -> [bool; 8] {
         }
     }
     if functions == 1 && ends > 0 { out } else { none }
+}
+
+/// Whether a fragment shader does nothing but give colours: it can't leave out pixels or samples, or change their
+/// depth. What it writes to memory is known without this.
+fn only_colors(words: [u32]) -> bool {
+    let at: u64 = 5
+    while at < words.len() {
+        let n = (words[at] >> 16).to_u64()
+        if n == 0 || at + n > words.len() { return false }
+        let w = words[at..at + n]
+        at += n
+        match w[0] & 0xFFFF {
+            // Leaving out pixels in the ways there are.
+            252 | 4416 | 5380 => { return false }
+            // The sample mask, depth and stencil.
+            71 => { if w[2] == 11 && (w[3] == 20 || w[3] == 22 || w[3] == 5014) { return false } }
+            // Part of a block that is built in, and decorations by the group.
+            72 => { if n > 3 && w[3] == 11 { return false } }
+            73 | 74 | 75 => { return false }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Whether a triangle covers the middle of every pixel of a target, which the viewport must hold.

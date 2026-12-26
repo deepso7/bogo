@@ -211,3 +211,139 @@ test "depth and stencil are copied to a smaller texture, upside down" {
         }
     } }
 }
+
+/// Draws only depth first, and then colour where that is, for as many pictures.
+priv fn depth_first(leaves: bool, apart: bool, pictures: u32) -> (Vec<u8>, u64, u64) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open()?
+    let fragment = if leaves { leaving_fragment(true) } else { color_fragment() }
+    let (first, second) = (b.g.add_program(plain_vertex(), .Some(fragment))?, b.g.add_program(plain_vertex(), .Some(color_fragment()))?)
+    let half: f32 = if leaves { 1.0 } else { 0.0 }
+    let vertices = box(-1.0, -1.0, half, 1.0, 0.5, [0.0, 0.0, 1.0, 1.0])
+    vertices.append_copy(box(-1.0, -1.0, 1.0, 1.0, 0.5, [0.0, 1.0, 0.0, 1.0]))
+    b.write(VERTICES, vertices)
+    let depth: Option<Slice> = .Some(Slice { texture: target(DEPTH_TARGET, .D32Float) })
+    // Red, drawn as another texture in the same memory, so that the colour target has something newer to get.
+    let red: Vec<Command> = [.SetTargets { colors: [Slice { texture: target(TARGET, .R32Uint) }], depth: .None }, Command.ClearColor { target: 0, value: [0xFF00_00FF, 0, 0, 0] }]
+    let to = Command.SetTargets { colors: [Slice { texture: target() }], depth }
+    let before = b.g.work()
+    for _ in 0..pictures {
+        let commands = red.clone()
+        add(mut commands, [
+            to.clone(), .ClearDepth { depth: .Some(1.0), stencil: .None }, .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetScissor(whole()), vertex_layout()
+            .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 384 } }
+            .SetProgram(first), .SetBlend { targets: [Blend { write_mask: 0 }], constant: [0.0; 4] }, .SetDepth(Depth { on: true, write: true, compare: .Less }), draw(0, 6)
+        ])
+        if apart { add(mut commands, [.SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .None }, .ClearColor { target: 0, value: BLACK }, to.clone()]) }
+        add(mut commands, [.SetProgram(second), .SetBlend { targets: [Blend {}], constant: [0.0; 4] }, .SetDepth(Depth { on: true, write: false, compare: .Equal }), draw(6, 6)])
+        b.g.submit(commands)?
+    }
+    let passes = b.g.work().since(before).passes
+    let (out, split) = (b.g.read(Slice { texture: target() })?, b.g.work().split)
+    b.close()?
+    (out, passes, split)
+}
+
+test "depth is drawn without the colours nobody writes" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        for leaves in [false, true] {
+            for apart in [false, true] {
+                let (image, passes, split) = depth_first(leaves, apart, 3)?
+                let (green, red): ([u8; 4], [u8; 4]) = ([0, 255, 0, 255], [255, 0, 0, 255])
+                let (left, right) = if leaves { (red, green) } else { (green, red) }
+                assert pixel(image, 3, 9) == left && pixel(image, 28, 20) == right
+                // Where colour comes later in the same pass, it's there from the start.
+                let want: u64 = if apart { 12 } else { 6 }
+                assert "$leaves $apart $passes $split" == "$leaves $apart $want 0"
+            }
+        }
+    } }
+}
+
+/// What writes colour in a pass that began with a draw for depth alone.
+@derive(Copy, Eq, Show)
+priv enum Later { Nothing, Program, Mask, SomeParts, Clear, ClearPart, Indirect, OtherTarget, AfterDispatch }
+
+/// Two targets, the depth and the passes it took after such a pass. If `blind`, nobody looks ahead.
+priv fn after_depth(l: Later, blind: bool) -> (Vec<u8>, Vec<str>) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open()?
+    let (bare, two, add_) = (b.g.add_program(plain_vertex(), .None)?, b.g.add_program(plain_vertex(), .Some(two_colors_fragment()))?, b.g.add_compute(adding_compute())?)
+    b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.5, [0.0, 1.0, 0.0, 1.0]))
+    b.write(VERTICES + 0x800, words([6, 1, 0, 0]))
+    let targets: Vec<Slice> = [Slice { texture: target() }, Slice { texture: target(OTHER_TARGET) }]
+    let off = Blend { write_mask: 0 }
+    let bind = Command.SetTargets { colors: targets, depth: .Some(Slice { texture: target(DEPTH_TARGET, .D32Float) }) }
+    // By themselves, or the clears would wait for the pass that matters.
+    b.g.submit([
+        bind.clone(), .SetScissor(whole()), .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }
+        .ClearColor { target: 1, value: color(0.0, 0.0, 1.0, 1.0) }, .ClearDepth { depth: .Some(1.0), stencil: .None }
+    ])?
+    let commands: Vec<Command> = [
+        bind, .SetViewport(Viewport { width: 32.0, height: 32.0 }), .SetScissor(whole())
+        vertex_layout(), .SetVertexBuffer { index: 0, span: Span { at: VERTICES, bytes: 192 } }, .SetDepth(Depth { on: true, write: true, compare: .LessEqual })
+        .SetProgram(if l is .Program { bare } else { two }), .SetBlend { targets: if l is .Program { [] } else { [off, off] }, constant: [0.0; 4] }, draw(0, 6), draw(0, 3)
+    ]
+    match l {
+        .Nothing => {}
+        .Program => { add(mut commands, [.SetProgram(two), draw(0, 3)]) }
+        .Mask => { add(mut commands, [.SetBlend { targets: [], constant: [0.0; 4] }, draw(0, 3)]) }
+        .SomeParts => { add(mut commands, [.SetBlend { targets: [Blend { write_mask: 2 }, Blend { write_mask: 2 }], constant: [0.0; 4] }, draw(0, 3)]) }
+        .Clear => { commands.push(.ClearColor { target: 0, value: BLACK }) }
+        .ClearPart => { add(mut commands, [.SetScissor(Area { x: 3, y: 5, width: 9, height: 7 }), .ClearColor { target: 1, value: BLACK }]) }
+        .Indirect => { add(mut commands, [.SetBlend { targets: [], constant: [0.0; 4] }, .DrawIndirect { shape: .Triangles, at: VERTICES + 0x800, draws: 1, stride: 16 }]) }
+        .OtherTarget => { add(mut commands, [.SetBlend { targets: [off, Blend {}], constant: [0.0; 4] }, draw(0, 3)]) }
+        .AfterDispatch => {
+            commands.push(.SetComputeProgram(add_))
+            add(mut commands, add_to(SOURCE, RESULT, 8, UNIFORMS))
+            add(mut commands, [.SetBlend { targets: [], constant: [0.0; 4] }, draw(0, 3)])
+        }
+    }
+    let before = b.g.work()
+    if blind {
+        b.g.round += 1
+        b.g.begin()?
+        b.g.looked_until = std.u64.MAX
+        b.g.colorless_until = std.u64.MAX
+        for c in commands { b.g.run(c)? }
+        b.g.end()?
+    } else { b.g.submit(commands)? }
+    let w = b.g.work().since(before)
+    let out = b.g.read(Slice { texture: target() })?
+    out.append_copy(b.g.read(Slice { texture: target(OTHER_TARGET) })?)
+    b.g.submit([.CopyFromTexture { from: Slice { texture: target(DEPTH_TARGET, .D32Float) }, area: Area { width: 32, height: 32 }, to: Pixels { at: RESULT + 0x1000, stride: 128 } }, .Signal(1)])?
+    b.g.wait(1)?
+    out.append_copy(b.read(RESULT + 0x1000, 4096))
+    b.close()?
+    (out, ["$l ${w.passes} passes, ${w.split} split"])
+}
+
+test "a pass for depth alone is only opened if nothing in it writes colour" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let seen: Vec<str> = []
+        let all: [Later; 9] = [.Nothing, .Program, .Mask, .SomeParts, .Clear, .ClearPart, .Indirect, .OtherTarget, .AfterDispatch]
+        for l in all {
+            let (image, said) = after_depth(l, false)?
+            seen.push(said[0].clone())
+            // Even without knowing, the picture is the same; the pass is only cut in two. After a pipeline without
+            // colours, Mesa's software driver (26.2.4) takes the first target's mask for all, so this one is left out.
+            if l is .OtherTarget { continue }
+            let (blind, split) = after_depth(l, true)?
+            let want: u64 = if l is .Nothing | .AfterDispatch { 0 } else { 1 }
+            assert "$l ${blind == image} ${split[0].contains("$want split")}" == "$l true true"
+        }
+        assert std.text.join(seen, "\n") == std.text.join([ "$l ${if l is .AfterDispatch { "2" } else { "1" }} passes, 0 split" for l in all ], "\n")
+    } }
+}
+
+test "a fragment shader that decides about depth isn't left out" {
+    assert only_colors(color_fragment().words)
+    assert !only_colors(leaving_fragment(false).words)
+    for builtin in [spirv.BuiltIn.FragDepth, spirv.BuiltIn.SampleMask] {
+        let w = Writer.new(1)
+        let one = w.m.f32(0.5)
+        let f = w.m.f32_type()
+        let out = w.m.global(.Output, f)
+        w.m.decorate(out, .BuiltIn, .Some(builtin.code()))
+        w.m.act(.Store, [out, one])
+        assert !only_colors(w.finish(.Fragment).words)
+    }
+}

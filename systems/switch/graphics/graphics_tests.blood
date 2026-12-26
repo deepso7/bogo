@@ -607,6 +607,143 @@ test "a list that is given up leaves the targets it would have had, or none" {
     } }
 }
 
+test "a list that is given up leaves the state it would have had" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let draw: gfx.Command = .Draw { shape: .Triangles, first: 0, count: 6, instances: 1, first_instance: 0 }
+        let wrong: Vec<str> = []
+        // With 20 commands that fail the list is given up, and without any it runs.
+        for fails in [0u64, 20] {
+            for what in ["uniform", "viewport", "vertices"] {
+                let r = rig("")?
+                let render = renderer_of(r)
+                let program = add_box(r)?
+                let _ = prepare(r.g, program, "")
+                let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+                put_box(r, RIGHT_HALF_RED)
+                host.at<[f32; 8]>(r.memory + BOX + 0x100).write(RIGHT_HALF_BLUE)
+                let _ = send_list(r.g, set_up(r, program)?)
+                let start = read_list(r.g, 0)
+                let old: Option<gfx.Command> = .None
+                let to: Option<gfx.Slice> = .None
+                for c in start {
+                    match c {
+                        .SetTargets { colors, .. } => { to = .Some(colors[0]) }
+                        .SetUniform { .. } => { if what == "uniform" { old = .Some(c.clone()) } }
+                        .SetViewport(_) => { if what == "viewport" { old = .Some(c.clone()) } }
+                        .SetVertexBuffer { .. } => { if what == "vertices" { old = .Some(c.clone()) } }
+                        _ => {}
+                    }
+                }
+                let (.Some(before), .Some(target_)) = (old, to) else { fail host.bad("the list sets too little") }
+                start.push(draw.clone())
+                render.submit(render.resolve(start))
+                let commands: Vec<gfx.Command> = []
+                for _ in 0..fails { commands.push(.ClearColor { target: 5, value: [0; 4] }) }
+                // The last one counts.
+                commands.push(before)
+                commands.push(match what {
+                    "uniform" => gfx.Command.SetUniform { stage: .Vertex, slot: 1, span: gfx.Span { at: r.memory + BOX + 0x100, bytes: 32 } }
+                    "viewport" => .SetViewport(gfx.Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, near: 0.0, far: 1.0 })
+                    _ => .SetVertexBuffer { index: 0, span: gfx.Span { at: r.memory + BOX + 0x1000, bytes: 48 } }
+                })
+                commands.push(.StopCounting)
+                render.submit(render.resolve(commands))
+                render.submit(render.resolve([.ClearColor { target: 0, value: [0; 4] }, draw.clone()]))
+                let pixels = render.gpu[0].read(target_)?
+                let corner = (SIDE - 1).to_u64() * 4
+                // The box is blue, too small to reach the corner, or has no corners at all.
+                let seen = [pixels[corner], pixels[corner + 2]]
+                if seen != (if what == "uniform" { [0u8, 255] } else { [0u8, 0] }) { wrong.push("$fails $what: ${seen[0]} ${seen[1]}") }
+                assert render.gpu[0].messages() == ""
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    } }
+}
+
+/// Commands of which 20 fail, so that the rest of their list is given up, or none.
+priv fn failing(on: bool) -> Vec<gfx.Command> { [gfx.Command.ClearColor { target: 5, value: [0; 4] } for _ in 0..(if on { 20u64 } else { 0 })] }
+
+test "buffers of texels don't replace textures and images, after a list that is given up or a lost GPU" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        for gives_up in [false, true] {
+            let r = rig("")?
+            let render = renderer_of(r)
+            let program = add_box(r)?
+            let _ = prepare(r.g, program, "")
+            let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+            put_box(r, RIGHT_HALF_RED)
+            let _ = send_list(r.g, set_up(r, program)?)
+            render.submit(render.resolve(read_list(r.g, 0)))
+            // The same slot has one of each.
+            let layout: gfx.Layout = .Linear { stride: SIDE * 4 }
+            let view_ = gfx.View { texture: gfx.Texture { at: r.memory + EARLIER, format: .Rgba8, width: SIDE, height: SIDE, layout } }
+            let span = gfx.Span { at: r.memory + RESULT, bytes: 256 }
+            let commands = failing(gives_up)
+            commands.push(.SetTexture { stage: .Fragment, slot: 8, view_, sampler: gfx.Sampler {} })
+            commands.push(.SetTexels { stage: .Fragment, slot: 8, span, format: .Rgba8 })
+            commands.push(.SetImage { stage: .Fragment, slot: 8, view_: gfx.View { texture: gfx.Texture { at: r.memory + EARLIER + 0x8000, ..view_.texture } } })
+            commands.push(.SetImageTexels { stage: .Fragment, slot: 8, span, format: .Rgba8 })
+            commands.push(.StopCounting)
+            render.submit(render.resolve(commands))
+            if !gives_up { render.recover() }
+            let .Some(p) = prepared_program(r.g, program) else { fail host.bad("no program") }
+            let .Some(box_) = unpack(translation_of(r.g, p, []) ?? { [] }) else { fail host.bad("no translation") }
+            let .Some(fragment) = box_.fragment else { fail host.bad("no fragment shader") }
+            // It needs all four, though it looks at none.
+            fragment.textures.push(gfx.TextureSlot { slot: 8, binding: 0 })
+            fragment.textures.push(gfx.TextureSlot { slot: 8, binding: 1, shape: .Buffer })
+            fragment.images.push(gfx.ImageSlot { slot: 8, binding: 2 })
+            fragment.images.push(gfx.ImageSlot { slot: 8, binding: 3, shape: .Buffer })
+            let problem = ""
+            try {
+                let n = render.gpu[0].add_program(box_.vertex, .Some(fragment))?
+                render.gpu[0].submit([.SetProgram(n), .Draw { shape: .Triangles, first: 0, count: 6, instances: 1, first_instance: 0 }])?
+            } catch { gfx.Error { problem: p, .. } => { problem = p.clone() } }
+            assert "$gives_up $problem" == "$gives_up "
+            assert render.gpu[0].messages() == ""
+        }
+    } }
+}
+
+test "a list that is given up still starts and stops counting" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let draw: gfx.Command = .Draw { shape: .Triangles, first: 0, count: 6, instances: 1, first_instance: 0 }
+        let half = (SIDE * SIDE / 2).to_u64()
+        // What is in the list, and the count after one more draw. One was counted before it.
+        let cases: Vec<(Vec<gfx.Command>, u64)> = [
+            ([.StopCounting], half), ([.StartCounting], half), ([.StartCounting, .StopCounting], 0), ([.StopCounting, .StartCounting], half), ([.StopCounting, .StartCounting, .StopCounting], 0)
+        ]
+        let wrong: Vec<str> = []
+        for gives_up in [false, true] {
+            for c in cases {
+                let r = rig("")?
+                let render = renderer_of(r)
+                let program = add_box(r)?
+                let _ = prepare(r.g, program, "")
+                let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+                put_box(r, RIGHT_HALF_RED)
+                let _ = send_list(r.g, set_up(r, program)?)
+                let start = read_list(r.g, 0)
+                start.push(.StartCounting)
+                start.push(draw.clone())
+                render.submit(render.resolve(start))
+                let commands = failing(gives_up)
+                for x in c.0 { commands.push(x.clone()) }
+                render.submit(render.resolve(commands))
+                render.submit(render.resolve([draw.clone(), .WriteCount { at: r.memory + RESULT }]))
+                render.gpu[0].wait_all()?
+                let count = host.at<u64>(r.memory + RESULT).read()
+                // Without exact counts, any number but 0 is as good as another.
+                let right = if render.gpu[0].abilities().exact_counts { count == c.1 } else { (count == 0) == (c.1 == 0) }
+                if !right { wrong.push("$gives_up ${c.0}: $count") }
+                assert render.gpu[0].messages() == ""
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    } }
+}
+
 test "a list can be given up at its last command" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?
@@ -628,7 +765,7 @@ test "a list can be given up at its last command" {
             let commands: Vec<gfx.Command> = [start.clone()]
             for _ in 0..15 { commands.push(c.0.clone()) }
             commands.push(c.1.clone())
-            for _ in 0..c.2 { commands.push(.StopCounting) }
+            for _ in 0..c.2 { commands.push(.WriteCount { at: r.memory + RESULT }) }
             render.submit(commands)
             let all: u64 = 0
             for l in render.left_out { all += l.1 }
@@ -653,6 +790,13 @@ test "draws and dispatches without a usable program are counted each time" {
         }
         let counts = [c.clone() for c in render.left_out]
         assert counts == [("Draw: shader program $bad can't be used", 4), ("Dispatch: there is no program 77", 2)]
+        // pkg/gfx doesn't know the refused one, so its numbers differ from ours.
+        let good = add_box(r)?
+        let _ = prepare(r.g, good, "")
+        let _ = change(r.g, { s => Shared { prepared: 2, ..s } })
+        assert render.resolve([.SetProgram(good), draw.clone()]).len() == 2
+        let .Some(bound) = render.draws.bound else { fail host.bad("no program is bound") }
+        assert bound != good && render.program_of(bound) == "$good" && render.program_of(bound + 100) == "unknown"
         let fresh = Renderer.new(r.g)
         fresh.open()
         assert fresh.resolve([draw.clone()]).is_empty() && fresh.left_out.view_of().eq([("Draw: no program is set", 1)])

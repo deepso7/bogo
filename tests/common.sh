@@ -362,6 +362,7 @@ test_nvn() {
             [ "$(echo "$output" | grep -c "not supported yet: $name")" = 1 ] || fail "$1 nvn, $how: one line must say that $name isn't supported" "$output"
         done
         case $output in *"a draw covers its target"*) ;; *) fail "$1 nvn, $how: no draw covered its target, so nothing tests that" "$output" ;; esac
+        [ "$(echo "$output" | grep -c "so it gets a stand-in")" = 1 ] || fail "$1 nvn, $how: one line must say that a texture has a stand-in" "$output"
         case $output in *"doesn't cover"*) fail "$1 nvn, $how: a draw doesn't cover its target" "$output" ;; esac
     done
     capture "$1" usual

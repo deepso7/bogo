@@ -20,7 +20,7 @@
 
 // What the GPU uses, all in one memory pool.
 static struct __attribute__((aligned(4096))) {
-    u8 code[0x9000], commands[0x4000], textures[0x40000];
+    u8 code[0xA000], commands[0x4000], textures[0x40000];
     u8 texture_table[HANDLES * 32], sampler_table[HANDLES * 32];
     float vertices[8][8], camera[16], toward_light[4];
     u32 result[SIDE * SIDE], slices[SLICES][SLICES][SLICES];
@@ -34,7 +34,7 @@ static struct __attribute__((aligned(4096))) {
 static device the_device;
 static pool memory;
 static queue the_queue;
-static program lit, corners, whole, slice_programs[4];
+static program lit, corners, whole, unused_compare, slice_programs[4];
 static table textures, samplers;
 static texture targets[WINDOW_TEXTURES], depth, picture, volume;
 static u64 handle, volume_handle, texture_bytes;
@@ -143,7 +143,7 @@ static struct shader_data put_shader(u8 *to, u32 *control_section, const void *w
 }
 
 static int makes_programs(void) {
-    static u32 control_sections[9][0x800 / 4];
+    static u32 control_sections[10][0x800 / 4];
     static const float ambient[4] = {0.5f, 0.5f, 0.5f, 0};
     // A corner in the first two of four. The other number is a little under a quarter.
     static const float places[4][4] = {{-1, -1, 0x1.fffffcp-3f}, {1, -1}, {1, 1}, {-1, 1}};
@@ -157,6 +157,8 @@ static int makes_programs(void) {
     CHECK(nvnProgramSetShaders(&lit, 2, shaders) && nvnProgramSetShaders(&corners, 2, shaders + 2));
     struct shader_data simple[2] = {put_shader(shared.code + 0x8000, control_sections[8], whole_vert, sizeof whole_vert, 0, 0), shaders[3]};
     CHECK(nvnProgramInitialize(&whole, &the_device) && nvnProgramSetShaders(&whole, 2, simple));
+    shaders[3] = put_shader(shared.code + 0x9000, control_sections[9], unused_compare_frag, sizeof unused_compare_frag, 0, 0);
+    CHECK(nvnProgramInitialize(&unused_compare, &the_device) && nvnProgramSetShaders(&unused_compare, 2, shaders + 2));
     static const struct { const u32 *words; u32 bytes; } more[4] = {
         {one_slice_frag, sizeof one_slice_frag}, {slices_at_once_frag, sizeof slices_at_once_frag},
         {slices_from_a_loop_frag, sizeof slices_from_a_loop_frag}, {side_by_side_frag, sizeof side_by_side_frag},
@@ -473,6 +475,48 @@ static int paints_over(void) {
     return 1;
 }
 
+// A shader that could compare with a texture's depth, but is told not to, as games leave their shadows off. There is
+// a colour texture where the depth would be, which Vulkan doesn't allow, and yet every pixel must be drawn.
+// `tests/common.sh` looks for the line that says what the shader gets instead.
+static int leaves_out_comparing(void) {
+    commands c;
+    small_state polygon;
+    const texture *colors[] = {&targets[0]};
+    u64 at = nvnMemoryPoolGetBufferAddress(&memory);
+    u32 wrong = 0;
+    command_pieces = control_pieces = 0;
+    nvnPolygonStateSetDefaults(&polygon);
+    nvnPolygonStateSetCullFace(&polygon, 0);
+    for (u32 i = 0; i < 6; i++) shared.indices[i] = (unsigned short)"\0\1\2\2\3\0"[i];
+    shared.slice_blue[0][1] = 0;
+    nvnCommandBufferInitialize(&c, &the_device);
+    nvnCommandBufferSetMemoryCallback(&c, more_memory);
+    nvnCommandBufferSetMemoryCallbackData(&c, &control);
+    nvnCommandBufferBeginRecording(&c);
+    nvnCommandBufferSetRenderTargets(&c, 1, colors, 0, 0, 0);
+    nvnCommandBufferSetViewport(&c, 0, 0, SIDE, SIDE);
+    nvnCommandBufferSetScissor(&c, 0, 0, SIDE, SIDE);
+    nvnCommandBufferClearColor(&c, 0, (float[4]){0, 0, 1, 1}, 15);
+    nvnCommandBufferBindPolygonState(&c, &polygon);
+    nvnCommandBufferSetTexturePool(&c, &textures);
+    nvnCommandBufferSetSamplerPool(&c, &samplers);
+    nvnCommandBufferBindProgram(&c, &unused_compare, 31);
+    nvnCommandBufferBindUniformBuffer(&c, FRAGMENT, 0, at + PLACE(slice_blue), sizeof shared.slice_blue[0]);
+    nvnCommandBufferBindTexture(&c, FRAGMENT, 0, handle);
+    nvnCommandBufferDrawElements(&c, TRIANGLES, INDEX_SHORT, 6, at + PLACE(indices));
+    nvnCommandBufferCopyTextureToBuffer(&c, &targets[0], 0, &(struct region){.width = SIDE, .height = SIDE, .depth = 1}, at + PLACE(result), 0);
+    u64 list = nvnCommandBufferEndRecording(&c);
+    nvnQueueSubmitCommands(&the_queue, 1, &list);
+    nvnQueueFinish(&the_queue);
+    nvnCommandBufferFinalize(&c);
+    put_shapes();
+    for (u32 y = 0; y < SIDE; y++)
+        for (u32 x = 0; x < SIDE; x++) wrong += !is_near(shared.result[y * SIDE + x], 0xff000000 | (y * 4 + 2) << 8 | (x * 4 + 2));
+    if (wrong) say("nvn check: a shader that could compare with a colour texture, but doesn't, draws wrong pixels\n");
+    CHECK(!wrong);
+    return 1;
+}
+
 static u32 random_below(u32 end) {
     static u32 state = 1;
     state = state * 1664525 + 1013904223;
@@ -573,7 +617,7 @@ static int turns_around(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, paints_over, copies_pieces, shows, turns_around};
+    int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, paints_over, leaves_out_comparing, copies_pieces, shows, turns_around};
     for (u32 i = 0; i < sizeof tests / sizeof tests[0]; i++) if (!tests[i]()) return (int)i + 1;
     return 0;
 }

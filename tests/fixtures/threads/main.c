@@ -391,19 +391,29 @@ static void notes_region(void *argument) {
 
 // Threads that read the clock often. One that only waits should sleep, and one that works must not.
 
-#define CLOCK_TEST (30 * TICKS_PER_MILLISECOND)
+// Bogo may take 4 ms until it looks at a loop again, so a piece mustn't be much shorter.
+#define PIECE (10 * TICKS_PER_MILLISECOND)
 #define LONG_GAP (TICKS_PER_MILLISECOND / 20)
+// Before a sleep bogo stops the clock for a few reads, for up to 0.2 ms. That is no sleep, though the clock jumps then.
+#define SLEEP_GAP (TICKS_PER_MILLISECOND / 5)
 struct job { u32 rounds, result; };
 static struct job jobs[64];
 static u32 spin_lock, next_job;
-static u64 times[4], lost, last_read;
+static u64 times[4], lost, last_read, long_gap;
 static volatile float due_in;
+static volatile u32 comparing;
+
+// In a comparison, a call in each round. After any call bogo starts anew to see whether a thread only waits, so it
+// never makes this one sleep. This one does nothing and takes no lock.
+static void maybe_call(void) { if (comparing) bogo_host_add(0, 0); }
 
 // The time between two reads that one job can't explain.
 static u64 read_and_note(void) {
     u64 now = read_clock();
-    if (now - last_read > LONG_GAP) lost += now - last_read;
-    return last_read = now;
+    if (now - last_read > long_gap) lost += now - last_read;
+    last_read = now;
+    maybe_call();
+    return now;
 }
 
 __attribute__((noinline)) static void run_job(struct job *j) {
@@ -447,44 +457,101 @@ static void locks_and_unlocks(u64 end) {
 
 static void also_locks(void *argument) {
     set_self(argument);
-    u64 end = read_clock() + CLOCK_TEST;
+    u64 end = read_clock() + PIECE;
     while (read_clock() < end) {
-        while (swap_if(&spin_lock, 0, 1) != 0) if (read_clock() >= end) return;
+        maybe_call();
+        while (swap_if(&spin_lock, 0, 1) != 0) {
+            if (read_clock() >= end) return;
+            maybe_call();
+        }
         run_job(&jobs[2]);
         store(&spin_lock, 0);
     }
 }
 
-// Which part of 100 of the time was lost, at the best of a few tries: the machine may be busy.
-static u32 lost_in(void (*loop)(u64 end), int most) {
-    u32 best = most ? 0 : 100;
-    for (u32 i = 0; i < 5; i++) {
-        u64 begin = last_read = read_clock();
-        lost = 0;
-        loop(begin + CLOCK_TEST);
-        u32 part = (u32)(lost * 100 / (read_clock() - begin));
-        if (most ? part > best : part < best) best = part;
+#define PAIRS 50
+#define ENOUGH 30
+static u8 losses[2][PAIRS];
+
+// Which part of 100 of one piece was lost.
+static u32 lost_in(void (*loop)(u64 end), u32 compare) {
+    comparing = compare;
+    long_gap = loop == waits_by_clock ? SLEEP_GAP : LONG_GAP;
+    bogo_host_add(0, 0);
+    if (loop == locks_and_unlocks && !start(0, also_locks, 0)) add_to(&trouble, 1);
+    u64 begin = last_read = read_clock();
+    lost = 0;
+    loop(begin + PIECE);
+    u32 part = (u32)(lost * 100 / (read_clock() - begin));
+    if (loop == locks_and_unlocks && !join(1)) add_to(&trouble, 1);
+    store(&spin_lock, 0);
+    return part;
+}
+
+static u32 put_text(char *out, u32 n, const char *text) {
+    while (*text) out[n++] = *text++;
+    return n;
+}
+
+static u32 put_number(char *out, u32 n, u32 value) {
+    u32 digits = 1;
+    while (value / digits >= 10) digits *= 10;
+    for (; digits; digits /= 10) out[n++] = (char)('0' + value / digits % 10);
+    return n;
+}
+
+static void say_losses(const char *name, const char *problem, u32 pairs) {
+    static char out[1024];
+    u32 n = put_text(out, put_text(out, put_text(out, 0, "clock loops: "), name), problem);
+    out[n++] = '\n';
+    call_print((u64)out, n, 0, 0);
+    for (u32 side = 0; side < 2; side++) {
+        n = put_text(out, 0, side ? "  lost of 100, with a call in each round:" : "  lost of 100, as it is:");
+        for (u32 i = 0; i < pairs; i++) {
+            out[n++] = ' ';
+            n = put_number(out, n, losses[side][i]);
+        }
+        out[n++] = '\n';
+        call_print((u64)out, n, 0, 0);
     }
-    return best;
+}
+
+// Whether bogo leaves a loop that works alone, or makes one that waits sleep. A busy machine takes time from any
+// loop, so pieces of it take turns with pieces that have a call in each round and are the same otherwise. A sleep
+// makes a piece lose clearly more than its comparison, on a busy machine too. With 14 busy loops on 8 processors that
+// was so in at least 94 of 100 pairs with a sleep, and in at most 28 without one.
+//
+// A loop that works is right at once if a piece loses less than `limit` of 100: a sleep would be in all of them.
+//
+// What else bogo might do to a thread, at each read or at any time, slows both, and can't be told from a busy machine.
+// So that is only said, and tests/common.sh shows it. On a machine that isn't busy it means bogo.
+static int is_right(const char *name, void (*loop)(u64 end), u32 limit) {
+    u32 waits = loop == waits_by_clock, more = 0, pairs = 0;
+    while (pairs < PAIRS && more < ENOUGH && pairs - more <= PAIRS - ENOUGH) {
+        for (u32 k = 0; k < 2; k++) losses[(pairs + k) % 2][pairs] = (u8)lost_in(loop, (pairs + k) % 2);
+        if (!waits && losses[0][pairs] < limit) return 1;
+        more += losses[0][pairs] > losses[1][pairs] + 10;
+        pairs++;
+    }
+    u32 sleeps = more >= ENOUGH;
+    if (waits == sleeps) {
+        if (!waits) say_losses(name, " loses as much with calls: the machine is busy, or bogo slows down both", pairs);
+        return 1;
+    }
+    say_losses(name, waits ? " doesn't sleep" : " is slowed down by bogo", pairs);
+    return 0;
 }
 
 static int clock_loops(void) {
+    trouble = 0;
     for (u32 i = 0; i < 64; i++) jobs[i].rounds = 50 + i * 8;
-    CHECK(lost_in(waits_by_clock, 1) > 60);
-    CHECK(lost_in(times_jobs, 0) < 10);
-    CHECK(lost_in(works_until, 0) < 10);
+    CHECK(is_right("waiting for a time", waits_by_clock, 10));
+    CHECK(is_right("jobs with a profiler", times_jobs, 10));
+    CHECK(is_right("work until a deadline", works_until, 10));
     jobs[0].rounds = 1;
-    CHECK(lost_in(works_until, 0) < 10);
-    for (u32 tries = 0;; tries++) {
-        CHECK(tries < 5);
-        CHECK(start(0, also_locks, 0));
-        u64 begin = last_read = read_clock();
-        lost = 0;
-        locks_and_unlocks(begin + CLOCK_TEST);
-        CHECK(join(1));
-        store(&spin_lock, 0);
-        if (lost * 5 < CLOCK_TEST) break;
-    }
+    CHECK(is_right("little work until a deadline", works_until, 10));
+    CHECK(is_right("a contested spin lock", locks_and_unlocks, 20));
+    CHECK(trouble == 0);
     return 1;
 }
 
@@ -506,10 +573,48 @@ static int many_threads(void) {
     return 1;
 }
 
+static u32 free_lock, mark, about_to_wait, enough;
+
+static void waits_again_and_again(void *argument) {
+    set_self(argument);
+    u32 me = self();
+    for (u32 round = 1;; round++) {
+        lock(&free_lock, me);
+        if (load(&enough)) break;
+        store(&about_to_wait, round);
+        wait_on(&mark, &free_lock, me, -1);
+        unlock(&free_lock, me);
+    }
+    unlock(&free_lock, me);
+}
+
+// A thread that waits on a condition variable must be marked there before its lock is free. Whoever takes the lock
+// then would otherwise see nobody waiting, and never wake it. Programs rarely hang from that, so this looks for the
+// moment itself: the lock is free, and there is no mark yet.
+static int marked_before_unlocked(void) {
+    u32 missed = 0;
+    enough = about_to_wait = 0;
+    CHECK(start(0, waits_again_and_again, 0));
+    u64 end = read_clock() + 300 * TICKS_PER_MILLISECOND;
+    for (u32 round = 1; !enough; round++) {
+        // It has the lock when it says so, and only its wait frees it.
+        while (load(&about_to_wait) != round) {}
+        while (load(&free_lock) != 0) {}
+        if (load(&mark) == 0) missed++;
+        // It is woken in any case, so nothing hangs.
+        while (load(&mark) == 0) {}
+        if (read_clock() >= end || missed) store(&enough, 1);
+        wake(&mark, 1);
+    }
+    CHECK(join(1));
+    CHECK(missed == 0);
+    return 1;
+}
+
 HIDDEN int fixture_entry(u64 zero, u32 handle) {
     static int (*volatile const tests[])(void) = {
         creation, properties, contention, conditions, wake_order, timeouts, events,
-        cancelling, address_waits, small_stacks, thread_local_regions, clock_loops, many_threads,
+        cancelling, address_waits, small_stacks, thread_local_regions, clock_loops, many_threads, marked_before_unlocked,
     };
     main_handle = handle;
     if (zero != 0) return 100;

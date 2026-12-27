@@ -56,6 +56,14 @@ fn due_after(due: u64, now: u64, interval: u32) -> u64 {
     start + TURN_NS * std.num.min(interval, MAX_TURNS).to_u64()
 }
 
+/// Which part of a texture a window's crop means, `.None` for all of it.
+fn part_shown(crop: [u32; 4], width: u32, height: u32) -> Option<gfx.Area> {
+    if crop[2] == 0 || crop[3] == 0 || crop == [0, 0, width, height] { return .None }
+    .Some(gfx.Area { x: crop[0], y: crop[1], width: crop[2], height: crop[3] })
+}
+
+fn lies_in(a: gfx.Area, width: u32, height: u32) -> bool { a.x < width && a.y < height && a.width <= width - a.x && a.height <= height - a.y }
+
 /// `nvnQueuePresentTexture(queue, window, index)`. Waits while the program is two frames ahead, and until
 /// the picture before was there as long as the program wants. Programs keep their speed that way, and the
 /// device's screen may be faster than the console's.
@@ -65,12 +73,16 @@ fn Call.present(c: Call) needs { Native } {
     if k >= w.made.count { return }
     let q = host.at<Queue>(c.arg(0)).read()
     let .Some(t) = host.at<Texture>(w.made.textures[k]).read().shape() else { return }
-    if w.crop != [0u32; 4] && w.crop != [0, 0, t.width, t.height] { c.missing(NOTE_WINDOW, 1) { "a window that shows a part of its textures: ${w.crop[2]} by ${w.crop[3]} at ${w.crop[0]}, ${w.crop[1]}" } }
+    let part = part_shown(w.crop, t.width, t.height)
+    if part is .Some(a) { if !lies_in(a, t.width, t.height) {
+        c.missing(NOTE_WINDOW, 1) { "a window that shows more than its textures: ${a.width} by ${a.height} at ${a.x}, ${a.y}" }
+        part = .None
+    } }
     let clock = host.host_of(c.guest).clock
     let now = host.clock_time(clock)
     if w.made.interval != 0 && w.due > now { host.sleep_on(clock, w.due - now) }
     w.due = due_after(w.due, now, w.made.interval)
-    let fence = switch.graphics.show(c.graphics(), gfx.Slice { texture: c.real_texture(t) }, host.at<Device>(q.device).read().upper_left == 0)
+    let fence = switch.graphics.show(c.graphics(), gfx.Slice { texture: c.real_texture(t) }, host.at<Device>(q.device).read().upper_left == 0, part)
     host.at<Queue>(c.arg(0)).write(Queue { fence, ..q })
     w.fences[k] = fence
     host.at<Window>(c.arg(1)).write(w)

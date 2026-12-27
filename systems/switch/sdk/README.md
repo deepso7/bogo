@@ -47,7 +47,7 @@ These have one fixed answer, as on a console in that state: one user called Play
 |---|---|---|
 | Operation mode, performance mode | 1, 1 | 0, 0 |
 | Default resolution, and Vulkan's surface | 1920 by 1080 | 1280 by 720 |
-| The controller, if the program knows every style | A whole one, as controller 1 | The console itself, 0x20 |
+| The controller, if the program knows every style | A whole one, as controller 1 | The console itself, 0x20, unless the program names the controllers it takes and leaves that out |
 | Touches | None, as on a television | From the app, in points of 1280 by 720, with the marks for the first and the last state of each |
 | The sound device that plays | The television | The console's speakers |
 

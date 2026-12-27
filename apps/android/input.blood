@@ -64,15 +64,29 @@ priv struct Input {
     unused: u32
     axes: Axes
     touches: [Touch; 10]
+    /// The same touches for `switch.sdk`, the oldest first.
+    contact_count: u32
+    last_number: i32
+    contacts: [Contact; 16]
 }
+
+/// A touch that began on the picture, until `switch.sdk` has been told of its start and its end. Android uses its own
+/// numbers, `pointer`, again at once. `lifted` is when the finger was lifted, or 0.
+@repr(C) @derive(Copy)
+priv struct Contact { pointer: i32, told: u32, lifted: u64, finger: switch.sdk.Finger }
+
+/// How many nanoseconds a touch waits, once it has ended, for the program to look. Taps on a loading screen shouldn't press
+/// what comes after it.
+priv const TAP_WAITS: u64 = 250_000_000
 
 /// -32767 to 32767, right and up positive. Triggers are 0 to 32767.
 @repr(C) @derive(Copy, Eq, Show)
 priv struct Axes { left_x: i32, left_y: i32, right_x: i32, right_y: i32, left_trigger: i32, right_trigger: i32 }
 
 priv const NO_TOUCH: Touch = Touch { used: 0, seen: 0, lifted: 0, id: 0, x: 0, y: 0 }
+priv const NO_CONTACT: Contact = Contact { pointer: 0, told: 0, lifted: 0, finger: switch.sdk.Finger { id: 0, x: 0, y: 0, marks: 0 } }
 priv const NO_AXES: Axes = Axes { left_x: 0, left_y: 0, right_x: 0, right_y: 0, left_trigger: 0, right_trigger: 0 }
-priv const NO_INPUT: Input = Input { keys: 0, from_axes: 0, fresh: 0, unused: 0, axes: NO_AXES, touches: [NO_TOUCH; 10] }
+priv const NO_INPUT: Input = Input { keys: 0, from_axes: 0, fresh: 0, unused: 0, axes: NO_AXES, touches: [NO_TOUCH; 10], contact_count: 0, last_number: 0, contacts: [NO_CONTACT; 16] }
 
 /// What the program gets: `struct input` in tests/fixtures/app.h.
 @repr(C) @derive(Copy)
@@ -133,6 +147,91 @@ priv fn lift_touch(mut i: Input, id: i32) {
         if t.used == 0 || t.lifted != 0 || t.id != id { continue }
         i.touches[n] = if t.seen != 0 { NO_TOUCH } else { Touch { lifted: 1, ..t } }
     }
+}
+
+/// What Android says about fingers. `places` are all of them, in pixels of the picture, and `pointer` is the one that came
+/// or went. False for news of another kind.
+priv fn follow_fingers(mut i: Input, news: i32, places: [Place], pointer: u64, picture: (u32, u32), now: u64) -> bool {
+    forget_taps(mut i, now)
+    match news {
+        // The first finger, or another one.
+        0 | 5 => {
+            let p = places[pointer]
+            hold_touch(mut i, p.id, p.x, p.y, true)
+            hold_contact(mut i, p, picture, true)
+        }
+        1 | 6 => {
+            hold_contact(mut i, places[pointer], picture, false)
+            lift_touch(mut i, places[pointer].id)
+            lift_contact(mut i, places[pointer].id, now)
+        }
+        2 => for p in places {
+            hold_touch(mut i, p.id, p.x, p.y, false)
+            hold_contact(mut i, p, picture, false)
+        }
+        // Android took the gesture for itself.
+        3 => for p in places {
+            lift_touch(mut i, p.id)
+            lift_contact(mut i, p.id, now)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A finger that leaves the picture stays at its edge.
+priv fn hold_contact(mut i: Input, p: Place, picture: (u32, u32), begins: bool) {
+    let (width, height) = (picture.0.to_i32(), picture.1.to_i32())
+    if width == 0 || height == 0 { return }
+    let x = std.num.max(std.num.min(p.x, width - 1), 0)
+    let y = std.num.max(std.num.min(p.y, height - 1), 0)
+    let (across, down) = (x * switch.sdk.SCREEN.0.to_i32() / width, y * switch.sdk.SCREEN.1.to_i32() / height)
+    for n in 0..i.contact_count.to_u64() {
+        let c = i.contacts[n]
+        if c.lifted != 0 || c.pointer != p.id { continue }
+        i.contacts[n].finger = switch.sdk.Finger { x: across, y: down, ..c.finger }
+        return
+    }
+    if !begins || (x, y) != (p.x, p.y) || i.contact_count == 16 { return }
+    i.last_number = if i.last_number == std.i32.MAX { 1 } else { i.last_number + 1 }
+    i.contacts[i.contact_count.to_u64()] = Contact { pointer: p.id, told: 0, lifted: 0, finger: switch.sdk.Finger { id: i.last_number, x: across, y: down, marks: 0 } }
+    i.contact_count += 1
+}
+
+priv fn lift_contact(mut i: Input, pointer: i32, now: u64) {
+    for n in 0..i.contact_count.to_u64() { if i.contacts[n].pointer == pointer && i.contacts[n].lifted == 0 { i.contacts[n].lifted = now } }
+}
+
+/// Drops touches that ended too long ago and that the program knows nothing of.
+priv fn forget_taps(mut i: Input, now: u64) {
+    let kept: u32 = 0
+    for n in 0..i.contact_count.to_u64() {
+        let c = i.contacts[n]
+        if c.told == 0 && c.lifted != 0 && now > c.lifted + TAP_WAITS { continue }
+        i.contacts[kept.to_u64()] = c
+        kept += 1
+    }
+    i.contact_count = kept
+}
+
+/// The oldest contacts, at most `room`. The others wait, so that nobody misses a start or an end.
+priv fn take_contacts(mut i: Input, room: u64, now: u64) -> Vec<switch.sdk.Finger> {
+    forget_taps(mut i, now)
+    let out: Vec<switch.sdk.Finger> = []
+    let kept: u32 = 0
+    for n in 0..i.contact_count.to_u64() {
+        let c = i.contacts[n]
+        if n < room {
+            let marks = if c.told == 0 { switch.sdk.TOUCH_STARTS } else if c.lifted != 0 { switch.sdk.TOUCH_ENDS } else { 0 }
+            out.push(switch.sdk.Finger { marks, ..c.finger })
+            if marks == switch.sdk.TOUCH_ENDS { continue }
+            c.told = 1
+        }
+        i.contacts[kept.to_u64()] = c
+        kept += 1
+    }
+    i.contact_count = kept
+    out
 }
 
 /// What `switch.sdk` gets. Its buttons have the order of ours.

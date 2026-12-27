@@ -38,7 +38,7 @@ A command that the driver lacks stops the run with its name, when it is called. 
 | Mapped memory | The kernel learns of it, so that a file can be read straight into it |
 | Pipelines | Made with our cache, whatever the program passes |
 | Debug callbacks | Accepted, never called, logged once |
-| Surface and swapchain | Ours: 1920 by 1080, 2 to 4 images, FIFO |
+| Surface and swapchain | Ours: 1920 by 1080, or 1280 by 720 with `Options.handheld`, 2 to 4 images, FIFO |
 
 ## Where checking ends
 
@@ -70,7 +70,6 @@ It is saved three seconds after the last new pipeline, or after thirty, and when
 - Queues of more than one family: copies use the program's first queue.
 - Protected memory, and sparse binding beyond passing it on.
 - `vkGetPhysicalDeviceFeatures2` and other `pNext` chains aren't filtered: a program sees what the driver says.
-- The undocked size, 1280 by 720.
 
 ## Tests
 

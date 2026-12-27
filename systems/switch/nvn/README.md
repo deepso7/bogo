@@ -129,7 +129,6 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 - Clears of some channels only, scaled or mirrored slices of volumes, shaders that read a stencil, copies between formats of whole numbers and of fractions.
 - Counters other than samples and times. They write zeros.
 - Vertices that stay for more than one instance, 8-bit indices, polygons drawn as lines, more than one viewport.
-- Windows that show a part of a texture.
 - Buffers of texels that don't start at a multiple of 256.
 
 `nvnTextureReadTexels` reads the program's memory. What the GPU drew is only there after a copy to a buffer, or another use of that memory: see `pkg/gfx`.

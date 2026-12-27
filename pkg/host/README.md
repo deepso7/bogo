@@ -57,7 +57,7 @@ A host function is a `@c_fn` that takes the guest's registers, the address of it
 
 ## Hints about speed
 
-In an app, `picture_done` tells Android how long the program's busiest thread worked for each picture, through `APerformanceHint`. The goal is 60 pictures a second. It measures processor time, which leaves out waiting. A device without these hints is noted in the log.
+In an app, `picture_done` tells Android how long the program's busiest thread worked for each picture, through `APerformanceHint`. The goal is the rate that the program asks for, which whoever shows the picture passes on. It measures processor time, which leaves out waiting. A device without these hints is noted in the log.
 
 ## The report
 

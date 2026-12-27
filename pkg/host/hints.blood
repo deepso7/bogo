@@ -13,9 +13,12 @@ priv struct Hints {
     /// Android's functions. `change` came a version later and may be 0.
     create: u64
     change: u64
+    aim: u64
     close: u64
     report: u64
     session: u64
+    /// How long the work of a picture may take, as Android knows it.
+    goal: u64
     pictures: u64
     /// Threads in the session.
     count: u64
@@ -26,13 +29,15 @@ priv struct Hints {
 /// report, and room for a list.
 priv const HINT_TIMES: u64 = 0x100
 priv const HINT_LIST: u64 = HINT_TIMES + 256 * 8
-priv const HINT_BYTES: u64 = HINT_LIST + 256 * 4
+/// Held while one of the threads that show pictures works with all this.
+priv const HINT_LOCK: u64 = HINT_LIST + 256 * 4
+priv const HINT_BYTES: u64 = HINT_LOCK + 64
 
 /// Asking for the time of every thread takes some microseconds, so it is done once for so many
 /// pictures.
 priv const PICTURES: u64 = 4
-/// Sixty pictures a second.
-priv const TARGET_NS: i64 = 16_666_667
+/// The time of one picture at sixty a second, as the console's screen shows them.
+pub const SCREEN_TURN: u64 = 16_666_667
 
 priv fn new_hints() -> u64 needs { Native } fails { Error } {
     let library = C.dlopen(c"libandroid.so", 2)
@@ -41,22 +46,41 @@ priv fn new_hints() -> u64 needs { Native } fails { Error } {
     let manager = Call.call(find, 0, 0, 0)
     if manager == 0 { return 0 }
     let hints = allocate(HINT_BYTES)?
+    let _ = C.mutex_init(hints + HINT_LOCK, 0)
     at<Hints>(hints).write(Hints {
-        manager, create: C.dlsym(library, c"APerformanceHint_createSession"), change: C.dlsym(library, c"APerformanceHint_setThreads")
+        manager, create: C.dlsym(library, c"APerformanceHint_createSession"), change: C.dlsym(library, c"APerformanceHint_setThreads"), aim: C.dlsym(library, c"APerformanceHint_updateTargetWorkDuration")
         close: C.dlsym(library, c"APerformanceHint_closeSession"), report: C.dlsym(library, c"APerformanceHint_reportActualWorkDuration")
-        session: 0, pictures: 0, count: 0, refused: 0
+        session: 0, goal: 0, pictures: 0, count: 0, refused: 0
     })
     hints
 }
 
-/// Call this whenever the program has shown a picture, from one thread at a time.
-pub fn picture_done(h: Host) needs { Native } {
+/// Call this whenever the program has shown a picture, from one thread at a time. `goal` is how long a picture may take
+/// at the rate that the program asks for.
+pub fn picture_done(h: Host, goal: u64) needs { Native } {
     count_picture(h, thread_time())
+    hint_picture(h, goal)
+}
+
+/// The same for a picture that something else counts, from any thread.
+pub fn hint_picture(h: Host, goal: u64) needs { Native } {
     if h.hints == 0 { return }
+    let _ = C.mutex_lock(h.hints + HINT_LOCK)
     let r = at<Hints>(h.hints).read()
+    if goal != r.goal { r.set_goal(goal) }
     r.pictures += 1
     if r.pictures % PICTURES == 0 && r.manager != 0 { report_work(h, mut r) }
     at<Hints>(h.hints).write(r)
+    let _ = C.mutex_unlock(h.hints + HINT_LOCK)
+}
+
+/// If Android can't change a session, the next pictures make a new one.
+priv fn Hints.set_goal(mut r: Hints, goal: u64) needs { Native } {
+    r.goal = goal
+    if r.session == 0 || r.aim != 0 && Call.call(r.aim, r.session, goal, 0) & 0xFFFF_FFFF == 0 { return }
+    let _ = Call.call(r.close, r.session, 0, 0)
+    r.session = 0
+    r.count = 0
 }
 
 priv fn report_work(h: Host, mut r: Hints) needs { Native } {
@@ -87,9 +111,9 @@ priv fn follow_threads(h: Host, mut r: Hints) needs { Native } {
     let first = r.session == 0
     if r.session != 0 && r.change != 0 && Call.call(r.change, r.session, list, r.count) & 0xFFFF_FFFF == 0 { return }
     if r.session != 0 { let _ = Call.call(r.close, r.session, 0, 0) }
-    r.session = Call.call4(r.create, r.manager, list, r.count, TARGET_NS.to_u64())
+    r.session = Call.call4(r.create, r.manager, list, r.count, r.goal)
     if r.session != 0 {
-        if first { say(h, "speed: Android gets hints about ${r.count} threads") }
+        if first { say(h, "speed: Android gets hints about ${r.count} threads, for ${(SECOND + r.goal / 2) / std.num.max(r.goal, 1)} pictures a second") }
         return
     }
     // Once may be because a thread has just ended.

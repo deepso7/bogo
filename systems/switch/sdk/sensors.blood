@@ -1,5 +1,5 @@
 /// What isn't a button: the touch screen, motion, a keyboard and a mouse. On a television nobody can
-/// touch the console's screen, and the program always hears that it is on one. The controller lies still.
+/// touch the console's screen, so touches only count if the console is handheld. The controller lies still.
 /// Layouts by libnx's `hid.h`.
 namespace switch.sdk
 
@@ -18,9 +18,10 @@ struct Motion {
 }
 
 @derive(Copy)
-enum SensorCall { Touch(u64), TouchMany(u64), Motion, Keyboard, Nothing }
+enum SensorCall { StartTouch, Touch(u64), TouchMany(u64), Motion, Keyboard, Nothing }
 
-const SENSOR_CALLS: [(str, SensorCall); 7] = [
+const SENSOR_CALLS: [(str, SensorCall); 8] = [
+    ("_ZN2nn3hid21InitializeTouchScreenEv", .StartTouch)
     ("_ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE", .Touch(1)), ("_ZN2nn3hid19GetTouchScreenStateILm16EEEvPNS0_16TouchScreenStateIXT_EEE", .Touch(16))
     ("_ZN2nn3hid20GetTouchScreenStatesILm1EEEiPNS0_16TouchScreenStateIXT_EEEi", .TouchMany(1)), ("_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi", .TouchMany(16))
     ("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE", .Motion)
@@ -29,8 +30,12 @@ const SENSOR_CALLS: [(str, SensorCall); 7] = [
 
 fn Call.sensors(c: Call, what: SensorCall) -> u64 needs { host.Native } {
     match what {
-        .Touch(fingers) => c.no_touch(fingers)
-        .TouchMany(fingers) => if c.arg32(1).to_i32() > 0 && c.no_touch(fingers) == SUCCESS { 1 } else { 0 }
+        .StartTouch => {
+            if !c.handheld() { c.once("on a television there is no touch screen") }
+            SUCCESS
+        }
+        .Touch(fingers) => c.touches(fingers)
+        .TouchMany(fingers) => if c.arg32(1).to_i32() > 0 && c.touches(fingers) == SUCCESS { 1 } else { 0 }
         .Motion => c.stillness()
         // A sample and nothing pressed.
         .Keyboard => c.give(0, [c.sample(), 0, 0, 0, 0, 0])
@@ -38,12 +43,59 @@ fn Call.sensors(c: Call, what: SensorCall) -> u64 needs { host.Native } {
     }
 }
 
+/// A finger in points of the console's screen, `SCREEN`. Each touch has an `id` of its own.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Finger { pub id: i32, pub x: i32, pub y: i32, pub marks: u32 }
+
+/// Every touch is told of with the first of these marks once, and at last with the second, where the finger was lifted. Some
+/// programs only act on that.
+pub const TOUCH_STARTS: u32 = 1
+pub const TOUCH_ENDS: u32 = 2
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Touches { pub count: u32, pub fingers: [Finger; 16] }
+
+pub const NO_TOUCHES: Touches = Touches { count: 0, fingers: [Finger { id: 0, x: 0, y: 0, marks: 0 }; 16] }
+
+/// What the last look found. The app tells of each start and end once, and the program may ask in several places for each
+/// of its pictures. `room` is for how many fingers it asked at most.
+@repr(C) @derive(Copy, Eq, Show)
+struct Look { sample: u64, room: u64, touches: Touches }
+
+/// `nn::hid::TouchState`, for a finger without a size.
+@repr(C) @derive(Copy, Eq, Show)
+struct TouchState { since_last: i64, attributes: u32, id: i32, x: i32, y: i32, width: i32, height: i32, angle: i32, unused: u32 }
+
 /// The number of a sample and how many fingers there are, then 40 bytes for each that there could be.
-priv fn Call.no_touch(c: Call, fingers: u64) -> u64 needs { host.Native } {
+priv fn Call.touches(c: Call, fingers: u64) -> u64 needs { host.Native } {
     let bytes = 16 + fingers * 40
     if !host.can_write(c.guest, c.arg(0), bytes) { return c.bad_pointer() }
     let _ = host.C.set(c.arg(0), 0, bytes)
-    c.give(0, c.sample())
+    let look = c.look_at_fingers(c.sample(), fingers)
+    let count = std.num.min(look.touches.count.to_u64(), fingers)
+    for n in 0..count {
+        let f = look.touches.fingers[n]
+        let _ = c.put(c.arg(0) + 16 + n * 40, TouchState { since_last: 0, attributes: f.marks, id: f.id, x: f.x, y: f.y, width: 0, height: 0, angle: 0, unused: 0 })
+    }
+    c.give(0, [look.sample, count])
+}
+
+/// Whoever comes with an older sample than another thread before it gets that thread's.
+fn Call.look_at_fingers(c: Call, sample: u64, room: u64) -> Look needs { host.Native } {
+    if !c.handheld() || c.s.devices.touch == 0 { return Look { sample, room, touches: NO_TOUCHES } }
+    let _ = host.C.mutex_lock(c.s.touch_lock)
+    let place = host.at<Look>(c.s.look)
+    let l = place.read()
+    if sample > l.sample {
+        l.sample = sample
+        l.room = std.num.max(l.room, room)
+        place.write(l)
+        // The touches come after the two numbers.
+        let _ = host.Call.call(c.s.devices.touch, c.s.devices.data, c.s.look + 16, l.room)
+    }
+    let out = place.read()
+    let _ = host.C.mutex_unlock(c.s.touch_lock)
+    out
 }
 
 priv const MOST_SAMPLES: u64 = 16

@@ -71,9 +71,13 @@ priv struct Input {
 }
 
 /// A touch that began on the picture, until `switch.sdk` has been told of its start and its end. Android uses its own
-/// numbers, `pointer`, again at once.
+/// numbers, `pointer`, again at once. `lifted` is when the finger was lifted, or 0.
 @repr(C) @derive(Copy)
-priv struct Contact { pointer: i32, told: u32, lifted: u32, finger: switch.sdk.Finger }
+priv struct Contact { pointer: i32, told: u32, lifted: u64, finger: switch.sdk.Finger }
+
+/// How many nanoseconds a touch waits, once it has ended, for the program to look. Taps on a loading screen shouldn't press
+/// what comes after it.
+priv const TAP_WAITS: u64 = 250_000_000
 
 /// -32767 to 32767, right and up positive. Triggers are 0 to 32767.
 @repr(C) @derive(Copy, Eq, Show)
@@ -147,7 +151,8 @@ priv fn lift_touch(mut i: Input, id: i32) {
 
 /// What Android says about fingers. `places` are all of them, in pixels of the picture, and `pointer` is the one that came
 /// or went. False for news of another kind.
-priv fn follow_fingers(mut i: Input, news: i32, places: [Place], pointer: u64, picture: (u32, u32)) -> bool {
+priv fn follow_fingers(mut i: Input, news: i32, places: [Place], pointer: u64, picture: (u32, u32), now: u64) -> bool {
+    forget_taps(mut i, now)
     match news {
         // The first finger, or another one.
         0 | 5 => {
@@ -158,7 +163,7 @@ priv fn follow_fingers(mut i: Input, news: i32, places: [Place], pointer: u64, p
         1 | 6 => {
             hold_contact(mut i, places[pointer], picture, false)
             lift_touch(mut i, places[pointer].id)
-            lift_contact(mut i, places[pointer].id)
+            lift_contact(mut i, places[pointer].id, now)
         }
         2 => for p in places {
             hold_touch(mut i, p.id, p.x, p.y, false)
@@ -167,7 +172,7 @@ priv fn follow_fingers(mut i: Input, news: i32, places: [Place], pointer: u64, p
         // Android took the gesture for itself.
         3 => for p in places {
             lift_touch(mut i, p.id)
-            lift_contact(mut i, p.id)
+            lift_contact(mut i, p.id, now)
         }
         _ => return false
     }
@@ -193,12 +198,25 @@ priv fn hold_contact(mut i: Input, p: Place, picture: (u32, u32), begins: bool) 
     i.contact_count += 1
 }
 
-priv fn lift_contact(mut i: Input, pointer: i32) {
-    for n in 0..i.contact_count.to_u64() { if i.contacts[n].pointer == pointer { i.contacts[n].lifted = 1 } }
+priv fn lift_contact(mut i: Input, pointer: i32, now: u64) {
+    for n in 0..i.contact_count.to_u64() { if i.contacts[n].pointer == pointer && i.contacts[n].lifted == 0 { i.contacts[n].lifted = now } }
+}
+
+/// Drops touches that ended too long ago and that the program knows nothing of.
+priv fn forget_taps(mut i: Input, now: u64) {
+    let kept: u32 = 0
+    for n in 0..i.contact_count.to_u64() {
+        let c = i.contacts[n]
+        if c.told == 0 && c.lifted != 0 && now > c.lifted + TAP_WAITS { continue }
+        i.contacts[kept.to_u64()] = c
+        kept += 1
+    }
+    i.contact_count = kept
 }
 
 /// The oldest contacts, at most `room`. The others wait, so that nobody misses a start or an end.
-priv fn take_contacts(mut i: Input, room: u64) -> Vec<switch.sdk.Finger> {
+priv fn take_contacts(mut i: Input, room: u64, now: u64) -> Vec<switch.sdk.Finger> {
+    forget_taps(mut i, now)
     let out: Vec<switch.sdk.Finger> = []
     let kept: u32 = 0
     for n in 0..i.contact_count.to_u64() {

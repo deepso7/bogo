@@ -358,8 +358,11 @@ test "news about the focus comes once, and only when it is wanted" {
 }
 
 test "the one controller takes the style that the program likes best" {
-    assert style_of(7, 0) == STYLE_FULL && style_of(7, 0x20) == 0 && style_of(7, 1) == 0
-    assert style_of(6, 0) == STYLE_DUAL && style_of(2, 0) == 0 && style_of(2, 0x20) == STYLE_HANDHELD && style_of(0, 0) == 0
+    assert style_of(7, 0, false) == STYLE_FULL && style_of(7, 0x20, false) == 0 && style_of(7, 1, false) == 0
+    assert style_of(6, 0, false) == STYLE_DUAL && style_of(2, 0, false) == 0 && style_of(2, 0x20, false) == STYLE_HANDHELD && style_of(0, 0, false) == 0
+    // A console in somebody's hands comes first, if the program knows that style.
+    assert style_of(7, 0x20, true) == STYLE_HANDHELD && style_of(7, 0, true) == 0 && style_of(7, 1, true) == 0
+    assert style_of(5, 0, true) == STYLE_FULL && style_of(4, 0, true) == STYLE_DUAL && style_of(5, 0x20, true) == 0 && style_of(0, 0x20, true) == 0
     assert stick_buttons(0, 0) == 0 && stick_buttons(-32767, 32767) == 3 && stick_buttons(32767, -32767) == 12 && stick_buttons(0x4000, 0) == 0
     let zero: f32 = 0.0
     assert thousandths(zero / zero) == 0 && thousandths(-1.0) == 0 && thousandths(0.25) == 250 && thousandths(1.0e30) == 1000
@@ -501,4 +504,109 @@ test "how far the clock is ahead doesn't depend on when somebody looks" {
 
 test "a language says where the console is from" {
     assert region_for("ja") == 0 && region_for("en-US") == 1 && region_for("en-GB") == 2 && region_for("de") == 2 && region_for("ko") == 4
+}
+
+// Docked and handheld
+
+/// Two fingers on a picture of 1920 by 1080 and one beside it. Each time it is asked, the first has moved on.
+@c_fn("bogo_sdk_test_touch")
+priv fn test_touch(_data: u64, mut t: Touches) {
+    t.count = 3
+    t.width = 1920
+    t.height = 1080
+    t.fingers[0] = Finger { id: 4, x: t.fingers[0].x + 960, y: 540 }
+    t.fingers[1] = Finger { id: 5, x: -3, y: 20 }
+    t.fingers[2] = Finger { id: 6, x: 1919, y: 1079 }
+}
+
+/// All memory is the program's.
+@c_fn("bogo_sdk_test_allow")
+priv fn allow_all(_data: u64, _at: u64, _size: u64) -> u64 { 1 }
+
+shareable extern service TestTouch {
+    @c_symbol("bogo_sdk_test_touch") fn touch() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_sdk_test_allow") fn allow() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+}
+
+/// Calls functions as a program does, by their names.
+priv struct Asker { s: Fixed, guest: u64, x: u64 }
+
+priv fn new_asker(handheld: bool) -> Asker needs { host.Native, host.Entry, TestTouch } fails { host.Error } {
+    let s = new_sdk(Options { handheld, devices: Devices { touch: TestTouch.touch().raw(), ..NO_DEVICES } })?
+    let guest = host.allocate(image.HOST_PAGE)?
+    let h = host.new_host(host.Options { functions: [] })?
+    let known = host.at<host.Host>(h).read()
+    host.at<host.Host>(h).write(host.Host { system: host.System { allows: TestTouch.allow().raw(), ..known.system }, ..known })
+    host.at<u64>(guest).write(h)
+    Asker { s: fixed_at(s.address), guest, x: guest + 0x400 }
+}
+
+priv fn Asker.with(a: Asker, arguments: [u64]) -> Call needs { std.Unsafe } {
+    for k in 0..arguments.len() { host.at<u64>(a.x).write_at(k, arguments[k]) }
+    Call { s: a.s, guest: a.guest, host: host.host_of(a.guest), x: a.x, function: 0 }
+}
+
+test "all the answers say the same about where the console is" {
+    provide { host.C, host.Entry, std.Unsafe, TestTouch, Entry } { provide { host.Call } {
+        for (handheld, size, id) in [(false, (1920u32, 1080u32), 0u32), (true, (1280, 720), 0x20)] {
+            let a = new_asker(handheld)?
+            let (out, ids) = (a.x + 0x800, a.x + 0x700)
+            assert a.with([]).applet(.OperationMode) == flag(!handheld) && a.with([]).applet(.PerformanceMode) == flag(!handheld)
+            assert a.with([out, out + 4]).applet(.Resolution) == SUCCESS && host.at<[u32; 2]>(out).read() == [size.0, size.1]
+            // What a program asks of either mode doesn't depend on the one it is in.
+            assert a.with([0]).applet(.Performance) == 0x2_0003 && a.with([1]).applet(.Performance) == 0x1_0001
+            // It never changes while the program runs, so there is no news.
+            assert a.with([1]).applet(.SetNews) == SUCCESS && a.with([out]).applet(.TryPop) == 0
+            assert a.with([7]).controllers(.SetStyles) == SUCCESS
+            for other in [0u32, 1, 0x20] {
+                host.at<u32>(ids).write(other)
+                let style = if other != id { 0 } else if handheld { STYLE_HANDHELD } else { STYLE_FULL }
+                assert a.with([ids]).controllers(.Style) == style.to_u64()
+                assert a.with([out, ids]).controllers(.State(STYLE_HANDHELD)) == SUCCESS
+                assert host.at<PadState>(out).read().attributes != 0 == (handheld && other == id)
+            }
+            assert a.with([out]).system(.ControllerWindow) == SUCCESS && host.at<[u32; 2]>(out).read() == [1, id]
+        }
+    } }
+}
+
+test "fingers are in points of the console's screen, and only a handheld console has one" {
+    provide { host.C, host.Entry, std.Unsafe, TestTouch } { provide { host.Call } {
+        for handheld in [false, true] {
+            let a = new_asker(handheld)?
+            let out = a.x + 0x800
+            assert a.with([out]).sensors(.Touch(16)) == SUCCESS
+            let count = host.at<u64>(out + 8).read()
+            let f = host.at<[TouchState; 2]>(out + 16).read()
+            assert count == (if handheld { 2 } else { 0 })
+            if handheld {
+                assert (f[0].id, f[0].x, f[0].y) == (4, 640, 360) && (f[1].id, f[1].x, f[1].y) == (6, 1279, 719)
+                // Everyone who looks at the same moment gets the same. The app is asked again for the next.
+                let c = a.with([out])
+                assert c.look_at_fingers(7) == c.look_at_fingers(7) && c.look_at_fingers(7) != c.look_at_fingers(8)
+            }
+            // No more than there is room for.
+            host.at<u64>(out + 56).write(77)
+            assert a.with([out, 1]).sensors(.TouchMany(1)) == 1 && host.at<u64>(out + 8).read() == flag(handheld) && host.at<u64>(out + 56).read() == 77
+        }
+        assert on_screen(Touches { count: 99, ..NO_TOUCHES }).is_empty()
+    } }
+}
+
+priv fn finger(id: i32, x: i32, attributes: u32) -> TouchState { TouchState { since_last: 0, attributes, id, x, y: 5, width: 0, height: 0, angle: 0, unused: 0 } }
+
+test "a touch says when it starts, and once more when it has ended" {
+    let states: Vec<TouchState> = []
+    // Two fingers at different times. Both are replaced by a third between two looks.
+    let looks: Vec<(Vec<TouchState>, Vec<TouchState>)> = [
+        ([finger(1, 10, 0)], [finger(1, 10, TOUCH_STARTS)])
+        ([finger(1, 11, 0), finger(2, 20, 0)], [finger(1, 11, 0), finger(2, 20, TOUCH_STARTS)])
+        ([finger(3, 30, 0)], [finger(3, 30, TOUCH_STARTS), finger(1, 11, TOUCH_ENDS), finger(2, 20, TOUCH_ENDS)])
+        ([], [finger(3, 30, TOUCH_ENDS)]), ([], [])
+        ([finger(3, 31, 0)], [finger(3, 31, TOUCH_STARTS)])
+    ]
+    for (now, want) in looks {
+        states = next_states(states, now)
+        assert states == want
+    }
 }

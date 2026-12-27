@@ -58,6 +58,8 @@ With `"start_incomplete": true` a program starts even if it needs functions that
 
 With `"silent": true` a program plays its sound as always, but nobody hears it. That is for tests: the device's volume stays as it is.
 
+With `"handheld": true` a program hears that the console is in somebody's hands instead of on a television, and many draw fewer pixels then: 1280 by 720 instead of 1920 by 1080. It can use the touch screen then, too. See "Docked or handheld" in `systems/switch/sdk`.
+
 Sound goes out in the device's own bursts, with an exclusive stream where the device allows one. Its buffer starts at two bursts and grows by one whenever it runs empty. What runs empty in the first half second after a start or a pause doesn't count for that: a device counts a gap for each pause, and the delay would grow with every one. A buffer that has grown stays as large for as long as its stream lives, even if one short stall was the reason: trying a smaller one could be heard. At each pause the log says how large the buffer is, how often the device ran out in all, and how long after it last went on that first happened, in milliseconds of sound.
 
 Programs that draw with the GPU use `systems/switch/graphics` instead, which has the window from their first `bogo_gfx_present` on. `bogo_video_present` then answers -1.

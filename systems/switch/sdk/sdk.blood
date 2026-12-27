@@ -28,9 +28,11 @@ pub struct Devices {
     pub gaps: u64
     /// `(data, low, high)`: how strongly to shake, from 0 to 1000, until the next call.
     pub vibrate: u64
+    /// `(data, touches)`: writes the `Touches` there are now.
+    pub touch: u64
 }
 
-pub const NO_DEVICES: Devices = Devices { data: 0, play: 0, queued: 0, gaps: 0, vibrate: 0 }
+pub const NO_DEVICES: Devices = Devices { data: 0, play: 0, queued: 0, gaps: 0, vibrate: 0, touch: 0 }
 
 pub struct Options {
     /// The program's files, and its saves. Empty for none. They are opened when the program asks.
@@ -41,6 +43,9 @@ pub struct Options {
     /// The time zone's place, such as "Europe/Berlin".
     pub zone: str = "UTC"
     pub devices: Devices = NO_DEVICES
+    /// Whether the program hears that the console is in somebody's hands instead of on a television. It stays
+    /// what it is while the program runs.
+    pub handheld: bool = false
     /// Without them a program that plays a movie stops.
     pub decoders: switch.movies.Decoders = switch.movies.NO_DECODERS
 }
@@ -66,6 +71,9 @@ struct Fixed {
     sound_lock: u64
     /// Held while the font is read.
     font_lock: u64
+    /// Guards the `Look`, also while the app is asked.
+    touch_lock: u64
+    look: u64
     font: u64
     state: u64
     files: u64
@@ -89,6 +97,8 @@ struct Fixed {
     language: u64
     zone: u64
     devices: Devices
+    /// 1 or 0.
+    handheld: u32
     /// The number of the steady clock; see time.blood.
     clock_source: [u64; 2]
     // From `connect`.
@@ -123,17 +133,17 @@ pub fn new_sdk(o: Options) -> System needs { host.C, std.Unsafe } fails { host.E
     // The low bits of the address say which function was called; see `functions`.
     let page = image.align_up(host.allocate(image.HOST_PAGE * 4)?, image.HOST_PAGE)
     let locks = page + 0x800
-    for n in 0..6u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
+    for n in 0..7u64 { let _ = host.C.mutex_init(locks + n * 64, 0) }
     let bell = locks + 0x200
     let _ = host.C.sem_init(bell, 0, 0)
     let _ = host.C.sem_init(bell + 64, 0, 0)
     let line = switch.audio.new_line(switch.audio.Output { data: o.devices.data, play: o.devices.play, queued: o.devices.queued, gaps: o.devices.gaps }, locks + 192)?
     let s = Fixed {
-        lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, settle_lock: locks + 256, font_lock: locks + 320, bell, committed: bell + 64
-        font: host.allocate(std.mem.size_of<Font>())?, state: page + STATE_PLACE, files: host.allocate(std.mem.size_of<Files>())?, missing: host.allocate(std.mem.size_of<Missing>())?, sound: host.allocate(std.mem.size_of<Sound>())?, line, audio: switch.audio.new_audio(line, bell)?, movies: switch.movies.new_movies(o.decoders)?
+        lock: locks, files_lock: locks + 64, save_lock: locks + 128, sound_lock: locks + 192, settle_lock: locks + 256, font_lock: locks + 320, touch_lock: locks + 384, look: host.allocate(std.mem.size_of<Look>())?, bell, committed: bell + 64
+        font: host.allocate(std.mem.size_of<Font>())?, state: page + STATE_PLACE, files: host.allocate(std.mem.size_of<Files>())?, missing: host.allocate(std.mem.size_of<Missing>())?, sound: host.allocate(std.mem.size_of<Sound>())?, line, audio: switch.audio.new_audio(line, bell, o.handheld)?, movies: switch.movies.new_movies(o.decoders)?
         polls: host.allocate(host.MAX_THREADS * std.mem.size_of<Poll>())?
         page: image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE), told: page + image.HOST_PAGE
-        rom: store_text(o.rom)?, save: store_text(o.save)?, language: store_text(o.language)?, zone: store_text(o.zone)?, devices: o.devices
+        rom: store_text(o.rom)?, save: store_text(o.save)?, language: store_text(o.language)?, zone: store_text(o.zone)?, devices: o.devices, handheld: if o.handheld { 1 } else { 0 }
         clock_source: boot_source(), host: 0, began: 0, create_event: 0, writing_end: 0
     }
     host.at<Fixed>(page).write(s)
@@ -155,6 +165,7 @@ pub fn connect(s: System, p: host.Program) needs { host.Native, Entry } fails { 
         host: p.host, began: host.clock_time(host.at<host.Host>(p.host).read().clock), create_event: p.exports.lookup(CREATE_EVENT) ?? 0, writing_end: p.exports.lookup(WRITING_END) ?? 0
         ..fixed_at(s.address)
     })
+    if fixed_at(s.address).handheld != 0 { host.say(host.at<host.Host>(p.host).read(), "sdk: the program hears that the console is handheld, with a screen of 1280 by 720") }
     switch.audio.connect(fixed_at(s.address).audio, p)
     switch.movies.connect(fixed_at(s.address).movies, p, Entry.movie_decode().raw())
     start_threads(s)?
@@ -312,6 +323,9 @@ fn Call.bad_pointer(c: Call) -> u64 needs { host.Native } {
     c.once("a pointer the program passed can't be used, at ${host.call_place(c.host, back)}")
     BAD_POINTER
 }
+
+/// Whether the console is in somebody's hands. Everything that tells the program so asks here.
+fn Call.handheld(c: Call) -> bool { c.s.handheld != 0 }
 
 fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
 

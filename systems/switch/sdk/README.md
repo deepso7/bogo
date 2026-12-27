@@ -37,7 +37,21 @@ Each file has a table of linker names and an `enum`, and a `match` answers each.
 
 These do what they say: files, saves, folders, the controller, vibration if the device has it, sound, news about focus, clocks and dates, random numbers, the language.
 
-These have one fixed answer, as on a console in that state: docked, 1920 by 1080, more performance; one user called Player; no network, no sockets, no microphone, no add-ons, no other modules, no local wireless, no amiibo reader, no friends, no album. The controller lies still, and nobody can touch the screen, as on a television. No name counts as a bad word. The system's own windows, such as the keyboard, can't be opened. A program that asks for a socket, a module or a clock speed is noted in the log once.
+These have one fixed answer, as on a console in that state: one user called Player; no network, no sockets, no microphone, no add-ons, no other modules, no local wireless, no amiibo reader, no friends, no album. The controller lies still. No name counts as a bad word. The system's own windows, such as the keyboard, can't be opened. A program that asks for a socket, a module or a clock speed is noted in the log once.
+
+## Docked or handheld
+
+`Options.handheld` says where the program hears that the console is, for the whole run. So there is never news about a change.
+
+| The program asks for | Docked, the usual | Handheld |
+|---|---|---|
+| Operation mode, performance mode | 1, 1 | 0, 0 |
+| Default resolution, and Vulkan's surface | 1920 by 1080 | 1280 by 720 |
+| The controller, if the program knows every style | A whole one, as controller 1 | The console itself, 0x20 |
+| Touches | None, as on a television | From the app, in points of 1280 by 720, with the marks for the first and the last state of each |
+| The sound device that plays | The television | The console's speakers |
+
+`switch.audio` and `switch.vulkan` have the same option, and `new_sdk` passes it on to sound. How many pixels a program then draws is up to the program. The performance configuration is asked for by mode, so it is the same in both. Homebrew that talks to `systems/switch/services` always hears handheld.
 
 Everything in `STAND_INS` and `offline.blood` does nothing. The log says so once for each function, and why that is all right.
 

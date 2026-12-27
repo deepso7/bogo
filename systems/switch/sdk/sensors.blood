@@ -43,83 +43,57 @@ fn Call.sensors(c: Call, what: SensorCall) -> u64 needs { host.Native } {
     }
 }
 
-const MAX_FINGERS: u64 = 10
-
-/// A finger on the picture, in its pixels, or beside it.
+/// A finger in points of the console's screen, `SCREEN`. Each touch has an `id` of its own.
 @repr(C) @derive(Copy, Eq, Show)
-pub struct Finger { pub id: i32, pub x: i32, pub y: i32 }
+pub struct Finger { pub id: i32, pub x: i32, pub y: i32, pub marks: u32 }
 
-/// `width` and `height` are the picture's, in the same pixels.
+/// Every touch is told of with the first of these marks once, and at last with the second, where the finger was lifted. Some
+/// programs only act on that.
+pub const TOUCH_STARTS: u32 = 1
+pub const TOUCH_ENDS: u32 = 2
+
 @repr(C) @derive(Copy, Eq, Show)
-pub struct Touches { pub count: u32, pub width: u32, pub height: u32, pub fingers: [Finger; 10] }
+pub struct Touches { pub count: u32, pub fingers: [Finger; 16] }
 
-pub const NO_TOUCHES: Touches = Touches { count: 0, width: 0, height: 0, fingers: [Finger { id: 0, x: 0, y: 0 }; 10] }
+pub const NO_TOUCHES: Touches = Touches { count: 0, fingers: [Finger { id: 0, x: 0, y: 0, marks: 0 }; 16] }
 
-/// What the last look found. The app forgets a quick tap once it has told us of it, and the program may ask in several
-/// places for each of its pictures.
-@repr(C) @derive(Copy)
-struct Look { sample: u64, touches: Touches, count: u64, states: [TouchState; 10] }
+/// What the last look found. The app tells of each start and end once, and the program may ask in several places for each
+/// of its pictures. `room` is for how many fingers it asked at most.
+@repr(C) @derive(Copy, Eq, Show)
+struct Look { sample: u64, room: u64, touches: Touches }
 
 /// `nn::hid::TouchState`, for a finger without a size.
 @repr(C) @derive(Copy, Eq, Show)
 struct TouchState { since_last: i64, attributes: u32, id: i32, x: i32, y: i32, width: i32, height: i32, angle: i32, unused: u32 }
-
-/// The first and the last state of a touch have these. Some programs only act on the last one.
-const TOUCH_STARTS: u32 = 1
-const TOUCH_ENDS: u32 = 2
-
-priv fn has_finger(states: [TouchState], id: i32) -> bool {
-    for s in states { if s.id == id { return true } }
-    false
-}
-
-/// What the program hears after `before`, now that these fingers are there. One that is gone is there once more, where it was.
-fn next_states(before: [TouchState], now: [TouchState]) -> Vec<TouchState> {
-    let held: Vec<TouchState> = [s for s in before if s.attributes & TOUCH_ENDS == 0]
-    let out: Vec<TouchState> = [TouchState { attributes: if has_finger(held, n.id) { 0 } else { TOUCH_STARTS }, ..n } for n in now]
-    for s in held { if !has_finger(now, s.id) && out.len() < MAX_FINGERS { out.push(TouchState { attributes: TOUCH_ENDS, ..s }) } }
-    out
-}
-
-/// Those on the picture, in points of the console's screen, whatever size the picture has.
-fn on_screen(t: Touches) -> Vec<TouchState> {
-    let out: Vec<TouchState> = []
-    for f in t.fingers[..std.num.min(t.count.to_u64(), MAX_FINGERS)] {
-        if f.x < 0 || f.y < 0 || f.x.to_u32() >= t.width || f.y.to_u32() >= t.height { continue }
-        let (x, y) = (f.x.to_u64() * SCREEN.0.to_u64() / t.width.to_u64(), f.y.to_u64() * SCREEN.1.to_u64() / t.height.to_u64())
-        out.push(TouchState { since_last: 0, attributes: 0, id: f.id, x: x.to_i32(), y: y.to_i32(), width: 0, height: 0, angle: 0, unused: 0 })
-    }
-    out
-}
 
 /// The number of a sample and how many fingers there are, then 40 bytes for each that there could be.
 priv fn Call.touches(c: Call, fingers: u64) -> u64 needs { host.Native } {
     let bytes = 16 + fingers * 40
     if !host.can_write(c.guest, c.arg(0), bytes) { return c.bad_pointer() }
     let _ = host.C.set(c.arg(0), 0, bytes)
-    let sample = c.sample()
-    let there = c.look_at_fingers(sample)
-    let count = std.num.min(there.len(), fingers)
-    for n in 0..count { let _ = c.put(c.arg(0) + 16 + n * 40, there[n]) }
-    c.give(0, [sample, count])
+    let look = c.look_at_fingers(c.sample(), fingers)
+    let count = std.num.min(look.touches.count.to_u64(), fingers)
+    for n in 0..count {
+        let f = look.touches.fingers[n]
+        let _ = c.put(c.arg(0) + 16 + n * 40, TouchState { since_last: 0, attributes: f.marks, id: f.id, x: f.x, y: f.y, width: 0, height: 0, angle: 0, unused: 0 })
+    }
+    c.give(0, [look.sample, count])
 }
 
-fn Call.look_at_fingers(c: Call, sample: u64) -> Vec<TouchState> needs { host.Native } {
-    if !c.handheld() || c.s.devices.touch == 0 { return [] }
+/// Whoever comes with an older sample than another thread before it gets that thread's.
+fn Call.look_at_fingers(c: Call, sample: u64, room: u64) -> Look needs { host.Native } {
+    if !c.handheld() || c.s.devices.touch == 0 { return Look { sample, room, touches: NO_TOUCHES } }
     let _ = host.C.mutex_lock(c.s.touch_lock)
-    let look = host.at<Look>(c.s.look)
-    if look.read().sample != sample {
-        // The touches come after the number.
-        let _ = host.Call.call(c.s.devices.touch, c.s.devices.data, c.s.look + 8, 0)
-        let l = look.read()
-        let states = next_states(l.states[..l.count], on_screen(l.touches))
+    let place = host.at<Look>(c.s.look)
+    let l = place.read()
+    if sample > l.sample {
         l.sample = sample
-        l.count = states.len()
-        for k in 0..l.count { l.states[k] = states[k] }
-        look.write(l)
+        l.room = std.num.max(l.room, room)
+        place.write(l)
+        // The touches come after the two numbers.
+        let _ = host.Call.call(c.s.devices.touch, c.s.devices.data, c.s.look + 16, l.room)
     }
-    let l = look.read()
-    let out: Vec<TouchState> = [l.states[k] for k in 0..l.count]
+    let out = place.read()
     let _ = host.C.mutex_unlock(c.s.touch_lock)
     out
 }

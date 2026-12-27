@@ -79,7 +79,7 @@ shareable extern service Callbacks {
     @c_symbol("bogo_app_thread") fn run() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_sound_thread") fn sound() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_motor_thread") fn motor() -> std.ffi.CFn<fn(u64) -> u64>
-    @c_symbol("bogo_app_take_touch") fn take_touch() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_app_take_touch") fn take_touch() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("bogo_app_take_sound") fn take_sound() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_app_count_gaps") fn count_gaps() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_app_count_sound") fn count_sound() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
@@ -482,24 +482,18 @@ priv fn handle_motion(a: App, event: u64) -> bool needs { host.C, std.Unsafe, gf
     let pointer = ((action >> 8) & 0xFF).to_u64()
     let count = Android.pointer_count(event)
     let place = layout_now(a)
-    let input = shared_of(a).input
-    match action & 0xFF {
-        // The first finger, or another one.
-        0 | 5 => {
-            let (x, y) = touch_place(place, event, pointer)
-            hold_touch(mut input, Android.pointer_id(event, pointer), x, y, true)
-        }
-        1 | 6 => lift_touch(mut input, Android.pointer_id(event, pointer))
-        2 => for n in 0..count {
-            let (x, y) = touch_place(place, event, n)
-            hold_touch(mut input, Android.pointer_id(event, n), x, y, false)
-        }
-        // Android took the gesture for itself.
-        3 => for n in 0..count { lift_touch(mut input, Android.pointer_id(event, n)) }
-        _ => return false
+    let places: Vec<Place> = []
+    for n in 0..count {
+        let (x, y) = pixel_at(place.layout, Android.pointer_x(event, n), Android.pointer_y(event, n), place.window.0, place.window.1)
+        places.push(Place { id: Android.pointer_id(event, n), x, y })
     }
-    change(a, { s => Shared { input, ..s } })
-    true
+    let known = false
+    change(a, { s =>
+        let input = s.input
+        known = follow_fingers(mut input, action & 0xFF, places, pointer, place.picture)
+        Shared { input, ..s }
+    })
+    known
 }
 
 priv fn follow_axes(a: App, p: PadAxes) needs { host.C, std.Unsafe } {
@@ -511,9 +505,11 @@ priv fn follow_axes(a: App, p: PadAxes) needs { host.C, std.Unsafe } {
 }
 
 /// Where the program's picture is in the window, whoever draws it, and the window's size.
-priv fn layout_now(a: App) -> (Layout, u32, u32) needs { host.C, std.Unsafe, gfx.C } {
+priv struct Shown { layout: Layout, picture: (u32, u32), window: (u32, u32) }
+
+priv fn layout_now(a: App) -> Shown needs { host.C, std.Unsafe, gfx.C } {
     let shown = switch.vulkan.shown_sizes(a.vulkan)
-    if shown[0] != 0 { return (fit(shown[0], shown[1], shown[2], shown[3]), shown[2], shown[3]) }
+    if shown[0] != 0 { return shown_in((shown[0], shown[1]), (shown[2], shown[3])) }
     let (width, height) = switch.graphics.picture_size(a.graphics)
     if width == 0 {
         change_video(a, { v =>
@@ -522,13 +518,10 @@ priv fn layout_now(a: App) -> (Layout, u32, u32) needs { host.C, std.Unsafe, gfx
             v
         })
     }
-    let (window_width, window_height) = switch.graphics.window_size(a.graphics)
-    (fit(width, height, window_width, window_height), window_width, window_height)
+    shown_in((width, height), switch.graphics.window_size(a.graphics))
 }
 
-priv fn touch_place(place: (Layout, u32, u32), event: u64, pointer: u64) -> (i32, i32) needs { Android } {
-    pixel_at(place.0, Android.pointer_x(event, pointer), Android.pointer_y(event, pointer), place.1, place.2)
-}
+priv fn shown_in(picture: (u32, u32), window: (u32, u32)) -> Shown { Shown { layout: fit(picture.0, picture.1, window.0, window.1), picture, window } }
 
 /// Gamepads differ in the axes they use for triggers.
 priv fn read_axes(value: |i32| -> f32) -> PadAxes {

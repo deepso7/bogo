@@ -508,15 +508,12 @@ test "a language says where the console is from" {
 
 // Docked and handheld
 
-/// Two fingers on a picture of 1920 by 1080 and one beside it. Each time it is asked, the first has moved on.
+/// Two fingers. Each time it is asked, the first has moved on. `y` of the second is for how many it was asked.
 @c_fn("bogo_sdk_test_touch")
-priv fn test_touch(_data: u64, mut t: Touches) {
-    t.count = 3
-    t.width = 1920
-    t.height = 1080
-    t.fingers[0] = Finger { id: 4, x: t.fingers[0].x + 960, y: 540 }
-    t.fingers[1] = Finger { id: 5, x: -3, y: 20 }
-    t.fingers[2] = Finger { id: 6, x: 1919, y: 1079 }
+priv fn test_touch(_data: u64, mut t: Touches, room: u64) {
+    t.count = std.num.min(room, 2).to_u32()
+    t.fingers[0] = Finger { id: 4, x: t.fingers[0].x + 1, y: 360, marks: TOUCH_STARTS }
+    t.fingers[1] = Finger { id: 6, x: 1279, y: room.to_i32(), marks: TOUCH_ENDS }
 }
 
 /// All memory is the program's.
@@ -524,7 +521,7 @@ priv fn test_touch(_data: u64, mut t: Touches) {
 priv fn allow_all(_data: u64, _at: u64, _size: u64) -> u64 { 1 }
 
 shareable extern service TestTouch {
-    @c_symbol("bogo_sdk_test_touch") fn touch() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_sdk_test_touch") fn touch() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("bogo_sdk_test_allow") fn allow() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
 }
 
@@ -570,43 +567,26 @@ test "all the answers say the same about where the console is" {
     } }
 }
 
-test "fingers are in points of the console's screen, and only a handheld console has one" {
+test "only a handheld console has fingers on its screen" {
     provide { host.C, host.Entry, std.Unsafe, TestTouch } { provide { host.Call } {
         for handheld in [false, true] {
             let a = new_asker(handheld)?
             let out = a.x + 0x800
-            assert a.with([out]).sensors(.Touch(16)) == SUCCESS
-            let count = host.at<u64>(out + 8).read()
-            let f = host.at<[TouchState; 2]>(out + 16).read()
-            assert count == (if handheld { 2 } else { 0 })
-            if handheld {
-                assert (f[0].id, f[0].x, f[0].y) == (4, 640, 360) && (f[1].id, f[1].x, f[1].y) == (6, 1279, 719)
-                // Everyone who looks at the same moment gets the same. The app is asked again for the next.
-                let c = a.with([out])
-                assert c.look_at_fingers(7) == c.look_at_fingers(7) && c.look_at_fingers(7) != c.look_at_fingers(8)
-            }
-            // No more than there is room for.
+            // No more than there is room for, and the app is only asked for that.
             host.at<u64>(out + 56).write(77)
             assert a.with([out, 1]).sensors(.TouchMany(1)) == 1 && host.at<u64>(out + 8).read() == flag(handheld) && host.at<u64>(out + 56).read() == 77
+            if !handheld { continue }
+            let c = a.with([out])
+            let now = host.at<u64>(out).read()
+            assert c.look_at_fingers(now, 1).touches.count == 1
+            // Everyone who looks at the same moment gets the same. The app is asked again for the next.
+            let next = c.look_at_fingers(now + 1000, 16)
+            assert next == c.look_at_fingers(now + 1000, 16) && next.touches.fingers[0].x == 2 && next.touches.fingers[1] == Finger { id: 6, x: 1279, y: 16, marks: TOUCH_ENDS }
+            // Somebody who read the clock before that and comes late doesn't use up what the others haven't seen.
+            assert c.look_at_fingers(now + 999, 1) == next && c.look_at_fingers(now + 1000, 16) == next
+            assert a.with([out]).sensors(.Touch(16)) == SUCCESS && host.at<[u64; 2]>(out).read() == [now + 1000, 2]
+            let f = host.at<[TouchState; 2]>(out + 16).read()
+            assert (f[0].id, f[0].x, f[0].y, f[0].attributes) == (4, 2, 360, TOUCH_STARTS) && (f[1].id, f[1].x, f[1].attributes) == (6, 1279, TOUCH_ENDS)
         }
-        assert on_screen(Touches { count: 99, ..NO_TOUCHES }).is_empty()
     } }
-}
-
-priv fn finger(id: i32, x: i32, attributes: u32) -> TouchState { TouchState { since_last: 0, attributes, id, x, y: 5, width: 0, height: 0, angle: 0, unused: 0 } }
-
-test "a touch says when it starts, and once more when it has ended" {
-    let states: Vec<TouchState> = []
-    // Two fingers at different times. Both are replaced by a third between two looks.
-    let looks: Vec<(Vec<TouchState>, Vec<TouchState>)> = [
-        ([finger(1, 10, 0)], [finger(1, 10, TOUCH_STARTS)])
-        ([finger(1, 11, 0), finger(2, 20, 0)], [finger(1, 11, 0), finger(2, 20, TOUCH_STARTS)])
-        ([finger(3, 30, 0)], [finger(3, 30, TOUCH_STARTS), finger(1, 11, TOUCH_ENDS), finger(2, 20, TOUCH_ENDS)])
-        ([], [finger(3, 30, TOUCH_ENDS)]), ([], [])
-        ([finger(3, 31, 0)], [finger(3, 31, TOUCH_STARTS)])
-    ]
-    for (now, want) in looks {
-        states = next_states(states, now)
-        assert states == want
-    }
 }

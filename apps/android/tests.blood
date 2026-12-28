@@ -79,6 +79,7 @@ test "the console's program hears of every touch, its start, and its end where t
     // Moved and lifted between two looks.
     assert follow_fingers(mut i, 0, [at(0, 100, 50)], 0, hd, 1) && heard(mut i, 16) == [(1, 100, 50, starts)] && heard(mut i, 16) == [(1, 100, 50, 0)]
     let _ = follow_fingers(mut i, 2, [at(0, 200, 60)], 0, hd, 1)
+    assert heard(mut i, 16) == [(1, 200, 60, 0)]
     let _ = follow_fingers(mut i, 1, [at(0, 201, 61)], 0, hd, 1)
     // Android's number at once for another touch.
     let _ = follow_fingers(mut i, 0, [at(0, 300, 70)], 0, hd, 1)
@@ -130,6 +131,28 @@ test "taps from before the program looked are forgotten after a short time" {
     assert heard_at(mut i, 16, 41_000 * ms) == [(40, 6, 6, starts)]
 }
 
+shareable extern service TestCalls { @c_symbol("bogo_app_take_touch") fn take_touch() -> std.ffi.CFn<fn(u64, u64, u64)> }
+
+test "the app gives as many touches as there is room for, and remembers which" {
+    provide { host.C, std.Unsafe, TestCalls } { provide { host.Call } {
+        let (page, shared, out) = (host.allocate(0x1000)?, host.allocate(std.mem.size_of<Shared>())?, host.allocate(std.mem.size_of<switch.sdk.Touches>())?)
+        let input = NO_INPUT
+        let now = host.monotonic()
+        let _ = follow_fingers(mut input, 0, [at(0, 100, 50)], 0, (1280, 720), now)
+        let _ = follow_fingers(mut input, 5, [at(0, 100, 50), at(1, 200, 60)], 1, (1280, 720), now)
+        host.at<Shared>(shared).write(Shared { input, vsyncs: 0, asked: 0, running: 0, leaving: 0, nintendo_layout: 1 })
+        host.at<App>(page).write(App { shared, lock: page + 0x800, ..host.at<App>(page).read() })
+        let (starts, first, second) = (switch.sdk.TOUCH_STARTS, (1i32, 100i32, 50i32), (2i32, 200i32, 60i32))
+        for (room, count, marks) in [(1u64, 1u32, [starts, 0]), (1, 1, [0, 0]), (16, 2, [0, starts]), (16, 2, [0, 0])] {
+            let _ = host.Call.call(TestCalls.take_touch().raw(), page, out, room)
+            let t = host.at<switch.sdk.Touches>(out).read()
+            assert t.count == count
+            let got: Vec<((i32, i32, i32), u32)> = [((f.id, f.x, f.y), f.marks) for f in t.fingers[..count.to_u64()]]
+            assert got == if count == 1 { [(first, marks[0])] } else { [(first, marks[0]), (second, marks[1])] }
+        }
+    } }
+}
+
 test "a touch counts in points of the console's screen, whatever the window and the picture" {
     for (picture, window, point, want) in [
         ((1280u32, 720u32), (2400u32, 1080u32), (1200.0f32, 540.0f32), (640i32, 360i32)), ((1920, 1080), (2400, 1080), (1200.0f32, 540.0f32), (640i32, 360i32)), ((1920, 1080), (1080, 2400), (540.0f32, 1200.0f32), (640, 360))
@@ -151,6 +174,10 @@ test "a touch counts in points of the console's screen, whatever the window and 
     assert heard(mut i, 16).len() == 1
     let _ = follow_fingers(mut i, 1, [Place { id: 1, x, y }], 0, s.picture, 1)
     assert heard(mut i, 16) == [(1, 1279, 360, switch.sdk.TOUCH_ENDS)]
+    // Nor does a touch start by sliding from the bar onto the picture.
+    for (news, places) in [(0i32, [Place { id: 2, x, y }]), (2, [at(2, 1279, 360)]), (2, [at(2, 640, 360)]), (1, [at(2, 640, 360)])] {
+        assert follow_fingers(mut i, news, places, 0, s.picture, 1) && heard(mut i, 16).is_empty()
+    }
     // Before there is a picture.
     assert follow_fingers(mut i, 0, [Place { id: 1, x: 0, y: 0 }], 0, (0, 0), 1) && heard(mut i, 16).is_empty()
 }

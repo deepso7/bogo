@@ -520,7 +520,15 @@ priv fn test_touch(_data: u64, mut t: Touches, room: u64) {
 @c_fn("bogo_sdk_test_allow")
 priv fn allow_all(_data: u64, _at: u64, _size: u64) -> u64 { 1 }
 
+/// Adds the event's number, one bit for each, to what is at `data`.
+@c_fn("bogo_sdk_test_signal")
+priv fn note_signal(data: u64, handle: u64, _on: u64) -> u64 {
+    provide { std.Unsafe } { host.at<u64>(data).write(host.at<u64>(data).read() | 1u64 << handle) }
+    1
+}
+
 shareable extern service TestTouch {
+    @c_symbol("bogo_sdk_test_signal") fn signal() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_sdk_test_touch") fn touch() -> std.ffi.CFn<fn(u64, u64, u64)>
     @c_symbol("bogo_sdk_test_allow") fn allow() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
 }
@@ -587,6 +595,9 @@ test "only a handheld console has fingers on its screen" {
             assert a.with([out]).sensors(.Touch(16)) == SUCCESS && host.at<[u64; 2]>(out).read() == [now + 1000, 2]
             let f = host.at<[TouchState; 2]>(out + 16).read()
             assert (f[0].id, f[0].x, f[0].y, f[0].attributes) == (4, 2, 360, TOUCH_STARTS) && (f[1].id, f[1].x, f[1].attributes) == (6, 1279, TOUCH_ENDS)
+            // Whoever wants one finger still asks for as many as the others want, or they would miss some.
+            let small = c.look_at_fingers(now + 2000, 1)
+            assert small.touches.count == 2 && small.touches.fingers[1].y == 16
         }
     } }
 }
@@ -610,6 +621,28 @@ test "the console itself is only used by a program that takes it" {
                 assert a.with([ids]).controllers(.Style) == (if other == id { style.to_u64() } else { 0 })
             }
             assert a.with([out]).system(.ControllerWindow) == SUCCESS && host.at<[u32; 2]>(out).read() == [1, id]
+        }
+    } }
+}
+
+test "a program hears when the numbers it names move its controller" {
+    provide { host.C, host.Entry, std.Unsafe, TestTouch } { provide { host.Call } {
+        for handheld in [false, true] {
+            let a = new_asker(handheld)?
+            let (h, heard, ids) = (host.at<u64>(a.guest).read(), a.x + 0x900, a.x + 0x700)
+            let known = host.at<host.Host>(h).read()
+            host.at<host.Host>(h).write(host.Host { system: host.System { data: heard, signal: TestTouch.signal().raw(), ..known.system }, ..known })
+            a.s.host = h
+            assert a.with([7]).controllers(.SetStyles) == SUCCESS
+            // As if it had bound an event to each number.
+            change_state(a.s, { s => State { controllers: Controllers { events: [1, 2, 3, 4, 5, 6, 7, 8, 9], ..s.controllers }, ..s } })
+            host.at<[u32; 2]>(ids).write([0, HANDHELD])
+            // Without the console itself, the same again, and with it.
+            for (count, news) in [(1u64, handheld), (1, false), (2, handheld), (2, false)] {
+                host.at<u64>(heard).write(0)
+                assert a.with([ids, count]).controllers(.SetNumbers) == SUCCESS
+                assert host.at<u64>(heard).read() == if news { 0x3FE } else { 0 }
+            }
         }
     } }
 }

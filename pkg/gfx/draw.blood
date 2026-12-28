@@ -560,7 +560,11 @@ priv fn Gpu.refresh_uniforms(mut g: Gpu, program: u32, stage: Stage) needs { Nat
     for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
         let slot = g.programs[program].shaders[s].shader.uniforms[n].slot
         if g.state.has_constants(stage, slot) { continue }
-        g.settle(g.bound_uniform(stage, slot)?, .None)?
+        let .Some(k) = g.state.find_uniform(stage, slot) else { fail no_uniform(stage, slot) }
+        // Most draws change one of several, and the others were looked at for the draw before.
+        if g.state.uniforms[k].settled == g.moment { continue }
+        let span = g.state.uniforms[k].span
+        if g.is_apart(span) { g.state.uniforms[k].settled = g.moment } else { g.settle(span, .None)? }
     }
 }
 
@@ -615,9 +619,11 @@ priv fn State.has_constants(s: State, stage: Stage, slot: u32) -> bool {
 }
 
 fn Gpu.bound_uniform(g: Gpu, stage: Stage, slot: u32) -> Span fails { Error } {
-    for u in g.state.uniforms { if u.stage == stage && u.slot == slot { return u.span } }
-    fail bad("no uniform buffer is bound to slot $slot of the $stage shader")
+    let .Some(k) = g.state.find_uniform(stage, slot) else { fail no_uniform(stage, slot) }
+    g.state.uniforms[k].span
 }
+
+fn no_uniform(stage: Stage, slot: u32) -> Error { bad("no uniform buffer is bound to slot $slot of the $stage shader") }
 
 fn Gpu.bound_storage(g: Gpu, stage: Stage, slot: u32) -> Span fails { Error } {
     for u in g.state.storage { if u.stage == stage && u.slot == slot { return u.span } }
@@ -1133,15 +1139,18 @@ priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, foun
 /// Binds what a shader uses when only its uniforms changed since `bind_set`.
 priv fn Gpu.move_uniforms(mut g: Gpu, commands: u64, program: u32, stage: Stage) needs { Native, Tiling } fails { Error } {
     let s = stage.set_index()
-    let next = g.state.sets[stage.index()].clone()
-    next.offsets.clear()
+    let offsets: Vec<u32> = []
     let same = g.programs[program].shaders[s].moves
     for n in 0..g.programs[program].shaders[s].shader.uniforms.len() {
         let place = g.bound_place(stage, g.programs[program].shaders[s].shader.uniforms[n])?
-        same = same && next.buffers[n] == place.buffer
-        next.offsets.push(place.offset.to_u32())
+        same = same && g.state.sets[stage.index()].buffers[n] == place.buffer
+        offsets.push(place.offset.to_u32())
     }
-    if same { g.bind_bound(commands, stage, move next) } else { g.bind_set(commands, program, stage, g.find_slots(program, stage)?)? }
+    if !same { return g.bind_set(commands, program, stage, g.find_slots(program, stage)?)? }
+    if g.state.sets[stage.index()].offsets == offsets { return }
+    let next = std.mem.replace(mut g.state.sets[stage.index()], nothing_bound())
+    next.offsets = move offsets
+    g.bind_bound(commands, stage, move next)
 }
 
 priv fn Gpu.bind_bound(mut g: Gpu, commands: u64, stage: Stage, move bound: Bound) needs { Native } {

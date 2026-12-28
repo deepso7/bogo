@@ -702,6 +702,36 @@ test "a draw sees what was written to its uniforms after the draw before" {
     } }
 }
 
+test "a uniform slot that moves is looked at again, also for a program that reads more of it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let w = Writer.new(1)
+        let first = w.uniform(3, 0, 1, 0)
+        w.write(0, first)
+        let short = b.g.add_program(moving_vertex(), .Some(w.finish(.Fragment)))?
+        let long = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, -0.75, 1.0, 0.0, [0.0; 4]))
+        for k in 0..8u64 { b.write(UNIFORMS + k * 256, floats([k.to_f32() * 0.25, 0.0, 0.0, 0.0])) }
+        let (red, green) = (Span { at: UNIFORMS + 4096, bytes: 32 }, Span { at: UNIFORMS + 8192, bytes: 32 })
+        b.write(red.at, floats([1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]))
+        b.write(green.at, floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))
+        let commands = setup(target(), short, 192)
+        add(mut commands, [
+            .ClearColor { target: 0, value: BLACK }, .SetUniform { stage: .Fragment, slot: 3, span: red }, stripe(0), draw(0, 6)
+            // The next draw doesn't look at what the GPU is about to write here, and the one after it does.
+            .Announce { at: green.at + 4, value: 0x3F80_0000, adds: false }, stripe(1), draw(0, 6), stripe(2), draw(0, 6)
+            .SetUniform { stage: .Fragment, slot: 3, span: green }, stripe(3), draw(0, 6)
+            .SetUniform { stage: .Fragment, slot: 3, span: red }, stripe(4), draw(0, 6), .SetProgram(long), stripe(5), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let image = b.g.read(Slice { texture: target() })?
+        let want: [[u8; 4]; 6] = [[255, 0, 0, 255], [255, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255], [255, 0, 0, 255], [255, 0, 255, 255]]
+        for x in 0..24u32 { assert pixel(image, x, 9) == want[x / 4] }
+        assert b.g.work().refused == 0
+        b.close()?
+    } }
+}
+
 test "a draw sees what was announced in its vertices, indices and texture after the draw before" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let wrong: Vec<str> = []

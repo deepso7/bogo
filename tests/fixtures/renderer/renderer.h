@@ -29,6 +29,7 @@ struct event;
 SDK(u64, renderer_size, "_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE", const struct parameter *);
 SDK(u32, open_with_event, "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm", struct handle *, struct event *, const struct parameter *, void *, u64);
 SDK(u32, open_renderer, "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm", struct handle *, const struct parameter *, void *, u64);
+SDK(u32, query_event, "_ZN2nn5audio29QueryAudioRendererSystemEventEPNS0_19AudioRendererHandleEPNS_2os11SystemEventE", struct handle *, struct event *);
 SDK(void, close_renderer, "_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", struct handle);
 SDK(u32, start_renderer, "_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE", struct handle);
 SDK(void, stop_renderer, "_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE", struct handle);

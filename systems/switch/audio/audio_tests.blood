@@ -712,3 +712,94 @@ test "the device that plays is the television in the dock and the speakers in so
         }
     } }
 }
+
+// Closing a renderer of bogo's own while other threads use it
+
+/// What the threads below share: the address of the `Fixed`, and whether each is done.
+@repr(C) @derive(Copy)
+priv struct Closing { address: u64, closed: u64, enough: u64, answers: u64 }
+
+@c_fn("bogo_audio_test_close")
+priv fn close_place(at: u64) -> u64 {
+    provide { host.C, std.Unsafe } {
+        let f = host.at<Fixed>(host.at<Closing>(at).read().address).read()
+        let r = host.at<Table>(f.table).read().renderers[0]
+        free_core(f, 0, mut r)
+        let _ = host.C.mutex_lock(f.lock)
+        host.at<Closing>(at).write(Closing { closed: 1, ..host.at<Closing>(at).read() })
+        let _ = host.C.mutex_unlock(f.lock)
+    }
+    0
+}
+
+/// Asks the service until it is enough, for whatever renderer is there.
+@c_fn("bogo_audio_test_ask")
+priv fn ask_place(at: u64) -> u64 {
+    provide { host.C, std.Unsafe } {
+        let (address, answers) = (host.at<Closing>(at).read().address, 0u64)
+        let f = host.at<Fixed>(address).read()
+        while true {
+            for command in [0u32, 1, 2, 9] { if service_number(Audio { address }, 0, command) is .Some(_) { answers += 1 } }
+            set_service_limit(Audio { address }, 0, 80)
+            let _ = host.C.mutex_lock(f.lock)
+            let c = host.at<Closing>(at).read()
+            host.at<Closing>(at).write(Closing { answers, ..c })
+            let _ = host.C.mutex_unlock(f.lock)
+            if c.enough != 0 { break }
+        }
+    }
+    0
+}
+
+shareable extern service Closers {
+    @c_symbol("bogo_audio_test_close") fn close() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_audio_test_ask") fn ask() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+priv fn put_core(f: Fixed, own: u64) -> u64 needs { host.C, std.Unsafe } fails { host.Error } {
+    let core = switch.audren.open([48000, 240, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0x3156_4552], 0, 0)?
+    let _ = host.C.mutex_lock(f.lock)
+    let t = host.at<Table>(f.table).read()
+    t.renderers[0] = Renderer { kind: OWN, own, core, ..NO_RENDERER }
+    host.at<Table>(f.table).write(t)
+    let _ = host.C.mutex_unlock(f.lock)
+    core
+}
+
+test "a renderer's records stay until the last call that uses them is over" {
+    provide { host.C, std.Unsafe, Closers } {
+        let a = new_audio(0, 0, false)?
+        let f = host.at<Fixed>(a.address).read()
+        let (own, at) = (host.allocate(OWN_BYTES)?, host.allocate(std.mem.size_of<Closing>())?)
+        let _ = host.C.mutex_init(own + OWN_LOCK, 0)
+        host.at<Closing>(at).write(Closing { address: a.address, closed: 0, enough: 0, answers: 0 })
+        let core = put_core(f, own)?
+        // One call is under way when another thread closes it.
+        assert enter(f, 0) is .Some(_)
+        let id: u64 = 0
+        assert host.C.pthread_create(mut id, 0, Closers.close(), at) == 0
+        let _ = host.C.nanosleep(host.timespec(30_000_000), 0)
+        assert host.at<Closing>(at).read().closed == 0 && switch.audren.rate_of(core) == 48000
+        // A later one finds nothing.
+        assert enter(f, 0) is .None && service_number(a, 0, 0) is .None && enter(f, MAX_RENDERERS) is .None
+        leave(f, 0)
+        let s = host.at<Shared>(own).read()
+        assert !s.renders() && Shared { started: 1, ..s }.renders() && Shared { fading: 1, ..s }.renders()
+        assert host.C.pthread_join(id, 0) == 0
+        assert host.at<Closing>(at).read().closed == 1
+
+        // Opened and closed again and again, while a thread asks all the time.
+        assert host.C.pthread_create(mut id, 0, Closers.ask(), at) == 0
+        for _ in 0..500u64 {
+            let _ = put_core(f, own)?
+            let _ = host.C.nanosleep(host.timespec(50_000), 0)
+            let r = host.at<Table>(f.table).read().renderers[0]
+            free_core(f, 0, mut r)
+        }
+        let _ = host.C.mutex_lock(f.lock)
+        host.at<Closing>(at).write(Closing { enough: 1, ..host.at<Closing>(at).read() })
+        let _ = host.C.mutex_unlock(f.lock)
+        assert host.C.pthread_join(id, 0) == 0
+        assert host.at<Closing>(at).read().answers > 100 && host.at<Table>(f.table).read().users[0] == 0
+    }
+}

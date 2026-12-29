@@ -24,7 +24,7 @@ struct Fixed {
     /// Where the program can call `render`.
     render: u64
     /// Where the program's SDK has each of `THEIRS`, or 0.
-    theirs: [u64; 24]
+    theirs: [u64; 25]
     /// Where it has `UPSAMPLER`, or 0.
     upsampler: u64
     /// Where `bogo_audio_own_thread` and `bogo_audio_reach` are.
@@ -38,7 +38,7 @@ pub fn new_audio(line: u64, bell: u64, handheld: bool) -> Audio needs { host.C, 
     let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
     let _ = host.C.mutex_init(page + 0x800, 0)
     let table = host.allocate(std.mem.size_of<Table>())?
-    host.at<Fixed>(page).write(Fixed { line, bell, lock: page + 0x800, table, told: page + 0x900, handheld: if handheld { 1 } else { 0 }, host: 0, render: 0, theirs: [0; 24], upsampler: 0, own_thread: 0, own_reach: 0 })
+    host.at<Fixed>(page).write(Fixed { line, bell, lock: page + 0x800, table, told: page + 0x900, handheld: if handheld { 1 } else { 0 }, host: 0, render: 0, theirs: [0; 25], upsampler: 0, own_thread: 0, own_reach: 0 })
     host.at<Table>(table).write(NEW_TABLE)
     Audio { address: page }
 }
@@ -58,11 +58,12 @@ pub fn connect(a: Audio, p: host.Program, thread: u64, reach: u64) needs { host.
 
 priv const RENDER: str = "bogo_audio_render"
 priv const UPSAMPLER: str = "_ZN2nn5audio6server16UpsamplerManager8AllocateEv"
+priv const QUERY: str = "_ZN2nn5audio29QueryAudioRendererSystemEventEPNS0_19AudioRendererHandleEPNS_2os11SystemEventE"
 priv const USER_ID: str = "_ZN2nn6applet23GetAppletResourceUserIdEv"
 
 /// What we call in the program's SDK, by its place in `Fixed.theirs`. Those up to `RENDERER_NEEDS` are
 /// what a renderer can't do without, those from `OPUS_FIRST` on what a decoder can't.
-priv const THEIRS: [str; 24] = [
+priv const THEIRS: [str; 25] = [
     "_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE"
     "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm"
     "_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE"
@@ -87,6 +88,7 @@ priv const THEIRS: [str; 24] = [
     "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm"
     "_ZN2nn5audio21GetAudioRendererStateENS0_19AudioRendererHandleE"
     USER_ID
+    QUERY
 ]
 const WORK_SIZE: u64 = 0
 const OPEN: u64 = 1
@@ -117,6 +119,7 @@ const OPEN_WITH_EVENT: u64 = 21
 const STATE: u64 = 22
 /// Not every SDK has it, or asks.
 const GET_USER_ID: u64 = 23
+const QUERY_EVENT: u64 = 24
 
 /// What is missing of `THEIRS` from `from` up to and without `to`, for a message, or "".
 fn missing(f: Fixed, from: u64, to: u64) -> str { std.text.join([host.readable_name(THEIRS[i]) for i in from..to if f.theirs[i] == 0], ", ") }
@@ -125,13 +128,14 @@ fn missing(f: Fixed, from: u64, to: u64) -> str { std.text.join([host.readable_n
 
 @derive(Copy)
 enum AudioCall {
-    WorkSize, OpenWithEvent, Open, Close, Start, Stop, Update, State
+    WorkSize, OpenWithEvent, Open, Close, Start, Stop, Update, State, QueryEvent
     Upsampler, UserId, ListDevices, ActiveDevice, ActiveChannels, SetVolume, Volume, Notification, NotificationIn, NotificationOld
     OpusSize, OpusStart, OpusEnd, OpusReset, OpusDecode, OpusRate, OpusChannels
 }
 
 /// The name, what it is, and whether only calls from other modules come here: those that we pass on.
-priv const CALLS: [(str, AudioCall, bool); 32] = [
+priv const CALLS: [(str, AudioCall, bool); 33] = [
+    (QUERY, .QueryEvent, true)
     ("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE", .WorkSize, true)
     ("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm", .OpenWithEvent, true)
     ("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm", .Open, true)
@@ -205,6 +209,7 @@ priv fn call(ctx: u64, guest: u64, data: u64) {
             .Stop => c.set_started(false)
             .Update => c.update()
             .State => c.state()
+            .QueryEvent => c.query_event()
             // The main processor has none, and the SDK then leaves this step out.
             .Upsampler => 0
             // A service would give the program one. The SDK ends the program if a renderer has none.
@@ -242,6 +247,8 @@ priv fn render_thread(ctx: u64, guest: u64, data: u64) {
 @repr(C) @derive(Copy)
 struct Table {
     renderers: [Renderer; 4]
+    /// How many calls are using what `Renderer.core` and `Renderer.own` have at the moment.
+    users: [u32; 4]
     decoders: [Decoder; 64]
     /// Memory for the SDK's own records of the decoders, or 0.
     decoder_memory: u64
@@ -250,7 +257,7 @@ struct Table {
     acquired: [u32; 3]
 }
 
-priv const NEW_TABLE: Table = Table { renderers: [NO_RENDERER; 4], decoders: [NO_DECODER; 64], decoder_memory: 0, volumes: [1.0; 3], acquired: [0; 3] }
+priv const NEW_TABLE: Table = Table { renderers: [NO_RENDERER; 4], users: [0; 4], decoders: [NO_DECODER; 64], decoder_memory: 0, volumes: [1.0; 3], acquired: [0; 3] }
 
 /// Only for a short while: no call to the program inside.
 fn Call.with_table<T>(c: Call, f: |mut Table| -> T) -> T needs { host.C, std.Unsafe } {

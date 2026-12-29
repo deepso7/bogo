@@ -35,13 +35,28 @@ fn Call.open_own(c: Call, i: u64, mut r: Renderer, parameter: u64, work: u64, si
         return ""
     }
     if result == SUCCESS { let _ = c.theirs(CLOSE, [handle]) }
-    free_core(mut r)
+    free_core(c.f, i, mut r)
     if result == SUCCESS { "its SDK asks for it in a way that bogo doesn't know" } else { "its SDK can't open the console's, with ${host.hex(result)}" }
 }
 
-fn free_core(mut r: Renderer) needs { host.C, std.Unsafe } {
-    if r.core != 0 { switch.audren.close(r.core) }
+/// Frees the records of renderer `i`, once no call uses them any more. New ones don't find them. The caller holds
+/// no lock, and is in no call between `enter` and `leave`.
+fn free_core(f: Fixed, i: u64, mut r: Renderer) needs { host.C, std.Unsafe } {
     r.core = 0
+    let _ = host.C.mutex_lock(f.lock)
+    let table = host.at<Table>(f.table)
+    let t = table.read()
+    let core = t.renderers[i].core
+    t.renderers[i].core = 0
+    table.write(t)
+    // They are short, and wait for nothing but each other and a frame.
+    while table.read().users[i] != 0 {
+        let _ = host.C.mutex_unlock(f.lock)
+        let _ = host.C.nanosleep(host.timespec(100_000), 0)
+        let _ = host.C.mutex_lock(f.lock)
+    }
+    let _ = host.C.mutex_unlock(f.lock)
+    if core != 0 { switch.audren.close(core) }
 }
 
 /// Answers what went wrong, or "".
@@ -90,6 +105,9 @@ fn Call.render_own(c: Call, r: Renderer, to: u64) needs { host.Native } {
     if strange & switch.audren.STRANGE_SPLITTER != 0 { c.once(.Splitter, "a voice goes to a splitter, which bogo's renderer doesn't have, and is silent") }
 }
 
+/// Whether a frame may still come that uses the program's memory: after a stop there is one, to fade.
+fn Shared.renders(s: Shared) -> bool { s.started != 0 || s.fading != 0 }
+
 // The service
 
 /// Whether bogo answers for `audren:u`. Otherwise the SDK renders, and nobody asks for the service.
@@ -128,36 +146,52 @@ pub fn open_service(a: Audio, guest: u64, p: [u32; 13]) -> Option<u64> needs { h
     found
 }
 
-/// The renderer with this number, if the service has one.
-priv fn own_at(f: Fixed, i: u64) -> Option<Renderer> needs { host.C, std.Unsafe } {
+/// The renderer with this number, if the service has one. What it has stays until `leave`, which must follow
+/// whatever happens: no call to the program between them, as that may never come back.
+fn enter(f: Fixed, i: u64) -> Option<Renderer> needs { host.C, std.Unsafe } {
     if i >= MAX_RENDERERS { return .None }
     let _ = host.C.mutex_lock(f.lock)
-    let r = host.at<Table>(f.table).read().renderers[i]
+    let t = host.at<Table>(f.table).read()
+    let r = t.renderers[i]
+    if r.core != 0 {
+        t.users[i] += 1
+        host.at<Table>(f.table).write(t)
+    }
     let _ = host.C.mutex_unlock(f.lock)
     if r.core == 0 { .None } else { .Some(r) }
+}
+
+fn leave(f: Fixed, i: u64) needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(f.lock)
+    let t = host.at<Table>(f.table).read()
+    t.users[i] -= 1
+    host.at<Table>(f.table).write(t)
+    let _ = host.C.mutex_unlock(f.lock)
 }
 
 /// Command 4: takes `size` bytes of what the program wants from `input`, and writes the answer to the `room`
 /// bytes at `output`. Both are the program's. Answers a result, or `.None` without such a renderer.
 pub fn update_service(a: Audio, i: u64, input: u64, size: u64, output: u64, room: u64) -> Option<u32> needs { host.Native } {
     let f = host.at<Fixed>(a.address).read()
-    let r = own_at(f, i)?
+    let r = enter(f, i)?
     let _ = host.C.mutex_lock(r.own + OWN_LOCK)
     let s = shared_of(r).read()
-    let result = switch.audren.update(r.core, s.started != 0, s.started != 0 || s.fading != 0, input, size, output, room)
+    let result = switch.audren.update(r.core, s.started != 0, s.renders(), input, size, output, room)
     if result == 0 {
         shared_of(r).write(Shared { updated: 1, ..s })
-        if r.event != 0 { let _ = host.clear_signal(host.at<host.Host>(f.host).read(), r.event) }
+        for event in events_of(r, s) { let _ = host.clear_signal(host.at<host.Host>(f.host).read(), event) }
     }
     let _ = host.C.mutex_unlock(r.own + OWN_LOCK)
+    leave(f, i)
     .Some(result)
 }
 
 /// Commands 0, 1, 2, 3 and 9: samples a second and in a frame, buffers, the state, and the limit for a frame's
 /// time.
 pub fn service_number(a: Audio, i: u64, command: u32) -> Option<u32> needs { host.C, std.Unsafe } {
-    let r = own_at(host.at<Fixed>(a.address).read(), i)?
-    match command {
+    let f = host.at<Fixed>(a.address).read()
+    let r = enter(f, i)?
+    let out = match command {
         0 => .Some(switch.audren.rate_of(r.core))
         1 => .Some(switch.audren.samples_of(r.core))
         2 => .Some(switch.audren.buffers_of(r.core))
@@ -165,12 +199,16 @@ pub fn service_number(a: Audio, i: u64, command: u32) -> Option<u32> needs { hos
         9 => .Some(switch.audren.limit_of(r.core))
         _ => .None
     }
+    leave(f, i)
+    out
 }
 
 /// Command 8. Voices are never dropped, so it is only remembered.
 pub fn set_service_limit(a: Audio, i: u64, limit: u32) needs { host.C, std.Unsafe } {
-    let r = own_at(host.at<Fixed>(a.address).read(), i) ?? return
+    let f = host.at<Fixed>(a.address).read()
+    let r = enter(f, i) ?? return
     let _ = host.C.mutex_lock(r.own + OWN_LOCK)
     switch.audren.set_limit(r.core, limit)
     let _ = host.C.mutex_unlock(r.own + OWN_LOCK)
+    leave(f, i)
 }

@@ -71,6 +71,8 @@ u32 open_renderer(struct handle *out, const struct parameter *p, void *work, u64
 // bogo makes the event itself.
 u32 open_with_event(struct handle *out, struct event *e, const struct parameter *p, void *work, u64 size) { (void)e; add_to(&counts.wrong, 1); return open_renderer(out, p, work, size); }
 
+u32 query_event(struct handle *h, struct event *e) { (void)h, (void)e; add_to(&counts.wrong, 1); return 1; }
+
 static u32 plain(struct handle h, u32 command) { return ask(((struct renderer *)h.renderer)->session, command, 0, 0, 0, 0, 0, 0, 0, 0, 0); }
 u32 start_renderer(struct handle h) { return plain(h, 5); }
 void stop_renderer(struct handle h) { if (plain(h, 6) != 0) add_to(&counts.wrong, 1); }

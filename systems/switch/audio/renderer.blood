@@ -53,7 +53,8 @@ struct Shared {
     fading: u32
     /// The program has passed something, at least once.
     updated: u32
-    unused: u32
+    /// How many of `asked` there are.
+    asked_count: u32
     /// Frames ever rendered.
     rendered: u64
     /// Where the SDK leaves its result, or 0.
@@ -64,6 +65,8 @@ struct Shared {
     frames: u64
     /// When a stand-in's event is due.
     due: u64
+    /// The handles of events that the program asked for after opening.
+    asked: [u32; 4]
 }
 
 /// Where things are in `Renderer.own`.
@@ -162,7 +165,7 @@ fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 n
         if !problem.is_empty() {
             c.set_place(i, Renderer { kind: BUSY, ..r })
             let _ = c.theirs(CLOSE, r.handle)
-            if is_own { free_core(mut r) } else { c.give_back(mut r) }
+            if is_own { free_core(c.f, i, mut r) } else { c.give_back(mut r) }
         }
     }
     if !problem.is_empty() {
@@ -270,7 +273,10 @@ priv fn Call.start_thread(c: Call, i: u64, r: Renderer) -> str needs { host.Nati
 /// The renderer of the handle in the first two registers, if it is one of ours.
 priv fn Call.renderer(c: Call) -> Option<(u64, Renderer)> needs { host.Native } {
     // Where a handle has only one part, the second register is about something else.
-    let handle = [c.arg(0), if c.f.needs_service() { 0 } else { c.arg(1) }]
+    c.renderer_of([c.arg(0), if c.f.needs_service() { 0 } else { c.arg(1) }])
+}
+
+priv fn Call.renderer_of(c: Call, handle: [u64; 2]) -> Option<(u64, Renderer)> needs { host.Native } {
     c.with_table { t =>
         for i in 0..MAX_RENDERERS { if is_open(t.renderers[i]) && t.renderers[i].handle[0] == handle[0] && (handle[1] == 0 || t.renderers[i].handle[1] == handle[1]) { return .Some((i, t.renderers[i])) } }
         .None
@@ -297,6 +303,8 @@ fn Call.set_started(c: Call, on: bool) -> u64 needs { host.Native } {
     let r = found.1
     // The SDK sends messages for this one, which take the lock.
     let asked = if r.kind == OWN { c.pass(which) } else { SUCCESS }
+    // Another thread may have closed it meanwhile.
+    if r.kind == OWN && enter(c.f, found.0) is .None { return asked }
     c.hold(r)
     let answer = if r.kind == TAKEN { c.pass(which) } else { asked }
     // Stopping answers nothing.
@@ -307,6 +315,7 @@ fn Call.set_started(c: Call, on: bool) -> u64 needs { host.Native } {
         shared_of(r).write(Shared { started: if on { 1 } else { 0 }, fading: if stops { 1 } else { s.fading }, due: host.clock_time(c.host.clock), ..s })
     }
     c.release(r)
+    if r.kind == OWN { leave(c.f, found.0) }
     // Wakes the thread that calls `tick`.
     if r.kind == STAND_IN { let _ = host.C.sem_post(c.f.bell) }
     result
@@ -316,6 +325,39 @@ fn Call.set_started(c: Call, on: bool) -> u64 needs { host.Native } {
 fn Call.state(c: Call) -> u64 needs { host.Native } {
     let .Some(found) = c.renderer() else { return c.pass(STATE) }
     if shared_of(found.1).read().started != 0 { 0 } else { 1 }
+}
+
+/// `QueryAudioRendererSystemEvent(&handle, &event)`: the event of a renderer that was opened without one. The SDK
+/// would ask the service, or give the event of a renderer that isn't there. bogo makes it as in `open`.
+fn Call.query_event(c: Call) -> u64 needs { host.Native } {
+    let handle: [u64; 2] = [0, 0]
+    if c.f.needs_service() { handle[0] = c.get<u64>(c.arg(0)) ?? return c.bad_pointer() } else { handle = c.get<[u64; 2]>(c.arg(0)) ?? return c.bad_pointer() }
+    let .Some((i, r)) = c.renderer_of(handle) else { return c.pass(QUERY_EVENT) }
+    if r.kind == TAKEN { return c.pass(QUERY_EVENT) }
+    let event: u32 = 0
+    let result = c.make_event(c.arg(1), mut event)
+    if result != SUCCESS { return result }
+    if r.kind == OWN && enter(c.f, i) is .None { return NOT_FOUND }
+    c.hold(r)
+    let s = shared_of(r).read()
+    let fits = s.asked_count.to_u64() < s.asked.len()
+    if fits {
+        s.asked[s.asked_count.to_u64()] = event
+        s.asked_count += 1
+        shared_of(r).write(s)
+    }
+    c.release(r)
+    if r.kind == OWN { leave(c.f, i) }
+    if fits { return SUCCESS }
+    c.say("the program asks for the event of a renderer more than ${s.asked.len()} times")
+    NOT_FOUND
+}
+
+/// The events of a renderer: the one it was opened with, and those asked for later.
+fn events_of(r: Renderer, s: Shared) -> Vec<u32> {
+    let out: Vec<u32> = if r.event == 0 { [] } else { [r.event] }
+    for i in 0..s.asked_count.to_u64() { out.push(s.asked[i]) }
+    out
 }
 
 /// The SDK takes back the event's signal with each update, so that the program then waits for a frame
@@ -333,7 +375,7 @@ fn Call.update(c: Call) -> u64 needs { host.Native } {
     let result = if r.kind == TAKEN { c.pass(UPDATE) } else { SUCCESS }
     if result & 0xFFFF_FFFF == SUCCESS {
         shared_of(r).write(Shared { updated: 1, ..shared_of(r).read() })
-        let _ = host.clear_signal(c.host, r.event)
+        for event in events_of(r, shared_of(r).read()) { let _ = host.clear_signal(c.host, event) }
     }
     c.release(r)
     result
@@ -364,7 +406,7 @@ fn Call.close(c: Call) -> u64 needs { host.Native } {
         host.Call.store(c.host.routines.store, r.own + OWN_CLOSING, 1)
         let _ = host.C.pthread_join(host.at<u64>(r.own + OWN_THREAD).read(), 0)
         let _ = c.pass(CLOSE)
-        free_core(mut r)
+        free_core(c.f, i, mut r)
     }
     c.set_place(i, NO_RENDERER)
     SUCCESS
@@ -716,7 +758,7 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
         if works { c.render(r, to) }
         shared_of(r).write(Shared { fading: 0, ..shared_of(r).read() })
         // Under the lock, so that no update comes between the frame and its signal.
-        if s.started != 0 { let _ = host.signal(c.host, r.event) }
+        if s.started != 0 { for event in events_of(r, s) { let _ = host.signal(c.host, event) } }
         c.release(r)
 
         let is_silent = volume == 0.0 && next == 0.0
@@ -766,12 +808,12 @@ pub fn tick(a: Audio) -> bool needs { host.Native } {
         if s.started == 0 { continue }
         any = true
         if now >= s.due {
-            events.push(r.event)
+            for event in events_of(r, s) { events.push(event) }
             shared_of(r).write(Shared { due: std.num.max(s.due + FRAME_NS, now), ..s })
         }
     }
     let _ = host.C.mutex_unlock(f.lock)
-    for event in events { if event != 0 { let _ = host.signal(h, event) } }
+    for event in events { let _ = host.signal(h, event) }
     any
 }
 

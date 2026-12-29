@@ -105,15 +105,34 @@ static int again_and_several(void) {
     return 1;
 }
 
+// A program that opens a renderer without an event, and asks for it later.
+static int asks_later(void) {
+    struct parameter p = usual();
+    struct { struct handle h; u64 behind; } o = {.behind = 5};
+    struct event first, second;
+    struct config c = {0};
+    CHECK(open_renderer(&o.h, &p, work[0], sizeof work[0]) == 0 && query_event(&o.h, &first) == 0 && start_renderer(o.h) == 0);
+    for (int i = 0; i < 20; i++) CHECK(next_frame(&first) && update(o.h, &c) == 0);
+    // The console gives the same event to all who ask.
+    CHECK(query_event(&o.h, &second) == 0 && o.behind == 5);
+    for (int i = 0; i < 20; i++) CHECK(next_frame(&first) && next_frame(&second) && update(o.h, &c) == 0);
+    stop_renderer(o.h);
+    call_sleep(30 * MILLISECOND, 0, 0, 0), call_reset_signal(first.reader, 0, 0, 0), call_reset_signal(second.reader, 0, 0, 0);
+    CHECK(!frame_within(&first, 60) && !frame_within(&second, 1));
+    close_renderer(o.h), close_event(&first), close_event(&second);
+    CHECK(sdk_counts()->wrong == 0);
+    return 1;
+}
+
 static int in_silence(void) {
     struct parameter p = usual();
     struct { struct handle h; u64 behind; } o = {.behind = 77};
-    struct event frame;
+    struct event frame, later;
     struct config c = {0};
     p.revision = 0x39564552;
-    CHECK(open_with_event(&o.h, &frame, &p, work[0], sizeof work[0]) == 0 && o.behind == 77 && start_renderer(o.h) == 0);
+    CHECK(open_with_event(&o.h, &frame, &p, work[0], sizeof work[0]) == 0 && o.behind == 77 && start_renderer(o.h) == 0 && query_event(&o.h, &later) == 0);
     u64 start = ticks();
-    for (int i = 0; i < 100; i++) CHECK(next_frame(&frame) && update(o.h, &c) == 0);
+    for (int i = 0; i < 100; i++) CHECK(next_frame(&frame) && next_frame(&later) && update(o.h, &c) == 0);
     CHECK(milliseconds(start) >= 400);
     close_renderer(o.h);
     return 1;
@@ -132,7 +151,7 @@ EXPORT void nnMain(void) {
     u64 what = bogo_host_argument();
     make_tone();
     if (what == 1) { play_on(); return; }
-    if (what == 2 ? in_silence() : plays(48000) && plays(32000) && again_and_several()) call_print((u64)"renderer: all right\n", 20, 0, 0);
+    if (what == 2 ? in_silence() : plays(48000) && plays(32000) && again_and_several() && asks_later()) call_print((u64)"renderer: all right\n", 20, 0, 0);
 }
 
 HIDDEN int fixture_entry(void) { return 99; }

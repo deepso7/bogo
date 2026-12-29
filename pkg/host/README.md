@@ -59,6 +59,8 @@ A host function is a `@c_fn` that takes the guest's registers, the address of it
 
 In an app, `picture_done` tells Android how long the program's busiest thread worked for each picture, through `APerformanceHint`. The goal is the rate that the program asks for, which whoever shows the picture passes on. It measures processor time, which leaves out waiting. A device without these hints is noted in the log.
 
+`cores` says which processors a thread may use and which of them aren't the fastest, and `stay_on` keeps the calling thread on some of them, for work that would make a phone's fastest one hot.
+
 ## The report
 
 `Options.report` is a file that says how a run went, to be passed on: `bogo run --report FILE`, and always in the app. It has every line of the host's log, plus:

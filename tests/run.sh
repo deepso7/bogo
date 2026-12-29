@@ -54,6 +54,7 @@ test_place() {
     "prepare_$place"
     expect "$place" program 0 0 '*result: returned 0' || true
     expect "$place" start 0 0 '*started well*result: returned 0' || true
+    [ "$place" = shell ] || test_old_save "$place"
     [ "$place" = shell ] || test_killed_save "$place" 1 2 "small save"
     expect "$place" start 100 0 '*worked well*result: returned 0' || true
     # As large as those of large games.

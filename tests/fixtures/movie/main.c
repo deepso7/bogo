@@ -22,7 +22,7 @@ static void rest(void) { call_sleep(MILLISECOND, 0, 0, 0); }
 static int open(struct decoder *d, const struct movie *m, int with_size) {
     static struct values v;
     memset(events, 0, sizeof events), memset(&v, 0, sizeof v);
-    create(d, m->kind, NV12, IN_MEMORY, 16);
+    CREATE(d, m->kind, NV12, IN_MEMORY);
     if (with_size) set_number(&v, "width", WIDTH), set_number(&v, "height", HEIGHT);
     CHECK(set_events(d, list) == 0 && configure(d, &v) == 0);
     return 1;
@@ -106,7 +106,7 @@ static int whole(const struct movie *m, int held, int with_size) {
     CHECK(load(&events[OUTPUT].times) > 0 && load(&events[FORMAT].times) > 0 && load(&events[ERROR].times) == 0 && last_error(&d) == 0);
     memset(&v, 0, sizeof v);
     CHECK(output_format(&d, &v) == 0 && is(&v, "width", WIDTH) && is(&v, "height", HEIGHT) && is(&v, "stride", WIDTH) && is(&v, "nv12-uv-offset", WIDTH * HEIGHT) && is(&v, "nv12-colorspace", 0));
-    CHECK(output_size(&d, &size, &mode) == 0 && size == PICTURE && mode == IN_MEMORY);
+    CHECK(output_size(&d, &size, &mode) == 0 && size == PICTURE + SIZE_MORE && mode == SIZE_SECOND);
     CHECK(stop(&d) == 0);
     destroy(&d);
     return 1;
@@ -224,7 +224,7 @@ static int wrong_use(void) {
     memset(&v, 0, sizeof v);
     CHECK(open(&d, &vp9, 1) && configure(&d, 0) == BAD && send(&d, 0, 0, 1, 0, 0) == BAD && start(&d) == 0);
     CHECK(take_input(&d, (s32 *)0x10, &left) == BAD && take_output(&d, &n, (s64 *)0x10, &flags, &left) == BAD);
-    CHECK(input_buffer(&d, 4, &b) == BAD && input_buffer(&d, 0, 0) == BAD && output_buffer(&d, -1, &b) == BAD && buffer_format(&d, 16, &v) == BAD && output_format(&d, 0) == BAD);
+    CHECK(input_buffer(&d, 4, &b) == BAD && input_buffer(&d, 0, 0) == BAD && output_buffer(&d, -1, &b) == BAD && output_format(&d, 0) == BAD);
     CHECK(input(&d, &n) && send(&d, n, 0, 0x400001, 0, 0) == BAD && send(&d, n, -1, 1, 0, 0) == BAD && send(&d, n, 0, -1, 0, 0) == BAD && fill(&d, &vp9, 0, n, 0));
     for (int i = 1; i < 6; i++) CHECK(input(&d, &n) && fill(&d, &vp9, i, n, 0));
     CHECK(output(&d, &vp9, 0, 0, &n));
@@ -234,7 +234,9 @@ static int wrong_use(void) {
     buffer_set(&b, (void *)0x10, PICTURE);
     CHECK(output_buffer(&d, n, &b) == BAD);
     buffer_set(&b, picture, PICTURE);
-    CHECK(output_with_format(&d, n, &b, &v) == 0 && b.size == PICTURE && is(&v, "width", WIDTH));
+#if HAS_FORMAT_FUNCTIONS
+    CHECK(buffer_format(&d, 16, &v) == BAD && output_with_format(&d, n, &b, &v) == 0 && b.size == PICTURE && is(&v, "width", WIDTH));
+#endif
     CHECK(release(&d, n) == 0 && release(&d, n) == 0 && release(&d, 99) == BAD);
     // A list of events that is gone.
     CHECK(set_events(&d, (void *)0x10) == 0 && input(&d, &n) && fill(&d, &vp9, 6, n, 0) && output(&d, &vp9, 1, 0, &n));
@@ -481,7 +483,6 @@ static int shaky_memory(void) {
 void bogo_movie_signals(void *);
 static int empty_places(void) {
     struct decoder d;
-    struct buffer b;
     static struct event *wanted[4];
     s32 n;
     CHECK(open(&d, &vp9, 1));
@@ -494,10 +495,13 @@ static int empty_places(void) {
     CHECK(output(&d, &vp9, 0, 0, &n));
     for (int i = 0; i < 2000 && load(&events[OUTPUT].times) == 0; i++) rest();
     CHECK(load(&events[OUTPUT].times) > 0 && load(&events[INPUT].times) == 0 && load(&events[FORMAT].times) == 0);
+#if HAS_FORMAT_FUNCTIONS
     // Without a place for the format it copies nothing.
+    struct buffer b;
     memset(picture, 0x5a, sizeof picture);
     buffer_set(&b, picture, PICTURE);
     CHECK(output_with_format(&d, n, &b, 0) == BAD && b.size == 0 && picture[0] == 0x5a && picture[PICTURE - 1] == 0x5a);
+#endif
     void (*signals)(void *) = bogo_movie_signals;
     signals(0), signals((void *)0x10), signals(&d), signals((void *)0x100), signals((void *)-1L);
     CHECK(output(&d, &vp9, 1, 0, &n));
@@ -511,7 +515,7 @@ static int sound(void) {
     struct decoder d;
     s32 a, b;
     u32 before = load(&c->passed);
-    create(&d, VORBIS, PCM, IN_MEMORY, 16);
+    CREATE(&d, VORBIS, PCM, IN_MEMORY);
     CHECK(start(&d) >= 100 && take_input(&d, &a, &b) >= 100 && stop(&d) >= 100);
     destroy(&d);
     CHECK(load(&c->passed) == before + 5 && load(&c->strangers) == 0);
@@ -521,8 +525,8 @@ static int sound(void) {
 EXPORT void nnMain(void) {
     u64 what = bogo_host_argument();
     struct decoder d;
-    if (what == 2) create(&d, H264, NV12, IN_MEMORY, 16);
-    if (what == 3) create(&d, VP9, NV12, IN_TEXTURE, 16);
+    if (what == 2) CREATE(&d, H264, NV12, IN_MEMORY);
+    if (what == 3) CREATE(&d, VP9, NV12, IN_TEXTURE);
     while (what == 1) {
         if (!whole(&vp9, 8, 1) || !whole(&vp8, 2, 1)) return;
         call_print((u64)"movie: once more\n", 17, 0, 0);

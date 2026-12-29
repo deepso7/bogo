@@ -85,6 +85,8 @@ priv const THEIRS: [str; 14] = [
     "_Znwm"
     "_ZdlPv"
 ]
+/// What the library of an old SDK calls some of them.
+priv const OLDER_NAMES: [(u64, str); 2] = [(DATA, "_ZN5movie6Buffer4DataEv"), (CAPACITY, "_ZN5movie6Buffer8CapacityEv")]
 priv const SET_RANGE: u64 = 0
 priv const SET_DATA: u64 = 1
 priv const DATA: u64 = 2
@@ -104,14 +106,16 @@ priv const DELETE: u64 = 13
 
 @derive(Copy)
 priv enum MovieCall {
-    Create, Destroy, Configure, Events, Start, Stop, Reset, Flush, TakeInput, InputBuffer, Send
+    Create, CreateOlder, Destroy, Configure, Events, Start, Stop, Reset, Flush, TakeInput, InputBuffer, Send
     TakeOutput, OutputBuffer, OutputBufferAndFormat, Format, BufferFormat, BufferSize, Release, LastError
 }
 
 /// `movie::Decoder`, the class that programs use, only passes its calls on to this one, through the
 /// library's table of its own functions. So this is where a decoder can be ours or the library's.
-priv const CALLS: [(str, MovieCall); 19] = [
+priv const CALLS: [(str, MovieCall); 20] = [
     ("_ZN5movie11DecoderImplC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", .Create)
+    // As old SDKs have it. A library has one of the two.
+    ("_ZN5movie11DecoderImplC1ENS_11DecoderTypeENS_19DecoderOutputFormatE", .CreateOlder)
     ("_ZN5movie11DecoderImplD1Ev", .Destroy)
     ("_ZN5movie11DecoderImpl9ConfigureEPNS_9MediaDataE", .Configure)
     ("_ZN5movie11DecoderImpl20RegisterClientEventsEPNS_13DecoderEventsE", .Events)
@@ -157,6 +161,7 @@ pub fn functions(m: Movies, call: u64, signals: u64) -> Vec<host.Function> {
 pub fn connect(m: Movies, p: host.Program, decode: u64) needs { host.C, std.Unsafe } {
     let f = host.at<Fixed>(m.address).read()
     for i in 0..THEIRS.len() { f.theirs[i] = p.exports.lookup(THEIRS[i]) ?? 0 }
+    for name in OLDER_NAMES { if f.theirs[name.0] == 0 { f.theirs[name.0] = p.exports.lookup(name.1) ?? 0 } }
     for i in 0..CALLS.len() { f.originals[i] = p.exports.lookup(CALLS[i].0) ?? 0 }
     f.host = p.host
     f.signals = host.address_of(host.at<host.Host>(p.host).read(), SIGNALS)
@@ -179,7 +184,8 @@ priv fn call(ctx: u64, guest: u64, data: u64) {
     provide { host.C, std.Unsafe } { provide { host.Call } {
         let c = call_at(ctx, guest, data)
         host.at<u64>(ctx).write(match CALLS[c.function].1 {
-            .Create => c.create()
+            .Create => c.create(false)
+            .CreateOlder => c.create(true)
             .Destroy => if c.end(c.arg(0)) { c.arg(0) } else { c.pass() }
             _ => c.use_decoder()
         })
@@ -199,7 +205,7 @@ priv fn Call.use_decoder(c: Call) -> u64 needs { host.Native } {
 priv fn Call.answer(c: Call, d: Decoder) -> u64 needs { host.Native } {
     let k = host.at<Known>(d.known).read()
     match CALLS[c.function].1 {
-        .Create | .Destroy => FAILED
+        .Create | .CreateOlder | .Destroy => FAILED
         .Configure => c.configure(k)
         .Events => c.register(d)
         .Start => c.start(k)
@@ -313,11 +319,14 @@ priv fn at_rest(k: Known, f: |mut State| -> ()) needs { host.C, std.Unsafe } {
 // Making a decoder
 
 priv const NV12: u32 = 4
+/// The same for an old library, which has one format less.
+priv const OLDER_NV12: u32 = 3
 /// The program gets the pictures in memory, rather than in a texture.
 priv const IN_MEMORY: u32 = 1
 
-/// `(object, type, output format, mode, priority)`
-priv fn Call.create(c: Call) -> u64 needs { host.Native } {
+/// `(object, type, output format, mode, priority)`. The `older` one has neither of the last two, and gives every
+/// picture in memory.
+priv fn Call.create(c: Call, older: bool) -> u64 needs { host.Native } {
     let (object, kind) = (c.arg(0), c.arg32(1))
     // Memory that is used again without an end for what was there.
     let _ = c.end(object)
@@ -325,8 +334,9 @@ priv fn Call.create(c: Call) -> u64 needs { host.Native } {
     // Its decoders for sound work on the main processor.
     if kind == 0 || kind > VP9 { return c.pass() }
     let why = if kind != VP8 && kind != VP9 { "H.264 isn't supported yet" }
-        else if c.arg32(2) != NV12 || c.arg32(3) != IN_MEMORY { "video that goes into a texture (format ${c.arg32(2)}, mode ${c.arg32(3)}) isn't supported yet" }
-        else { c.make(object, kind) }
+        else if older && c.arg32(2) != OLDER_NV12 { "video in format ${c.arg32(2)} isn't supported yet" }
+        else if !older && (c.arg32(2) != NV12 || c.arg32(3) != IN_MEMORY) { "video that goes into a texture (format ${c.arg32(2)}, mode ${c.arg32(3)}) isn't supported yet" }
+        else { c.make(object, kind, older) }
     if !why.is_empty() {
         c.say("the program's own library decodes this video, and will want the Switch's hardware for it: $why")
         return c.pass()
@@ -338,7 +348,7 @@ priv fn Call.create(c: Call) -> u64 needs { host.Native } {
 priv fn empty(d: Decoder) -> Decoder { Decoder { known: d.known, place: d.place, generation: d.generation, ..NO_DECODER } }
 
 /// Answers what went wrong, or "".
-priv fn Call.make(c: Call, object: u64, kind: u32) -> str needs { host.Native } {
+priv fn Call.make(c: Call, object: u64, kind: u32, older: bool) -> str needs { host.Native } {
     let missing = std.text.join([host.readable_name(THEIRS[i]) for i in 0..THEIRS.len() if c.f.theirs[i] == 0], ", ")
     if !missing.is_empty() { return "it lacks $missing" }
     let new_page = host.allocate(image.HOST_PAGE) ?? return "there is no memory for it"
@@ -357,7 +367,7 @@ priv fn Call.make(c: Call, object: u64, kind: u32) -> str needs { host.Native } 
     })
     if d.known != new_page { let _ = host.C.munmap(new_page, image.HOST_PAGE) }
     if d.kind == EMPTY { return "bogo has room for $MOST_DECODERS decoders" }
-    let why = c.prepare(d.known, kind)
+    let why = c.prepare(d.known, kind, older)
     if why.is_empty() { why = c.start_threads(d) }
     // Without one the library's own is used, and must get the calls.
     c.with_list({ list =>
@@ -375,7 +385,7 @@ priv const KNOWN_ATTRIBUTES: u64 = 0x480
 priv const KNOWN_STATE: u64 = 0x800
 priv const KNOWN_SCRATCH: u64 = 0x2000
 
-priv fn Call.prepare(c: Call, known: u64, kind: u32) -> str needs { host.Native } {
+priv fn Call.prepare(c: Call, known: u64, kind: u32, older: bool) -> str needs { host.Native } {
     let before = host.at<Known>(known).read()
     let conditions = before.work
     if conditions == 0 {
@@ -389,7 +399,7 @@ priv fn Call.prepare(c: Call, known: u64, kind: u32) -> str needs { host.Native 
         return "there is no memory for its packets"
     } }
     let k = Known {
-        decoders: c.f.decoders, kind, unused: 0, host: c.f.host, lock: known + KNOWN_LOCK, turn: known + KNOWN_TURN, state: known + KNOWN_STATE
+        decoders: c.f.decoders, kind, older: if older { 1 } else { 0 }, host: c.f.host, lock: known + KNOWN_LOCK, turn: known + KNOWN_TURN, state: known + KNOWN_STATE
         work: conditions, rest: conditions + host.CONDITION_SIZE, news: conditions + host.CONDITION_SIZE * 2, shared, kept, scratch: known + KNOWN_SCRATCH
     }
     host.at<Known>(known).write(k)
@@ -422,7 +432,7 @@ priv fn Call.start_threads(c: Call, d: Decoder) -> str needs { host.Native } {
     let stack = image.align_up(memory, image.GUEST_PAGE)
     let thread = stack + STACK_BYTES
     // The program's own number, or the one in the middle.
-    let priority = if c.arg32(4) < 32 { c.arg(4) & 0xFFFF_FFFF } else { 16 }
+    let priority = if k.older == 0 && c.arg32(4) < 32 { c.arg(4) & 0xFFFF_FFFF } else { 16 }
     let result = if memory == 0 || !host.can_write(c.guest, memory, THREAD_BYTES + image.GUEST_PAGE) { FAILED } else {
         let _ = host.C.set(memory, 0, THREAD_BYTES + image.GUEST_PAGE)
         c.theirs(CREATE_THREAD, [thread, c.f.signals, ticket(d), stack, STACK_BYTES, priority]) & 0xFFFF_FFFF
@@ -602,7 +612,7 @@ priv fn Call.take_input(c: Call, k: Known) -> u64 needs { host.Native } {
         found
     }
     if later { let _ = host.C.cond_signal(k.news) }
-    let .Some(it) = found else { return NO_INPUT_YET }
+    let .Some(it) = found else { return if k.older != 0 { FAILED } else { NO_INPUT_YET } }
     let _ = c.put<i32>(c.arg(1), it.0.to_i32())
     let _ = c.put<i32>(c.arg(2), it.1.to_i32())
     SUCCESS
@@ -645,7 +655,7 @@ priv fn Call.take_output(c: Call, k: Known) -> u64 needs { host.Native } {
         if found is .Some(it) { o = s.outputs[it.0] }
         found
     }
-    let .Some(it) = found else { return NO_OUTPUT_YET }
+    let .Some(it) = found else { return if k.older != 0 { FAILED } else { NO_OUTPUT_YET } }
     let _ = c.put<i32>(c.arg(1), it.0.to_i32())
     let _ = c.put<i64>(c.arg(2), o.time)
     let _ = c.put<u32>(c.arg(3), o.flags)
@@ -717,10 +727,15 @@ priv fn Call.write_format(c: Call, k: Known, to: u64, width: u32, height: u32, c
     }
 }
 
+// What an old library adds to a picture's size, and the alignment that it says instead of the mode.
+priv const OLDER_MORE: u64 = 0x40
+priv const OLDER_ALIGNMENT: u32 = 0x20
+
 priv fn Call.buffer_size(c: Call, k: Known) -> u64 needs { host.Native } {
     let (width, height) = k.with_state({ s => if s.width == 0 { (1920u32, 1080u32) } else { (s.width, s.height) } })
     let size = packed_size(width.to_u64(), height.to_u64())
-    if c.arg(1) == 0 || c.arg(2) == 0 || !c.put<u32>(c.arg(1), size.to_u32()) || !c.put<u32>(c.arg(2), IN_MEMORY) { return BAD_ARGUMENT }
+    let (whole, second) = if k.older != 0 { (size + OLDER_MORE, OLDER_ALIGNMENT) } else { (size, IN_MEMORY) }
+    if c.arg(1) == 0 || c.arg(2) == 0 || !c.put<u32>(c.arg(1), whole.to_u32()) || !c.put<u32>(c.arg(2), second) { return BAD_ARGUMENT }
     SUCCESS
 }
 

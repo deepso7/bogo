@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio renderer movie"
+fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -76,6 +76,8 @@ build_fixture() {
     cp -r "$root"/tests/fixtures/*.h "$root/tests/fixtures/start.S" "$root/tests/fixtures/module.ld" "$from"
     # `load` begins with what `vulkan` has.
     [ "$1" != load ] || cp "$root"/tests/fixtures/vulkan/*.h "$from"
+    # The same programs, with a header of their own.
+    [ "$1" != movie_older ] || cp "$root"/tests/fixtures/movie/*.[ch] "$from"
     cp -r "$root/tests/fixtures/$1"/* "$from"
     # Vulkan's headers.
     case $1 in vulkan | load) cp -r "$llvm/sysroot/usr/include/vulkan" "$from" && cp -r "$llvm/sysroot/usr/include/vk_video" "$from/vulkan" ;; esac
@@ -476,6 +478,21 @@ test_killed_save() {
     echo "$1: $bad of $checked times the $4 was wrong after the program was killed"
 }
 
+# A program with an old SDK, which never asks for a save: it has one at its first start, with no folder there yet, and
+# later starts leave what is in it as it was.
+test_old_save() {
+    keep_save='rm -rf save save.*'
+    expect "$1" start 12 0 '*saved well*result: returned 0' || true
+    keep_save=true sums=
+    for _ in 1 2; do
+        expect "$1" start 13 0 '*saved well*result: returned 0' || true
+        earlier=$sums command="find save -type f -exec sha256sum {} + | sort"
+        if [ "$1" = qemu ]; then sums=$(cd "$WORK/files" && eval "$command"); else sums=$(on_device "cd $app_files && $command"); fi
+    done
+    keep_save=
+    [ "$(echo "$sums" | wc -l)" = 2 ] && [ "$sums" = "$earlier" ] || fail "$1: the save of an old program" "$earlier, and then $sums"
+}
+
 # Sound that the program's own SDK renders, and what is said when it can't. $2 is how often the app goes home.
 test_audio() {
     expect "$1" audio 0 0 '*sound: all right*result: returned 0' || return 0
@@ -536,13 +553,19 @@ check_lateness() {
 
 # Movies through the machine's decoder, which only the app has. $2 is how often the app goes home.
 test_movie() {
-    if [ "$1" != app ]; then
-        expect "$1" movie 0 70 '*result: stopped: the program plays a movie, and this machine has no video decoder for it: VP9*' && echo "$1: a movie stopped the program, as there is no decoder"
-        return 0
-    fi
-    expect app movie 0 0 '*movie: all right*result: returned 0' || return 0
-    expect app movie 2 70 "*H.264 isn't supported yet*the Switch's own decoder was used*result: stopped: *" || true
-    expect app movie 3 70 "*a texture (format 4, mode 2) isn't supported yet*the Switch's own decoder was used*result: stopped: *" || true
+    # Also with the library as old SDKs have it.
+    for fixture in movie movie_older; do
+        if [ "$1" != app ]; then
+            expect "$1" $fixture 0 70 '*result: stopped: the program plays a movie, and this machine has no video decoder for it: VP9*' && echo "$1: $fixture stopped the program, as there is no decoder"
+            continue
+        fi
+        texture="a texture (format 4, mode 2)"
+        [ $fixture = movie ] || texture="format 2"
+        expect app $fixture 0 0 '*movie: all right*result: returned 0' && echo "app: $fixture shows every picture" || return 0
+        expect app $fixture 2 70 "*H.264 isn't supported yet*the Switch's own decoder was used*result: stopped: *" || true
+        expect app $fixture 3 70 "*$texture isn't supported yet*the Switch's own decoder was used*result: stopped: *" || true
+    done
+    [ "$1" = app ] || return 0
     open_app movie 1
     going=yes
     movie_goes_on 2 || going=

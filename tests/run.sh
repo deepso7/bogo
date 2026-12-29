@@ -54,6 +54,7 @@ test_place() {
     "prepare_$place"
     expect "$place" program 0 0 '*result: returned 0' || true
     expect "$place" start 0 0 '*started well*result: returned 0' || true
+    [ "$place" = shell ] || test_old_save "$place"
     [ "$place" = shell ] || test_killed_save "$place" 1 2 "small save"
     expect "$place" start 100 0 '*worked well*result: returned 0' || true
     # As large as those of large games.
@@ -71,7 +72,8 @@ test_place() {
             echo "qemu: no strace, so no call was made to fail while a save is mounted"
         fi
     fi
-    expect "$place" memory 0 0 'result: returned 0' || true
+    # Programs in the adb shell have no services, and so no shared memory.
+    expect "$place" memory "$([ "$place" = shell ] && echo 0 || echo 1)" 0 'result: returned 0' || true
     test_endings "$place"
     [ "$place" = shell ] || test_report "$place"
     expect "$place" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true

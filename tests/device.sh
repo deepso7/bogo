@@ -72,7 +72,7 @@ run_once() {
     expect "$where" program 0 0 '*result: returned 0' || true
     expect "$where" start 0 0 '*started well*result: returned 0' || true
     [ "$where" = shell ] || { echo "$output" | grep '^sound: ' || true; test_killed_save app 1 2 "small save"; test_killed_save app 5 6 "big save"; test_controller; }
-    expect "$where" memory 0 0 '*result: returned 0' || true
+    expect "$where" memory "$([ "$where" = shell ] && echo 0 || echo 1)" 0 '*result: returned 0' || true
     test_endings "$where"
     expect "$where" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
     repeat "$where" threads 1

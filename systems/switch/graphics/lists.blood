@@ -29,6 +29,9 @@ struct Graphics {
     /// Address of an `Option<gfx.Screen>`, the app's window. `lock` guards it.
     screen: u64
     validate: u64
+    /// Address of the `Crew`, which `lock` guards, and what its helpers wait for.
+    crew: u64
+    help: u64
 }
 
 /// Whether the threads run and the GPU works.
@@ -287,13 +290,18 @@ fn reached(g: Graphics, fence: u64) needs { host.C, std.Unsafe } {
 }
 
 /// The next job. With none, waits until there is one or something about the window, or for `POLL_NS`
-/// if the GPU is still busy. While the app closes the window there are none, only short waits.
-fn take_job(g: Graphics, busy: bool) -> Option<Job> needs { host.C, std.Unsafe } {
+/// if the GPU is still busy, or until the machine's clock shows `until`. While the app closes the window there are
+/// none, only short waits.
+fn take_job(g: Graphics, busy: bool, until: Option<u64> = .None) -> Option<Job> needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(g.lock)
     let s = host.at<Shared>(g.shared).read()
     let idle = s.jobs_added == s.jobs_taken && s.window_news == 0 && s.quit == 0
     if idle || s.closing != 0 {
-        if busy || s.closing != 0 { let _ = host.C.cond_timedwait(g.work, g.lock, host.timespec(host.monotonic() + POLL_NS)) } else { let _ = host.C.cond_wait(g.work, g.lock) }
+        let end: Option<u64> = if busy || s.closing != 0 { .Some(host.monotonic() + POLL_NS) } else { until }
+        let _ = match end {
+            .Some(t) => host.C.cond_timedwait(g.work, g.lock, host.timespec(t))
+            .None => host.C.cond_wait(g.work, g.lock)
+        }
         s = host.at<Shared>(g.shared).read()
     }
     let out: Option<Job> = .None

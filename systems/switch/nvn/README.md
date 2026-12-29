@@ -148,6 +148,7 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 | Counters and conditions | The number of pixels, times in order, and draws that a condition leaves out |
 | Virtual pools | Textures made before there are pages, pages that change between lists, and requests that don't fit |
 | Getters | What samplers and views were given, and nothing beside it |
+| Comparing | Samplers and textures made twice are the same; with any one thing changed they aren't |
 | Events, values, syncs | The numbers in memory after each |
 | Multisampling | Edges through the middle of pixels, averaged from four samples |
 | State | Blend colour, depth offset and range, discarding, strips that start again |

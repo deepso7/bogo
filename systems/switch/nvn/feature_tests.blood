@@ -675,6 +675,65 @@ test "samplers: borders, comparing, and a shader's own choice of level" {
     } }
 }
 
+/// Whether NVN calls two objects the same, either way round.
+priv fn Rig.alike(r: Rig, kind: str, a: u64, b: u64) -> bool needs { Native } {
+    let (there, back) = (r.call("nvn${kind}Compare", [a, b]) & 0xFF, r.call("nvn${kind}Compare", [b, a]) & 0xFF)
+    assert there == back
+    there == 1
+}
+
+/// Calls a setter of a builder.
+priv fn Rig.set(r: Rig, builder: u64, name: str, values: [u64]) needs { Native } {
+    let arguments: Vec<u64> = [builder]
+    for v in values { arguments.push(v) }
+    r.run(name, arguments)
+}
+
+/// Object `n`: a sampler with one thing that isn't as usual, in memory that was used before.
+priv fn Rig.sampler(r: Rig, n: u64, setter: str, values: [u64]) -> u64 needs { Native } {
+    let builder = r.object(11)
+    for at in [builder, r.object(n)] { for k in 0..8u64 { host.at<u64>(at).write_at(k, n * 0x0101_0101_0101_0101) } }
+    r.run("nvnSamplerBuilderSetDefaults", [builder])
+    r.set(builder, "nvnSamplerBuilderSet$setter", values)
+    r.run("nvnSamplerInitialize", [r.object(n), builder])
+    r.object(n)
+}
+
+test "samplers and textures are the same if everything that was chosen is" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.floats([0.0])
+        let one = r.sampler(12, "LodBias", [])
+        assert r.alike("Sampler", one, one) && r.alike("Sampler", one, r.sampler(15, "LodBias", []))
+        r.put<f32>(LISTS, [0.0, 0.0, 0.0, 1.0])
+        let whole: Vec<(str, Vec<u64>)> = [
+            ("MinMagFilter", [0, 1]), ("MinMagFilter", [4, 0]), ("WrapMode", [2, 1, 1]), ("WrapMode", [1, 2, 1]), ("WrapMode", [1, 1, 2])
+            ("Compare", [1, 2]), ("Compare", [0, 3]), ("ReductionFilter", [1]), ("BorderColor", [r.memory + LISTS])
+        ]
+        for t in whole { assert !r.alike("Sampler", one, r.sampler(15, t.0, t.1)) }
+        let fractions: Vec<(str, Vec<f32>)> = [("LodClamp", [0.0, 1000.0]), ("LodClamp", [-1000.0, 4.0]), ("LodBias", [0.5]), ("MaxAnisotropy", [8.0])]
+        for t in fractions {
+            r.floats(t.1)
+            assert !r.alike("Sampler", one, r.sampler(15, t.0, []))
+        }
+
+        let texture = r.texture(30, TEXTURES, RGBA8) { _ => {} }
+        assert r.alike("Texture", texture, r.texture(31, TEXTURES, RGBA8) { _ => {} })
+        // A smaller pool in the same memory: what counts is where the texels are.
+        let part = r.object(18)
+        host.at<Pool>(part).write(Pool { at: r.memory + TEXTURES, ..host.at<Pool>(r.pool).read() })
+        assert r.alike("Texture", texture, r.texture(31, 0, RGBA8) { t => r.set(t, "nvnTextureBuilderSetStorage", [part, 0]) })
+        assert !r.alike("Texture", texture, r.texture(31, 0, RGBA8) { t => r.set(t, "nvnTextureBuilderSetStorage", [part, 0x4000]) })
+        let changes: Vec<(str, Vec<u64>)> = [
+            ("Format", [0x38]), ("Size2D", [TINY, 8]), ("Size2D", [8, TINY]), ("Target", [4]), ("Levels", [2]), ("Flags", [1]), ("DepthStencilMode", [1])
+            ("Swizzle", [2, 3, 4, 1]), ("Swizzle", [4, 3, 2, 5]), ("Storage", [r.pool, TEXTURES + 0x4000])
+        ]
+        for t in changes { assert !r.alike("Texture", texture, r.texture(31, TEXTURES, RGBA8) { b => r.set(b, "nvnTextureBuilderSet${t.0}", t.1) }) }
+        assert r.notes().is_empty()
+        switch.graphics.end(r.c.graphics())
+    } }
+}
+
 test "textures and samplers of their own, and handles in a uniform buffer" {
     provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
         let s = scene()?

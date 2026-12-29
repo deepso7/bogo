@@ -146,8 +146,10 @@ static int refused_target(void) {
     u64 list = bogo_gfx_begin();
     CHECK(list != GFX_FAILED);
     CHECK(add_picture(list, &areas[0], 120) == 0);
-    // One texture can't be two targets.
-    CHECK(GFX(targets, list, .color_count = 2, .colors = {target_of(&areas[0]), target_of(&areas[0])}) == 0);
+    // Memory that the GPU wasn't given.
+    struct gfx_texture outside = target_of(&areas[0]);
+    outside.at = stacks;
+    CHECK(GFX(targets, list, .color_count = 1, .colors = {outside}) == 0);
     CHECK(GFX(clear_color, list, .color = {1, 1, 1, 1}) == 0);
     for (u32 i = 0; i < 20; i++) CHECK(GFX(draw, list, .shape = GFX_TRIANGLES, .count = 6, .instances = 1) == 0);
     CHECK(add_picture(list, &areas[1], 150) == 0);

@@ -309,29 +309,42 @@ fn Gpu.retire_image(mut g: Gpu, k: u64) needs { Native } {
 fn Gpu.copy_target(mut g: Gpu, n: u64, k: u64) -> u64 needs { Native, Tiling } fails { Error } {
     for c in g.own_copies { if c.0 == n { return c.1 } }
     let slice = g.state.colors[n]
-    let l = slice.texture.level(slice.level)
-    let texture = Texture { at: OWN_COPIES + n, format: slice.texture.format.plain(), width: l.width, height: l.height, layout: .Linear { stride: 256 } }
-    let known = g.known.lookup(texture)
-    let copy = if known is .Some(c) { c } else {
-        let v = g.images[k].format.storage().vk
-        if !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_SRC_BIT) || !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_DST_BIT) { fail bad("this GPU can't copy ${texture.format}") }
-        let c = g.add_image(texture)?
-        g.copies.push(c)
-        c
-    }
+    let copy = g.image_for_copy(n, k, slice)?
     g.end_pass()
-    let commands = g.commands()
-    g.use_image(commands, k, Range { layer: slice.layer, level: slice.level }, COPIED_FROM)
-    g.use_image(commands, copy, Range { layer: 0, level: 0 }, COPIED_TO)
-    let part = g.d.scratch.put(vk.ImageCopy {
-        src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, slice.level, slice.layer), dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0)
-        extent: vk.Extent3D { width: l.width, height: l.height, depth: 1 }
-    })
-    g.d.f.cmd_copy_image(commands, g.images[k].handle, COPIED_FROM.layout, g.images[copy].handle, COPIED_TO.layout, 1, part)
-    g.use_image(commands, copy, Range { layer: 0, level: 0 }, SAMPLED)
+    g.copy_level(k, slice, copy)
+    g.use_image(g.commands(), copy, Range { layer: 0, level: 0 }, SAMPLED)
     g.own_copies.push((n, copy))
     g.work.own_copies += 1
     copy
+}
+
+/// Which of the copies is for scaling within a level. The others are for the colour targets.
+priv const TO_SCALE: u64 = 8
+
+/// The image that takes copy `n`, of a level of one layer or slice in the image `k`.
+priv fn Gpu.image_for_copy(mut g: Gpu, n: u64, k: u64, s: Slice) -> u64 needs { Native, Tiling } fails { Error } {
+    let l = s.texture.level(s.level)
+    let texture = Texture { at: OWN_COPIES + n, format: s.texture.format.plain(), width: l.width, height: l.height, layout: .Linear { stride: 256 } }
+    if g.known.lookup(texture) is .Some(c) { return c }
+    let v = g.images[k].format.storage().vk
+    if !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_SRC_BIT) || !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_DST_BIT) { fail bad("this GPU can't copy ${texture.format}") }
+    let c = g.add_image(texture)?
+    g.copies.push(c)
+    c
+}
+
+/// Fills such an image. Outside a render pass.
+priv fn Gpu.copy_level(mut g: Gpu, k: u64, s: Slice, copy: u64) needs { Native } {
+    let l = s.texture.level(s.level)
+    let commands = g.commands()
+    let layer = s.texture.array_layer(s.layer)
+    g.use_image(commands, k, Range { layer, level: s.level }, COPIED_FROM)
+    g.use_image(commands, copy, Range { layer: 0, level: 0 }, COPIED_TO)
+    let part = g.d.scratch.put(vk.ImageCopy {
+        src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, s.level, layer), dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0)
+        src_offset: vk.Offset3D { x: 0, y: 0, z: (s.layer - layer).to_i32() }, extent: vk.Extent3D { width: l.width, height: l.height, depth: 1 }
+    })
+    g.d.f.cmd_copy_image(commands, g.images[k].handle, COPIED_FROM.layout, g.images[copy].handle, COPIED_TO.layout, 1, part)
 }
 
 /// Frees copies of targets that no draw needed for a while.
@@ -727,6 +740,25 @@ fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter
         g.state.ready = false
         return
     }
+    let scales = (a.width, a.height) != (b.width, b.height) || mirror != (false, false)
+    let beside = (source, from.layer, from.level) == (target, to.layer, to.level) && a.with_neighbours().meets(b)
+    if scales && beside && g.usable_filter(filter, g.images[source].format) == vk.FILTER_LINEAR {
+        // Where the target begins, the filter would find what was just written.
+        let copy = g.image_for_copy(TO_SCALE, source, from)?
+        g.copy_level(source, from, copy)
+        g.copy_images(copy, Slice { texture: g.images[copy].texture }, a, target, to, b, filter, mirror)?
+        return
+    }
+    g.copy_images(source, from, a, target, to, b, filter, mirror)?
+}
+
+priv fn Area.with_neighbours(a: Area) -> Area {
+    let (x, y) = (std.num.min(a.x, 1), std.num.min(a.y, 1))
+    Area { x: a.x - x, y: a.y - y, width: a.width + x + 1, height: a.height + y + 1 }
+}
+
+/// The same with images that are up to date.
+priv fn Gpu.copy_images(mut g: Gpu, source: u64, from: Slice, a: Area, target: u64, to: Slice, b: Area, filter: Filter, mirror: (bool, bool)) needs { Native } fails { Error } {
     let commands = g.commands()
     let aspect = aspects(g.images[source].format)
     let (source_layer, target_layer) = (from.texture.array_layer(from.layer), to.texture.array_layer(to.layer))

@@ -716,6 +716,35 @@ test "without targets nothing is drawn, and what comes after still is" {
     } }
 }
 
+test "draws that write one texture twice don't use up what may fail in a list" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        // The header says that the shader writes a second target.
+        let words = BOX_FRAGMENT
+        words[18] = 0xFF
+        let program = add_code(r, bytes_of(BOX_VERTEX), bytes_of(words))?
+        let _ = prepare(r.g, program, "")
+        let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+        put_box(r, RIGHT_HALF_RED)
+        let _ = send_list(r.g, set_up(r, program)?)
+        let draw: gfx.Command = .Draw { shape: .Triangles, first: 0, count: 6, instances: 1, first_instance: 0 }
+        let one = gfx.Slice { texture: gfx.Texture { at: r.memory + EARLIER, format: .Rgba8, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * 4 } } }
+        let commands = read_list(r.g, 0)
+        for c in [gfx.Command.SetTargets { colors: [one, one], depth: .None }, .ClearColor { target: 0, value: [0; 4] }] { commands.push(c.clone()) }
+        for _ in 0..20 { commands.push(draw.clone()) }
+        commands.push(.SetBlend { targets: [gfx.Blend {}, gfx.Blend { write_mask: 0 }], constant: [0.0; 4] })
+        commands.push(draw)
+        render.submit(render.resolve(commands))
+        let pixels = render.gpu[0].read(one)?
+        let corner = (SIDE - 1).to_u64() * 4
+        assert pixels[corner] == 255 && pixels[0] == 0
+        assert [(why.clone(), n) for (why, n) in render.left_out] == [("Draw: a draw writes colour targets 0 and 1, which share memory", 20)]
+        assert render.gpu[0].messages() == ""
+        render.close_gpu()
+    } }
+}
+
 /// The last targets of a list: the ones it started with, others, some outside of the guest's memory, or none.
 @derive(Copy, Eq, Show)
 priv enum Targets { Same, Other, Far, Empty }

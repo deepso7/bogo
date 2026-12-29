@@ -482,6 +482,38 @@ test "a copy onto its own layers is refused whole" {
     } }
 }
 
+/// An array of three layers.
+priv fn Rig.layers(r: Rig, n: u64, at: u64, format: gfx.Format, side: u64) -> u64 needs { Native } {
+    r.texture(n, at, number_of(format).to_u64()) { t =>
+        r.run("nvnTextureBuilderSetTarget", [t, 4])
+        r.run("nvnTextureBuilderSetSize3D", [t, side, side, 3])
+    }
+}
+
+test "a copy of layers onto the same memory in another shape is refused whole" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        // The second one is the first one's memory from layer 1 on, with a texel for each block.
+        let blocks_ = r.layers(30, TEXTURES, .Bc4, 32)
+        let texels = r.layers(31, TEXTURES + 512, .Rgba16Uint, 8)
+        for k in 0..512u64 { r.put<u32>(TEXTURES + k * 4, [(k / 128 + 1).to_u32()]) }
+        s.go() {
+            r.run("nvnCommandBufferCopyTextureToTexture", [b, blocks_, 0, r.region(0, [0, 0, 0, 32, 32, 2]), texels, 0, r.region(1, [0, 0, 0, 8, 8, 2]), 0])
+            s.read_back(blocks_, 0, [0, 0, 1, 32, 32, 2], 0)
+        }
+        assert [r.word(RESULT), r.word(RESULT + 512)] == [2, 3] && !s.is_quiet()
+        // From the last to the first, nothing is read that was written before.
+        s.go() {
+            r.run("nvnCommandBufferCopyTextureToTexture", [b, blocks_, 0, r.region(0, [0, 0, 2, 32, 32, 1]), texels, 0, r.region(1, [0, 0, 2, 8, 8, 1]), 0])
+            r.run("nvnCommandBufferCopyTextureToTexture", [b, texels, 0, r.region(0, [0, 0, 0, 8, 8, 2]), blocks_, 0, r.region(1, [0, 0, 0, 32, 32, 2]), 0])
+            s.read_back(blocks_, 0, [0, 0, 0, 32, 32, 2], 0)
+        }
+        assert [r.word(RESULT), r.word(RESULT + 512)] == [2, 3]
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
 test "buffers are copied to textures and back, cleared and updated" {
     provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
         let s = scene()?
@@ -723,6 +755,103 @@ test "linear textures, and blocks a program chose" {
             assert r.call("nvnTextureGetStorageSize", [small]) == 128 * 24 && r.word(TEXTURES + 1024) == spot(0, 8, 0)
         }
         assert s.is_quiet()
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+/// Draws blocks of BC4 through a view of them as four whole numbers of 16 bits: `values.0` in the left half of a
+/// square with `side` blocks, and `values.1` in the right one. A block is of one value if it starts with it twice.
+priv fn Scene.draw_blocks(s: Scene, texture: u64, level: u64, layer: u64, side: u64, values: (u32, u32)) needs { Native } {
+    let blocks = s.r.view(40) { v =>
+        s.r.run("nvnTextureViewSetFormat", [v, number_of(.Rgba16Uint).to_u64()])
+        s.r.run("nvnTextureViewSetTarget", [v, 1])
+        s.r.run("nvnTextureViewSetLevels", [v, level, 1])
+        s.r.run("nvnTextureViewSetLayers", [v, layer, 1])
+    }
+    s.set_target(texture, blocks, 0)
+    s.r.run("nvnCommandBufferSetViewport", [s.r.buffer, 0, 0, side, side])
+    s.r.run("nvnCommandBufferSetScissor", [s.r.buffer, 0, 0, side, side])
+    s.box(EVERYWHERE, [std.f32.from_bits(values.1 * 0x101), 0.0, 0.0, 0.0])
+    s.box(LEFT_HALF, [std.f32.from_bits(values.0 * 0x101), 0.0, 0.0, 0.0])
+}
+
+priv fn red(n: u32) -> u32 { 0xFF00_0000 | n }
+
+test "compressed blocks are drawn as whole numbers, and sampled" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let r = s.r
+        let (plane, deep) = (r.program(23, 1, PLANE), r.program(24, 2, VOLUME))
+        let volume = r.texture(30, TEXTURES, number_of(.Bc4).to_u64()) { t =>
+            r.run("nvnTextureBuilderSetTarget", [t, 2])
+            r.run("nvnTextureBuilderSetSize3D", [t, 32, 32, 32])
+            r.run("nvnTextureBuilderSetLevels", [t, 6])
+        }
+        // Slice 6 comes from the program, and stays.
+        for k in 0..128u64 { r.put<u32>(TEXELS + k * 4, [if k % 2 == 0 { 0x7070 } else { 0 }]) }
+        r.run("nvnTextureWriteTexels", [volume, 0, r.region(9, [0, 0, 6, 32, 32, 1]), r.memory + TEXELS])
+        s.go() {
+            s.start()
+            s.draw_blocks(volume, 0, 5, 8, (0x40, 0xC0))
+            s.draw_blocks(volume, 1, 2, 4, (0x20, 0xA0))
+        }
+        let all = s.use_texture(volume, 0) { _ => {} }
+        s.show_texture(deep, all, [5.5 / 32.0, 0.0, 0.0, 0.0])
+        assert s.wrong() { x, _ => red(if x < 8 { 0x40 } else { 0xC0 }) } == 0
+        s.show_texture(deep, all, [6.5 / 32.0, 0.0, 0.0, 0.0])
+        assert s.wrong() { _, _ => red(0x70) } == 0
+        let second = r.view(41) { v => r.run("nvnTextureViewSetLevels", [v, 1, 1]) }
+        s.show_texture(deep, s.use_texture(volume, second) { _ => {} }, [2.5 / 16.0, 0.0, 0.0, 0.0])
+        assert s.wrong() { x, _ => red(if x < 8 { 0x20 } else { 0xA0 }) } == 0
+
+        // Blocks that are only partly in the texture count too.
+        let odd = r.texture(31, TEXTURES + 0x8000, number_of(.Bc4).to_u64()) { t => r.run("nvnTextureBuilderSetSize2D", [t, 30, 30]) }
+        s.go() {
+            s.start()
+            s.draw_blocks(odd, 0, 0, 8, (0x11, 0x99))
+        }
+        s.show_texture(plane, s.use_texture(odd, 0) { _ => {} }, BLACK)
+        assert s.wrong() { x, _ => red(if x * 30 / 16 < 16 { 0x11 } else { 0x99 }) } == 0
+        assert s.is_quiet()
+        // 8 blocks have four levels, and the last two of the texture's six are left out.
+        let small = r.texture(31, TEXTURES + 0x8000, number_of(.Bc4).to_u64()) { t =>
+            r.run("nvnTextureBuilderSetSize2D", [t, 32, 32])
+            r.run("nvnTextureBuilderSetLevels", [t, 6])
+        }
+        s.go() {
+            s.start()
+            s.draw_blocks(small, 0, 0, 8, (0x22, 0x88))
+            s.draw_blocks(small, 1, 0, 4, (0x33, 0x77))
+        }
+        s.show_texture(plane, s.use_texture(small, 0) { _ => {} }, BLACK)
+        assert s.wrong() { x, _ => red(if x < 8 { 0x22 } else { 0x88 }) } == 0
+        s.show_texture(plane, s.use_texture(small, second) { _ => {} }, BLACK)
+        assert s.wrong() { x, _ => red(if x < 8 { 0x33 } else { 0x77 }) } == 0
+        // Its layers are as far apart as with all six.
+        let array = r.texture(32, TEXTURES + 0xA000, number_of(.Bc4).to_u64()) { t =>
+            r.run("nvnTextureBuilderSetTarget", [t, 4])
+            r.run("nvnTextureBuilderSetSize3D", [t, 32, 32, 3])
+            r.run("nvnTextureBuilderSetLevels", [t, 6])
+        }
+        s.go() {
+            s.start()
+            for layer in 0..3u64 { s.draw_blocks(array, 0, layer, 8, (0x10 + layer.to_u32(), 0x90 + layer.to_u32())) }
+        }
+        let layers = r.program(25, 1, LAYERS)
+        for layer in 0..3u32 {
+            s.show_texture(layers, s.use_texture(array, 0) { _ => {} }, [std.f32.from_bits(layer), 0.0, 0.0, 0.0])
+            assert s.wrong() { x, _ => red((if x < 8 { 0x10 } else { 0x90 }) + layer) } == 0
+        }
+        assert s.is_quiet()
+        // 9, 5 and 3 blocks across would be 9, 4 and 2 texels, so only the first level can be one.
+        let levels = r.texture(31, TEXTURES + 0x8000, number_of(.Bc4).to_u64()) { t =>
+            r.run("nvnTextureBuilderSetSize2D", [t, 36, 36])
+            r.run("nvnTextureBuilderSetLevels", [t, 3])
+        }
+        s.go() { s.draw_blocks(levels, 0, 0, 9, (0x11, 0x99)) }
+        assert s.is_quiet()
+        s.go() { s.draw_blocks(levels, 1, 0, 5, (0x11, 0x99)) }
+        assert r.said(NOTE_VIEW)
         switch.graphics.end(s.r.c.graphics())
     } }
 }

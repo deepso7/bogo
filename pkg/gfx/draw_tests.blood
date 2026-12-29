@@ -388,6 +388,111 @@ test "several targets, levels, layers and scaled copies" {
     } }
 }
 
+/// Write masks, one for each target.
+priv fn masks(all: [u32]) -> Command { .SetBlend { targets: [Blend { write_mask: m } for m in all], constant: [0.0; 4] } }
+
+test "one texture can be several targets if each draw writes one of them" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        // Output 0 is red and output 1 a quarter of everything.
+        let p = b.g.add_program(plain_vertex(), .Some(two_colors_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+        let (one, two) = (Slice { texture: target() }, Slice { texture: target(OTHER_TARGET) })
+        let (left, right, top) = (Area { width: 16, height: 32 }, Area { x: 16, width: 16, height: 32 }, Area { width: 32, height: 4 })
+        let (red, quarter) = ([255u8, 0, 0, 255], [64u8, 64, 64, 64])
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .SetTargets { colors: [two, one, one, two], depth: .None }
+            // Clears count for all that are the same: the last one wins, in the pass and before it.
+            .ClearColor { target: 1, value: color(1.0, 1.0, 1.0, 1.0) }, .ClearColor { target: 2, value: color(0.0, 0.0, 1.0, 1.0) }
+            masks([15, 15, 0, 0]), .SetScissor(left), draw(0, 6), .SetScissor(top), .ClearColor { target: 3, value: color(0.0, 1.0, 0.0, 1.0) }
+        ])
+        b.g.submit(commands)?
+        let (first, second) = (b.g.read(one)?, b.g.read(two)?)
+        for t in [(0u32, 0u32), (31, 0), (0, 31), (31, 31)] {
+            let (x, y) = t
+            assert (t, pixel(first, x, y)) == (t, if x < 16 { quarter } else { [0u8, 0, 255, 255] })
+            assert (t, pixel(second, x, y)) == (t, if y < 4 { [0u8, 255, 0, 255] } else if x < 16 { red } else { [0u8, 0, 0, 0] })
+        }
+        // Both ways within one list: what one draw left there, the next finds, and so does a clear that waited.
+        let commands = setup(target(), p, 192)
+        add(mut commands, [
+            .SetTargets { colors: [one, one], depth: .None }, .SetScissor(whole()), .ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 1.0) }
+            masks([0, 15]), .SetScissor(left), draw(0, 6), masks([15, 0]), .SetScissor(top), draw(0, 6)
+            .SetBlend { targets: [Blend { write_mask: 0 }, Blend { on: true, target: .One, target_alpha: .One }], constant: [0.0; 4] }, .SetScissor(right), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        let got = b.g.read(one)?
+        assert pixel(got, 0, 0) == red && pixel(got, 31, 0) == [255, 64, 64, 255] && pixel(got, 0, 31) == quarter && pixel(got, 31, 31) == [64, 255, 64, 255]
+        // Which one stays isn't known. The draws after it are.
+        b.g.submit([masks([15, 15]), draw(0, 6), masks([15, 0]), .SetScissor(whole()), draw(0, 6)])?
+        assert b.g.take_skipped() == [(1, "a draw writes colour targets 0 and 1, which share memory")] && b.g.take_skipped().is_empty()
+        assert pixel(b.g.read(one)?, 31, 31) == red
+        b.close()?
+    } }
+}
+
+test "targets with other formats or sizes in the same memory take turns" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        // Output 0 is red and output 1 a quarter of everything.
+        let p = b.g.add_program(plain_vertex(), .Some(two_colors_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+        let whole_ = Slice { texture: target() }
+        let pairs = Slice { texture: target(TARGET, .Rg16) }
+        let .Linear(stride) = target().layout else { fail bad("no rows") }
+        let lower = Slice { texture: Texture { height: 16, ..target(TARGET + 16 * stride.to_u64(), .Rg16) } }
+        let left = Area { width: 16, height: 32 }
+        let (red, quarter, blue) = ([255u8, 0, 0, 255], [0u8, 64, 0, 64], [0u8, 0, 255, 255])
+        let commands = setup(target(), p, 192)
+        // The other one has something older, and isn't written.
+        add(mut commands, [
+            .SetTargets { colors: [pairs], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 1.0, 1.0) }
+            .SetTargets { colors: [whole_, pairs], depth: .None }, masks([15, 0]), draw(0, 6)
+        ])
+        b.g.submit(commands)?
+        for s in [whole_, pairs] { assert pixel(b.g.read(s)?, 3, 3) == red && pixel(b.g.read(s)?, 31, 31) == red }
+        b.g.submit([masks([0, 15]), .SetScissor(left), draw(0, 6)])?
+        for s in [pairs, whole_] { assert pixel(b.g.read(s)?, 3, 3) == quarter && pixel(b.g.read(s)?, 31, 31) == red }
+        // A clear is one of the target that it names, and comes before the draw to another.
+        b.g.submit([.SetScissor(whole()), .ClearColor { target: 1, value: color(1.0, 0.0, 0.0, 0.0) }, masks([15, 0]), .SetScissor(left), draw(0, 6)])?
+        assert pixel(b.g.read(whole_)?, 3, 3) == red && pixel(b.g.read(whole_)?, 31, 31) == [255, 255, 0, 0]
+        // One is the lower half of the other, so 16 rows of each can be drawn to.
+        b.g.submit([
+            .SetScissor(whole()), .SetTargets { colors: [whole_], depth: .None }, .ClearColor { target: 0, value: color(0.0, 0.0, 1.0, 1.0) }
+            .SetTargets { colors: [whole_, lower], depth: .None }, draw(0, 6), masks([0, 15]), .SetScissor(left), draw(0, 6)
+        ])?
+        let got = b.g.read(whole_)?
+        assert [pixel(got, x, y) for (x, y) in [(3u32, 3u32), (31, 15), (3, 16), (31, 31)]] == [red, red, quarter, blue]
+        // Both at once can't be.
+        for other in [pairs, lower, Slice { texture: target(TARGET, .Rgba8Srgb) }] {
+            b.g.submit([.SetTargets { colors: [whole_, other], depth: .None }, masks([15, 15]), draw(0, 6)])?
+            assert b.g.take_skipped().len() == 1
+        }
+        assert pixel(b.g.read(whole_)?, 3, 16) == quarter
+        // Neighbours can.
+        b.g.submit([.SetTargets { colors: [whole_, Slice { texture: target(OTHER_TARGET, .Rg16) }], depth: .None }, draw(0, 6)])?
+        assert b.g.take_skipped().is_empty()
+        b.close()?
+    } }
+}
+
+test "a format without alpha isn't written by a draw of alpha only" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(two_colors_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [1.0, 0.0, 0.0, 1.0]))
+        for format in [Format.R5g6b5, .B5g6r5, .R11g11b10Float] {
+            let one = Slice { texture: target(TARGET, format) }
+            let commands = setup(target(TARGET, format), p, 192)
+            add(mut commands, [.SetTargets { colors: [one, one], depth: .None }, .ClearColor { target: 0, value: color(0.0, 0.0, 0.0, 0.0) }, masks([15, 8]), draw(0, 6)])
+            b.g.submit(commands)?
+            assert b.g.take_skipped().is_empty() && b.g.read(one)?[..4].any({ v => v != 0 })
+        }
+        b.close()?
+    } }
+}
+
 test "ten thousand draws in one list" {
     provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
         let b = Bench.open()?

@@ -101,8 +101,8 @@ fn Texture.seen(t: Texture, view_at: u64) -> Option<Seen> needs { std.Unsafe } {
     let has = chosen_in(v)
     let number = if has.format { v.format.to_u32() } else { t.format }
     let format = format_of(number)?
-    let (old, new) = (whole.format.storage(), format.storage())
-    if (old.bytes, old.width, old.height) != (new.bytes, new.width, new.height) { return .None }
+    let own_levels = whole.levels
+    whole = in_blocks_of(whole, format)?
     let swizzle = if has.swizzle { v.swizzle } else { t.swizzle }
     let own = parts_of(number)
     let parts: [gfx.Part; 4] = [part(own, swizzle[0]), part(own, swizzle[1]), part(own, swizzle[2]), part(own, swizzle[3])]
@@ -110,7 +110,41 @@ fn Texture.seen(t: Texture, view_at: u64) -> Option<Seen> needs { std.Unsafe } {
     if first_level >= whole.levels || layer >= std.num.max(whole.layers, whole.depth) { return .None }
     let layers = if has.layers && v.layers != 0 { v.layers.to_u32() } else { whole.layers - std.num.min(layer, whole.layers) }
     let levels = if has.levels && v.levels != 0 { std.num.min(v.levels.to_u32(), whole.levels - first_level) } else { whole.levels - first_level }
-    .Some(Seen { view_: gfx.View { texture: gfx.Texture { format, ..whole }, layer, first_level, levels, parts }, layers, format: number })
+    // With fewer levels the layers can be closer together. A single one doesn't need the others.
+    if whole.layers > 1 && whole.levels < own_levels {
+        let step = layer_step(t.shape()?)?
+        if layer_step(whole)? != step {
+            if layers != 1 { return .None }
+            whole = gfx.Texture { at: whole.at + layer.to_u64() * step, layers: 1, ..whole }
+            layer = 0
+        }
+    }
+    .Some(Seen { view_: gfx.View { texture: whole, layer, first_level, levels, parts }, layers, format: number })
+}
+
+/// A texture as one with this format in the same memory. Compressed blocks can be seen as texels of their size, which
+/// is how a program compresses on the GPU: it draws blocks. The texture then has as many texels as blocks. That isn't
+/// so for each level if a side isn't a power of two, and the last levels, which are all one block, can be more than
+/// a texture of so few texels has. It gets the first levels up to there.
+priv fn in_blocks_of(t: gfx.Texture, format: gfx.Format) -> Option<gfx.Texture> {
+    let (old, new) = (t.format.storage(), format.storage())
+    if old.bytes != new.bytes { return .None }
+    if (old.width, old.height) == (new.width, new.height) { return .Some(gfx.Texture { format, ..t }) }
+    if (new.width, new.height) != (1, 1) || new.kind != .Color { return .None }
+    let out = gfx.Texture { format, width: (t.width + old.width - 1) / old.width, height: (t.height + old.height - 1) / old.height, ..t }
+    let side = std.num.max(std.num.max(out.width, out.height), out.depth)
+    let levels: u32 = 0
+    while levels < t.levels && side >> levels != 0 {
+        let (a, b) = (t.level(levels), out.level(levels))
+        if (a.row_bytes, a.rows) != (b.row_bytes, b.rows) { break }
+        levels += 1
+    }
+    if levels == 0 { .None } else { .Some(gfx.Texture { levels, ..out }) }
+}
+
+/// The bytes from one layer to the next.
+priv fn layer_step(t: gfx.Texture) -> Option<u64> {
+    provide { textures.BlockLinear } { try { .Some(t.places()?.layer_bytes) } catch { _ => .None } }
 }
 
 /// What is chosen in a view.

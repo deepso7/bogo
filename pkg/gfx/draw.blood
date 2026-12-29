@@ -17,25 +17,87 @@ fn Gpu.drop_frames(mut g: Gpu, v: u64) {
 
 fn Gpu.set_targets(mut g: Gpu, colors: [Slice], depth: Option<Slice>) needs { Native, Tiling } fails { Error } {
     if g.state.colors.view_of().eq(colors) && g.state.depth == depth { return }
+    let clashes: [u32; 8] = [0; 8]
+    let hidden: u32 = 0
+    for k in 0..colors.len() {
+        for n in 0..colors.len() { if n != k && colors[n].clashes(colors[k])? { clashes[k] |= 1 << n.to_u32() } }
+        if clashes[k] & ~hidden & ((1 << k.to_u32()) - 1) != 0 { hidden |= 1 << k.to_u32() }
+    }
     g.leave_pass()?
     g.send_early()?
     g.state.shared.clear()
     g.state.colors = colors.to_vec()
+    g.state.clashes = clashes
+    g.state.hidden = hidden
     g.state.depth = depth
     g.state.ready = false
     g.state.steady = false
 }
 
 /// Whether a draw with this program and these blend states changes any colour target.
-priv fn Gpu.writes_color(g: Gpu, program: u32, blends: [Blend]) -> bool {
-    if program >= g.programs.len() || g.programs[program].shaders.len() < 2 { return false }
+priv fn Gpu.writes_color(g: Gpu, program: u32, blends: [Blend]) -> bool { g.written_colors(program, blends) != 0 }
+
+/// A bit for each colour target that such a draw changes.
+priv fn Gpu.written_colors(g: Gpu, program: u32, blends: [Blend]) -> u32 {
+    if program >= g.programs.len() || g.programs[program].shaders.len() < 2 { return 0 }
+    let out: u32 = 0
     for o in g.programs[program].shaders[1].shader.outputs {
         let k = o.location.to_u64()
         if k >= g.state.colors.len() { continue }
         let mask = if k < blends.len() { blends[k].write_mask } else { 15 }
-        if mask & g.state.colors[k].texture.format.all_parts() != 0 { return true }
+        if mask & g.state.colors[k].texture.format.all_parts() != 0 { out |= 1 << o.location }
     }
-    false
+    out
+}
+
+fn State.hides(s: State, k: u64) -> bool { (s.hidden >> k.to_u32()) & 1 != 0 }
+
+/// Whether two targets can't both be drawn to. One image can have several of its slices in a pass. Textures that differ
+/// in more than sRGB are images of their own, and of those that share memory only one can be the newest, even if the
+/// slices are apart.
+priv fn Slice.clashes(a: Slice, b: Slice) -> bool needs { Tiling } fails { Error } {
+    let same = Texture { format: a.texture.format.plain(), ..a.texture } == Texture { format: b.texture.format.plain(), ..b.texture }
+    if same { (a.level, a.layer) == (b.level, b.layer) } else { a.texture.span()?.overlaps(b.texture.span()?) }
+}
+
+/// Says so if the next draw writes two targets that share memory. Nobody knows which stays then.
+fn Gpu.writes_twice(g: Gpu) -> Option<str> {
+    if g.state.hidden == 0 { return .None }
+    let written = g.written_colors(g.state.program ?? 0, g.state.blends)
+    for k in 0..g.state.colors.len() {
+        let both = written & g.state.clashes[k]
+        if (written >> k.to_u32()) & 1 == 0 || both == 0 { continue }
+        let n: u32 = 0
+        while (both >> n) & 1 == 0 { n += 1 }
+        return .Some("a draw writes colour targets $k and $n, which share memory")
+    }
+    .None
+}
+
+/// Programs can have several targets in the same memory, and write only one of them. Vulkan leaves undefined what
+/// comes out, even if the others are only loaded and stored, so the pass has just that one.
+priv fn Gpu.show_written(mut g: Gpu, program: u32) needs { Native, Tiling } fails { Error } {
+    let written = g.written_colors(program, g.state.blends)
+    for k in 0..g.state.colors.len() { if (written >> k.to_u32()) & 1 != 0 && g.state.hides(k) { g.show_target(k)? } }
+}
+
+/// Has the pass go with target `k`, and without those that can't be there with it.
+priv fn Gpu.show_target(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
+    let out = g.state.clashes[k] & ~g.state.hidden
+    // A clear that waits can be for the same target by another number. Any other must be done first.
+    let same: Option<u64> = .None
+    let other = g.state.drawing
+    for n in 0..g.state.colors.len() {
+        if (out >> n.to_u32()) & 1 == 0 || g.state.clear_colors[n].is_none() { continue }
+        if g.state.colors[n] == g.state.colors[k] { same = .Some(n) } else { other = true }
+    }
+    if other { g.leave_pass()? } else if same is .Some(n) {
+        g.state.clear_colors[k] = g.state.clear_colors[n]
+        g.state.clear_colors[n] = .None
+    }
+    g.state.hidden = (g.state.hidden | out) & ~(1 << k.to_u32())
+    g.state.ready = false
+    g.state.steady = false
 }
 
 /// Whether the pass that a draw is about to open can do without the colour targets. They would be loaded and
@@ -129,9 +191,14 @@ fn State.covers(s: State, target: Slice) -> bool {
     target.is_all(s.visible())
 }
 
-fn Gpu.clear_color(mut g: Gpu, target: u32, value: [u32; 4]) needs { Native, Tiling } fails { Error } {
-    if target >= g.state.colors.len() { fail bad("colour target $target isn't there to clear") }
+fn Gpu.clear_color(mut g: Gpu, asked: u32, value: [u32; 4]) needs { Native, Tiling } fails { Error } {
+    if asked >= g.state.colors.len() { fail bad("colour target $asked isn't there to clear") }
     g.need_colors()?
+    let target = asked
+    if g.state.hides(asked.to_u64()) {
+        for n in 0..g.state.colors.len() { if !g.state.hides(n) && g.state.colors[n] == g.state.colors[asked] { target = n.to_u32() } }
+        if target == asked { g.show_target(asked.to_u64())? }
+    }
     if !g.state.drawing && g.state.covers(g.state.colors[target]) {
         g.state.clear_colors[target] = .Some(value)
         if g.covering is .Check { g.check_clear(target, value)? }
@@ -188,6 +255,8 @@ fn Gpu.check_pass(mut g: Gpu) needs { Native } fails { Error } {
     if width > g.d.limits.max_framebuffer_width || height > g.d.limits.max_framebuffer_height { fail bad("this GPU has no targets of $width by $height") }
 }
 
+priv const NO_IMAGE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
 /// Opens a render pass for the current targets, with the clears that wait for it.
 fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.state.drawing { return }
@@ -196,7 +265,7 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.check_pass()?
     // Finding the images can end the submission, so all of them come before anything is recorded.
     let images: Vec<u64> = []
-    for k in 0..colors.len() { images.push(g.image(colors[k].texture, g.state.clear_colors[k].is_some(), .Some(colors[k].piece()))?) }
+    for k in 0..colors.len() { images.push(if g.state.hides(k) { NO_IMAGE } else { g.image(colors[k].texture, g.state.clear_colors[k].is_some(), .Some(colors[k].piece()))? }) }
     if g.state.depth is .Some(d) { images.push(g.image(d.texture, g.state.clears_depth(d))?) }
 
     let commands = g.commands()
@@ -204,6 +273,10 @@ fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     let views: Vec<u64> = []
     let clears: Vec<[u32; 4]> = []
     for k in 0..colors.len() {
+        if g.state.hides(k) {
+            key.colors.push(ColorKey { format: 0, clear: false })
+            continue
+        }
         let c = colors[k]
         let format = c.texture.format
         let how = g.state.use_of(images[k], DRAWN_TO)
@@ -376,6 +449,7 @@ fn Gpu.prepare(mut g: Gpu, shape: Shape, restart: bool, indices: Option<u64>, re
     let stages: Vec<Stage> = if g.programs[program].shaders.len() > 1 { [.Vertex, .Fragment] } else { [.Vertex] }
 
     if g.state.colorless && g.state.drawing && g.writes_color(program, g.state.blends) { g.need_colors()? }
+    if g.state.hidden != 0 { g.show_written(program)? }
     // Most draws only have other uniforms or vertices than the last one. If getting those ready turns out
     // to change more, everything is looked at after all.
     let quick = same && records is .None && g.state.drawing && g.state.prepared == .Some(program) && g.state.prepared_at == g.moment && !g.programs[program].writes
@@ -534,6 +608,7 @@ priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [St
         if draws && !g.state.drawing {
             if g.few.is_some() && g.covering != .Move { g.covered = g.covered_targets(program, g.used_spans(program, stages, reads)?)? }
             for k in 0..(if g.state.colorless { 0 } else { g.state.colors.len() }) {
+                if g.state.hides(k) { continue }
                 let (t, piece) = (g.state.colors[k].texture, g.state.colors[k].piece())
                 if g.covered.contains(k) {
                     if t.levels == 1 {
@@ -1053,7 +1128,7 @@ fn Gpu.pipeline_key(mut g: Gpu, program: u32, shape: Shape, asked: bool) -> Pipe
         program, shape, restart, attributes, streams
         cull: g.state.raster.cull, front_clockwise: g.state.raster.front_clockwise
         clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, depth: s, blends: if g.state.colorless { [] } else { g.state.blends.clone() }
-        colors: if g.state.colorless { [] } else { [c.texture.format.storage().vk for c in g.state.colors] }
+        colors: if g.state.colorless { [] } else { [if g.state.hides(k) { 0 } else { g.state.colors[k].texture.format.storage().vk } for k in 0..g.state.colors.len()] }
         depth_format: if g.state.depth is .Some(d) { (g.d.stored(d.texture.format) ?? d.texture.format).storage().vk } else { 0 }
         samples: g.state.samples()
     }

@@ -3,6 +3,8 @@
 #define MEMORY_FUNCTIONS
 #include "calls.h"
 
+void sdk_make_allocator(u64 *object, u64 from, u64 to, u64 guard);
+
 #define PAGE 0x1000ul
 #define UNIT 0x200000ul
 enum { FREE = 0, CODE = 3, CODE_DATA = 4, NORMAL = 5, STACK = 11, THREAD_LOCAL = 12, INACCESSIBLE = 16 };
@@ -157,6 +159,21 @@ static int mappings(void) {
     return 1;
 }
 
+// An SDK too old to ask for its address ranges makes its allocators for fixed ones.
+static int old_ranges(void) {
+    u64 stacks, stacks_size, alias, alias_size, range[3];
+    CHECK(call_info(&stacks, 14, CURRENT_PROCESS, 0) == 0 && call_info(&stacks_size, 15, CURRENT_PROCESS, 0) == 0);
+    CHECK(call_info(&alias, 2, CURRENT_PROCESS, 0) == 0 && call_info(&alias_size, 3, CURRENT_PROCESS, 0) == 0);
+    sdk_make_allocator(range, 0x8000000, 0x80000000, 0x4000);
+    CHECK(range[0] == stacks && range[1] == stacks + stacks_size && range[2] == 0x4000);
+    sdk_make_allocator(range, 0x8000000, 0x1000000000, 0x4000);
+    CHECK(range[0] == alias && range[1] == alias + alias_size && range[2] == 0x4000);
+    // One that did ask keeps what it was told, or a part of that.
+    sdk_make_allocator(range, stacks + UNIT, stacks + 2 * UNIT, PAGE);
+    CHECK(range[0] == stacks + UNIT && range[1] == stacks + 2 * UNIT && range[2] == PAGE);
+    return 1;
+}
+
 static int heap_in_use(void) {
     u64 at, from, size;
     CHECK(call_set_heap(2 * UNIT, &at) == 0 && call_info(&from, 14, CURRENT_PROCESS, 0) == 0);
@@ -230,7 +247,7 @@ static int bad_pointers(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    static int (*volatile const tests[])(void) = {heap, queries, permissions, attributes, mappings, heap_in_use, physical, information, bad_pointers};
+    static int (*volatile const tests[])(void) = {heap, queries, permissions, attributes, mappings, old_ranges, heap_in_use, physical, information, bad_pointers};
     for (u32 i = 0; i < sizeof tests / sizeof *tests; i++)
         if (!tests[i]()) return (int)i + 1;
     return 0;

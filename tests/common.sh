@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio movie"
+fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio renderer movie"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -486,6 +486,13 @@ test_audio() {
     expect "$1" audio 2 0 "*what the program's SDK renders isn't where bogo looks for it*sound: all right*" || true
     expect "$1" audio 3 0 "*no revision where it should be*refuses to render on the main processor*unknown processor or mode*sound: all right*" || true
     if [ "$1" = app ]; then test_audio_pauses "$2"; else echo "$1: the program's SDK rendered its sound"; fi
+}
+
+# The renderer that bogo has itself.
+test_renderer() {
+    expect "$1" renderer 0 0 '*audio: bogo renders 48000 Hz*renderer: all right*result: returned 0' || return 0
+    expect "$1" renderer 2 0 "*bogo's renderer only knows them up to*The program goes on in silence*renderer: all right*" || true
+    echo "$1: bogo rendered a program's sound"
 }
 
 audio_log() { "$ADB" logcat -d -v raw -T "$since" -s bogo:V </dev/null; }

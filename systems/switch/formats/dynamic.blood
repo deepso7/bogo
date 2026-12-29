@@ -27,6 +27,8 @@ priv const RELA_ENTRY: u64 = 24
 priv const SYMBOL_ENTRY: u64 = 24
 priv const RELR_ENTRY: u64 = 8
 priv const MAX_NAME: u64 = 0x4000
+/// `SHN_ABS`, the section of a symbol whose value isn't an address in the program.
+priv const ABSOLUTE: u16 = 0xFFF1
 
 /// From `at` up to and including the entry that ends the section.
 priv fn dynamic_span(b: [u8], at: u64) -> image.Span fails { Error } {
@@ -119,7 +121,9 @@ priv fn read_symbol(b: [u8], at: u64, strings: image.Span, memory: u64) -> image
     let value = u64_at(b, .Image, at + 8)?
     let name = read_name(b, strings, at)?
     let defined = section != 0
-    if defined && (section == 0xFFF1 || kind == 6) { fail in_image(at, "symbol '$name' is absolute or thread-local, which isn't supported") }
+    if defined && kind == 6 { fail in_image(at, "symbol '$name' is thread-local, which isn't supported") }
+    // Not a place in the program. Linkers leave some behind as marks, so only using one is refused.
+    if section == ABSOLUTE { return image.Symbol { name: "", value: 0, size: 0, defined, weak: false, is_function: false } }
     if defined && kind == 10 { fail in_image(at, "symbol '$name' is resolved by running code (IFUNC), which isn't supported") }
     if defined && value > memory { fail in_image(at + 8, "symbol '$name' is at ${hex(value)}, outside the program") }
     // A local or hidden symbol keeps its place for relocations, but without a name nothing can
@@ -135,6 +139,8 @@ priv fn read_symbol(b: [u8], at: u64, strings: image.Span, memory: u64) -> image
     }
 }
 
+priv fn section_of(b: [u8], symbols_at: u64, symbol: u64) -> u16 fails { Error } { (u32_at(b, .Image, symbols_at + symbol * SYMBOL_ENTRY + 4)? >> 16).to_u16() }
+
 priv fn read_name(b: [u8], strings: image.Span, symbol: u64) -> str fails { Error } {
     let offset = u32_at(b, .Image, symbol)?
     if offset == 0 { return "" }
@@ -149,12 +155,13 @@ priv fn read_name(b: [u8], strings: image.Span, symbol: u64) -> str fails { Erro
 priv fn read_relocs(b: [u8], d: image.Span, l: Layout, symbols: u64) -> Vec<image.Reloc> fails { Error } {
     refuse_other_formats(b, d)?
     let out: Vec<image.Reloc> = []
+    let symbols_at = if find_tag(b, d, DT_SYMTAB) is .Some(at) { std.bytes.load_u64_le(b, at) } else { 0 }
     expect_tag(b, d, DT_RELRENT, RELR_ENTRY, "the size of a RELR entry")?
     if table(b, d, "RELR table", DT_RELR, DT_RELRSZ, RELR_ENTRY)? is .Some(t) { read_relr(b, t, l, mut out)? }
     expect_tag(b, d, DT_RELAENT, RELA_ENTRY, "the size of a relocation")?
-    if table(b, d, "relocation table", DT_RELA, DT_RELASZ, RELA_ENTRY)? is .Some(t) { read_rela(b, t, l, symbols, mut out)? }
+    if table(b, d, "relocation table", DT_RELA, DT_RELASZ, RELA_ENTRY)? is .Some(t) { read_rela(b, t, l, symbols_at, symbols, mut out)? }
     expect_tag(b, d, DT_PLTREL, DT_RELA, "the kind of PLT relocations")?
-    if table(b, d, "PLT relocation table", DT_JMPREL, DT_PLTRELSZ, RELA_ENTRY)? is .Some(t) { read_rela(b, t, l, symbols, mut out)? }
+    if table(b, d, "PLT relocation table", DT_JMPREL, DT_PLTRELSZ, RELA_ENTRY)? is .Some(t) { read_rela(b, t, l, symbols_at, symbols, mut out)? }
     out
 }
 
@@ -165,7 +172,7 @@ priv fn refuse_other_formats(b: [u8], d: image.Span) fails { Error } {
     }
 }
 
-priv fn read_rela(b: [u8], t: image.Span, l: Layout, symbols: u64, mut out: Vec<image.Reloc>) fails { Error } {
+priv fn read_rela(b: [u8], t: image.Span, l: Layout, symbols_at: u64, symbols: u64, mut out: Vec<image.Reloc>) fails { Error } {
     for i in 0..(t.to - t.from) / RELA_ENTRY {
         let entry = t.from + i * RELA_ENTRY
         let info = u64_at(b, .Image, entry + 8)?
@@ -175,6 +182,7 @@ priv fn read_rela(b: [u8], t: image.Span, l: Layout, symbols: u64, mut out: Vec<
         let symbol = info >> 32
         let relative = kind is .Relative
         if !relative && (symbol == 0 || symbol >= symbols) { fail in_image(entry + 8, "a relocation names symbol $symbol, but there are $symbols") }
+        if !relative && section_of(b, symbols_at, symbol)? == ABSOLUTE { fail in_image(entry + 8, "a relocation uses symbol $symbol, which is absolute, and that isn't supported") }
         let at = u64_at(b, .Image, entry)?
         check_target(at, entry, l)?
         out.push(image.Reloc {

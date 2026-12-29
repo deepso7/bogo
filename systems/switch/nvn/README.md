@@ -105,7 +105,7 @@ We have no game and no driver to compare with. If one of these is wrong, our tes
 - Sizes of objects, records and textures, block heights and depths, and the step between rows of linear textures.
 - What counters write (a number and a time, 16 bytes), and that a condition compares two of them.
 
-What is ours, and could be wrong differently: in D24S8, the depth is in the low 24 bits and the stencil in the high 8. nxnative doesn't say.
+What is ours, and could be wrong differently: in D24S8, the depth is in the low 24 bits and the stencil in the high 8. nxnative doesn't say. Which copies between formats keep the bits instead of the colour is a guess too: see note 35 in `docs/research/09-nvn.md`.
 
 Not from nxnative: the block-linear layout itself and the machine code, which `textures` and `maxwell` compare with public sources.
 

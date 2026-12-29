@@ -476,6 +476,21 @@ test_killed_save() {
     echo "$1: $bad of $checked times the $4 was wrong after the program was killed"
 }
 
+# A program with an old SDK, which never asks for a save: it has one at its first start, with no folder there yet, and
+# later starts leave what is in it as it was.
+test_old_save() {
+    keep_save='rm -rf save save.*'
+    expect "$1" start 12 0 '*saved well*result: returned 0' || true
+    keep_save=true sums=
+    for _ in 1 2; do
+        expect "$1" start 13 0 '*saved well*result: returned 0' || true
+        earlier=$sums command="find save -type f -exec sha256sum {} + | sort"
+        if [ "$1" = qemu ]; then sums=$(cd "$WORK/files" && eval "$command"); else sums=$(on_device "cd $app_files && $command"); fi
+    done
+    keep_save=
+    [ "$(echo "$sums" | wc -l)" = 2 ] && [ "$sums" = "$earlier" ] || fail "$1: the save of an old program" "$earlier, and then $sums"
+}
+
 # Sound that the program's own SDK renders, and what is said when it can't. $2 is how often the app goes home.
 test_audio() {
     expect "$1" audio 0 0 '*sound: all right*result: returned 0' || return 0

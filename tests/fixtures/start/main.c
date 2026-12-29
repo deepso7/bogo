@@ -2,7 +2,8 @@
 // means nothing, so it says how it went. The argument 1 saves until something kills the program, 2
 // checks what that left, 3 says what the controller does, and 4 saves five times a second. 5 and 6 are 1 and
 // 2 with a big save. 7 and 8 time a big and a full one. 9 fills the disk, which must be a small one made for
-// that, and 10 checks what that left. 11 commits without files to spare.
+// that, and 10 checks what that left. 11 commits without files to spare. 12 is the first start of a program with an
+// old SDK, and 13 any later one.
 #define MEMORY_FUNCTIONS
 #include "both.h"
 #include "older.h"
@@ -46,6 +47,10 @@ EXPORT void nnMain(void) {
     if (what == 9) { fill(); return; }
     if (what == 10) { check_filled(); return; }
     if (what == 11) { commit_without_files(); return; }
+    if (what == 12 || what == 13) {
+        if (get_ready() == 0 && old_save(what == 12)) call_print((u64)"saved well\n", 11, 0, 0);
+        return;
+    }
     if (what >= 100) {
         dice += what * 0x9e3779b97f4a7c15ul;
         if (get_ready() == 0 && each_change() && random_work(3000)) call_print((u64)"worked well\n", 12, 0, 0);

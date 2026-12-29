@@ -17,12 +17,18 @@ fn Gpu.drop_frames(mut g: Gpu, v: u64) {
 
 fn Gpu.set_targets(mut g: Gpu, colors: [Slice], depth: Option<Slice>) needs { Native, Tiling } fails { Error } {
     if g.state.colors.view_of().eq(colors) && g.state.depth == depth { return }
+    let clashes: [u32; 8] = [0; 8]
+    let hidden: u32 = 0
+    for k in 0..colors.len() {
+        for n in 0..colors.len() { if n != k && colors[n].clashes(colors[k])? { clashes[k] |= 1 << n.to_u32() } }
+        if clashes[k] & ~hidden & ((1 << k.to_u32()) - 1) != 0 { hidden |= 1 << k.to_u32() }
+    }
     g.leave_pass()?
     g.send_early()?
     g.state.shared.clear()
     g.state.colors = colors.to_vec()
-    g.state.hidden = 0
-    for k in 0..colors.len() { for n in 0..k { if colors[n] == colors[k] { g.state.hidden |= 1 << k.to_u32() } } }
+    g.state.clashes = clashes
+    g.state.hidden = hidden
     g.state.depth = depth
     g.state.ready = false
     g.state.steady = false
@@ -46,28 +52,47 @@ priv fn Gpu.written_colors(g: Gpu, program: u32, blends: [Blend]) -> u32 {
 
 fn State.hides(s: State, k: u64) -> bool { (s.hidden >> k.to_u32()) & 1 != 0 }
 
-/// Which of the targets that are the same as `k` the pass has.
-priv fn State.shown(s: State, k: u64) -> u64 {
-    if !s.hides(k) { return k }
-    for n in 0..s.colors.len() { if !s.hides(n) && s.colors[n] == s.colors[k] { return n } }
-    k
+/// Whether two targets can't both be drawn to.
+priv fn Slice.clashes(a: Slice, b: Slice) -> bool needs { Tiling } fails { Error } { a == b }
+
+/// Says so if the next draw writes two targets that share memory. Nobody knows which stays then.
+fn Gpu.writes_twice(g: Gpu) -> Option<str> {
+    if g.state.hidden == 0 { return .None }
+    let written = g.written_colors(g.state.program ?? 0, g.state.blends)
+    for k in 0..g.state.colors.len() {
+        let both = written & g.state.clashes[k]
+        if (written >> k.to_u32()) & 1 == 0 || both == 0 { continue }
+        let n: u32 = 0
+        while (both >> n) & 1 == 0 { n += 1 }
+        return .Some("a draw writes colour targets $k and $n, which share memory")
+    }
+    .None
 }
 
-/// Programs can have one texture as several targets, and write only one of them. Vulkan leaves undefined what
+/// Programs can have several targets in the same memory, and write only one of them. Vulkan leaves undefined what
 /// comes out, even if the others are only loaded and stored, so the pass has just that one.
 priv fn Gpu.show_written(mut g: Gpu, program: u32) needs { Native, Tiling } fails { Error } {
     let written = g.written_colors(program, g.state.blends)
-    for k in 0..g.state.colors.len() {
-        if (written >> k.to_u32()) & 1 == 0 { continue }
-        for n in 0..k { if (written >> n.to_u32()) & 1 != 0 && g.state.colors[n] == g.state.colors[k] { fail bad("a draw writes one texture as colour targets $n and $k") } }
-        let before = g.state.shown(k)
-        if before == k { continue }
-        if g.state.drawing { g.leave_pass()? }
-        g.state.clear_colors[k] = g.state.clear_colors[before]
-        g.state.clear_colors[before] = .None
-        g.state.hidden ^= 1 << k.to_u32() | 1 << before.to_u32()
-        g.state.ready = false
+    for k in 0..g.state.colors.len() { if (written >> k.to_u32()) & 1 != 0 && g.state.hides(k) { g.show_target(k)? } }
+}
+
+/// Has the pass go with target `k`, and without those that can't be there with it.
+priv fn Gpu.show_target(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
+    let out = g.state.clashes[k] & ~g.state.hidden
+    // A clear that waits can be for the same target by another number. Any other must be done first.
+    let same: Option<u64> = .None
+    let other = g.state.drawing
+    for n in 0..g.state.colors.len() {
+        if (out >> n.to_u32()) & 1 == 0 || g.state.clear_colors[n].is_none() { continue }
+        if g.state.colors[n] == g.state.colors[k] { same = .Some(n) } else { other = true }
     }
+    if other { g.leave_pass()? } else if same is .Some(n) {
+        g.state.clear_colors[k] = g.state.clear_colors[n]
+        g.state.clear_colors[n] = .None
+    }
+    g.state.hidden = (g.state.hidden | out) & ~(1 << k.to_u32())
+    g.state.ready = false
+    g.state.steady = false
 }
 
 /// Whether the pass that a draw is about to open can do without the colour targets. They would be loaded and
@@ -163,8 +188,12 @@ fn State.covers(s: State, target: Slice) -> bool {
 
 fn Gpu.clear_color(mut g: Gpu, asked: u32, value: [u32; 4]) needs { Native, Tiling } fails { Error } {
     if asked >= g.state.colors.len() { fail bad("colour target $asked isn't there to clear") }
-    let target = g.state.shown(asked.to_u64()).to_u32()
     g.need_colors()?
+    let target = asked
+    if g.state.hides(asked.to_u64()) {
+        for n in 0..g.state.colors.len() { if !g.state.hides(n) && g.state.colors[n] == g.state.colors[asked] { target = n.to_u32() } }
+        if target == asked { g.show_target(asked.to_u64())? }
+    }
     if !g.state.drawing && g.state.covers(g.state.colors[target]) {
         g.state.clear_colors[target] = .Some(value)
         if g.covering is .Check { g.check_clear(target, value)? }

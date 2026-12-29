@@ -55,6 +55,8 @@ pub struct Gpu {
     read_copies: Vec<ReadCopy>
     covering: Covering
     uncovered: Vec<str>
+    /// The draws of the last list that were left out although it went on, by their place in it, and why.
+    skipped: Vec<(u64, str)>
     /// Whether `Covering.Check` saw a move leave out a piece that is about to be replaced.
     left_piece: bool
     /// Textures that didn't fit their shader, since somebody asked.
@@ -283,7 +285,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], left_piece: false, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -445,6 +447,7 @@ pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fail
 }
 
 priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
+    g.skipped.clear()
     check(commands, g.spans)?
     g.round += 1
     g.moment += 1
@@ -475,6 +478,9 @@ fn Gpu.say_what_is_lost(mut g: Gpu) {
     }
 }
 
+/// Which draws the last list went on without, by their place in it, and why.
+pub fn Gpu.take_skipped(mut g: Gpu) -> Vec<(u64, str)> { std.mem.take(mut g.skipped) }
+
 fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.d.scratch.clear()
     // If the last one was refused, nothing was written.
@@ -488,7 +494,14 @@ fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     let clears = c is .ClearColor { .. } | .ClearDepth { .. }
     if clears || c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { if !g.is_on(clears)? { return } }
     if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .PresentPart { .. } | .Dispatch(_) | .DispatchIndirect { .. } { g.do_clears()? }
-    if c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { g.work.draws += 1 }
+    if c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } {
+        g.work.draws += 1
+        if g.writes_twice() is .Some(why) {
+            g.work.refused += 1
+            g.skipped.push((g.at, why))
+            return
+        }
+    }
     match c {
         .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
         .ClearColor { target, value } => { g.clear_color(target, value)? }

@@ -374,9 +374,110 @@ test "textures are copied in part, scaled, mirrored, and as another format" {
         assert s.wrong() { x, y =>
             if y < 8 { if x < 8 { spot(x + 1, y + 2, 0) } else { spot(4 + (x - 8) / 2, 4 + y / 2, 0) } } else if x < 8 { spot(x, 23 - y, 0) } else { spot(23 - x, y, 0) }
         } == 0
-        // Slices would have to be mirrored one after another.
-        s.go() { r.run("nvnCommandBufferCopyTextureToTexture", [b, from, 0, r.region(0, WHOLE), s.target, 0, r.region(1, WHOLE), 16]) }
+        // There is no telling which layers become one.
+        s.go() { s.copy_part(from, [0, 0, 0, 16, 16, 2], WHOLE, 0) }
         assert r.notes() == [(NOTE_COPY, 1)]
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "bits are copied between formats without colours in common, whatever the layouts" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        let pairs: Vec<(gfx.Format, gfx.Format)> = [
+            (.Rgba8, .R32Uint), (.Rgba8Sint, .Rgba8), (.Rgba16Float, .Rg32Uint), (.R5g6b5, .R16Uint), (.D32Float, .R32Float), (.R16, .D16)
+            (.Bc1, .Rgba16Uint), (.Rgba32Uint, .Bc3Srgb), (.Bc4, .Bc1), (.Bc5, .Rgba32Float)
+        ]
+        // Blocks of the usual height, of one GOB, and rows.
+        for flags in [(0u64, 0u64), (0x200, 0), (0, 0x200), (0x10, 0), (0, 0x10), (0x10, 0x10)] {
+            for p in pairs {
+                let (x, y) = (p.0.storage(), p.1.storage())
+                // Rows of depth or of compressed blocks don't exist.
+                if (flags.0 == 0x10 && x.kind != .Color) || (flags.1 == 0x10 && y.kind != .Color) { continue }
+                let (from, to) = (r.texture(30, TEXTURES, number_of(p.0).to_u64()) { t =>
+                    r.run("nvnTextureBuilderSetSize2D", [t, TINY * x.width.to_u64(), 24 * x.height.to_u64()])
+                    r.run("nvnTextureBuilderSetFlags", [t, flags.0])
+                }, r.texture(31, TEXTURES + 0x1_0000, number_of(p.1).to_u64()) { t =>
+                    r.run("nvnTextureBuilderSetSize2D", [t, TINY * y.width.to_u64(), 24 * y.height.to_u64()])
+                    r.run("nvnTextureBuilderSetFlags", [t, flags.1])
+                })
+                let (words, count) = (TINY * 24 * x.bytes.to_u64() / 4, 8 * 18 * x.bytes.to_u64() / 4)
+                // Between 0 and 1 as floats, for depth.
+                for k in 0..words { r.put<u32>(TEXELS + k * 4, [0x3E00_0000 | (k * 0x1357 & 0xFF_FFFF).to_u32()]) }
+                r.run("nvnTextureWriteTexels", [from, 0, r.region(9, [0, 0, 0, 16 * x.width, 24 * x.height, 1]), r.memory + TEXELS])
+                let part = [4 * y.width, y.height, 0, 8 * y.width, 18 * y.height, 1]
+                s.go() {
+                    r.run("nvnCommandBufferCopyTextureToTexture", [b, from, 0, r.region(0, [2 * x.width, 5 * x.height, 0, 8 * x.width, 18 * x.height, 1]), to, 0, r.region(1, part), 0])
+                    s.read_back(to, 0, part, 0)
+                }
+                let across = 8 * x.bytes.to_u64() / 4
+                let wrong = [k for k in 0..count if r.word(RESULT + k * 4) != r.word(TEXELS + ((5 + k / across) * across * 2 + across / 4 + k % across) * 4)]
+                assert "$p $flags ${wrong.len()}" == "$p $flags 0"
+            }
+        }
+        assert s.is_quiet()
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "a texture is copied to its own levels and layers, and layers back to front" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        // An array and a volume.
+        for target in [4u64, 2] {
+            let all = r.texture(30, TEXTURES, RGBA8) { t =>
+                r.run("nvnTextureBuilderSetTarget", [t, target])
+                r.run("nvnTextureBuilderSetSize3D", [t, TINY, TINY, 6])
+                r.run("nvnTextureBuilderSetLevels", [t, 2])
+            }
+            let small = r.view(31) { v => r.run("nvnTextureViewSetLevels", [v, 1, 1]) }
+            r.fill(all, 0, [0, 0, 0, 16, 16, 3], spot)
+            s.go() {
+                r.run("nvnCommandBufferCopyTextureToTexture", [b, all, 0, r.region(0, [0, 0, 0, 16, 16, 3]), all, 0, r.region(1, [0, 0, 3, 16, 16, 3]), 16])
+                // As programs make smaller levels.
+                r.run("nvnCommandBufferCopyTextureToTexture", [b, all, 0, r.region(0, [0, 0, 1, 16, 16, 1]), all, small, r.region(1, [0, 0, 2, 8, 8, 1]), 0])
+                s.read_back(all, 0, [0, 0, 3, 16, 16, 3], 0)
+                s.read_back(all, small, [0, 0, 2, 8, 8, 1], 0x2000)
+            }
+            for k in 0..TINY * TINY * 3 {
+                let (x, y, z) = (k % TINY, k / TINY % TINY, k / TINY / TINY)
+                assert r.word(RESULT + k * 4) == spot(x, y, 2 - z)
+            }
+            // Halfway between four texels, so either neighbour is right.
+            for k in 0..64u64 {
+                let got = r.word(RESULT + 0x2000 + k * 4)
+                let (x, y) = (k % 8 * 2, k / 8 * 2)
+                assert [n for n in 0..4u64 if got == spot(x + n % 2, y + n / 2, 1)].len() == 1
+            }
+        }
+        assert s.is_quiet()
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "a copy onto its own layers is refused whole" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        let all = r.texture(30, TEXTURES, RGBA8) { t =>
+            r.run("nvnTextureBuilderSetTarget", [t, 4])
+            r.run("nvnTextureBuilderSetSize3D", [t, TINY, TINY, 4])
+        }
+        r.fill(all, 0, [0, 0, 0, 16, 16, 4], spot)
+        // Two layers turned onto themselves, and moved by one. The rows beside each other don't meet.
+        s.go() {
+            r.run("nvnCommandBufferCopyTextureToTexture", [b, all, 0, r.region(0, [0, 0, 0, 16, 16, 2]), all, 0, r.region(1, [0, 0, 0, 16, 16, 2]), 16])
+            r.run("nvnCommandBufferCopyTextureToTexture", [b, all, 0, r.region(0, [0, 0, 0, 16, 16, 2]), all, 0, r.region(1, [0, 0, 1, 16, 16, 2]), 0])
+            r.run("nvnCommandBufferCopyTextureToTexture", [b, all, 0, r.region(0, [0, 0, 2, 16, 8, 2]), all, 0, r.region(1, [0, 8, 2, 16, 8, 2]), 16])
+            s.read_back(all, 0, [0, 0, 0, 16, 16, 4], 0)
+        }
+        for k in 0..TINY * TINY * 4 {
+            let (x, y, z) = (k % TINY, k / TINY % TINY, k / TINY / TINY)
+            assert r.word(RESULT + k * 4) == if z < 2 || y < 8 { spot(x, y, z) } else { spot(x, y - 8, 5 - z) }
+        }
+        assert !s.is_quiet()
         switch.graphics.end(s.r.c.graphics())
     } }
 }
@@ -672,6 +773,65 @@ test "samplers: borders, comparing, and a shader's own choice of level" {
         }
         assert r.notes() == [(NOTE_SAMPLER, 16)]
         switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+/// Whether NVN calls two objects the same, either way round.
+priv fn Rig.alike(r: Rig, kind: str, a: u64, b: u64) -> bool needs { Native } {
+    let (there, back) = (r.call("nvn${kind}Compare", [a, b]) & 0xFF, r.call("nvn${kind}Compare", [b, a]) & 0xFF)
+    assert there == back
+    there == 1
+}
+
+/// Calls a setter of a builder.
+priv fn Rig.set(r: Rig, builder: u64, name: str, values: [u64]) needs { Native } {
+    let arguments: Vec<u64> = [builder]
+    for v in values { arguments.push(v) }
+    r.run(name, arguments)
+}
+
+/// Object `n`: a sampler with one thing that isn't as usual, in memory that was used before.
+priv fn Rig.sampler(r: Rig, n: u64, setter: str, values: [u64]) -> u64 needs { Native } {
+    let builder = r.object(11)
+    for at in [builder, r.object(n)] { for k in 0..8u64 { host.at<u64>(at).write_at(k, n * 0x0101_0101_0101_0101) } }
+    r.run("nvnSamplerBuilderSetDefaults", [builder])
+    r.set(builder, "nvnSamplerBuilderSet$setter", values)
+    r.run("nvnSamplerInitialize", [r.object(n), builder])
+    r.object(n)
+}
+
+test "samplers and textures are the same if everything that was chosen is" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let r = rig()?
+        r.floats([0.0])
+        let one = r.sampler(12, "LodBias", [])
+        assert r.alike("Sampler", one, one) && r.alike("Sampler", one, r.sampler(15, "LodBias", []))
+        r.put<f32>(LISTS, [0.0, 0.0, 0.0, 1.0])
+        let whole: Vec<(str, Vec<u64>)> = [
+            ("MinMagFilter", [0, 1]), ("MinMagFilter", [4, 0]), ("WrapMode", [2, 1, 1]), ("WrapMode", [1, 2, 1]), ("WrapMode", [1, 1, 2])
+            ("Compare", [1, 2]), ("Compare", [0, 3]), ("ReductionFilter", [1]), ("BorderColor", [r.memory + LISTS])
+        ]
+        for t in whole { assert !r.alike("Sampler", one, r.sampler(15, t.0, t.1)) }
+        let fractions: Vec<(str, Vec<f32>)> = [("LodClamp", [0.0, 1000.0]), ("LodClamp", [-1000.0, 4.0]), ("LodBias", [0.5]), ("MaxAnisotropy", [8.0])]
+        for t in fractions {
+            r.floats(t.1)
+            assert !r.alike("Sampler", one, r.sampler(15, t.0, []))
+        }
+
+        let texture = r.texture(30, TEXTURES, RGBA8) { _ => {} }
+        assert r.alike("Texture", texture, r.texture(31, TEXTURES, RGBA8) { _ => {} })
+        // A smaller pool in the same memory: what counts is where the texels are.
+        let part = r.object(18)
+        host.at<Pool>(part).write(Pool { at: r.memory + TEXTURES, ..host.at<Pool>(r.pool).read() })
+        assert r.alike("Texture", texture, r.texture(31, 0, RGBA8) { t => r.set(t, "nvnTextureBuilderSetStorage", [part, 0]) })
+        assert !r.alike("Texture", texture, r.texture(31, 0, RGBA8) { t => r.set(t, "nvnTextureBuilderSetStorage", [part, 0x4000]) })
+        let changes: Vec<(str, Vec<u64>)> = [
+            ("Format", [0x38]), ("Size2D", [TINY, 8]), ("Size2D", [8, TINY]), ("Target", [4]), ("Levels", [2]), ("Flags", [1]), ("DepthStencilMode", [1])
+            ("Swizzle", [2, 3, 4, 1]), ("Swizzle", [4, 3, 2, 5]), ("Storage", [r.pool, TEXTURES + 0x4000])
+        ]
+        for t in changes { assert !r.alike("Texture", texture, r.texture(31, TEXTURES, RGBA8) { b => r.set(b, "nvnTextureBuilderSet${t.0}", t.1) }) }
+        assert r.notes().is_empty()
+        switch.graphics.end(r.c.graphics())
     } }
 }
 

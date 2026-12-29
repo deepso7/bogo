@@ -126,7 +126,7 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 
 - Geometry and tessellation shaders. A program with one is made, but what it would draw is left out.
 - Transform feedback, indirect draws, `DrawTexture`, sparse textures and textures whose pages in a virtual pool are apart, advanced blending and logic operations.
-- Clears of some channels only, scaled or mirrored slices of volumes, shaders that read a stencil, copies between formats of whole numbers and of fractions.
+- Clears of some channels only, copies of layers or slices to fewer or more of them, shaders that read a stencil, copies between formats of whole numbers and of fractions that scale or have texels of another size.
 - Counters other than samples and times. They write zeros.
 - Vertices that stay for more than one instance, 8-bit indices, polygons drawn as lines, more than one viewport.
 - Buffers of texels that don't start at a multiple of 256.
@@ -140,7 +140,7 @@ The way to the host adds 45 ns a call on a fast core of the KONKR, measured befo
 | Feature | What is compared, in `feature_tests.blood` |
 |---|---|
 | Stencil | A shape that only shows where an earlier one marked the stencil; with actions, masks and both sides |
-| Copies | Parts, twice the size, mirrored each way, through another format, buffers with gaps between rows, clears, and depth at half the size |
+| Copies | Parts, twice the size, mirrored each way, through another format, bits between formats without colours in common for each layout, a texture's own levels and layers, buffers with gaps between rows, clears, and depth at half the size |
 | Views | A level, a layer, another format, and swapped channels, of the same texture |
 | Kinds of textures | Arrays, volumes, cubes, lines, buffers of texels, linear rows, and blocks a program chose: each texel has a value of its own |
 | Samplers | Shadow comparison, borders, separate handles, and handles in a uniform buffer |

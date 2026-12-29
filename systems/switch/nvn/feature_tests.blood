@@ -374,9 +374,85 @@ test "textures are copied in part, scaled, mirrored, and as another format" {
         assert s.wrong() { x, y =>
             if y < 8 { if x < 8 { spot(x + 1, y + 2, 0) } else { spot(4 + (x - 8) / 2, 4 + y / 2, 0) } } else if x < 8 { spot(x, 23 - y, 0) } else { spot(23 - x, y, 0) }
         } == 0
-        // Slices would have to be mirrored one after another.
-        s.go() { r.run("nvnCommandBufferCopyTextureToTexture", [b, from, 0, r.region(0, WHOLE), s.target, 0, r.region(1, WHOLE), 16]) }
+        // There is no telling which layers become one.
+        s.go() { s.copy_part(from, [0, 0, 0, 16, 16, 2], WHOLE, 0) }
         assert r.notes() == [(NOTE_COPY, 1)]
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "bits are copied between formats without colours in common, whatever the layouts" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        let pairs: Vec<(gfx.Format, gfx.Format)> = [
+            (.Rgba8, .R32Uint), (.Rgba8Sint, .Rgba8), (.Rgba16Float, .Rg32Uint), (.R5g6b5, .R16Uint), (.D32Float, .R32Float), (.R16, .D16)
+            (.Bc1, .Rgba16Uint), (.Rgba32Uint, .Bc3Srgb), (.Bc4, .Bc1), (.Bc5, .Rgba32Float)
+        ]
+        // Blocks of the usual height, of one GOB, and rows.
+        for flags in [(0u64, 0u64), (0x200, 0), (0, 0x200), (0x10, 0), (0, 0x10), (0x10, 0x10)] {
+            for p in pairs {
+                let (x, y) = (p.0.storage(), p.1.storage())
+                // Rows of depth or of compressed blocks don't exist.
+                if (flags.0 == 0x10 && x.kind != .Color) || (flags.1 == 0x10 && y.kind != .Color) { continue }
+                let (from, to) = (r.texture(30, TEXTURES, number_of(p.0).to_u64()) { t =>
+                    r.run("nvnTextureBuilderSetSize2D", [t, TINY * x.width.to_u64(), 24 * x.height.to_u64()])
+                    r.run("nvnTextureBuilderSetFlags", [t, flags.0])
+                }, r.texture(31, TEXTURES + 0x1_0000, number_of(p.1).to_u64()) { t =>
+                    r.run("nvnTextureBuilderSetSize2D", [t, TINY * y.width.to_u64(), 24 * y.height.to_u64()])
+                    r.run("nvnTextureBuilderSetFlags", [t, flags.1])
+                })
+                let (words, count) = (TINY * 24 * x.bytes.to_u64() / 4, 8 * 18 * x.bytes.to_u64() / 4)
+                // Between 0 and 1 as floats, for depth.
+                for k in 0..words { r.put<u32>(TEXELS + k * 4, [0x3E00_0000 | (k * 0x1357 & 0xFF_FFFF).to_u32()]) }
+                r.run("nvnTextureWriteTexels", [from, 0, r.region(9, [0, 0, 0, 16 * x.width, 24 * x.height, 1]), r.memory + TEXELS])
+                let part = [4 * y.width, y.height, 0, 8 * y.width, 18 * y.height, 1]
+                s.go() {
+                    r.run("nvnCommandBufferCopyTextureToTexture", [b, from, 0, r.region(0, [2 * x.width, 5 * x.height, 0, 8 * x.width, 18 * x.height, 1]), to, 0, r.region(1, part), 0])
+                    s.read_back(to, 0, part, 0)
+                }
+                let across = 8 * x.bytes.to_u64() / 4
+                let wrong = [k for k in 0..count if r.word(RESULT + k * 4) != r.word(TEXELS + ((5 + k / across) * across * 2 + across / 4 + k % across) * 4)]
+                assert "$p $flags ${wrong.len()}" == "$p $flags 0"
+            }
+        }
+        assert s.is_quiet()
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "a texture is copied to its own levels and layers, and layers back to front" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        // An array and a volume.
+        for target in [4u64, 2] {
+            let all = r.texture(30, TEXTURES, RGBA8) { t =>
+                r.run("nvnTextureBuilderSetTarget", [t, target])
+                r.run("nvnTextureBuilderSetSize3D", [t, TINY, TINY, 6])
+                r.run("nvnTextureBuilderSetLevels", [t, 2])
+            }
+            let small = r.view(31) { v => r.run("nvnTextureViewSetLevels", [v, 1, 1]) }
+            r.fill(all, 0, [0, 0, 0, 16, 16, 3], spot)
+            s.go() {
+                r.run("nvnCommandBufferCopyTextureToTexture", [b, all, 0, r.region(0, [0, 0, 0, 16, 16, 3]), all, 0, r.region(1, [0, 0, 3, 16, 16, 3]), 16])
+                // As programs make smaller levels.
+                r.run("nvnCommandBufferCopyTextureToTexture", [b, all, 0, r.region(0, [0, 0, 1, 16, 16, 1]), all, small, r.region(1, [0, 0, 2, 8, 8, 1]), 0])
+                s.read_back(all, 0, [0, 0, 3, 16, 16, 3], 0)
+                s.read_back(all, small, [0, 0, 2, 8, 8, 1], 0x2000)
+            }
+            for k in 0..TINY * TINY * 3 {
+                let (x, y, z) = (k % TINY, k / TINY % TINY, k / TINY / TINY)
+                assert r.word(RESULT + k * 4) == spot(x, y, 2 - z)
+            }
+            // Halfway between four texels, so either neighbour is right.
+            for k in 0..64u64 {
+                let got = r.word(RESULT + 0x2000 + k * 4)
+                let (x, y) = (k % 8 * 2, k / 8 * 2)
+                assert [n for n in 0..4u64 if got == spot(x + n % 2, y + n / 2, 1)].len() == 1
+            }
+        }
+        assert s.is_quiet()
         switch.graphics.end(s.r.c.graphics())
     } }
 }

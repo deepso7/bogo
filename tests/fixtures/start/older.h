@@ -8,7 +8,7 @@ SDK(void, disconnect, "_ZN2nn3hid14DisconnectNpadERKj", const u32 *);
 SDK(void, set_drift, "_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE", const u32 *, const u32 *);
 SDK(u32, show_controllers, "_ZN2nn3hid21ShowControllerSupportERKNS0_20ControllerSupportArgE", const u32 *);
 
-SDK(int, is_language, "_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE", const u32 *, const u64 *);
+SDK(int, is_language, "_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE", const u32 *, const char *);
 SDK(u64, language_code, "_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", u32);
 
 static int older(void) {
@@ -23,12 +23,19 @@ static int older(void) {
     // The window's argument isn't a place for its result.
     CHECK(show_controllers(argument) == 0 && argument[0] == 7 && argument[1] == 7);
 
+    // A code is eight characters, which may be at any address.
+    static char room[16] __attribute__((aligned(8)));
     u64 ours = language();
-    int count = 0;
-    for (u32 i = 0; i < 20; i++) {
-        CHECK(is_language(&i, &ours) == (language_code(i) == ours));
-        count += is_language(&i, &ours);
+    for (int at = 0; at < 8; at++) {
+        for (int i = 0; i < 8; i++) room[at + i] = (char)(ours >> (8 * i));
+        int count = 0;
+        for (u32 i = 0; i < 20; i++) {
+            int same = is_language(&i, room + at) & 0xff;
+            CHECK(same == (language_code(i) == ours));
+            count += same;
+        }
+        CHECK(count == 1);
     }
-    CHECK(count == 1);
+    CHECK((is_language(&first, NOWHERE) & 0xff) == 0);
     return 1;
 }

@@ -113,8 +113,14 @@ static int asks_later(void) {
     struct config c = {0};
     CHECK(open_renderer(&o.h, &p, work[0], sizeof work[0]) == 0 && query_event(&o.h, &first) == 0 && start_renderer(o.h) == 0);
     for (int i = 0; i < 20; i++) CHECK(next_frame(&first) && update(o.h, &c) == 0);
-    // The console gives the same event to all who ask.
+    // The program may ask and close as often as it likes, and the event that it was opened with may go too.
+    for (int i = 0; i < 600; i++) CHECK(query_event(&o.h, &second) == 0 && (close_event(&second), 1));
     CHECK(query_event(&o.h, &second) == 0 && o.behind == 5);
+    // Nothing is left behind by a call that fails.
+    CHECK(query_event(&o.h, NOWHERE) != 0);
+    close_event(&first);
+    CHECK(query_event(&o.h, &first) == 0);
+    // All who ask have the same event, so a signal ends one wait.
     for (int i = 0; i < 20; i++) CHECK(next_frame(&first) && next_frame(&second) && update(o.h, &c) == 0);
     stop_renderer(o.h);
     call_sleep(30 * MILLISECOND, 0, 0, 0), call_reset_signal(first.reader, 0, 0, 0), call_reset_signal(second.reader, 0, 0, 0);

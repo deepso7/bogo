@@ -14,8 +14,11 @@ namespace switch.audio
 struct Renderer {
     /// `FREE`, `TAKEN`, `STAND_IN`, `BUSY` or `OWN`.
     kind: u32
-    /// The handle that signals the program's event, or 0.
+    /// The handle that signals an event that the program's object owns, or 0.
     event: u32
+    /// The handle that signals the renderer's own event, or 0. Only `TAKEN` ones have none. The program gets as many
+    /// ends to wait at as it asks for, and may close them when it likes.
+    writer: u32
     /// What the SDK calls it.
     handle: [u64; 2]
     /// The memory the program set aside, where the thread is.
@@ -40,7 +43,7 @@ const BUSY: u32 = 3
 /// bogo renders; see own.blood.
 const OWN: u32 = 4
 
-const NO_RENDERER: Renderer = Renderer { kind: FREE, event: 0, handle: [0, 0], program: 0, known: Known { from: 0, to: 0, rate: 0, samples: 0, channels: 0 }, own: 0, core: 0, opener: 0 }
+const NO_RENDERER: Renderer = Renderer { kind: FREE, event: 0, writer: 0, handle: [0, 0], program: 0, known: Known { from: 0, to: 0, rate: 0, samples: 0, channels: 0 }, own: 0, core: 0, opener: 0 }
 
 /// What the thread and the program's calls share. The program's own kind of lock guards it, at
 /// `PROGRAM_LOCK`, because the holder calls the SDK: that lock pauses with the program, and a thread
@@ -53,8 +56,7 @@ struct Shared {
     fading: u32
     /// The program has passed something, at least once.
     updated: u32
-    /// How many of `asked` there are.
-    asked_count: u32
+    unused: u32
     /// Frames ever rendered.
     rendered: u64
     /// Where the SDK leaves its result, or 0.
@@ -65,8 +67,6 @@ struct Shared {
     frames: u64
     /// When a stand-in's event is due.
     due: u64
-    /// The handles of events that the program asked for after opening.
-    asked: [u32; 4]
 }
 
 /// Where things are in `Renderer.own`.
@@ -130,7 +130,7 @@ priv fn on_main(p: [u32; 16]) -> [u32; 16] {
     out
 }
 
-fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 needs { host.Native } {
+fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 needs { host.Native, switch.kernel.Entry } {
     if !c.put_handle([0, 0]) { return c.bad_pointer() }
     let .Some(p) = c.parameter(parameter) else { return c.bad_pointer() }
     let theirs = if event == 0 { OPEN } else { OPEN_WITH_EVENT }
@@ -142,17 +142,18 @@ fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 n
         c.say("more than $MAX_RENDERERS renderers at once")
         return NOT_FOUND
     }
-    let handle: u32 = 0
+    let is_own = c.f.needs_service()
+    let (handle, writer) = (0u32, if is_own { switch.kernel.new_writer(c.host) ?? 0 } else { 0 })
     if event != 0 {
-        let result = c.make_event(event, mut handle)
+        let result = if writer != 0 && c.f.theirs[GIVE_READER] != 0 { c.give_event(event, writer) } else { c.make_event(event, mut handle) }
         if result != SUCCESS {
+            switch.kernel.close(c.host, writer)
             c.set_place(i, NO_RENDERER)
             return result
         }
     }
     // From here on the program gets a renderer, even if it is one that plays nothing.
-    let r = Renderer { event: handle, program: work, ..c.with_table({ t => t.renderers[i] }) }
-    let is_own = c.f.needs_service()
+    let r = Renderer { event: handle, writer, program: work, ..c.with_table({ t => t.renderers[i] }) }
     let why = missing(c.f, 0, RENDERER_NEEDS)
     let problem = if is_own { c.open_own(i, mut r, parameter, work, size) } else if !why.is_empty() { "this program's SDK has no renderer for the main processor that bogo knows. It lacks $why" }
         else if problem_with(p) is .Some(it) { "the program's SDK is one that bogo doesn't know: its AudioRendererParameter $it" }
@@ -170,6 +171,7 @@ fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 n
     }
     if !problem.is_empty() {
         r.kind = STAND_IN
+        if r.writer == 0 { r.writer = switch.kernel.new_writer(c.host) ?? 0 }
         r.handle = [r.own, r.own]
         c.set_place(i, r)
         c.say("no sound from the renderer: $problem. The program goes on in silence")
@@ -329,36 +331,15 @@ fn Call.state(c: Call) -> u64 needs { host.Native } {
 
 /// `QueryAudioRendererSystemEvent(&handle, &event)`: the event of a renderer that was opened without one. The SDK
 /// would ask the service, or give the event of a renderer that isn't there. bogo makes it as in `open`.
-fn Call.query_event(c: Call) -> u64 needs { host.Native } {
+fn Call.query_event(c: Call) -> u64 needs { host.Native, switch.kernel.Entry } {
     let handle: [u64; 2] = [0, 0]
     if c.f.needs_service() { handle[0] = c.get<u64>(c.arg(0)) ?? return c.bad_pointer() } else { handle = c.get<[u64; 2]>(c.arg(0)) ?? return c.bad_pointer() }
     let .Some((i, r)) = c.renderer_of(handle) else { return c.pass(QUERY_EVENT) }
     if r.kind == TAKEN { return c.pass(QUERY_EVENT) }
-    let event: u32 = 0
-    let result = c.make_event(c.arg(1), mut event)
-    if result != SUCCESS { return result }
-    if r.kind == OWN && enter(c.f, i) is .None { return NOT_FOUND }
-    c.hold(r)
-    let s = shared_of(r).read()
-    let fits = s.asked_count.to_u64() < s.asked.len()
-    if fits {
-        s.asked[s.asked_count.to_u64()] = event
-        s.asked_count += 1
-        shared_of(r).write(s)
-    }
-    c.release(r)
-    if r.kind == OWN { leave(c.f, i) }
-    if fits { return SUCCESS }
-    c.say("the program asks for the event of a renderer more than ${s.asked.len()} times")
-    NOT_FOUND
+    c.give_event(c.arg(1), r.writer)
 }
 
-/// The events of a renderer: the one it was opened with, and those asked for later.
-fn events_of(r: Renderer, s: Shared) -> Vec<u32> {
-    let out: Vec<u32> = if r.event == 0 { [] } else { [r.event] }
-    for i in 0..s.asked_count.to_u64() { out.push(s.asked[i]) }
-    out
-}
+fn events_of(r: Renderer) -> Vec<u32> { [event for event in [r.event, r.writer] if event != 0] }
 
 /// The SDK takes back the event's signal with each update, so that the program then waits for a frame
 /// that has what it passed. It does that to an event of its own, and the program waits for ours.
@@ -375,13 +356,13 @@ fn Call.update(c: Call) -> u64 needs { host.Native } {
     let result = if r.kind == TAKEN { c.pass(UPDATE) } else { SUCCESS }
     if result & 0xFFFF_FFFF == SUCCESS {
         shared_of(r).write(Shared { updated: 1, ..shared_of(r).read() })
-        for event in events_of(r, shared_of(r).read()) { let _ = host.clear_signal(c.host, event) }
+        for event in events_of(r) { let _ = host.clear_signal(c.host, event) }
     }
     c.release(r)
     result
 }
 
-fn Call.close(c: Call) -> u64 needs { host.Native } {
+fn Call.close(c: Call) -> u64 needs { host.Native, switch.kernel.Entry } {
     let .Some(found) = c.renderer() else { return c.pass(CLOSE) }
     let (i, r) = found
     // Only one of two threads that close it goes on.
@@ -409,6 +390,7 @@ fn Call.close(c: Call) -> u64 needs { host.Native } {
         free_core(c.f, i, mut r)
     }
     c.set_place(i, NO_RENDERER)
+    if r.writer != 0 { switch.kernel.close(c.host, r.writer) }
     SUCCESS
 }
 
@@ -758,7 +740,7 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
         if works { c.render(r, to) }
         shared_of(r).write(Shared { fading: 0, ..shared_of(r).read() })
         // Under the lock, so that no update comes between the frame and its signal.
-        if s.started != 0 { for event in events_of(r, s) { let _ = host.signal(c.host, event) } }
+        if s.started != 0 { for event in events_of(r) { let _ = host.signal(c.host, event) } }
         c.release(r)
 
         let is_silent = volume == 0.0 && next == 0.0
@@ -808,7 +790,7 @@ pub fn tick(a: Audio) -> bool needs { host.Native } {
         if s.started == 0 { continue }
         any = true
         if now >= s.due {
-            for event in events_of(r, s) { events.push(event) }
+            for event in events_of(r) { events.push(event) }
             shared_of(r).write(Shared { due: std.num.max(s.due + FRAME_NS, now), ..s })
         }
     }

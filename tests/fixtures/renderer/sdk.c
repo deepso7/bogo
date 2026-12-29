@@ -71,6 +71,9 @@ u32 open_renderer(struct handle *out, const struct parameter *p, void *work, u64
 // bogo makes the event itself.
 u32 open_with_event(struct handle *out, struct event *e, const struct parameter *p, void *work, u64 size) { (void)e; add_to(&counts.wrong, 1); return open_renderer(out, p, work, size); }
 
+EXPORT void take_reader(struct event *e, u32 reader, int is_managed, u32 clears_itself) __asm__("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE");
+void take_reader(struct event *e, u32 reader, int is_managed, u32 clears_itself) { add_to(&counts.wrong, is_managed != 1 || clears_itself != 1), e->writer = 0, e->reader = reader; }
+
 u32 query_event(struct handle *h, struct event *e) { (void)h, (void)e; add_to(&counts.wrong, 1); return 1; }
 
 static u32 plain(struct handle h, u32 command) { return ask(((struct renderer *)h.renderer)->session, command, 0, 0, 0, 0, 0, 0, 0, 0, 0); }

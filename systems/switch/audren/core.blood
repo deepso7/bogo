@@ -1,0 +1,332 @@
+/// The records of a renderer. `update` takes what the program wants and answers what was played, and
+/// `render` makes the next 5 ms. Neither knows about threads, events or messages: the caller lets only one
+/// of them run at a time.
+///
+/// Everything is in one piece of memory. What the program chose is checked when it comes in, and its own
+/// memory again each time it is used, because it may be gone by then.
+///
+/// What the service does with all this is from Ryujinx (src/Ryujinx.Audio/Renderer), see NOTICE.
+namespace switch.audren
+
+/// `nn::audio::AudioRendererParameter` as it is sent to the service, in 32-bit words.
+pub const PARAMETER_WORDS: u64 = 13
+priv const REVISION_WORD: u64 = 12
+
+const MAX_CHANNELS: u64 = 6
+const MAX_BUFFERS: u64 = 24
+const WAVES: u64 = 4
+/// The last revision whose update data has the form that update.blood reads.
+priv const LAST_REVISION: u32 = 6
+
+/// The most of each that a program may ask for: far more than a Switch allows.
+priv const MOST_VOICES: u32 = 1024
+priv const MOST_OTHERS: u32 = 256
+
+@repr(C) @derive(Copy)
+struct Core {
+    rate: u32
+    samples: u32
+    /// The numbers of buffers, mixes with the final one, voices, sinks and effects.
+    buffers: u32
+    mixes: u32
+    voices: u32
+    sinks: u32
+    effects: u32
+    /// Counted from 1.
+    revision: u32
+    /// How the header of an update names it.
+    revision_name: u32
+    /// What the program asked for and doesn't get; see `STRANGE_EFFECT`.
+    strange: u32
+    /// Per cent, which the program may set and read.
+    limit: u32
+    unused: u32
+    /// Frames ever made.
+    frames: u64
+    /// The only way to the program's memory, which the program may free at any moment:
+    /// `(data, address, own, size | permission << 56)` answers whether the program may use it, and unless
+    /// `own` is 0 copies from there to `own`, or from `own` if the permission is to write.
+    reach: u64
+    data: u64
+    // Addresses.
+    voices_at: u64
+    channels_at: u64
+    states_at: u64
+    /// Each mix as the program sent it, `MIX_BYTES`.
+    mixes_at: u64
+    /// For each mix, the number of its first buffer.
+    offsets_at: u64
+    /// The used mixes but the final one, those farthest from it first, and how many there are.
+    sorted_at: u64
+    sorted: u64
+    /// For each mix its effects, in order: a number + 1 each, or 0.
+    order_at: u64
+    effects_at: u64
+    sinks_at: u64
+    /// `samples` numbers for each buffer, and one more buffer for a voice.
+    buffers_at: u64
+    /// For each buffer, what a sound that stopped left there and has yet to fade.
+    fading_at: u64
+    /// Decoded samples.
+    decoded_at: u64
+    /// An update and its answer.
+    /// What was last copied from the program's memory, or goes there next.
+    copied_at: u64
+    input_at: u64
+    output_at: u64
+    /// Up to here.
+    end: u64
+}
+
+/// Bits of `strange`.
+pub const STRANGE_EFFECT: u32 = 1
+pub const STRANGE_FORMAT: u32 = 2
+pub const STRANGE_SPLITTER: u32 = 4
+
+@repr(C) @derive(Copy)
+struct Wave {
+    at: u64
+    size: u64
+    /// Where the decoder's state for the start is, or 0.
+    context: u64
+    first: u32
+    last: u32
+    loops: u32
+    ends_stream: u32
+    /// The renderer knows it. Until the voice next runs, a new one waits here.
+    is_sent: u32
+    /// The memory isn't there.
+    is_lost: u32
+}
+
+@repr(C) @derive(Copy)
+struct Filter { on: u32, a: [f32; 3], b: [f32; 2] }
+
+@repr(C) @derive(Copy)
+struct Voice {
+    in_use: u32
+    is_new: u32
+    /// It just stopped, paused or ran out of waves, and what it left has to fade.
+    was_playing: u32
+    /// `PLAYING`, `STOPPED`, `STOPPING` or `PAUSED`.
+    play: u32
+    /// It sounded in the last frame.
+    sounded: u32
+    format: u32
+    rate: u32
+    channels: u32
+    mix: u32
+    waves: u32
+    first_wave: u32
+    /// Waves to give up, as many as the program asked for since the voice last ran.
+    flush: u32
+    behaviour: u32
+    /// Memory that the program names isn't there: the coefficients, or a wave.
+    is_lost: u32
+    wave_lost: u32
+    unused: u32
+    pitch: f32
+    volume: f32
+    volume_before: f32
+    filters_before: u32
+    filters: [Filter; 2]
+    /// The numbers of its `Channel`s and `Progress`es.
+    ids: [u32; 6]
+    /// The ADPCM coefficients.
+    table: u64
+    table_size: u64
+    wave: [Wave; 4]
+}
+
+const PLAYING: u32 = 0
+const STOPPED: u32 = 1
+const STOPPING: u32 = 2
+const PAUSED: u32 = 3
+
+const PCM16: u32 = 2
+const FLOAT: u32 = 5
+const ADPCM: u32 = 6
+
+/// How loud one channel of a voice goes to each buffer of its mix.
+@repr(C) @derive(Copy)
+struct Channel { now: [f32; 24], before: [f32; 24] }
+
+/// How far one channel of a voice is.
+@repr(C) @derive(Copy)
+struct Progress {
+    played: u64
+    /// Waves that are done, ever.
+    consumed: u32
+    /// The wave that plays, how far, and how often it has begun again.
+    wave: u32
+    offset: u32
+    loops: u32
+    ready: [u32; 4]
+    /// Between two samples, in 1/2^24.
+    fraction: u32
+    /// The last four samples.
+    history: [i16; 4]
+    /// The ADPCM decoder's state.
+    scale: u32
+    before: [i32; 2]
+    filters: [f32; 4]
+    /// The last number that went to each buffer.
+    left: [f32; 24]
+}
+
+@repr(C) @derive(Copy)
+struct Effect {
+    kind: u32
+    is_on: u32
+    /// For Aux: whether frames may use its rings. While it is on they do. Once it is off, the next one resets them and
+    /// lets go of them. An effect whose rings aren't there, or were given back with their pool, has none. What each of
+    /// the four combinations with `is_on` means is in the tests: "what becomes of an Aux effect".
+    has_rings: u32
+    mix: u32
+    order: u32
+    /// The part that depends on the kind.
+    own: [u32; 40]
+}
+
+const AUX: u32 = 2
+
+@repr(C) @derive(Copy)
+struct Sink {
+    kind: u32
+    is_used: u32
+    is_lost: u32
+    /// Where a circular buffer is written next, and where that was one and two frames ago.
+    next: u32
+    next_before: u32
+    written: u32
+    own: [u32; 72]
+}
+
+const DEVICE: u32 = 1
+const CIRCULAR: u32 = 2
+
+/// Room for decoded samples, like the console's: a voice that needs more in a frame is silent.
+const MOST_DECODED: u64 = 0x3F00
+/// As much of a voice with the most channels, in the largest format.
+priv const MOST_COPIED: u64 = MOST_DECODED * MAX_CHANNELS * 4
+
+/// What is wrong with a program's parameter, if bogo can't render that.
+pub fn problem_with(p: [u32]) -> Option<str> {
+    if p.len() < PARAMETER_WORDS { return .Some("is too short") }
+    let name = p[REVISION_WORD]
+    if name & 0xFF_FFFF != 0x56_4552 || name >> 24 <= 0x30 { return .Some("has no revision where it should be") }
+    if (name >> 24) - 0x30 > LAST_REVISION { return .Some("has revision ${(name >> 24) - 0x30}, and bogo's renderer only knows them up to $LAST_REVISION") }
+    if p[0] != 48000 && p[0] != 32000 { return .Some("wants ${p[0]} samples a second") }
+    if p[1] != p[0] / 200 { return .Some("wants frames of ${p[1]} samples") }
+    if p[2] == 0 || p[2] > MOST_OTHERS || p[3] > MOST_OTHERS || p[4] > MOST_VOICES || p[5] > MOST_OTHERS || p[6] > MOST_OTHERS { return .Some("has a number that is too large") }
+    .None
+}
+
+/// A new renderer, or an error if there is no memory. `p` has no problem. `reach` is the address of a C
+/// function, see `Core.reach`, that gets `data` first.
+pub fn open(p: [u32], reach: u64, data: u64) -> u64 needs { host.C, std.Unsafe } fails { host.Error } {
+    let (samples, buffers, mixes, voices, sinks, effects) = (p[1].to_u64(), p[2].to_u64(), p[3].to_u64() + 1, p[4].to_u64(), p[5].to_u64(), p[6].to_u64())
+    let c = Core {
+        rate: p[0], samples: p[1], buffers: p[2], mixes: p[3] + 1, voices: p[4], sinks: p[5], effects: p[6], revision: (p[REVISION_WORD] >> 24) - 0x30, revision_name: p[REVISION_WORD]
+        strange: 0, limit: 100, unused: 0, frames: 0, reach, data, voices_at: 0, channels_at: 0, states_at: 0, mixes_at: 0, offsets_at: 0, sorted_at: 0, sorted: 0, order_at: 0
+        effects_at: 0, sinks_at: 0, buffers_at: 0, fading_at: 0, decoded_at: 0, copied_at: 0, input_at: 0, output_at: 0, end: 0
+    }
+    // The first time only to see how much it is.
+    let size = c.place(0, samples, buffers, mixes, voices, sinks, effects)
+    let at = host.allocate(size)?
+    let _ = c.place(at, samples, buffers, mixes, voices, sinks, effects)
+    host.at<Core>(at).write(c)
+    // `UNUSED_MIX` and so on are the program's to say. Until then nothing is in use, which is 0.
+    at
+}
+
+/// Decides where everything is, from `at` on, and answers how much that takes.
+priv fn Core.place(mut c: Core, at: u64, samples: u64, buffers: u64, mixes: u64, voices: u64, sinks: u64, effects: u64) -> u64 {
+    let next = at + std.mem.size_of<Core>()
+    let take = [voices * std.mem.size_of<Voice>(), voices * std.mem.size_of<Channel>(), voices * std.mem.size_of<Progress>(), mixes * MIX_BYTES, mixes * 4, mixes * 4, mixes * effects * 4
+        effects * std.mem.size_of<Effect>(), sinks * std.mem.size_of<Sink>(), (buffers + 1) * samples * 4, buffers * 4, MOST_DECODED * 2, MOST_COPIED, input_bytes(voices, mixes, sinks, effects), output_bytes(voices, sinks, effects)]
+    let where: Vec<u64> = []
+    for bytes in take {
+        next = image.align_up(next, 64)
+        where.push(next)
+        next += bytes
+    }
+    c.voices_at = where[0]
+    c.channels_at = where[1]
+    c.states_at = where[2]
+    c.mixes_at = where[3]
+    c.offsets_at = where[4]
+    c.sorted_at = where[5]
+    c.order_at = where[6]
+    c.effects_at = where[7]
+    c.sinks_at = where[8]
+    c.buffers_at = where[9]
+    c.fading_at = where[10]
+    c.decoded_at = where[11]
+    c.copied_at = where[12]
+    c.input_at = where[13]
+    c.output_at = where[14]
+    c.end = next
+    next - at
+}
+
+/// Nobody may use the renderer any more.
+pub fn close(core: u64) needs { host.C, std.Unsafe } { let _ = host.C.munmap(core, host.at<Core>(core).read().end - core) }
+
+/// What the program asked for and didn't get since this was last called: bits, see `STRANGE_EFFECT`.
+pub fn take_strange(core: u64) -> u32 needs { std.Unsafe } {
+    let c = host.at<Core>(core).read()
+    host.at<Core>(core).write(Core { strange: 0, ..c })
+    c.strange
+}
+
+pub fn samples_of(core: u64) -> u32 needs { std.Unsafe } { host.at<Core>(core).read().samples }
+pub fn rate_of(core: u64) -> u32 needs { std.Unsafe } { host.at<Core>(core).read().rate }
+pub fn buffers_of(core: u64) -> u32 needs { std.Unsafe } { host.at<Core>(core).read().buffers }
+pub fn limit_of(core: u64) -> u32 needs { std.Unsafe } { host.at<Core>(core).read().limit }
+pub fn set_limit(core: u64, limit: u32) needs { std.Unsafe } { host.at<Core>(core).write(Core { limit, ..host.at<Core>(core).read() }) }
+
+/// Whether the program itself could read this memory now, or also write to it.
+fn Core.allows(c: Core, at: u64, size: u64, writes: bool) -> bool needs { host.Call } { c.touch(at, 0, size, writes) }
+
+/// Copies from the program's memory. False if the program can't read all of it.
+fn Core.fetch(c: Core, at: u64, own: u64, size: u64) -> bool needs { host.Call } { c.touch(at, own, size, false) }
+
+/// Copies to the program's memory. False if the program can't write to all of it.
+fn Core.store(c: Core, at: u64, own: u64, size: u64) -> bool needs { host.Call } { c.touch(at, own, size, true) }
+
+priv fn Core.touch(c: Core, at: u64, own: u64, size: u64, writes: bool) -> bool needs { host.Call } {
+    if at == 0 || size == 0 || size >= host.ADDRESS_END || at >= host.ADDRESS_END { return false }
+    let permission = if writes { host.READ_WRITE } else { host.READ }
+    host.Call.call4(c.reach, c.data, at, own, size | permission.to_u64() << 56) != 0
+}
+
+/// The same for `size` bytes of a ring that has `room`, from `place` on. `size` isn't more than `room`.
+fn Core.touch_ring(c: Core, ring: u64, room: u64, place: u64, own: u64, size: u64, writes: bool) -> bool needs { host.Call } {
+    let straight = std.num.min(size, room - place)
+    (straight == 0 || c.touch(ring + place, own, straight, writes)) && (straight == size || c.touch(ring, own + straight, size - straight, writes))
+}
+
+// Short names for what is read and written everywhere.
+
+fn word(at: u64) -> u32 needs { std.Unsafe } { host.at<u32>(at).read() }
+fn long(at: u64) -> u64 needs { std.Unsafe } { host.at<u64>(at).read() }
+fn byte(at: u64) -> u32 needs { std.Unsafe } { host.at<u8>(at).read().to_u32() }
+fn float(at: u64) -> f32 needs { std.Unsafe } { host.at<f32>(at).read() }
+fn put(at: u64, value: u32) needs { std.Unsafe } { host.at<u32>(at).write(value) }
+
+fn Core.voice_at(c: Core, i: u64) -> u64 { c.voices_at + i * std.mem.size_of<Voice>() }
+fn Core.channel_at(c: Core, i: u64) -> u64 { c.channels_at + i * std.mem.size_of<Channel>() }
+fn Core.progress_at(c: Core, i: u64) -> u64 { c.states_at + i * std.mem.size_of<Progress>() }
+fn Core.mix_at(c: Core, i: u64) -> u64 { c.mixes_at + i * MIX_BYTES }
+fn Core.effect_at(c: Core, i: u64) -> u64 { c.effects_at + i * std.mem.size_of<Effect>() }
+fn Core.sink_at(c: Core, i: u64) -> u64 { c.sinks_at + i * std.mem.size_of<Sink>() }
+fn Core.buffer_at(c: Core, i: u64) -> u64 { c.buffers_at + i * c.samples.to_u64() * 4 }
+
+/// The first buffer of mix `i` and how many it has, or `.None` if there is no such mix.
+fn Core.buffers_of_mix(c: Core, i: u32) -> Option<(u64, u64)> needs { std.Unsafe } {
+    if i >= c.mixes { return .None }
+    let at = c.mix_at(i.to_u64())
+    if byte(at + MIX_USED) == 0 { return .None }
+    .Some((word(c.offsets_at + i.to_u64() * 4).to_u64(), word(at + MIX_BUFFERS).to_u64()))
+}

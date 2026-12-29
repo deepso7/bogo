@@ -3,6 +3,8 @@
 /// request succeeds with nothing in the answer; any other name is refused, as for a service that isn't
 /// there, and the log names it.
 ///
+/// The exception is `audren:u`, for an SDK that can't render sound itself: renderer.blood answers for it.
+///
 /// The idea and the list are nxnative's (`dm/host/hle_sf.c`); messages by switchbrew.org/wiki/IPC_Marshalling.
 namespace switch.sdk
 
@@ -14,10 +16,13 @@ const MAX_SESSIONS: u64 = 64
 priv const FIRST_SESSION: u64 = 0xB0
 
 /// What a place in `State.sessions` holds.
-priv const FREE: u8 = 0
-priv const PLAIN: u8 = 1
+const FREE: u8 = 0
+const PLAIN: u8 = 1
 /// Its messages also name an object behind the session.
-priv const DOMAIN: u8 = 2
+const DOMAIN: u8 = 2
+/// The manager of `audren:u`, and from the next number on its renderers.
+const RENDERERS: u8 = 3
+const RENDERER: u8 = 4
 
 @derive(Copy)
 enum SessionCall { Ready, Connect, Close, PointerRoom, ToDomain, Copy, Send }
@@ -46,6 +51,7 @@ fn Call.sessions(c: Call, what: SessionCall) -> u64 needs { host.Native } {
         .PointerRoom => if c.session(c.arg(1)) == FREE { c.not_a_session() } else { c.give(0, 0u16) }
         .ToDomain => {
             if c.session(c.arg(1)) == FREE { return c.not_a_session() }
+            if c.session(c.arg(1)) >= RENDERERS { return c.not_understood("a wish for a domain, which bogo doesn't know") }
             // First, because a call that fails changes nothing.
             if !c.put(c.arg(0), 1u32) { return c.bad_pointer() }
             c.set_session(c.arg(1), DOMAIN)
@@ -75,7 +81,7 @@ priv fn Call.set_session(c: Call, handle: u64, kind: u8) needs { host.C, std.Uns
     })
 }
 
-priv fn Call.not_a_session(c: Call) -> u64 needs { host.Native } {
+fn Call.not_a_session(c: Call) -> u64 needs { host.Native } {
     c.once("the program uses a session that bogo didn't open")
     INVALID_HANDLE
 }
@@ -84,6 +90,7 @@ priv fn Call.not_a_session(c: Call) -> u64 needs { host.Native } {
 priv fn Call.connect_service(c: Call) -> u64 needs { host.Native } {
     let .Some(text) = c.text(1) else { return c.bad_pointer() }
     let name = std.text.from_utf8_lossy(text)
+    if name == RENDERER_SERVICE && switch.audio.has_service(c.s.audio) { return c.new_session(RENDERERS) }
     for (known, why) in SERVED {
         if name != known { continue }
         c.once("the program connects to $known itself, and gets empty answers: $why")
@@ -108,6 +115,11 @@ priv fn Call.name_missing(c: Call, name: str) needs { host.Native } {
 priv fn Call.new_session(c: Call, kind: u8) -> u64 needs { host.Native } {
     // Before a place is taken, which nobody could give back.
     if !c.put(c.arg(0), 0u32) { return c.bad_pointer() }
+    let .Some(handle) = c.take_session(kind) else { return NO_SUCH_SERVICE }
+    c.give(0, handle)
+}
+
+fn Call.take_session(c: Call, kind: u8) -> Option<u32> needs { host.Native } {
     let found: Option<u64> = .None
     change_state(c.s, { s =>
         let all = s.sessions
@@ -121,9 +133,9 @@ priv fn Call.new_session(c: Call, kind: u8) -> u64 needs { host.Native } {
     })
     let .Some(i) = found else {
         c.once("the program has more than $MAX_SESSIONS sessions")
-        return NO_SUCH_SERVICE
+        return .None
     }
-    c.give(0, (FIRST_SESSION + i).to_u32())
+    .Some((FIRST_SESSION + i).to_u32())
 }
 
 // Messages, in 32-bit words.
@@ -137,6 +149,7 @@ priv fn Call.send_request(c: Call) -> u64 needs { host.Native } {
     if kind == FREE { return c.not_a_session() }
     let (at, words) = (c.arg(1), std.num.min(c.arg(2) / 4, MESSAGE_WORDS))
     if at % 4 != 0 || !host.can_write(c.guest, at, words * 4) { return c.bad_pointer() }
+    if kind >= RENDERERS { return c.ask_renderer(kind, at, words * 4) }
     let message: [u32; 64] = [0; 64]
     for i in 0..words { message[i] = host.at<u32>(at).read_at(i) }
     match empty_answer(message, words, kind == DOMAIN) {

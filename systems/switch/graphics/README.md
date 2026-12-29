@@ -52,6 +52,8 @@ Translations are kept in the cache folder by a hash of the shaders, those facts,
 
 A refused shader is logged with every problem and its offset, and its draws are left out.
 
+The driver's compiled code is written two seconds after the first new pipeline, with all that came until then. Compiling happens on the render thread, so a pipeline that wasn't kept costs a pause again in the next run. The apps end without notice, so waiting for a quiet moment would lose them all.
+
 ## Losing things
 
 - **The window:** the render thread owns it from the first `bogo_gfx_present` on. `close_window` wakes that thread and returns once it has let go, whatever the program does: the render thread never waits for the program's, so those may be paused, asleep or stuck. Lists still run without a window, and `present` shows nothing. The next window gets the last picture again.

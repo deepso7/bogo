@@ -109,10 +109,12 @@ struct Crew {
     running: u64
     /// Whether the first one stays off the fastest cores during a large batch.
     apart: u64
+    /// What a large batch may use. The first one asks for it, because a thread that it starts is born with fewer.
+    cooler: u64
     working: [u32; 3]
 }
 
-fn new_crew() -> Crew { Crew { next: 0, first: 0, began: 0, loaded: 0, spent: 0, threads: 0, running: 1, apart: 0, working: [NO_PROGRAM; 3] } }
+fn new_crew() -> Crew { Crew { next: 0, first: 0, began: 0, loaded: 0, spent: 0, threads: 0, running: 1, apart: 0, cooler: 0, working: [NO_PROGRAM; 3] } }
 
 priv const MOST_THREADS: u64 = 3
 priv const NO_PROGRAM: u32 = 0xFFFF_FFFF
@@ -134,7 +136,7 @@ priv fn threads_for(c: host.Cores) -> u64 { std.num.clamp(c.cooler.popcount() / 
 /// large batch starts the others.
 fn prepare_programs(g: Graphics, address: u64, me: u64) needs { host.Native, std.sys.Fs, Entry } {
     let folder = own_folder(host.read_c_text(g.cache))
-    let cores = host.cores()
+    let cores = if me == 0 { host.cores() } else { host.Cores { all: 0, cooler: crew_of(g).read().cooler } }
     if me != 0 { let _ = host.stay_on(cores.cooler) }
     let (apart, stays) = (false, false)
     while true {
@@ -144,7 +146,7 @@ fn prepare_programs(g: Graphics, address: u64, me: u64) needs { host.Native, std
             stays = host.stay_on(if large { cores.cooler } else { cores.all }) && cores.cooler != cores.all
         }
         // They also sleep when there was nothing left for a moment.
-        if me == 0 && large { call_helpers(g, address, threads_for(cores), stays) }
+        if me == 0 && large { call_helpers(g, address, cores, stays) }
         let start = host.monotonic()
         let loaded = prepare(g, n, folder)
         finish_program(g, me, n, loaded, host.monotonic() - start)
@@ -220,10 +222,11 @@ priv fn finish_program(g: Graphics, me: u64, n: u32, loaded: bool, spent: u64) n
 }
 
 /// Wakes the helpers, and starts them the first time. Without them it only takes longer.
-priv fn call_helpers(g: Graphics, address: u64, threads: u64, apart: bool) needs { host.C, std.Unsafe, Entry } {
+priv fn call_helpers(g: Graphics, address: u64, cores: host.Cores, apart: bool) needs { host.C, std.Unsafe, Entry } {
+    let threads = threads_for(cores)
     let _ = host.C.mutex_lock(g.lock)
     let c = crew_of(g).read()
-    crew_of(g).write(Crew { running: std.num.max(c.running, threads), apart: one_bit(apart).to_u64(), ..c })
+    crew_of(g).write(Crew { running: std.num.max(c.running, threads), apart: one_bit(apart).to_u64(), cooler: cores.cooler, ..c })
     let _ = host.C.mutex_unlock(g.lock)
     let id: u64 = 0
     for k in std.num.max(c.running, 1)..threads { let _ = host.C.pthread_create(mut id, 0, Entry.prepare(), address + k) }

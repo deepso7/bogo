@@ -205,8 +205,8 @@ priv fn Core.uses(c: Core, from: u64, to: u64, started: bool) -> bool needs { st
     }
     for i in 0..c.effects.to_u64() {
         let e = host.at<Effect>(c.effect_at(i)).read()
-        if e.kind != AUX || e.is_lost != 0 || (!started && e.rests != 0) || (e.is_on == 0 && e.owes_reset == 0) { continue }
-        if e.touches(from, to) { return true }
+        // A frame after a stop leaves them alone.
+        if started && e.has_rings != 0 && e.touches(from, to) { return true }
     }
     for i in 0..c.sinks.to_u64() {
         let s = host.at<Sink>(c.sink_at(i)).read()
@@ -217,7 +217,7 @@ priv fn Core.uses(c: Core, from: u64, to: u64, started: bool) -> bool needs { st
 
 priv fn Effect.touches(e: Effect, from: u64, to: u64) -> bool {
     let (send, back) = aux_places(e)
-    e.kind == AUX && (overlaps(send, aux_bytes(e), from, to) || overlaps(back, aux_bytes(e), from, to))
+    overlaps(send, aux_bytes(e), from, to) || overlaps(back, aux_bytes(e), from, to)
 }
 
 priv fn Sink.touches(s: Sink, from: u64, to: u64) -> bool { s.kind == CIRCULAR && s.is_used != 0 && overlaps(ring_place(s), s.own[RING_SIZE].to_u64(), from, to) }
@@ -227,7 +227,7 @@ priv fn Sink.touches(s: Sink, from: u64, to: u64) -> bool { s.kind == CIRCULAR &
 priv fn Core.leave_pool(c: Core, from: u64, to: u64) needs { std.Unsafe } {
     for i in 0..c.effects.to_u64() {
         let e = host.at<Effect>(c.effect_at(i)).read()
-        if e.touches(from, to) { host.at<Effect>(c.effect_at(i)).write(Effect { is_lost: 1, owes_reset: 0, ..e }) }
+        if e.has_rings != 0 && e.touches(from, to) { host.at<Effect>(c.effect_at(i)).write(Effect { has_rings: 0, ..e }) }
     }
     for i in 0..c.sinks.to_u64() {
         let s = host.at<Sink>(c.sink_at(i)).read()
@@ -381,37 +381,32 @@ priv const ENABLED: u32 = 3
 priv const DISABLED: u32 = 4
 
 /// Answers its state. A program that takes an effect out turns it off, and waits until that is answered. From then
-/// on nothing may touch its rings, not even the frame that fades after a stop.
+/// on nothing may touch its rings.
 priv fn Core.take_effect(mut c: Core, mut u: Update, effect: u64, at: u64, started: bool) -> u32 needs { host.C, host.Call, std.Unsafe } {
     let kind = byte(at)
     let e = host.at<Effect>(effect).read()
-    if kind != e.kind { e.state = NEVER_RAN }
-    let was_lost = e.is_lost != 0
-    let is_first = kind != e.kind || byte(at + 1) != 0 || was_lost
+    let is_new = kind != e.kind || byte(at + 1) != 0
     e.kind = kind
     e.is_on = byte(at + 2)
     e.mix = word(at + 4)
     e.order = word(at + 24)
     for i in 0..40u64 { e.own[i] = word(at + 32 + i * 4) }
-    if kind == AUX && is_first {
+    if kind != AUX { e.has_rings = 0 } else if is_new || (e.is_on != 0 && e.has_rings == 0) {
         let (send, back) = aux_places(e)
-        e.is_lost = 0
+        e.has_rings = 1
         for place in [send, back] {
             if place % 4 != 0 || !c.allows(place, aux_bytes(e), true) {
-                e.is_lost = 1
+                e.has_rings = 0
                 u.error(place)
             }
         }
     }
-    e.owes_reset = if kind != AUX { 0 } else if e.is_on != 0 || (is_first && !was_lost) { 1 } else { e.owes_reset }
-    if e.owes_reset != 0 && e.is_on == 0 && !started {
-        c.reset_rings(e)
-        e.owes_reset = 0
-    }
-    e.rests = if !started && e.is_on != 0 { 1 } else { 0 }
+    // Before the answer, as no frame will do it.
+    if !started && e.is_on == 0 && e.has_rings != 0 { e = c.let_go(e) }
     if kind > AUX || kind == 1 { c.strange |= STRANGE_EFFECT }
     host.at<Effect>(effect).write(e)
-    if started && e.state != IS_OFF { ENABLED } else { DISABLED }
+    // A place without an effect counts as enabled too, as on a console.
+    if started && (e.is_on != 0 || e.has_rings != 0 || kind == 0) { ENABLED } else { DISABLED }
 }
 
 // Mixes

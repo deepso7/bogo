@@ -2,12 +2,13 @@
 namespace switch.audren
 
 /// See `Core.reach`. `data` has where the program's memory begins and ends. And if there is a third number, the
-/// memory from there on is gone whenever this isn't running.
+/// memory from there on is gone whenever this isn't running. The fourth and fifth are where a part that isn't the
+/// program's any more begins and ends.
 @c_fn("bogo_audren_test_reach")
 priv fn test_reach(data: u64, at: u64, own: u64, size: u64) -> u64 {
     provide { host.C, std.Unsafe } {
         let (bytes, writes, shut) = (size & (1 << 56) - 1, (size >> 56).to_u32() == host.READ_WRITE, long(data + 16))
-        if at < long(data) || at + bytes > long(data + 8) { return 0 }
+        if at < long(data) || at + bytes > long(data + 8) || (at < long(data + 32) && at + bytes > long(data + 24)) { return 0 }
         if own == 0 { return 1 }
         if shut != 0 { let _ = host.C.mprotect(shut, PROGRAM_BYTES, host.READ_WRITE) }
         let _ = if writes { host.C.copy(at, own, bytes) } else { host.C.copy(own, at, bytes) }
@@ -684,7 +685,8 @@ test "an effect that goes off is out of use after a frame, though it never ran" 
             assert s.send() == OK && s.effect_state(0) == ENABLED
             let _ = s.render()
             s.turn_off(0)
-            assert s.send() == OK && s.effect_state(0) == ENABLED
+            // Without both rings there is nothing to wait for.
+            assert s.send() == OK && s.effect_state(0) == if mix == 1 { ENABLED } else { DISABLED }
             let _ = s.render()
             assert s.send() == OK && s.effect_state(0) == DISABLED
         }
@@ -712,8 +714,7 @@ test "the rings of an effect that is off are the program's again, but not before
                 assert s.ask(ASKS_DETACH, SEND, 0x2_0000, started, renders) == DETACHED
             } else {
                 // The answer says that it is off, so the rings are the program's, though a frame may follow.
-                assert s.effect_state(0) == DISABLED && word(headers[0]) == 0 && word(headers[1]) == 0
-                assert first == if renders { 0 } else { DETACHED }
+                assert first == DETACHED && s.effect_state(0) == DISABLED && word(headers[0]) == 0 && word(headers[1]) == 0
             }
             // From here on it is about something else.
             for i in 0..0x2_0000u64 { put_byte(s.memory + SEND + i, 0x55) }
@@ -807,6 +808,157 @@ test "what the program has back stays untouched after a start, until an update h
             assert s.send() == OK && s.errors() == 0
             let _ = s.render()
             assert word(s.memory + SEND + 0x44) == 480 && s.effect_state(0) == ENABLED
+        }
+    } }
+}
+
+// What becomes of an Aux effect
+//
+// Two things decide: whether it is on, and whether it has rings. Frames come while the renderer is started, and one
+// after a stop, for the sound to fade. In that one a console does nothing any more.
+//
+//   on   rings  frame while started                   frame after a stop    answer, started/stopped  uses its pool
+//   yes  yes    what comes back is heard, or if the    the dry sound, rings  enabled/disabled         while started
+//               rings can't be used the dry sound      untouched
+//   yes  no     the dry sound                          the dry sound         enabled/disabled         no
+//   no   yes    the dry sound; resets the rings and    the dry sound, rings  enabled/disabled         while started
+//               lets go of them                        untouched
+//   no   no     the dry sound                          the dry sound         disabled/disabled        no
+//
+// Started, "no, yes" lasts until the next frame. An update while stopped resets the rings before it answers, so it
+// leaves "no, no".
+//
+// The console, by Ryujinx (CommandGenerator.cs, AuxiliaryBufferCommand.cs, BaseEffect.cs, AddressInfo.cs), is the same
+// but for this:
+// - On, with neither ring there, it leaves the effect out, and with rings whose numbers make no sense it is silent.
+//   Here the dry sound is heard in both cases. With one ring there it uses that one alone, here neither.
+// - Off, it resets the rings in each frame, not once, and doesn't count their pool as used. The program may have the
+//   memory back by then.
+// - Its answer changes with the next frame of the effect's mix. Here an effect without rings is disabled at once, and
+//   one that is turned on again enabled at once.
+// - When a pool is taken out, it goes on with rings that were in it.
+
+/// How the effect gets where it is.
+@derive(Copy)
+priv enum Way { SetUp, SetUpStopped, Nowhere, HalfThere, GivenBack, Named, Senseless, Gone, NewOff, TurnedOff, OffFrame, OffStopped, OffGivenBack, OffNowhere }
+
+@derive(Copy)
+priv enum Rings { Kept, Moved, Reset }
+
+priv const HEAD: u32 = 100
+
+/// Brings it there with a program's messages. The voice is only in buffer 0, from which the effect takes, and it puts
+/// into buffer 1, which is heard on the right. 77s come back.
+priv fn at_way(way: Way) -> Scene needs { host.C, host.Call, std.Unsafe, Tests } fails { host.Error } {
+    let s = new_scene(parameter(1, 0, 1))?
+    s.level(SOUND, 4800, 10_000)
+    s.play(0, 2)
+    s.wave(0, 0, s.memory + SOUND, 9600, 0, 4800, true)
+    s.add_aux(0, 0, if way is .NewOff { 0 } else { 1 }, 1300, [0], [1])
+    for i in 0..1300u64 { host.at<i32>(s.memory + BACK + 0x80).write_at(i, 77) }
+    let (send, back) = (s.effect(0) + 32 + 0x40, s.effect(0) + 32 + 0x50)
+    if way is .Nowhere || way is .OffNowhere { put_long(send, s.memory + 0x4000_0000) }
+    if way is .Nowhere || way is .OffNowhere || way is .HalfThere { put_long(back, s.memory + 0x4000_0000) }
+    let stopped = way is .SetUpStopped
+    assert s.send(!stopped) == OK && s.effect_state(0) == if stopped { DISABLED } else { ENABLED }
+    put_byte(s.effect(0) + 1, 0)
+    match way {
+        .GivenBack => { assert s.ask(ASKS_DETACH, SEND, 0x2_0000, false) == DETACHED }
+        .Named => {
+            // An update after that still has it.
+            assert s.ask(ASKS_DETACH, SEND, 0x2_0000, false) == DETACHED && s.ask(DETACHED) == 0 && s.effect_state(0) == ENABLED
+        }
+        .Gone => {
+            put_long(s.guard + 24, s.memory + SEND)
+            put_long(s.guard + 32, s.memory + SEND + 0x2_0000)
+        }
+        .TurnedOff => {
+            s.turn_off(0)
+            assert s.send() == OK && s.effect_state(0) == ENABLED
+        }
+        .OffFrame | .OffGivenBack => {
+            s.turn_off(0)
+            assert s.send() == OK
+            let _ = s.render()
+            assert s.send() == OK && s.effect_state(0) == DISABLED
+            if way is .OffGivenBack { assert s.ask(ASKS_DETACH, SEND, 0x2_0000) == DETACHED }
+        }
+        .OffStopped => {
+            s.turn_off(0)
+            assert s.send(false, true) == OK && s.effect_state(0) == DISABLED
+        }
+        .OffNowhere => {
+            s.turn_off(0)
+            assert s.send() == OK && s.effect_state(0) == DISABLED
+        }
+        _ => {}
+    }
+    put(s.pool(0) + 16, 0)
+    let head = if way is .Senseless { 5000 } else { HEAD }
+    put(s.memory + SEND + 0x44, head)
+    put(s.memory + BACK + 0x40, head)
+    s
+}
+
+priv fn Scene.two(s: Scene) -> (bool, bool) needs { std.Unsafe } {
+    let e = host.at<Effect>(host.at<Core>(s.core).read().effect_at(0)).read()
+    (e.is_on != 0, e.has_rings != 0)
+}
+
+test "what becomes of an Aux effect" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        // The way, on and rings after it, and of a frame while started: whether what comes back is heard, what happens
+        // to the rings, and whether the effect has them afterwards.
+        let rows: [(Way, bool, bool, bool, Rings, bool)] = [
+            (.SetUp, true, true, true, .Moved, true)
+            (.SetUpStopped, true, true, true, .Moved, true)
+            (.Named, true, true, true, .Moved, true)
+            (.Senseless, true, true, false, .Kept, true)
+            (.Gone, true, true, false, .Kept, true)
+            (.Nowhere, true, false, false, .Kept, false)
+            (.HalfThere, true, false, false, .Kept, false)
+            (.GivenBack, true, false, false, .Kept, false)
+            (.NewOff, false, true, false, .Reset, false)
+            (.TurnedOff, false, true, false, .Reset, false)
+            (.OffFrame, false, false, false, .Kept, false)
+            (.OffStopped, false, false, false, .Kept, false)
+            (.OffGivenBack, false, false, false, .Kept, false)
+            (.OffNowhere, false, false, false, .Kept, false)
+        ]
+        for (way, on, has, is_wet, rings, has_after) in rows {
+            let head = if way is .Senseless { 5000 } else { HEAD }
+            for fades in [false, true] {
+                let s = at_way(way)?
+                assert s.two() == (on, has)
+                let heard = s.render(fades)
+                // The left side is what the effect takes, and always there.
+                assert near(heard[400], 10_000, 20)
+                assert if is_wet && !fades { heard[401] == 77 } else { near(heard[401], 10_000, 20) }
+                let after = if fades { head } else { match rings { .Kept => head, .Moved => HEAD + 240, .Reset => 0 } }
+                assert word(s.memory + SEND + 0x44) == after && word(s.memory + BACK + 0x40) == after
+                assert s.two() == (on, if fades { has } else { has_after })
+                // And the frames after a stop and a start, without an update.
+                if fades {
+                    let again = s.render()
+                    assert if is_wet { again[401] == 77 } else { near(again[401], 10_000, 20) }
+                    assert s.two() == (on, has_after)
+                }
+            }
+            // The answer about the pool, and the one about the effect in the same message, to a program that may still
+            // have frames to come. `ask` sends the effect as it was last.
+            let started = at_way(way)?
+            assert started.ask(ASKS_DETACH, SEND, 0x2_0000) == if has { 0 } else { DETACHED }
+            assert started.effect_state(0) == if on || has { ENABLED } else { DISABLED }
+            let stopped = at_way(way)?
+            assert stopped.ask(ASKS_DETACH, SEND, 0x2_0000, false, true) == DETACHED && stopped.effect_state(0) == DISABLED
+            assert stopped.two() == (on, false)
+            // Whatever comes after that, what the program puts there stays.
+            put(stopped.memory + SEND + 0x44, 1)
+            put(stopped.memory + BACK + 0x40, 1)
+            for fades in [true, false, false] {
+                assert near(stopped.render(fades)[401], 10_000, 20)
+                assert word(stopped.memory + SEND + 0x44) == 1 && word(stopped.memory + BACK + 0x40) == 1
+            }
         }
     } }
 }

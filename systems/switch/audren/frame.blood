@@ -20,7 +20,7 @@ pub fn render(core: u64, to: u64, fades: bool) needs { host.C, host.Call, std.Un
         if volume != 1.0 { for i in 0..count { scale(c.buffer_at(first + i), c.samples.to_u64(), volume, volume) } }
         for i in 0..c.sinks.to_u64() { c.sink(c.sink_at(i), first, count, to) }
     }
-    c.settle_effects()
+    if !fades { c.settle_effects() }
     host.at<Core>(core).write(Core { frames: c.frames + 1, ..c })
 }
 
@@ -49,36 +49,34 @@ priv fn Core.finish_mix(c: Core, i: u32, fades: bool) needs { host.C, host.Call,
     for k in 0..effects {
         let n = word(c.order_at + (i.to_u64() * effects + k) * 4)
         if n == 0 { break }
-        let at = c.effect_at(n.to_u64() - 1)
-        let e = host.at<Effect>(at).read()
-        if e.is_lost != 0 || (fades && e.rests != 0) { continue }
+        let e = host.at<Effect>(c.effect_at(n.to_u64() - 1)).read()
         // Others let the sound through as it is.
-        if e.kind == AUX { c.aux(e, first, count) }
-        if e.is_on != 0 { host.at<Effect>(at).write(Effect { state: RUNS, ..e }) }
+        if e.kind != AUX { continue }
+        // After a stop nothing touches the rings, as on a console: the program may have been told that they are its own.
+        let exchanged = !fades && e.is_on != 0 && e.has_rings != 0 && c.exchange(e, first, count)
+        if !exchanged { c.pass_by(e, first, count) }
     }
 }
 
-/// After a frame, what is off is out of use, wherever it is: also in a mix that isn't used, or if its memory was
-/// never there. Otherwise a program that waits for that could never take it out.
+/// After a frame, no effect that is off has rings any more, also in a mix that isn't used. Otherwise a program that
+/// waits for that could never take it out.
 priv fn Core.settle_effects(c: Core) needs { host.Call, std.Unsafe } {
     for i in 0..c.effects.to_u64() {
         let e = host.at<Effect>(c.effect_at(i)).read()
-        if e.kind == 0 || e.is_on != 0 { continue }
-        if e.owes_reset != 0 { c.reset_rings(e) }
-        host.at<Effect>(c.effect_at(i)).write(Effect { state: IS_OFF, owes_reset: 0, ..e })
+        if e.is_on == 0 && e.has_rings != 0 { host.at<Effect>(c.effect_at(i)).write(c.let_go(e)) }
     }
 }
 
 /// The last time that the renderer touches the rings of an Aux effect that is off. A console does it in each frame,
 /// but the program may use the memory for something else as soon as it knows that the effect is off.
-fn Core.reset_rings(c: Core, e: Effect) needs { host.Call, std.Unsafe } {
-    if e.is_lost != 0 { return }
+fn Core.let_go(c: Core, e: Effect) -> Effect needs { host.Call, std.Unsafe } {
     host.at<u64>(c.copied_at).write(0)
     let (send, back) = aux_places(e)
     for ring in [send, back] {
         let _ = c.store(ring + RING_OWN + RING_READ, c.copied_at, 8)
         let _ = c.store(ring + RING_OWN + RING_SUM, c.copied_at, 4)
     }
+    Effect { has_rings: 0, ..e }
 }
 
 /// A sound that ends in the middle would click. What it had last goes back to 0 in some milliseconds.
@@ -103,24 +101,26 @@ priv const RING_READ: u64 = 0
 priv const RING_WRITTEN: u64 = 4
 priv const RING_SUM: u64 = 12
 
-priv fn Core.aux(c: Core, e: Effect, first: u64, count: u64) needs { host.C, host.Call, std.Unsafe } {
+/// Without the rings, the sound goes from the buffers that the effect takes from to those that it puts into.
+priv fn Core.pass_by(c: Core, e: Effect, first: u64, count: u64) needs { host.C, std.Unsafe } {
+    for k in 0..std.num.min(e.own[AUX_CHANNELS].to_u64(), MAX_BUFFERS) {
+        let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
+        if from != to && from < count && to < count { let _ = host.C.copy(c.buffer_at(first + to), c.buffer_at(first + from), c.samples.to_u64() * 4) }
+    }
+}
+
+/// Answers whether it was done. If not, the buffers are as they were.
+priv fn Core.exchange(c: Core, e: Effect, first: u64, count: u64) -> bool needs { host.C, host.Call, std.Unsafe } {
     let (send, back) = aux_places(e)
     let (room, channels, samples) = (e.own[AUX_ROOM].to_u64(), std.num.min(e.own[AUX_CHANNELS].to_u64(), MAX_BUFFERS), c.samples.to_u64())
-    if e.is_on == 0 {
-        for k in 0..channels {
-            let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
-            if from != to && from < count && to < count { let _ = host.C.copy(c.buffer_at(first + to), c.buffer_at(first + from), samples * 4) }
-        }
-        return
-    }
     let (size, own) = (aux_bytes(e), c.copied_at)
-    if !c.allows(send, size, true) || !c.allows(back, size, true) { return }
-    if !c.fetch(send + RING_OWN + RING_WRITTEN, own, 4) || !c.fetch(back + RING_OWN + RING_READ, own + 4, 4) { return }
+    if !c.allows(send, size, true) || !c.allows(back, size, true) { return false }
+    if !c.fetch(send + RING_OWN + RING_WRITTEN, own, 4) || !c.fetch(back + RING_OWN + RING_READ, own + 4, 4) { return false }
     let (written, read, all) = (word(own).to_u64(), word(own + 4).to_u64(), channels * samples)
-    if all == 0 || written > room || read > room || all > room { return }
+    if all == 0 || written > room || read > room || all > room { return false }
     // First what comes back, then what goes out.
     let (coming, going) = (own, own + all * 4)
-    if !c.touch_ring(back + AUX_HEADER, room * 4, read * 4, coming, all * 4, false) { return }
+    if !c.touch_ring(back + AUX_HEADER, room * 4, read * 4, coming, all * 4, false) { return false }
     let _ = host.C.set(going, 0, all * 4)
     for k in 0..channels {
         let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
@@ -138,6 +138,7 @@ priv fn Core.aux(c: Core, e: Effect, first: u64, count: u64) needs { host.C, hos
     put(own + 4, ((read + all) % room).to_u32())
     let _ = c.store(send + RING_OWN + RING_WRITTEN, own, 4)
     let _ = c.store(back + RING_OWN + RING_READ, own + 4, 4)
+    true
 }
 
 /// The numbers of the buffers are bytes: 24 to take from, then 24 to put into.

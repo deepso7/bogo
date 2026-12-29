@@ -1,0 +1,55 @@
+namespace host
+
+/// Memory that is the program's now and then: its address, and whether it is there. The host's lock guards both.
+@repr(C) @derive(Copy)
+priv struct Shaky { h: Host, at: u64, is_there: u64 }
+
+priv const ROUNDS: u64 = 5000
+
+@c_fn("bogo_host_test_allows")
+priv fn shaky_allows(data: u64, _at: u64, _size: u64) -> u64 { provide { std.Unsafe } { at<Shaky>(data).read().is_there } }
+
+/// Takes the memory away and gives it back, again and again.
+@c_fn("bogo_host_test_shake")
+priv fn shake(data: u64) -> u64 {
+    provide { C, std.Unsafe } {
+        let s = at<Shaky>(data).read()
+        for i in 0..ROUNDS * 2 {
+            let is_there = i % 2
+            let _ = C.mutex_lock(s.h.lock)
+            at<Shaky>(data).write(Shaky { is_there, ..s })
+            let _ = C.mprotect(s.at, image.HOST_PAGE, if is_there == 1 { READ_WRITE } else { PROT_NONE })
+            let _ = C.mutex_unlock(s.h.lock)
+        }
+    }
+    0
+}
+
+shareable extern service Shaking {
+    @c_symbol("bogo_host_test_allows") fn allows() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_host_test_shake") fn shake() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+test "memory can't go away while it is copied" {
+    provide { C, std.Unsafe, Entry, Shaking } { provide { Call } {
+        let (data, own, theirs) = (allocate(std.mem.size_of<Shaky>())?, allocate(image.HOST_PAGE)?, allocate(image.HOST_PAGE * 2)?)
+        theirs = image.align_up(theirs, image.HOST_PAGE)
+        let known = at<Host>(new_host(Options { functions: [] })?).read()
+        let h = Host { system: System { allows: Shaking.allows().raw(), data, ..known.system }, ..known }
+        at<u64>(theirs).write(7)
+        at<Shaky>(data).write(Shaky { h, at: theirs, is_there: 1 })
+        assert copy_from_program(h, own, theirs, image.HOST_PAGE) && at<u64>(own).read() == 7
+        at<u64>(own).write(8)
+        assert copy_to_program(h, theirs, own, image.HOST_PAGE) && at<u64>(theirs).read() == 8
+        let id: u64 = 0
+        assert C.pthread_create(mut id, 0, Shaking.shake(), data) == 0
+        for _ in 0..ROUNDS {
+            let _ = copy_from_program(h, own, theirs, image.HOST_PAGE)
+            let _ = copy_to_program(h, theirs, own, image.HOST_PAGE)
+        }
+        assert C.pthread_join(id, 0) == 0
+        assert copy_from_program(h, own, theirs, 8) && at<u64>(own).read() == 8
+        at<Shaky>(data).write(Shaky { h, at: theirs, is_there: 0 })
+        assert !copy_from_program(h, own, theirs, 8) && !copy_to_program(h, theirs, own, 8)
+    } }
+}

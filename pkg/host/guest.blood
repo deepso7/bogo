@@ -329,12 +329,22 @@ priv const PIECE: u64 = 0x4_0000
 /// Copies to memory that the guest can write to. False if it can't write to all of it, and then a part may be
 /// written. The system can't take the memory away meanwhile, whoever else uses it: a device may have it too,
 /// for which `lend` would refuse it.
-pub fn copy_to_guest(guest: u64, to: u64, from: u64, size: u64) -> bool needs { Native } {
-    if size >= ADDRESS_END || to >= ADDRESS_END { return false }
+pub fn copy_to_guest(guest: u64, to: u64, from: u64, size: u64) -> bool needs { Native } { copy_while_allowed(host_of(guest), to, from, size, READ_WRITE) }
+
+/// The same for a thread of the host, which has no guest.
+pub fn copy_to_program(h: Host, to: u64, from: u64, size: u64) -> bool needs { Native } { copy_while_allowed(h, to, from, size, READ_WRITE) }
+
+/// Copies from memory that the program can read, in the same way.
+pub fn copy_from_program(h: Host, to: u64, from: u64, size: u64) -> bool needs { Native } { copy_while_allowed(h, from, to, size, READ) }
+
+/// `theirs` is the program's, and is written to if `permission` is `READ_WRITE`.
+priv fn copy_while_allowed(h: Host, theirs: u64, ours: u64, size: u64, permission: u32) -> bool needs { Native } {
+    if size >= ADDRESS_END || theirs >= ADDRESS_END { return false }
     let done: u64 = 0
     while done < size {
         let piece = std.num.min(size - done, PIECE)
-        if !while_allowed(guest, to + done, piece, READ_WRITE, { => let _ = C.copy(to + done, from + done, piece) }) { return false }
+        let (to, from) = if permission == READ { (ours, theirs) } else { (theirs, ours) }
+        if !while_allowed(h, theirs + done, piece, permission, { => let _ = C.copy(to + done, from + done, piece) }) { return false }
         done += piece
     }
     true
@@ -354,12 +364,11 @@ pub fn put_to_guest<T: std.Copy>(guest: u64, to: u64, move value: T) -> bool nee
 /// Reads a number that the guest itself could read.
 pub fn get_from_guest(guest: u64, from: u64) -> Option<u64> needs { Native } {
     let value: u64 = 0
-    if from % 8 == 0 && while_allowed(guest, from, 8, READ, { => value = at<u64>(from).read() }) { .Some(value) } else { .None }
+    if from % 8 == 0 && while_allowed(host_of(guest), from, 8, READ, { => value = at<u64>(from).read() }) { .Some(value) } else { .None }
 }
 
 /// Does `f` if the guest could access the memory itself, and has the system wait meanwhile. `f` must be quick.
-priv fn while_allowed(guest: u64, address: u64, size: u64, permission: u32, f: || -> ()) -> bool needs { Native } {
-    let h = host_of(guest)
+priv fn while_allowed(h: Host, address: u64, size: u64, permission: u32, f: || -> ()) -> bool needs { Native } {
     if address >= ADDRESS_END { return false }
     let _ = C.mutex_lock(h.lock)
     let allowed = Call.call(h.system.allows, h.system.data, address, size | permission.to_u64() << 56) != 0

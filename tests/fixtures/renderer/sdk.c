@@ -20,8 +20,9 @@ static u32 ask(u32 session, u32 command, const u32 *data, u32 words, const u32 c
     if (copies) m[at++] = 1 | 2 << 1, at += 2, m[at++] = copies[0], m[at++] = copies[1];
     const u64 buffers[2][2] = {{(u64)in, in_size}, {(u64)out, out_size}};
     for (u32 i = 0; i < 2; i++) if (buffers[i][0]) {
+        // As in SDKs of that time: 36 bits of the address, and the rest is lost.
         u64 place = buffers[i][0];
-        m[at++] = (u32)buffers[i][1], m[at++] = (u32)place, m[at++] = (u32)(place >> 32 & 15) << 28 | (u32)(place >> 36) << 2;
+        m[at++] = (u32)buffers[i][1], m[at++] = (u32)place, m[at++] = (u32)(place >> 32 & 15) << 28;
     }
     u32 body = (at + 3) / 4 * 4;
     m[body] = 0x49434653, m[body + 2] = command;

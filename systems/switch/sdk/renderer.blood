@@ -76,12 +76,26 @@ priv fn Call.command_manager(c: Call, r: switch.services.Request) -> switch.serv
     }
 }
 
+/// An address in a message has 36 bits in old SDKs, as many as their programs had on a Switch.
+priv const OLD_REACH: u64 = 1 << 36
+
+/// Where a buffer is that the program can use. The machine places a program higher up, so the rest of a short
+/// address is that of the message, or next to it if the program lies across such a border.
+priv fn Call.whole_address(c: Call, b: switch.services.Buffer, permission: u32) -> Option<u64> needs { host.Native } {
+    if host.guest_allows(c.host, b.at, b.size, permission) { return .Some(b.at) }
+    if b.at >= OLD_REACH { return .None }
+    let near = c.arg(1) / OLD_REACH * OLD_REACH
+    for base in [near, near + OLD_REACH, std.u64.saturating_sub(near, OLD_REACH)] { if host.guest_allows(c.host, base + b.at, b.size, permission) { return .Some(base + b.at) } }
+    .None
+}
+
 priv fn Call.command_renderer(c: Call, i: u64, r: switch.services.Request) -> switch.services.Reply needs { host.Native } fails { switch.services.Refused } {
     match r.command {
         4 | 10 => {
             let (input, output) = (r.input(0)?, r.output(0)?)
-            if !host.can_read(c.guest, input.at, input.size) || !host.can_write(c.guest, output.at, output.size) { return switch.services.Reply { result: BAD_ARGUMENT } }
-            switch.services.Reply { result: switch.audio.update_service(c.s.audio, i, input.at, input.size, output.at, output.size) ?? BAD_ARGUMENT }
+            let .Some(from) = c.whole_address(input, host.READ) else { return switch.services.Reply { result: BAD_ARGUMENT } }
+            let .Some(to) = c.whole_address(output, host.READ_WRITE) else { return switch.services.Reply { result: BAD_ARGUMENT } }
+            switch.services.Reply { result: switch.audio.update_service(c.s.audio, i, from, input.size, to, output.size) ?? BAD_ARGUMENT }
         }
         // Start and stop: `switch.audio` has seen the program's call.
         5 | 6 => switch.services.Reply {}

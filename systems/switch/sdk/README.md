@@ -15,6 +15,7 @@ What the Switch's SDK would ask the system's services for: files, saves, control
 | `fonts.blood` | `nn::pl`: one of Android's fonts in place of the system's |
 | `sensors.blood` | Motion, touch, keyboard and mouse, none of which is there |
 | `sessions.blood` | Services that a program talks to itself |
+| `renderer.blood` | The messages of `audren:u`, for SDKs that leave sound to the console |
 | `offline.blood` | Local wireless, amiibo, friends, news, reports, the album: what a console without them says |
 | `vsync.blood` | The event for a new picture |
 | `system.blood` | The user, the network, the screen, the system's windows, and all the stand-ins |

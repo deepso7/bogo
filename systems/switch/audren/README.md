@@ -1,6 +1,6 @@
 # switch.audren
 
-The renderer behind the Switch's `audren:u`: voices, mixes, effects and sinks. On a Switch it is a service with a processor of its own. An SDK from 1 on to today's sends it the same kind of message, with the number of its revision, so one renderer does for all of them, and for homebrew.
+The renderer behind the Switch's `audren:u`: voices, mixes, effects and sinks. On a Switch it is a service with a processor of its own. Every message to it says which revision of the format it has, so one renderer can do for programs of different ages, and for homebrew.
 
 `switch.audio` uses it for programs whose SDK can't render on the main processor. It brings the thread, the time, the event and the messages. This package only knows memory, and has no lock: one call at a time.
 

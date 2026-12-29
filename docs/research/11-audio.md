@@ -29,7 +29,7 @@ We set out to compare two ways, A and B. nxnative uses neither.
 |---|---|---|---|
 | Work | Every section of the update buffer, command order, and a mixer with all effects | 176 functions and their objects, and the same mixer | Open, close, update, a thread, the output, the device's names |
 | Depends on the SDK | On the revision of the buffer: 18 are known, and they change sections, wave buffers, effects and filters [S] | On names and on the size of each object | On two public fields, and on where a frame's result is |
-| Correct | Voices, mixes and filters can be exact [G]. For the reverbs, delay and limiter no source we may use gives the algorithm, so they would only sound alike | The same | The console's own code for the main processor. nxnative names no audible difference |
+| Correct | Voices, mixes and filters can be exact [G]. For the reverbs, delay and limiter Ryujinx has the algorithm (`src/Ryujinx.Audio`, MIT), which this comparison didn't know | The same | The console's own code for the main processor. nxnative names no audible difference |
 | Played samples, used buffers, errors | Ours to get right | Ours to get right | The server's own |
 | Tested without a game | Yes, with a client of ours | Yes, most easily | The parts around it, with a stand-in for the renderer. The mixing, only with a user's own copy |
 | Cost of a call | One system call for each update | One trip to the host for each function, hundreds each frame [G] | None beyond the update |
@@ -45,7 +45,9 @@ A with a mixer of our own is for programs that lack this code. That is homebrew 
 
 **Changes our mind:** a game whose `sdk` lacks the server, or a phone on which a frame costs too much.
 
-**When a mixer is needed.** A program whose `sdk` lacks the renderer for the main processor, or whose lists have a form that bogo doesn't know, and homebrew with `audren:u`. The first two run in silence, and the log says what is missing.
+**When a mixer is needed.** A program whose `sdk` lacks the renderer for the main processor, or whose lists have a form that bogo doesn't know, and homebrew with `audren:u`. The log says what is missing.
+
+**Since 29 December 2026 there is one,** `systems/switch/audren`, because SDK 0.12.14 has no renderer for the main processor. It is way A: the service at its messages, for revisions 1 to 6, with Aux as its only effect. `switch.audio` uses it for a program whose `sdk` lacks `ExecuteAudioRendererRendering`, and for no other. By name, way B, would have been 75 functions for the game that needed it, whose objects change from SDK to SDK. Unknown lists and homebrew don't use it yet.
 
 ## How it fits what we have
 
@@ -84,4 +86,5 @@ What was planned. Some of it became simpler, see below.
 
 - https://github.com/seedds/nxnative, commit `90b7cefd1d572ab05859c73930b436c4040cd25c`, MIT. Where it says so, the notes of commit `a8980282b96fa2ba1f7f6b0d98fab1dd86ad3867`
 - https://github.com/switchbrew/libnx, commit `7644c9b`, ISC: `audren.h`, `audren.c`, `audio/driver.c`
+- https://github.com/ryubing/ryujinx, commit `a33bbeead07cfdfed54f5a18f72392c688d8e280`, MIT: `src/Ryujinx.Audio/Renderer`
 - https://switchbrew.org/wiki/Audio_services, read 2026-12-24

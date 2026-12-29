@@ -32,7 +32,7 @@ What to know when recording:
 - `CopyFromTexture` and `WriteCount` have written their bytes when a later `Signal` is done.
 - `SetConstants` brings a uniform buffer's bytes with the command, for what isn't in guest memory.
 - `SetCondition` compares two numbers in guest memory when a draw or clear is recorded. While the GPU still has to write one of them, a draw goes ahead and a clear waits.
-- `CopyTexture` scales, mirrors, and converts between colours. Depth can be scaled and mirrored too, but only into the same format, and compressed textures only copied as they are.
+- `CopyTexture` scales, mirrors, and converts between colours. Depth can be scaled and mirrored too, but only into the same format. Between formats that have no colours in common (whole numbers and fractions, compressed blocks and plain texels, depth without stencil and colours), it copies the bits if blocks are as large, without scaling. It can copy inside one texture, but not onto what it reads. Bits that go into depth can be any number only on GPUs with `VK_EXT_depth_range_unrestricted`; others refuse them.
 - `Announce` writes or adds a number when everything before it is done.
 - Textures with several samples exist only on the GPU, and start as 0. `Resolve` turns them into ordinary ones.
 - `add_memory` can cover memory that is known already, and `remove_memory` takes back any part. Guest memory then has all that the GPU did there. It only waits for the GPU if something used that part.

@@ -54,6 +54,11 @@ const COPIED_TO: Use = Use {
     layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stages: vk.PIPELINE_STAGE_TRANSFER_BIT
     access: vk.ACCESS_TRANSFER_WRITE_BIT, writes: true
 }
+/// Both sides of a copy in one level of one layer.
+const COPIED_WITHIN: Use = Use {
+    layout: vk.IMAGE_LAYOUT_GENERAL, stages: vk.PIPELINE_STAGE_TRANSFER_BIT
+    access: vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT, writes: true
+}
 const DRAWN_TO: Use = Use {
     layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, stages: vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
     access: vk.ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, writes: true
@@ -304,29 +309,42 @@ fn Gpu.retire_image(mut g: Gpu, k: u64) needs { Native } {
 fn Gpu.copy_target(mut g: Gpu, n: u64, k: u64) -> u64 needs { Native, Tiling } fails { Error } {
     for c in g.own_copies { if c.0 == n { return c.1 } }
     let slice = g.state.colors[n]
-    let l = slice.texture.level(slice.level)
-    let texture = Texture { at: OWN_COPIES + n, format: slice.texture.format.plain(), width: l.width, height: l.height, layout: .Linear { stride: 256 } }
-    let known = g.known.lookup(texture)
-    let copy = if known is .Some(c) { c } else {
-        let v = g.images[k].format.storage().vk
-        if !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_SRC_BIT) || !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_DST_BIT) { fail bad("this GPU can't copy ${texture.format}") }
-        let c = g.add_image(texture)?
-        g.copies.push(c)
-        c
-    }
+    let copy = g.image_for_copy(n, k, slice)?
     g.end_pass()
-    let commands = g.commands()
-    g.use_image(commands, k, Range { layer: slice.layer, level: slice.level }, COPIED_FROM)
-    g.use_image(commands, copy, Range { layer: 0, level: 0 }, COPIED_TO)
-    let part = g.d.scratch.put(vk.ImageCopy {
-        src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, slice.level, slice.layer), dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0)
-        extent: vk.Extent3D { width: l.width, height: l.height, depth: 1 }
-    })
-    g.d.f.cmd_copy_image(commands, g.images[k].handle, COPIED_FROM.layout, g.images[copy].handle, COPIED_TO.layout, 1, part)
-    g.use_image(commands, copy, Range { layer: 0, level: 0 }, SAMPLED)
+    g.copy_level(k, slice, copy)
+    g.use_image(g.commands(), copy, Range { layer: 0, level: 0 }, SAMPLED)
     g.own_copies.push((n, copy))
     g.work.own_copies += 1
     copy
+}
+
+/// Which of the copies is for scaling within a level. The others are for the colour targets.
+priv const TO_SCALE: u64 = 8
+
+/// The image that takes copy `n`, of a level of one layer or slice in the image `k`.
+priv fn Gpu.image_for_copy(mut g: Gpu, n: u64, k: u64, s: Slice) -> u64 needs { Native, Tiling } fails { Error } {
+    let l = s.texture.level(s.level)
+    let texture = Texture { at: OWN_COPIES + n, format: s.texture.format.plain(), width: l.width, height: l.height, layout: .Linear { stride: 256 } }
+    if g.known.lookup(texture) is .Some(c) { return c }
+    let v = g.images[k].format.storage().vk
+    if !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_SRC_BIT) || !g.d.supports(v, vk.FORMAT_FEATURE_TRANSFER_DST_BIT) { fail bad("this GPU can't copy ${texture.format}") }
+    let c = g.add_image(texture)?
+    g.copies.push(c)
+    c
+}
+
+/// Fills such an image. Outside a render pass.
+priv fn Gpu.copy_level(mut g: Gpu, k: u64, s: Slice, copy: u64) needs { Native } {
+    let l = s.texture.level(s.level)
+    let commands = g.commands()
+    let layer = s.texture.array_layer(s.layer)
+    g.use_image(commands, k, Range { layer, level: s.level }, COPIED_FROM)
+    g.use_image(commands, copy, Range { layer: 0, level: 0 }, COPIED_TO)
+    let part = g.d.scratch.put(vk.ImageCopy {
+        src_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, s.level, layer), dst_subresource: one_layer(vk.IMAGE_ASPECT_COLOR_BIT, 0, 0)
+        src_offset: vk.Offset3D { x: 0, y: 0, z: (s.layer - layer).to_i32() }, extent: vk.Extent3D { width: l.width, height: l.height, depth: 1 }
+    })
+    g.d.f.cmd_copy_image(commands, g.images[k].handle, COPIED_FROM.layout, g.images[copy].handle, COPIED_TO.layout, 1, part)
 }
 
 /// Frees copies of targets that no draw needed for a while.
@@ -714,13 +732,42 @@ fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter
     let source = g.image(from.texture)?
     let target = g.image(to.texture, to.is_all(b))?
     g.leave_pass()?
+    if copies_bits(from.texture.format, to.texture.format) {
+        // Only the GPU knows what the bits are.
+        if to.texture.format is .D32Float && !g.d.can.any_depth { fail bad("this GPU only has depth from 0 to 1, so it can't take the bits of ${from.texture.format}") }
+        g.copy_bits(source, Patch { level: from.level, layer: from.layer, area: a }, target, Patch { level: to.level, layer: to.layer, area: b })?
+        g.mark_ahead(target)
+        g.state.ready = false
+        return
+    }
+    let scales = (a.width, a.height) != (b.width, b.height) || mirror != (false, false)
+    let beside = (source, from.layer, from.level) == (target, to.layer, to.level) && a.with_neighbours().meets(b)
+    if scales && beside && g.usable_filter(filter, g.images[source].format) == vk.FILTER_LINEAR {
+        // Where the target begins, the filter would find what was just written.
+        let copy = g.image_for_copy(TO_SCALE, source, from)?
+        g.copy_level(source, from, copy)
+        g.copy_images(copy, Slice { texture: g.images[copy].texture }, a, target, to, b, filter, mirror)?
+        return
+    }
+    g.copy_images(source, from, a, target, to, b, filter, mirror)?
+}
+
+priv fn Area.with_neighbours(a: Area) -> Area {
+    let (x, y) = (std.num.min(a.x, 1), std.num.min(a.y, 1))
+    Area { x: a.x - x, y: a.y - y, width: a.width + x + 1, height: a.height + y + 1 }
+}
+
+/// The same with images that are up to date.
+priv fn Gpu.copy_images(mut g: Gpu, source: u64, from: Slice, a: Area, target: u64, to: Slice, b: Area, filter: Filter, mirror: (bool, bool)) needs { Native } fails { Error } {
     let commands = g.commands()
     let aspect = aspects(g.images[source].format)
     let (source_layer, target_layer) = (from.texture.array_layer(from.layer), to.texture.array_layer(to.layer))
     // Where it is in a volume.
     let (source_z, target_z) = ((from.layer - source_layer).to_i32(), (to.layer - target_layer).to_i32())
-    g.use_image(commands, source, Range { layer: source_layer, level: from.level }, COPIED_FROM)
-    g.use_image(commands, target, Range { layer: target_layer, level: to.level }, COPIED_TO)
+    let within = source == target && (source_layer, from.level) == (target_layer, to.level)
+    let (read, written) = if within { (COPIED_WITHIN, COPIED_WITHIN) } else { (COPIED_FROM, COPIED_TO) }
+    g.use_image(commands, source, Range { layer: source_layer, level: from.level }, read)
+    if !within { g.use_image(commands, target, Range { layer: target_layer, level: to.level }, written) }
     let (x, y) = (g.images[source].handle, g.images[target].handle)
     if g.images[source].format == g.images[target].format && a.width == b.width && a.height == b.height && mirror == (false, false) {
         let part = g.d.scratch.put(vk.ImageCopy {
@@ -728,7 +775,7 @@ fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter
             dst_subresource: one_layer(aspect, to.level, target_layer), dst_offset: vk.Offset3D { x: b.x.to_i32(), y: b.y.to_i32(), z: target_z }
             extent: vk.Extent3D { width: a.width, height: a.height, depth: 1 }
         })
-        g.d.f.cmd_copy_image(commands, x, COPIED_FROM.layout, y, COPIED_TO.layout, 1, part)
+        g.d.f.cmd_copy_image(commands, x, read.layout, y, written.layout, 1, part)
     } else {
         let can = g.d.supports(g.images[source].format.storage().vk, vk.FORMAT_FEATURE_BLIT_SRC_BIT)
             && g.d.supports(g.images[target].format.storage().vk, vk.FORMAT_FEATURE_BLIT_DST_BIT)
@@ -738,10 +785,29 @@ fn Gpu.copy_texture(mut g: Gpu, from: Slice, a: Area, to: Slice, b: Area, filter
             dst_subresource: one_layer(aspect, to.level, target_layer), dst_offsets: turned(corners(b, target_z), mirror)
         })
         let f = g.usable_filter(filter, g.images[source].format)
-        g.d.f.cmd_blit_image(commands, x, COPIED_FROM.layout, y, COPIED_TO.layout, 1, part, f)
+        g.d.f.cmd_blit_image(commands, x, read.layout, y, written.layout, 1, part, f)
     }
     g.mark_ahead(target)
     g.state.ready = false
+}
+
+/// Copies blocks as they are. Through a buffer, as Vulkan has no other way between colours and depth, or into a
+/// compressed level that is smaller than a block.
+priv fn Gpu.copy_bits(mut g: Gpu, source: u64, a: Patch, target: u64, b: Patch) needs { Native } fails { Error } {
+    let (from, to) = (g.images[source].texture, g.images[target].texture)
+    for i in [source, target] {
+        if g.images[i].format != g.images[i].texture.format { fail bad("this GPU doesn't have ${g.images[i].texture.format}, so its bits can't be copied") }
+    }
+    let place = g.stream(copy_bytes(from.format, a.area.width, a.area.height, 1), 16)?
+    let commands = g.commands()
+    g.use_image(commands, source, Range { layer: from.array_layer(a.layer), level: a.level }, COPIED_FROM)
+    let out = g.buffer_copies(source, place.offset, a)
+    g.d.f.cmd_copy_image_to_buffer(commands, g.images[source].handle, COPIED_FROM.layout, place.buffer, out.len().to_u32(), g.d.scratch.list(out))
+    let barrier = g.d.scratch.put(vk.MemoryBarrier { src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_TRANSFER_READ_BIT })
+    g.d.f.cmd_pipeline_barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1, barrier, 0, 0, 0, 0)
+    g.use_image(commands, target, Range { layer: to.array_layer(b.layer), level: b.level }, COPIED_TO)
+    let back = g.buffer_copies(target, place.offset, b)
+    g.d.f.cmd_copy_buffer_to_image(commands, place.buffer, g.images[target].handle, COPIED_TO.layout, back.len().to_u32(), g.d.scratch.list(back))
 }
 
 /// Averages the samples of each pixel.

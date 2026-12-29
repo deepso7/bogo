@@ -457,6 +457,153 @@ test "a list that is full takes no more, and still runs" {
     } }
 }
 
+/// A box that no other number has: what comes after a shader changes nothing but where its translation is kept.
+priv fn add_numbered(r: Rig, n: u32) -> u32 needs { host.Native } fails { host.Error } {
+    let s = box_source()
+    s.vertex.push(n.to_u8())
+    s.vertex.push((n >> 8).to_u8())
+    let (vertex, fragment) = (host.allocate(s.vertex.len())?, host.allocate(s.fragment.len())?)
+    let _ = host.C.copy_in(vertex, s.vertex)
+    let _ = host.C.copy_in(fragment, s.fragment)
+    add_program(r.g, Code { range: Range { at: vertex, bytes: s.vertex.len() } }, Code { range: Range { at: fragment, bytes: s.fragment.len() } }) ?? { fail host.bad("no room") }
+}
+
+test "programs are taken one after another and count in their order" {
+    provide { host.C, host.Entry, TestSystem, std.Unsafe } { provide { host.Call } {
+        let r = rig("")?
+        let crew = crew_of(r.g)
+        for n in 0..3u32 { let _ = add_numbered(r, n)? }
+        for n in 0..3u32 {
+            assert take_program(r.g, 0) == (n, false)
+            finish_program(r.g, 0, n, false, 1000)
+        }
+        // A large batch counts from the last pause. Program 5 is the same as 4.
+        for n in [3u32, 4, 4] { let _ = add_numbered(r, n)? }
+        for n in 6..3 + LARGE { let _ = add_numbered(r, n)? }
+        assert take_program(r.g, 0) == (3, true) && take_program(r.g, 1) == (4, true)
+        assert same_as_working(r.g, crew.read(), 2) && !same_as_working(r.g, crew.read(), 1)
+        finish_program(r.g, 1, 4, false, 1000)
+        assert shared_of(r.g).prepared == 3 && !same_as_working(r.g, crew.read(), 2)
+        assert take_program(r.g, 2) == (5, true)
+        finish_program(r.g, 0, 3, false, 1000)
+        assert shared_of(r.g).prepared == 5
+        finish_program(r.g, 2, 5, true, 1000)
+        for n in 6..3 + LARGE {
+            assert take_program(r.g, 1) == (n, true)
+            finish_program(r.g, 1, n, false, 1000)
+        }
+        assert shared_of(r.g).prepared == 3 + LARGE && crew.read().threads == 3
+        let _ = add_numbered(r, 7)?
+        assert take_program(r.g, 0) == (3 + LARGE, false) && crew.read().threads == 1
+    } }
+}
+
+test "several threads translate a large batch, and one a small one" {
+    provide { host.C, host.Entry, Entry, TestSystem, std.Unsafe } { provide { host.Call, std.sys.Host } {
+        let cache = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-crew-${host.monotonic()}"
+        std.sys.Fs.make_dir_all(cache)?
+        let r = rig(cache)?
+        let id: u64 = 0
+        assert host.C.pthread_create(mut id, 0, Entry.prepare(), r.system.address) == 0
+        for n in 0..5u32 { let _ = add_numbered(r, n)? }
+        let .Some(_) = prepared_program(r.g, 4) else { fail host.bad("no program") }
+        assert crew_of(r.g).read().running == 1
+        // Every one twice, a pause in the middle, and one more after all is done.
+        for n in 0..400u32 {
+            let _ = add_numbered(r, 10 + n / 2)?
+            if n == 200 { rest() }
+        }
+        let .Some(_) = prepared_program(r.g, 404) else { fail host.bad("no program") }
+        let cores = host.cores()
+        assert crew_of(r.g).read().running == threads_for(cores)
+        let _ = add_numbered(r, 999)?
+        let .Some(_) = prepared_program(r.g, 405) else { fail host.bad("no program") }
+        let want = pack(translate(box_source(), [], shared_of(r.g).floats)?)
+        for n in 0..406u32 {
+            let .Some(p) = prepared_program(r.g, n) else { fail host.bad("no program") }
+            assert (n, p.usable, p.done, p.needs.bytes > 0) == (n, 1, 1, true)
+            assert translation_of(r.g, p, [])? == want
+        }
+        let _ = try std.sys.Fs.remove_tree(cache)
+    } }
+}
+
+test "the line about a large batch says who did it and where, also if it was one thread" {
+    let c = Crew { loaded: 7, spent: 2_000_000, threads: 1, apart: 1, ..new_crew() }
+    assert batch_line(c, 99, 3_000_000) == "graphics: 99 programs ready, 7 of them from the cache, in 2000 us"
+    assert batch_line(c, 100, 3_000_000) == "graphics: 100 programs ready, 7 of them from the cache, in 2000 us, by 1 thread off the fastest cores in 3.0 ms"
+    assert batch_line(Crew { threads: 3, apart: 0, ..c }, 2075, 3_000_000).ends_with(", by 3 threads on any core in 3.0 ms")
+}
+
+/// The processors of each thread that translates, as Linux writes them but without commas and zeros at the start.
+priv fn translators_cores() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for t in std.sys.Fs.list("/proc/self/task")? {
+        let text = std.sys.Fs.read_text("/proc/self/task/${t.name}/status") ?? ""
+        if !text.contains("bogo shaders") { continue }
+        for l in text.split("\n") {
+            if !l.starts_with("Cpus_allowed:") { continue }
+            let digits = std.text.join(l.split(":")[1].trim().split(","), "")
+            let zeros: u64 = 0
+            while zeros + 1 < digits.len() && digits[zeros..].starts_with("0") { zeros += 1 }
+            out.push("0x${digits[zeros..]}")
+        }
+    }
+    out
+}
+
+test "a helper stays on the cores that the first thread found, whatever it is born with" {
+    provide { host.C, host.Entry, Entry, TestSystem, std.Unsafe } { provide { host.Call, std.sys.Host } {
+        let r = rig("")?
+        let all = host.cores().all
+        if all.popcount() < 2 { return }
+        let one = all & (~all + 1)
+        let others = all & ~one
+        let two = one | others & (~others + 1)
+        // Too few for the first thread to start helpers, so the test starts one, on a single core.
+        call_helpers(r.g, r.system.address, host.Cores { all, cooler: two }, true)
+        assert host.stay_on(one)
+        let id: u64 = 0
+        assert host.C.pthread_create(mut id, 0, Entry.prepare(), r.system.address + 1) == 0
+        let _ = host.stay_on(all)
+        let start = host.monotonic()
+        while translators_cores()? != [host.hex(two)] && host.monotonic() - start < 3_000_000_000 { rest() }
+        assert translators_cores()? == [host.hex(two)]
+    } }
+}
+
+test "pipelines are kept two seconds after the first new one, also if more come all the time" {
+    let c = Compiled {}
+    assert !c.wants_keeping(0, 5)
+    let kept: Vec<(u64, u64)> = []
+    // One more every tenth of a second, up to 45.
+    for k in 1..100u64 { if c.wants_keeping(std.num.min(k, 45), k * 100_000_000) { kept.push((k, c.kept)) } }
+    assert kept == [(21, 21), (42, 42), (63, 45)]
+}
+
+test "pipelines are kept although the program shows nothing and sends no more" {
+    provide { host.C, host.Entry, Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, std.sys.Host } {
+        let cache = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-keep-${host.monotonic()}"
+        std.sys.Fs.make_dir_all(cache)?
+        let r = rig(cache)?
+        assert start(r.g, r.system.address, host_copy(r.g))
+        put_box(r, RIGHT_HALF_RED)
+        let list = set_up(r, add_box(r)?)?
+        assert paint(r, list)
+        let fence = send_list(r.g, list) ?? 0
+        let begin = host.monotonic()
+        let kept = "${own_folder(cache)}/pipelines"
+        while (std.sys.Fs.read(kept) ?? []).is_empty() && host.monotonic() - begin < 20_000_000_000 { rest() }
+        assert shared_of(r.g).done == fence && gfx.is_pipeline_cache(std.sys.Fs.read(kept)?)
+        end(r.system)
+        let _ = try std.sys.Fs.remove_tree(cache)
+    } }
+}
+
+test "half of the cores work on a large batch, and three at most" {
+    assert [threads_for(host.Cores { all: 0, cooler: c }) for c in [0u64, 1, 0b11, 0b1111, 0x7F, 0xFFFF]] == [1, 1, 1, 2, 3, 3]
+}
+
 /// Waits by the clock, because a busy machine can take long to draw.
 priv fn wait_done(r: Rig, mut render: Renderer, fence: u64) needs { host.Native, Drawing } {
     let start = host.monotonic()
@@ -823,8 +970,11 @@ test "after losing the GPU, state and programs are there again" {
         let _ = prepare(r.g, program, "")
         let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
         let list = set_up(r, program)?
+        assert paint(r, list)
         let lost = send_list(r.g, list) ?? 0
         run_next(mut render)
+        let made = render.gpu[0].work().pipelines
+        assert made > 0 && !render.compiled.wants_keeping(made, 1) && render.compiled.wants_keeping(made, 1 + KEEP_NS)
         render.recover()
         assert shared_of(r.g).done == lost
         put_box(r, RIGHT_HALF_BLUE)
@@ -835,6 +985,9 @@ test "after losing the GPU, state and programs are there again" {
         wait_done(r, mut render, fence)
         assert shared_of(r.g).done == fence
         assert shows(r, BLUE)
+        // It made as many pipelines as were kept of the last one, and those aren't kept yet.
+        assert render.gpu[0].work().pipelines == made
+        assert !render.compiled.wants_keeping(made, 9 * KEEP_NS) && render.compiled.wants_keeping(made, 10 * KEEP_NS)
         // A GPU that keeps failing is given up, and nobody waits for it.
         for _ in 0..MAX_LOSSES { render.recover() }
         assert render.gpu.is_empty()

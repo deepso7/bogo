@@ -1,0 +1,44 @@
+/// Which of the machine's processors a thread may run on. Phones have a few fast ones, and one thread that fills
+/// the fastest for seconds is what makes it hot.
+namespace host
+
+/// Processors, a bit for each. No phone has more than 64.
+pub struct Cores { pub all: u64, pub cooler: u64 }
+
+/// The processors that the thread which calls may use, and those of them that aren't the fastest. Both are the
+/// same if all are as fast, if Linux doesn't say, or if fewer than two would be left. Both are 0, which `stay_on`
+/// leaves alone, if the thread may use some that have no bit here.
+pub fn cores() -> Cores needs { C, std.sys.Fs } {
+    let all = allowed() { bytes, mut set => C.sched_getaffinity(0, bytes, mut set) }
+    let speeds: Vec<u64> = []
+    for n in 0..64u32 {
+        if (all >> n) & 1 == 0 { speeds.push(0) } else {
+            let text = std.sys.Fs.read_text("/sys/devices/system/cpu/cpu$n/cpufreq/cpuinfo_max_freq") ?? "0"
+            speeds.push((try std.num.parse_u64(text.trim())).ok() ?? 0)
+        }
+    }
+    Cores { all, cooler: cooler_of(all, speeds) }
+}
+
+/// The set that `ask` writes, or 0 if there is something past its first 64. Linux refuses to write less than a set
+/// for all processors that the machine could have.
+priv fn allowed(ask: (u64, mut [u64]) -> i32) -> u64 {
+    let set: [u64; 16] = [0; 16]
+    if ask(set.len() * 8, mut set) < 0 || set[1..].any({ s => s != 0 }) { 0 } else { set[0] }
+}
+
+priv fn cooler_of(all: u64, speeds: [u64]) -> u64 {
+    let most: u64 = 0
+    for s in speeds { most = std.num.max(most, s) }
+    let out: u64 = 0
+    for n in 0..speeds.len() {
+        let mine = 1u64 << n.to_u32()
+        if all & mine == 0 { continue }
+        if speeds[n] == 0 { return all }
+        if speeds[n] < most { out |= mine }
+    }
+    if out.popcount() < 2 { all } else { out }
+}
+
+/// Keeps the thread that calls on these, and answers whether that worked. If not, nothing changes.
+pub fn stay_on(set: u64) -> bool needs { C } { set != 0 && C.sched_setaffinity(0, 8, [set]) == 0 }

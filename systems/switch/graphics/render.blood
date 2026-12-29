@@ -51,8 +51,7 @@ struct Renderer {
     waiting: Vec<u64>
     /// The last picture, for a window that opens while the program shows nothing new.
     shown: Option<gfx.Command>
-    /// Frames since the driver last got something new to compile, up to `SETTLED`.
-    calm: u64
+    compiled: Compiled
     /// How often the GPU was lost since the last frame that worked.
     losses: u32
     said: Set<str>
@@ -70,8 +69,9 @@ priv struct Counts { at: u64 = 0, times: gfx.Times = gfx.Times {}, work: gfx.Wor
 priv const WORK_NS: u64 = 5_000_000_000
 /// A change in memory that is worth a line in the report.
 priv const MEMORY_NEWS: u64 = 0x400_0000
-/// After this many frames without new programs, what the driver compiled is worth keeping.
-priv const SETTLED: u64 = 60
+/// How long after the first of them new pipelines are kept in a file, all that came until then at once. The apps end
+/// without notice, and what isn't kept is compiled again in the next run, by the thread that draws.
+priv const KEEP_NS: u64 = 2_000_000_000
 priv const MAX_LOSSES: u32 = 3
 /// How many commands of one list may fail before the rest is dropped.
 priv const MAX_FAILURES: u64 = 16
@@ -81,7 +81,7 @@ const MOST_KINDS: u64 = 8
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
         g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048], spare: []
-        waiting: [], shown: .None, calm: SETTLED, losses: 0, said: Set.new(), covers: false, colorless: false, capture: Capture { text: std.bytes.Bytes.new() }
+        waiting: [], shown: .None, compiled: Compiled {}, losses: 0, said: Set.new(), covers: false, colorless: false, capture: Capture { text: std.bytes.Bytes.new() }
     }
 }
 
@@ -95,10 +95,11 @@ fn render(g: Graphics) needs { Drawing } {
     let _ = host.C.cond_broadcast(g.progress)
     if r.gpu.is_empty() { return }
     while shared_of(g).quit == 0 {
-        let job = take_job(g, !r.waiting.is_empty())
+        let job = take_job(g, !r.waiting.is_empty(), r.compiled.due())
         r.follow_window(job.is_none())
         if job is .Some(j) { r.run(j) }
         r.pass_fences()
+        r.keep_pipelines()
     }
     for old in move std.mem.take(mut r.gpu) {
         if screen_of(g) is .Some(screen) { screen.leave(mut old) }
@@ -449,7 +450,6 @@ priv fn Renderer.bind(mut r: Renderer, c: Chosen) -> Chosen needs { Drawing } {
     let .Some(program) = c.program else { return Chosen { bound: .None, stale: false, ..c } }
     let v = Variant { program, facts: if r.facts.is_empty() { [] } else { r.facts_for(program) } }
     if r.variants.lookup(v) is .Some(known) { return Chosen { bound: known, stale: false, ..c } }
-    r.calm = 0
     let bound = r.make(v)
     r.variants.insert(move v, bound)
     Chosen { bound, stale: false, ..c }
@@ -641,10 +641,6 @@ priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, part: gfx.Area, upside_
     r.count_frame()
     r.follow_capture()
     r.losses = 0
-    if r.calm < SETTLED {
-        r.calm += 1
-        if r.calm == SETTLED { r.save_pipelines() }
-    }
 }
 
 priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
@@ -720,10 +716,27 @@ fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
     "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)} and nothing for ${host.tenths(w.covered * 10 / n)} covered targets, copying ${host.tenths(w.own_copies * 10 / n)} targets for draws that read them, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}"
 }
 
-priv fn Renderer.save_pipelines(mut r: Renderer) needs { Drawing } {
+/// How many pipelines the GPU had made when they were last kept, and when the first one after that was seen, or 0.
+@derive(Copy)
+struct Compiled { kept: u64 = 0, since: u64 = 0 }
+
+/// Whether it's time to keep them, which this then counts as done.
+fn Compiled.wants_keeping(mut c: Compiled, made: u64, now: u64) -> bool {
+    if made == c.kept { return false }
+    if c.since == 0 { c.since = now }
+    if now - c.since < KEEP_NS { return false }
+    c = Compiled { kept: made }
+    true
+}
+
+/// When they are to be kept, if there are new ones.
+fn Compiled.due(c: Compiled) -> Option<u64> { if c.since == 0 { .None } else { .Some(c.since + KEEP_NS) } }
+
+/// After each job and not only after pictures: a program can draw what it needs and then load for long without one.
+priv fn Renderer.keep_pipelines(mut r: Renderer) needs { Drawing } {
+    if r.gpu.is_empty() || !r.compiled.wants_keeping(r.gpu[0].work().pipelines, host.monotonic()) { return }
     let path = r.cache_path()
-    if path.is_empty() { return }
-    if !r.gpu.is_empty() { let _ = try r.gpu[0].save_pipeline_cache(path) }
+    if !path.is_empty() { let _ = try r.gpu[0].save_pipeline_cache(path) }
 }
 
 // Losing the GPU
@@ -746,6 +759,8 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
     }
     r.waiting.retain({ _f => false })
     r.variants.clear()
+    // The next one counts from the start.
+    r.compiled = Compiled {}
     r.draws = Chosen { program: r.draws.program }
     r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {

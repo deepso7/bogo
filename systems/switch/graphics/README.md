@@ -7,7 +7,7 @@ Lets a program draw. Its calls become commands for `pkg/gfx`, and its Maxwell sh
 | `records.blood` | The structs a program passes, and `decode`, the only place that gives their numbers a meaning |
 | `commands.blood` | What other packages record instead: everything `pkg/gfx` can do |
 | `lists.blood` | Command lists, jobs and fences in memory that all threads share |
-| `programs.blood` | The thread that translates shaders as soon as the program hands them over |
+| `programs.blood` | The threads that translate shaders as soon as the program hands them over |
 | `translate.blood` | One translation, and its file in the cache |
 | `capture.blood` | What each pass of a chosen picture left in its targets, for errors that only one GPU has. Off unless a file asks for it |
 | `render.blood` | The thread that owns the GPU: runs lists, shows pictures, starts over after a lost device |
@@ -51,6 +51,10 @@ A program's shaders are translated on their own thread, so a draw waits only if 
 Translations are kept in the cache folder by a hash of the shaders, those facts, what the GPU promises about floats, and `VERSION`. Raise `VERSION` when the translator changes: a test fails until you do. The driver's own compiled code is kept next to them.
 
 A refused shader is logged with every problem and its offset, and its draws are left out.
+
+One thread translates what a program makes while it runs, as fast as it can. When it starts, a program may make thousands at once, and a thread that fills a phone's fastest core for seconds makes it hot: 95 °C on a Snapdragon 8 Gen 3. So from 100 waiting programs on, up to three threads share the work. All stay off the fastest cores, and rest after each program, longer after a larger one. On a PC with 8 equal cores, 2,075 real programs take 1.2 s that way instead of 2.1, with each thread busy for 60 % of the time. The heat that Android reports isn't used: it follows the case, which stays at 44 °C meanwhile.
+
+The driver's compiled code is written two seconds after the first new pipeline, with all that came until then. Compiling happens on the render thread, so a pipeline that wasn't kept costs a pause again in the next run. The apps end without notice, so waiting for a quiet moment would lose them all.
 
 ## Losing things
 

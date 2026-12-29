@@ -1,0 +1,349 @@
+/// One frame of a voice: decoding, the step to the renderer's rate, filters, volumes and the mix.
+///
+/// The steps, their order and what each does to a voice's state are from Ryujinx
+/// (src/Ryujinx.Audio/Renderer/Server/CommandGenerator.cs and Voice/VoiceInfo.cs, Dsp/DataSourceHelper.cs,
+/// AdpcmHelper.cs, ResamplerHelper.cs and BiquadFilterHelper.cs), see NOTICE.
+namespace switch.audren
+
+fn Core.play_voices(c: Core) needs { host.C, host.Call, std.Unsafe } {
+    for i in 0..c.voices.to_u64() {
+        let at = c.voice_at(i)
+        if word(at) == 0 { continue }
+        let v = host.at<Voice>(at).read()
+        if v.waves == 0 || v.is_lost != 0 || v.wave_lost != 0 { continue }
+        c.play_voice(mut v)
+        host.at<Voice>(at).write(v)
+    }
+}
+
+priv fn Core.play_voice(c: Core, mut v: Voice) needs { host.C, host.Call, std.Unsafe } {
+    let channels = v.channels.to_u64()
+    if v.is_new != 0 {
+        for i in 0..channels {
+            let _ = host.C.set(c.progress_at(v.ids[i].to_u64()), 0, std.mem.size_of<Progress>())
+            keep_volumes(c.channel_at(v.ids[i].to_u64()))
+        }
+        v.volume_before = v.volume
+        v.filters_before = 0
+        v.is_new = 0
+    }
+    if !c.advance(mut v) { return }
+    for i in 0..channels { c.play_channel(v, i) }
+    if v.was_playing != 0 {
+        // What comes after a stop fades in. What comes after running dry doesn't, or its start would be lost.
+        if v.play != PLAYING { v.volume_before = 0.0 }
+        return
+    }
+    v.volume_before = v.volume
+    v.filters_before = v.filters[0].on | v.filters[1].on << 1
+}
+
+/// The volumes that the last frame ended with are what the next one begins with.
+priv fn keep_volumes(channel: u64) needs { host.C } { let _ = host.C.copy(channel + MAX_BUFFERS * 4, channel, MAX_BUFFERS * 4) }
+
+/// Hands new waves to the voice, or takes them away from one that stops. Answers whether it sounds in this
+/// frame, if only for what has to fade.
+priv fn Core.advance(c: Core, mut v: Voice) -> bool needs { std.Unsafe } {
+    if v.flush != 0 {
+        for k in 0..v.flush.to_u64() {
+            let i = (v.first_wave.to_u64() + k) % WAVES
+            v.wave[i].is_sent = 1
+            c.each_progress(v) { p => p.skip(i) }
+        }
+        v.flush = 0
+    }
+    v.was_playing = 0
+    if v.play == PLAYING {
+        for i in 0..WAVES {
+            if v.wave[i].is_sent != 0 { continue }
+            v.wave[i].is_sent = 1
+            c.each_progress(v) { p => p.ready[i] = 1 }
+        }
+        let p = host.at<Progress>(c.progress_at(v.ids[0].to_u64())).read()
+        if p.ready[0] | p.ready[1] | p.ready[2] | p.ready[3] != 0 {
+            v.sounded = 1
+            return true
+        }
+    }
+    if v.play == STOPPING {
+        for i in 0..WAVES { v.wave[i].is_sent = 1 }
+        c.each_progress(v) { p =>
+            for i in 0..WAVES { p.skip(i) }
+            p.offset = 0
+            p.played = 0
+            p.fraction = 0
+            p.history = [0; 4]
+            p.scale = 0
+            p.before = [0, 0]
+        }
+        v.play = STOPPED
+    }
+    v.was_playing = v.sounded
+    v.sounded = 0
+    v.was_playing != 0
+}
+
+priv fn Core.each_progress(c: Core, v: Voice, f: |mut Progress| -> ()) needs { std.Unsafe } {
+    for i in 0..v.channels.to_u64() {
+        let at = c.progress_at(v.ids[i].to_u64())
+        let p = host.at<Progress>(at).read()
+        f(mut p)
+        host.at<Progress>(at).write(p)
+    }
+}
+
+/// Wave `i` counts as played without being heard.
+priv fn Progress.skip(mut p: Progress, i: u64) {
+    if p.ready[i] == 0 { return }
+    p.ready[i] = 0
+    p.wave = (p.wave + 1) % WAVES.to_u32()
+    p.consumed += 1
+}
+
+priv fn Core.play_channel(c: Core, v: Voice, channel: u64) needs { host.C, host.Call, std.Unsafe } {
+    let (at, id) = (c.progress_at(v.ids[channel].to_u64()), v.ids[channel].to_u64())
+    let p = host.at<Progress>(at).read()
+    let target = c.buffers_of_mix(v.mix)
+    if v.was_playing != 0 {
+        if target is .Some((first, count)) {
+            for i in 0..count {
+                let to = host.at<f32>(c.fading_at + (first + i) * 4)
+                to.write(to.read() + p.left[i])
+                p.left[i] = 0.0
+            }
+        }
+        host.at<Progress>(at).write(p)
+        return
+    }
+    let (samples, sound) = (c.samples.to_u64(), c.buffer_at(c.buffers.to_u64()))
+    c.decode(v, channel, mut p, sound)
+    if target is .Some((first, count)) {
+        for i in 0..2u64 {
+            if v.filters[i].on == 0 { continue }
+            if v.filters_before >> i.to_u32() & 1 == 0 {
+                p.filters[i * 2] = 0.0
+                p.filters[i * 2 + 1] = 0.0
+            }
+            let (a, b) = filter(v.filters[i], p.filters[i * 2], p.filters[i * 2 + 1], sound, samples)
+            p.filters[i * 2] = a
+            p.filters[i * 2 + 1] = b
+        }
+        if v.volume != 1.0 || v.volume_before != 1.0 { scale(sound, samples, v.volume_before, v.volume) }
+        let volumes = host.at<f32>(c.channel_at(id))
+        for i in 0..count {
+            let (now, before) = (volumes.read_at(i), volumes.read_at(MAX_BUFFERS + i))
+            // Without this a voice would cost as much for each buffer that it doesn't go to.
+            if now == 0.0 && before == 0.0 { p.left[i] = 0.0 } else { p.left[i] = add_sound(sound, c.buffer_at(first + i), samples, before, now) }
+        }
+        keep_volumes(c.channel_at(id))
+    }
+    host.at<Progress>(at).write(p)
+}
+
+/// Four samples at once, which the voices and mixes with their many buffers need. Each buffer has a multiple of
+/// that, and lies where such a group may.
+priv const FOUR: u64 = 4
+
+priv fn four(at: u64) -> std.ffi.MutPtr<simd<f32, 4>> needs { std.Unsafe } { host.at<simd<f32, 4>>(at) }
+priv fn ramp(from: f32, step: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([from, from + step, from + step * 2.0, from + step * 3.0]) }
+
+/// Adds sound to a buffer, while the volume goes evenly from `before` to `now`. Answers the last number.
+@overflow(wrap)
+fn add_sound(from: u64, to: u64, samples: u64, before: f32, now: f32) -> f32 needs { std.Unsafe } {
+    let (p, out) = (four(from), four(to))
+    let step = (now - before) / samples.to_f32()
+    let (volume, more) = (ramp(before, step), std.simd.f32x4.splat(step * 4.0))
+    for i in 0..samples / FOUR {
+        out.write_at(i, std.simd.f32x4.add(out.read_at(i), std.simd.f32x4.mul(p.read_at(i), volume)))
+        volume = std.simd.f32x4.add(volume, more)
+    }
+    host.at<f32>(from).read_at(samples - 1) * (now - step)
+}
+
+@overflow(wrap)
+fn scale(at: u64, samples: u64, before: f32, now: f32) needs { std.Unsafe } {
+    let p = four(at)
+    let step = (now - before) / samples.to_f32()
+    let (volume, more) = (ramp(before, step), std.simd.f32x4.splat(step * 4.0))
+    for i in 0..samples / FOUR {
+        p.write_at(i, std.simd.f32x4.mul(p.read_at(i), volume))
+        volume = std.simd.f32x4.add(volume, more)
+    }
+}
+
+/// A filter of the second order, in place. Answers what it remembers. The signs are the program's: it adds
+/// what comes back.
+@overflow(wrap)
+priv fn filter(f: Filter, a: f32, b: f32, at: u64, samples: u64) -> (f32, f32) needs { std.Unsafe } {
+    let p = host.at<f32>(at)
+    let (first, second) = (a, b)
+    for i in 0..samples {
+        let x = p.read_at(i)
+        let y = x * f.a[0] + first
+        first = x * f.a[1] + y * f.b[0] + second
+        second = x * f.a[2] + y * f.b[1]
+        p.write_at(i, y)
+    }
+    // What is far too small to hear costs some processors many times as much. And a filter that isn't stable
+    // must not make noise forever.
+    (settle(first), settle(second))
+}
+
+priv fn settle(v: f32) -> f32 { if (v > 0.000001 || v < -0.000001) && v < 1.0e9 && v > -1.0e9 { v } else { 0.0 } }
+
+// The step to the renderer's rate
+
+/// 1 in `Progress.fraction`.
+priv const ONE: u64 = 1 << 24
+priv const BEFORE: u64 = 4
+/// The program doesn't want another rate or pitch for this voice.
+priv const AS_IT_IS: u32 = 2
+/// Played samples count anew with each round of a loop.
+priv const COUNT_ROUNDS: u32 = 1
+
+/// Fills `to` with the channel's next frame, and moves on in its waves. Silence follows the last one.
+priv fn Core.decode(c: Core, v: Voice, channel: u64, mut p: Progress, to: u64) needs { host.C, host.Call, std.Unsafe } {
+    let (samples, decoded) = (c.samples.to_u64(), host.at<i16>(c.decoded_at))
+    let out = host.at<f32>(to)
+    let ratio = v.rate.to_f32() / c.rate.to_f32() * v.pitch
+    // Also false for what isn't a number.
+    let step = if ratio >= 0.0 && ratio < 1000.0 { (ratio.to_f64() * ONE.to_f64()).to_u64() } else { MOST_DECODED * ONE }
+    let goes_as_it_is = v.behaviour & AS_IT_IS != 0
+    if goes_as_it_is { step = ONE }
+    let wanted = (p.fraction.to_u64() + step * samples) / ONE
+    if wanted + BEFORE > MOST_DECODED {
+        let _ = host.C.set(to, 0, samples * 4)
+        return
+    }
+    let found = c.read_waves(v, channel, mut p, wanted)
+    let _ = host.C.set(c.decoded_at + (BEFORE + found) * 2, 0, (wanted - found) * 2)
+    if goes_as_it_is {
+        for i in 0..samples { out.write_at(i, decoded.read_at(BEFORE + i).to_f32()) }
+        return
+    }
+    for i in 0..BEFORE { decoded.write_at(i, p.history[i]) }
+    p.fraction = resample(c.decoded_at, to, samples, p.fraction.to_u64(), step).to_u32()
+    for i in 0..BEFORE { p.history[i] = decoded.read_at(wanted + i) }
+}
+
+/// Each sample comes from the four around its place. Answers the place after the last one.
+fn resample(from: u64, to: u64, samples: u64, fraction: u64, step: u64) -> u64 needs { std.Unsafe } {
+    let (p, out) = (host.at<i16>(from), host.at<f32>(to))
+    // The same limits as the console's.
+    if step <= ONE { return weigh(p, out, samples, fraction, step, SLOW) }
+    if step > ONE / 3 * 4 { weigh(p, out, samples, fraction, step, FAST) } else { weigh(p, out, samples, fraction, step, NEAR) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn weigh(p: std.ffi.MutPtr<i16>, out: std.ffi.MutPtr<f32>, samples: u64, fraction: u64, step: u64, table: [i16]) -> u64 needs { std.Unsafe } {
+    let place = fraction
+    for i in 0..samples {
+        let (at, w) = (place / ONE, place % ONE / (ONE / 128) * 4)
+        let sum = p.read_at(at).to_i32() * table[w].to_i32() + p.read_at(at + 1).to_i32() * table[w + 1].to_i32()
+        // Two of these products together always fit, and all four don't.
+        let more = p.read_at(at + 2).to_i32() * table[w + 2].to_i32() + p.read_at(at + 3).to_i32() * table[w + 3].to_i32()
+        out.write_at(i, (sum.to_f32() + more.to_f32()) / 32768.0)
+        place += step
+    }
+    place % ONE
+}
+
+// Waves
+
+/// Decodes up to `wanted` samples behind the first four, from one wave after the other. Answers how many there
+/// were. A wave counts as consumed as soon as its last sample was decoded.
+priv fn Core.read_waves(c: Core, v: Voice, channel: u64, mut p: Progress, wanted: u64) -> u64 needs { host.C, host.Call, std.Unsafe } {
+    let done: u64 = 0
+    while done < wanted {
+        let i = p.wave.to_u64()
+        if p.ready[i] == 0 { break }
+        let w = v.wave[i]
+        if p.offset == 0 && w.context != 0 && c.allows(w.context, CONTEXT_BYTES, false) {
+            let from = host.at<i16>(w.context)
+            p.scale = from.read().to_u32() & 0xFF
+            p.before = [from.read_at(1).to_i32(), from.read_at(2).to_i32()]
+        }
+        let length = std.u32.saturating_sub(w.last, w.first)
+        let count = std.num.min(wanted - done, std.u32.saturating_sub(length, p.offset).to_u64())
+        // The program may have taken the memory back since. Then the wave is over.
+        let got = if count == 0 { 0u64 } else { c.read_wave(v, w, channel, mut p, count, c.decoded_at + (BEFORE + done) * 2) }
+        done += got
+        p.offset += got.to_u32()
+        p.played += got
+        if p.offset < length && got != 0 { continue }
+        p.offset = 0
+        if w.loops != 0 && got != 0 {
+            p.loops = std.u32.wrapping_add(p.loops, 1)
+            if v.behaviour & COUNT_ROUNDS != 0 { p.played = 0 }
+            continue
+        }
+        // A loop without a sample would never end.
+        if w.loops != 0 { break }
+        p.ready[i] = 0
+        p.loops = 0
+        p.consumed = std.u32.wrapping_add(p.consumed, 1)
+        p.wave = (p.wave + 1) % WAVES.to_u32()
+        if w.ends_stream != 0 { p.played = 0 }
+    }
+    done
+}
+
+/// Decodes `count` samples of one wave, which has as many. Answers 0 if they can't be read.
+priv fn Core.read_wave(c: Core, v: Voice, w: Wave, channel: u64, mut p: Progress, count: u64, to: u64) -> u64 needs { host.Call, std.Unsafe } {
+    let first = w.first.to_u64() + p.offset.to_u64()
+    if v.format == ADPCM { return c.read_adpcm(v, w, mut p, first, count, to) }
+    let (channels, out) = (v.channels.to_u64(), host.at<i16>(to))
+    let size: u64 = if v.format == FLOAT { 4 } else { 2 }
+    let from = w.at + first * channels * size
+    if v.format != FLOAT && v.format != PCM16 || from % size != 0 || !c.allows(from, count * channels * size, false) { return 0 }
+    if v.format == FLOAT {
+        let floats = host.at<f32>(from)
+        for i in 0..count { out.write_at(i, std.num.max(std.num.min(floats.read_at(i * channels + channel) * 32767.0, 32767.0), -32768.0).to_i16()) }
+        return count
+    }
+    let numbers = host.at<i16>(from)
+    for i in 0..count { out.write_at(i, numbers.read_at(i * channels + channel)) }
+    count
+}
+
+/// Nintendo's ADPCM: eight bytes for 14 samples. The first byte has a scale and which two of the voice's
+/// coefficients to use; then four bits a sample.
+priv fn Core.read_adpcm(c: Core, v: Voice, w: Wave, mut p: Progress, first: u64, count: u64, to: u64) -> u64 needs { host.Call, std.Unsafe } {
+    let from = w.at + first / 14 * 8
+    let end = w.at + bytes_for(ADPCM, (first + count).to_u32())
+    if !c.allows(from, end - from, false) || !c.allows(v.table, v.table_size, false) || v.table % 2 != 0 { return 0 }
+    let (bytes, out, table) = (host.at<u8>(from), host.at<i16>(to), host.at<i16>(v.table))
+    let numbers = v.table_size / 2
+    let (scale, one, two) = (p.scale, p.before[0].to_i64(), p.before[1].to_i64())
+    let (a, b) = coefficients(table, numbers, scale)
+    // The place in half bytes, behind the group's first byte.
+    let (group, place) = (0u64, first % 14 + 2)
+    for i in 0..count {
+        if place == 16 {
+            group += 8
+            place = 2
+        }
+        if place == 2 {
+            scale = bytes.read_at(group).to_u32()
+            let next = coefficients(table, numbers, scale)
+            a = next.0
+            b = next.1
+        }
+        let both = bytes.read_at(group + place / 2).to_i64()
+        let four = if place % 2 == 0 { both >> 4 } else { both & 15 }
+        let signed = if four >= 8 { four - 16 } else { four }
+        let sample = std.num.max(std.num.min((signed * (2048i64 << (scale & 15).to_i64()) + a * one + b * two + 1024) >> 11, 32767), -32768)
+        out.write_at(i, sample.to_i16())
+        two = one
+        one = sample
+        place += 1
+    }
+    p.scale = scale
+    p.before = [one.to_i32(), two.to_i32()]
+    count
+}
+
+priv fn coefficients(table: std.ffi.MutPtr<i16>, numbers: u64, scale: u32) -> (i64, i64) needs { std.Unsafe } {
+    let at = (scale >> 4 & 15).to_u64() * 2
+    if at + 2 > numbers { (0, 0) } else { (table.read_at(at).to_i64(), table.read_at(at + 1).to_i64()) }
+}

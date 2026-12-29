@@ -1,0 +1,466 @@
+/// What a program sends with command 4, RequestUpdate, and what it gets back.
+///
+/// It sends a header with the size of each part, and then: behaviour, memory pools, the volumes of voices'
+/// channels, voices, effects, splitters, mixes, sinks and what it wants to measure. It gets a header, and
+/// then: memory pools, voices, effects, sinks, measurements, errors, and since revision 5 the number of
+/// frames. The SDK checks every size, and gives up if one is wrong.
+///
+/// The layouts are from Ryujinx (src/Ryujinx.Audio/Renderer/Parameter and Server/StateUpdater.cs), see
+/// NOTICE. Order and sizes were compared with the SDK 0.12.14, which has revision 1.
+namespace switch.audren
+
+const OK: u32 = 0
+/// Module 153: the update makes no sense, and an address isn't the program's.
+pub const BAD_UPDATE: u32 = 41 << 9 | 153
+const BAD_ADDRESS: u32 = 42 << 9 | 153
+
+const HEADER_BYTES: u64 = 0x40
+/// Where the header has the size of each part.
+priv const BEHAVIOUR: u64 = 0x04
+priv const POOLS: u64 = 0x08
+priv const VOICES: u64 = 0x0C
+priv const CHANNELS: u64 = 0x10
+priv const EFFECTS: u64 = 0x14
+priv const MIXES: u64 = 0x18
+priv const SINKS: u64 = 0x1C
+priv const MEASURE: u64 = 0x20
+priv const SPLITTERS: u64 = 0x24
+priv const FRAMES: u64 = 0x28
+priv const TOTAL: u64 = 0x3C
+
+// The size of one of each, going in and coming out.
+priv const BEHAVIOUR_BYTES: u64 = 0x10
+priv const POOL_BYTES: u64 = 0x20
+priv const CHANNEL_BYTES: u64 = 0x70
+priv const VOICE_BYTES: u64 = 0x170
+priv const EFFECT_BYTES: u64 = 0xC0
+const MIX_BYTES: u64 = 0x930
+priv const SINK_BYTES: u64 = 0x140
+priv const MEASURE_BYTES: u64 = 0x10
+priv const POOL_ANSWER: u64 = 0x10
+priv const VOICE_ANSWER: u64 = 0x10
+priv const EFFECT_ANSWER: u64 = 0x10
+priv const SINK_ANSWER: u64 = 0x20
+priv const MEASURE_ANSWER: u64 = 0x10
+priv const ERRORS_ANSWER: u64 = 0xB0
+priv const FRAMES_ANSWER: u64 = 0x10
+/// More than any program has splitters. What is in them isn't read.
+priv const SPLITTER_ROOM: u64 = 0x4_0000
+
+// Parts of a mix.
+const MIX_VOLUME: u64 = 0x00
+const MIX_BUFFERS: u64 = 0x08
+const MIX_USED: u64 = 0x0C
+const MIX_VOLUMES: u64 = 0x24
+const MIX_TARGET: u64 = 0x924
+
+/// How often the program may have a pool: one for each effect and four for each voice.
+priv fn most_pools(voices: u64, effects: u64) -> u64 { effects + voices * WAVES }
+
+fn input_bytes(voices: u64, mixes: u64, sinks: u64, effects: u64) -> u64 {
+    HEADER_BYTES + BEHAVIOUR_BYTES + most_pools(voices, effects) * POOL_BYTES + voices * (CHANNEL_BYTES + VOICE_BYTES) + effects * EFFECT_BYTES + SPLITTER_ROOM + mixes * MIX_BYTES + sinks * SINK_BYTES + MEASURE_BYTES
+}
+
+fn output_bytes(voices: u64, sinks: u64, effects: u64) -> u64 {
+    HEADER_BYTES + most_pools(voices, effects) * POOL_ANSWER + voices * VOICE_ANSWER + effects * EFFECT_ANSWER + sinks * SINK_ANSWER + MEASURE_ANSWER + ERRORS_ANSWER + FRAMES_ANSWER
+}
+
+/// Takes the `size` bytes at `input`, and writes the answer to the `room` bytes at `output`. The caller has
+/// checked that the program may use both. `started` says whether the renderer runs. Answers a result.
+///
+/// If the update makes no sense, a part of it may have been taken, as on a console.
+pub fn update(core: u64, started: bool, input: u64, size: u64, output: u64, room: u64) -> u32 needs { host.C, host.Call, std.Unsafe } {
+    let c = host.at<Core>(core).read()
+    if size < HEADER_BYTES + BEHAVIOUR_BYTES || size > c.output_at - c.input_at { return BAD_UPDATE }
+    // A copy, which the program can't change while it is read, and whose numbers are where they should be.
+    let _ = host.C.copy(c.input_at, input, size)
+    let _ = host.C.set(c.output_at, 0, c.end - c.output_at)
+    let u = Update { from: c.input_at + HEADER_BYTES + BEHAVIOUR_BYTES, to: c.output_at + HEADER_BYTES, errors: 0, listed: [0; 20], total: 0 }
+    let result = c.take(mut u, started, size)
+    host.at<Core>(core).write(c)
+    if result != OK { return result }
+    if u.total > room { return BAD_UPDATE }
+    let _ = host.C.copy(output, c.output_at, u.total)
+    OK
+}
+
+/// How far an update has been read, and its answer written.
+priv struct Update {
+    from: u64
+    to: u64
+    /// Results with the address that each is about.
+    errors: u64
+    listed: [u64; 20]
+    total: u64
+}
+
+/// The console remembers the first ten.
+priv fn Update.error(mut u: Update, address: u64) {
+    if u.errors == 10 { return }
+    u.listed[u.errors * 2] = BAD_ADDRESS.to_u64()
+    u.listed[u.errors * 2 + 1] = address
+    u.errors += 1
+}
+
+priv fn Core.size_of_part(c: Core, part: u64) -> u64 needs { std.Unsafe } { word(c.input_at + part).to_u64() }
+
+/// Notes how large a part of the answer is that was just written.
+priv fn Core.answered(c: Core, mut u: Update, part: u64, size: u64) needs { std.Unsafe } {
+    put(c.output_at + part, size.to_u32())
+    u.to += size
+}
+
+priv fn Core.take(mut c: Core, mut u: Update, started: bool, size: u64) -> u32 needs { host.C, host.Call, std.Unsafe } {
+    let (voices, effects, sinks, mixes) = (c.voices.to_u64(), c.effects.to_u64(), c.sinks.to_u64(), c.mixes.to_u64())
+    let (pools, splitters) = (c.size_of_part(POOLS), if c.revision >= 2 { c.size_of_part(SPLITTERS) } else { 0 })
+    let expected = HEADER_BYTES + BEHAVIOUR_BYTES + pools + voices * (CHANNEL_BYTES + VOICE_BYTES) + effects * EFFECT_BYTES + splitters + mixes * MIX_BYTES + sinks * SINK_BYTES + MEASURE_BYTES
+    // All sizes at once, before anything is changed.
+    if word(c.input_at) != c.revision_name || word(c.input_at + HEADER_BYTES) != c.revision_name || expected != size || c.size_of_part(TOTAL) != size { return BAD_UPDATE }
+    if pools % POOL_BYTES != 0 || pools > most_pools(voices, effects) * POOL_BYTES { return BAD_UPDATE }
+    for (part, bytes) in [(BEHAVIOUR, BEHAVIOUR_BYTES), (CHANNELS, voices * CHANNEL_BYTES), (VOICES, voices * VOICE_BYTES), (EFFECTS, effects * EFFECT_BYTES), (MIXES, mixes * MIX_BYTES), (SINKS, sinks * SINK_BYTES), (MEASURE, MEASURE_BYTES)] {
+        if c.size_of_part(part) != bytes { return BAD_UPDATE }
+    }
+    put(c.output_at, c.revision_name)
+
+    for i in 0..pools / POOL_BYTES {
+        let answer = c.take_pool(u.from + i * POOL_BYTES, started)
+        if answer == BAD_UPDATE { return BAD_UPDATE }
+        put(u.to + i * POOL_ANSWER, answer)
+    }
+    u.from += pools
+    c.answered(mut u, POOLS, pools / POOL_BYTES * POOL_ANSWER)
+
+    for i in 0..voices {
+        let _ = host.C.copy(c.channel_at(i), u.from + i * CHANNEL_BYTES + 4, MAX_BUFFERS * 4)
+    }
+    u.from += voices * CHANNEL_BYTES
+
+    for i in 0..voices { c.take_voice(mut u, c.voice_at(i), u.from + i * VOICE_BYTES, u.to + i * VOICE_ANSWER) }
+    u.from += voices * VOICE_BYTES
+    c.answered(mut u, VOICES, voices * VOICE_ANSWER)
+
+    for i in 0..effects { put(u.to + i * EFFECT_ANSWER, c.take_effect(mut u, c.effect_at(i), u.from + i * EFFECT_BYTES, started)) }
+    u.from += effects * EFFECT_BYTES
+    c.answered(mut u, EFFECTS, effects * EFFECT_ANSWER)
+
+    u.from += splitters
+    let result = c.take_mixes(u.from)
+    if result != OK { return result }
+    u.from += mixes * MIX_BYTES
+
+    for i in 0..sinks { put(u.to + i * SINK_ANSWER, c.take_sink(mut u, c.sink_at(i), u.from + i * SINK_BYTES)) }
+    c.answered(mut u, SINKS, sinks * SINK_ANSWER)
+
+    // Nothing was measured: 0 bytes.
+    c.answered(mut u, MEASURE, MEASURE_ANSWER)
+
+    for i in 0..u.errors * 2 { host.at<u64>(u.to).write_at(i, u.listed[i]) }
+    put(u.to + 0xA0, u.errors.to_u32())
+    c.answered(mut u, BEHAVIOUR, ERRORS_ANSWER)
+
+    if c.revision >= 5 {
+        host.at<u64>(u.to).write(c.frames)
+        c.answered(mut u, FRAMES, FRAMES_ANSWER)
+    }
+    u.total = u.to - c.output_at
+    put(c.output_at + TOTAL, u.total.to_u32())
+    OK
+}
+
+// Memory pools: what the program lets the console's other processor use. bogo reads the program's memory
+// where it is, so nothing depends on them but the program, which waits for the answer.
+
+priv const ASKS_DETACH: u32 = 2
+priv const DETACHED: u32 = 3
+priv const ASKS_ATTACH: u32 = 4
+priv const ATTACHED: u32 = 5
+
+/// 0 leaves a pool as it is, and the program asks again.
+priv fn Core.take_pool(c: Core, at: u64, started: bool) -> u32 needs { host.Call, std.Unsafe } {
+    let (address, size, state) = (long(at), long(at + 8), word(at + 0x10))
+    if state != ASKS_ATTACH && state != ASKS_DETACH { return 0 }
+    if address == 0 || size == 0 || address % image.GUEST_PAGE != 0 || size % image.GUEST_PAGE != 0 || address >= host.ADDRESS_END || size >= host.ADDRESS_END { return BAD_UPDATE }
+    if state == ASKS_ATTACH { return if c.allows(address, size, false) { ATTACHED } else { 0 } }
+    // The program frees it next. A stopped renderer reads nothing.
+    if started && c.uses(address, address + size) { 0 } else { DETACHED }
+}
+
+/// Whether a voice or an effect may still read something there.
+priv fn Core.uses(c: Core, from: u64, to: u64) -> bool needs { std.Unsafe } {
+    for i in 0..c.voices.to_u64() {
+        let v = host.at<Voice>(c.voice_at(i)).read()
+        if v.in_use == 0 { continue }
+        if v.table >= from && v.table < to { return true }
+        for w in v.wave { if w.at >= from && w.at < to { return true } }
+    }
+    for i in 0..c.effects.to_u64() {
+        let e = host.at<Effect>(c.effect_at(i)).read()
+        if e.kind != AUX || e.is_on == 0 { continue }
+        let (send, back) = aux_places(e)
+        if (send >= from && send < to) || (back >= from && back < to) { return true }
+    }
+    false
+}
+
+// Voices
+
+priv fn Core.take_voice(mut c: Core, mut u: Update, voice: u64, at: u64, answer: u64) needs { host.C, host.Call, std.Unsafe } {
+    if byte(at + 9) == 0 {
+        put(voice, 0)
+        return
+    }
+    let is_new = byte(at + 8) != 0
+    let v = host.at<Voice>(voice).read()
+    if is_new {
+        let _ = host.C.set(voice, 0, std.mem.size_of<Voice>())
+        v = host.at<Voice>(voice).read()
+        v.play = STOPPED
+        for i in 0..WAVES { v.wave[i].is_sent = 1 }
+    }
+    v.in_use = 1
+    match byte(at + 10) {
+        0 => v.play = PLAYING
+        1 => if v.play != STOPPED { v.play = STOPPING }
+        _ => v.play = PAUSED
+    }
+    v.format = byte(at + 11)
+    v.rate = word(at + 12)
+    v.channels = word(at + 24)
+    v.pitch = float(at + 28)
+    v.volume = float(at + 32)
+    for i in 0..2u64 {
+        let f = at + 36 + i * 12
+        let n = host.at<i16>(f)
+        v.filters[i] = Filter { on: byte(f), a: [filter_number(n.read_at(1)), filter_number(n.read_at(2)), filter_number(n.read_at(3))], b: [filter_number(n.read_at(4)), filter_number(n.read_at(5))] }
+    }
+    v.waves = word(at + 60)
+    v.first_wave = (word(at + 64) & 0xFFFF) % WAVES.to_u32()
+    v.mix = word(at + 88)
+    if c.revision >= 2 && word(at + 92) != 0xFFFF_FFFF { c.strange |= STRANGE_SPLITTER }
+    let known = true
+    for i in 0..MAX_CHANNELS {
+        v.ids[i] = word(at + 320 + i * 4)
+        if i < v.channels.to_u64() && v.ids[i] >= c.voices { known = false }
+    }
+    // Not even the console's own SDK checks these, so nothing answers for them.
+    if v.channels == 0 || v.channels.to_u64() > MAX_CHANNELS || !known || (v.format == ADPCM && v.channels != 1) {
+        put(voice, 0)
+        return
+    }
+    if v.format != PCM16 && v.format != FLOAT && v.format != ADPCM { c.strange |= STRANGE_FORMAT }
+    if c.revision >= 5 {
+        v.flush = std.num.min(v.flush + byte(at + 345), WAVES.to_u32())
+        v.behaviour = word(at + 348) & 0xFFFF
+    }
+    let (table, table_size) = (long(at + 72), long(at + 80))
+    if table != v.table || table_size != v.table_size || v.is_lost != 0 {
+        v.table = table
+        v.table_size = table_size
+        v.is_lost = 0
+        // Only ADPCM has one.
+        if table != 0 && !c.allows(table, table_size, false) {
+            v.is_lost = 1
+            u.error(table)
+        }
+    }
+
+    let progress = c.progress_at(v.ids[0].to_u64())
+    if is_new { for i in 0..v.channels.to_u64() { put_ready(c.progress_at(v.ids[i].to_u64()), [0; 4]) } }
+    let p = host.at<Progress>(progress).read()
+    for i in 0..WAVES { c.take_wave(mut u, mut v, i, at + 96 + i * 0x38, p.ready[i] != 0) }
+    v.wave_lost = v.wave[0].is_lost | v.wave[1].is_lost | v.wave[2].is_lost | v.wave[3].is_lost
+
+    // Before a new voice has run, what its place says is about the last one.
+    if is_new { v.is_new = 1 }
+    if v.is_new == 0 {
+        host.at<u64>(answer).write(p.played)
+        put(answer + 8, p.consumed)
+    }
+    host.at<Voice>(voice).write(v)
+}
+
+fn put_ready(progress: u64, ready: [u32; 4]) needs { std.Unsafe } { host.at<Progress>(progress).write(Progress { ready, ..host.at<Progress>(progress).read() }) }
+
+/// A filter's numbers have 14 bits after the point.
+priv fn filter_number(n: i16) -> f32 { n.to_f32() / 16384.0 }
+
+priv fn Core.take_wave(c: Core, mut u: Update, mut v: Voice, i: u64, at: u64, is_ready: bool) needs { host.Call, std.Unsafe } {
+    let w = v.wave[i]
+    // It was played.
+    if !is_ready && w.is_sent != 0 { w.at = 0 }
+    let (address, size) = (long(at), long(at + 8))
+    // The SDK marks what it has sent before. Only if it couldn't be used then, it is taken again.
+    if (byte(at + 26) != 0 && w.is_lost == 0) || (address == 0 && size == 0) {
+        v.wave[i] = w
+        return
+    }
+    let (first, last) = (word(at + 16), word(at + 20))
+    if std.num.max(bytes_for(v.format, first), bytes_for(v.format, last)) > size {
+        u.error(address)
+        v.wave[i] = w
+        return
+    }
+    let context = if v.format == ADPCM && c.revision >= 2 { long(at + 32) } else { 0 }
+    w = Wave { at: address, size, context, first, last, loops: byte(at + 24), ends_stream: byte(at + 25), is_sent: 0, is_lost: 0 }
+    if !c.allows(address, size, false) {
+        w.is_lost = 1
+        u.error(address)
+    }
+    if context != 0 && !c.allows(context, CONTEXT_BYTES, false) {
+        w.is_lost = 1
+        u.error(context)
+    }
+    v.wave[i] = w
+}
+
+/// The decoder's state for ADPCM: a scale and the last two samples.
+const CONTEXT_BYTES: u64 = 6
+
+/// How many bytes one channel's first `samples` samples take.
+priv fn bytes_for(format: u32, samples: u32) -> u64 {
+    let n = samples.to_u64()
+    match format {
+        ADPCM => n / 14 * 8 + (if n % 14 == 0 { 0u64 } else { n % 14 / 2 + 1 + n % 2 })
+        FLOAT => n * 4
+        _ => n * 2
+    }
+}
+
+// Effects
+
+/// Parts of an Aux effect's own words.
+const AUX_CHANNELS: u64 = 12
+const AUX_ROOM: u64 = 14
+const AUX_SEND: u64 = 16
+const AUX_RETURN: u64 = 20
+/// Before the samples: what the program has read and written, and the same for the renderer.
+const AUX_HEADER: u64 = 0x80
+
+/// Where the two rings of an Aux effect are: one to the program and one back.
+fn aux_places(e: Effect) -> (u64, u64) { (e.own[AUX_SEND].to_u64() | e.own[AUX_SEND + 1].to_u64() << 32, e.own[AUX_RETURN].to_u64() | e.own[AUX_RETURN + 1].to_u64() << 32) }
+
+priv const ENABLED: u32 = 3
+priv const DISABLED: u32 = 4
+
+/// Answers its state. A program that takes an effect out turns it off, and waits until that is answered.
+priv fn Core.take_effect(mut c: Core, mut u: Update, effect: u64, at: u64, started: bool) -> u32 needs { host.C, host.Call, std.Unsafe } {
+    let kind = byte(at)
+    let e = host.at<Effect>(effect).read()
+    if kind != e.kind { e.state = NEVER_RAN }
+    let is_first = kind != e.kind || byte(at + 1) != 0 || e.is_lost != 0
+    e.kind = kind
+    e.is_on = byte(at + 2)
+    e.mix = word(at + 4)
+    e.order = word(at + 24)
+    for i in 0..40u64 { e.own[i] = word(at + 32 + i * 4) }
+    if kind == AUX && is_first {
+        let (send, back) = aux_places(e)
+        let size = AUX_HEADER + e.own[AUX_ROOM].to_u64() * 4
+        e.is_lost = 0
+        for place in [send, back] {
+            if place % 4 != 0 || !c.allows(place, size, true) {
+                e.is_lost = 1
+                u.error(place)
+            }
+        }
+    }
+    if kind > AUX || kind == 1 { c.strange |= STRANGE_EFFECT }
+    host.at<Effect>(effect).write(e)
+    if started && e.state != IS_OFF { ENABLED } else { DISABLED }
+}
+
+// Mixes
+
+/// Checks all of them before the first is taken, then decides which buffers each has and in which order
+/// they are worked on.
+priv fn Core.take_mixes(mut c: Core, at: u64) -> u32 needs { host.C, std.Unsafe } {
+    let mixes = c.mixes.to_u64()
+    let needed: u64 = 0
+    for i in 0..mixes {
+        let m = at + i * MIX_BYTES
+        if byte(m + MIX_USED) == 0 { continue }
+        if word(m + MIX_BUFFERS).to_u64() > MAX_BUFFERS { return BAD_UPDATE }
+        needed += word(m + MIX_BUFFERS).to_u64()
+    }
+    if needed > c.buffers.to_u64() { return BAD_UPDATE }
+    let _ = host.C.copy(c.mixes_at, at, mixes * MIX_BYTES)
+
+    let next: u32 = 0
+    for i in 0..mixes {
+        put(c.offsets_at + i * 4, next)
+        if byte(c.mix_at(i) + MIX_USED) != 0 { next += word(c.mix_at(i) + MIX_BUFFERS) }
+        c.sort_effects(i)
+    }
+    // Those farthest from the final mix first, so that each is complete before it goes on.
+    c.sorted = 0
+    let distance = mixes
+    while distance > 0 {
+        for i in 1..mixes {
+            if byte(c.mix_at(i) + MIX_USED) != 0 && c.distance(i) == distance {
+                put(c.sorted_at + c.sorted * 4, i.to_u32())
+                c.sorted += 1
+            }
+        }
+        distance -= 1
+    }
+    OK
+}
+
+/// How many mixes the sound of mix `i` goes through before it is in the final one, or the number of mixes
+/// if it never gets there.
+priv fn Core.distance(c: Core, i: u64) -> u64 needs { std.Unsafe } {
+    let (at, steps) = (i, 0u64)
+    while at != 0 {
+        let target = word(c.mix_at(at) + MIX_TARGET)
+        steps += 1
+        if target >= c.mixes || steps >= c.mixes.to_u64() { return c.mixes.to_u64() }
+        at = target.to_u64()
+    }
+    steps
+}
+
+/// The program numbers the effects of a mix, from 0 without a gap.
+priv fn Core.sort_effects(c: Core, mix: u64) needs { host.C, std.Unsafe } {
+    let effects = c.effects.to_u64()
+    let to = c.order_at + mix * effects * 4
+    let _ = host.C.set(to, 0, effects * 4)
+    for i in 0..effects {
+        let e = host.at<Effect>(c.effect_at(i)).read()
+        if e.kind != 0 && e.mix.to_u64() == mix && e.order.to_u64() < effects { put(to + e.order.to_u64() * 4, i.to_u32() + 1) }
+    }
+}
+
+// Sinks
+
+/// Parts of a circular buffer's own words.
+const RING_SIZE: u64 = 2
+const RING_CHANNELS: u64 = 3
+const RING_INPUTS: u64 = 7
+/// Parts of a device's: how many channels, which, and how six become two.
+const DEVICE_CHANNELS: u64 = 64
+const DEVICE_INPUTS: u64 = 65
+const DEVICE_MIXES: u64 = 66
+const DEVICE_SHARES: u64 = 67
+
+/// Answers how far a circular buffer has surely been written.
+priv fn Core.take_sink(c: Core, mut u: Update, sink: u64, at: u64) -> u32 needs { host.C, host.Call, std.Unsafe } {
+    let (kind, is_used) = (byte(at), byte(at + 1))
+    if kind != word(sink) { let _ = host.C.set(sink, 0, std.mem.size_of<Sink>()) }
+    let s = host.at<Sink>(sink).read()
+    s.kind = kind
+    if is_used != s.is_used || s.is_lost != 0 {
+        s.is_used = is_used
+        s.is_lost = 0
+        for i in 0..72u64 { s.own[i] = word(at + 32 + i * 4) }
+        if kind == CIRCULAR && is_used != 0 {
+            let ring = s.own[0].to_u64() | s.own[1].to_u64() << 32
+            if ring % 2 != 0 || !c.allows(ring, s.own[RING_SIZE].to_u64(), true) {
+                s.is_lost = 1
+                u.error(ring)
+            }
+        }
+    }
+    if kind == DEVICE { for i in DEVICE_MIXES..72u64 { s.own[i] = word(at + 32 + i * 4) } }
+    host.at<Sink>(sink).write(s)
+    if kind == CIRCULAR { s.written } else { 0 }
+}

@@ -2,6 +2,7 @@
 // that failed.
 #define MEMORY_FUNCTIONS
 #include "calls.h"
+#include "shared.h"
 
 void sdk_make_allocator(u64 *object, u64 from, u64 to, u64 guard);
 
@@ -161,17 +162,43 @@ static int mappings(void) {
 
 // An SDK too old to ask for its address ranges makes its allocators for fixed ones.
 static int old_ranges(void) {
-    u64 stacks, stacks_size, alias, alias_size, range[3];
+    u64 stacks, stacks_size, range[3];
     CHECK(call_info(&stacks, 14, CURRENT_PROCESS, 0) == 0 && call_info(&stacks_size, 15, CURRENT_PROCESS, 0) == 0);
-    CHECK(call_info(&alias, 2, CURRENT_PROCESS, 0) == 0 && call_info(&alias_size, 3, CURRENT_PROCESS, 0) == 0);
     sdk_make_allocator(range, 0x8000000, 0x80000000, 0x4000);
     CHECK(range[0] == stacks && range[1] == stacks + stacks_size && range[2] == 0x4000);
     sdk_make_allocator(range, 0x8000000, 0x1000000000, 0x4000);
-    CHECK(range[0] == alias && range[1] == alias + alias_size && range[2] == 0x4000);
+    CHECK(range[0] == stacks && range[1] == stacks + stacks_size && range[2] == 0x4000);
     // One that did ask keeps what it was told, or a part of that.
     sdk_make_allocator(range, stacks + UNIT, stacks + 2 * UNIT, PAGE);
     CHECK(range[0] == stacks + UNIT && range[1] == stacks + 2 * UNIT && range[2] == PAGE);
     return 1;
+}
+
+// Shared memory goes where the allocator of an old SDK says, and where a newer one finds a place itself: in
+// all that programs may use, but not in the ranges for aliases and for the heap.
+static int shared_memory(void) {
+    u64 range[3], alias, alias_size, heap, heap_size, all, all_size, size = 0x40000;
+    // Only some of the programs that run packs have the system's services.
+    if (bogo_host_argument() == 0) return 1;
+    u32 handle = shared_handle();
+    CHECK(handle != 0);
+    sdk_make_allocator(range, 0x8000000, 0x1000000000, 0x4000);
+    CHECK(maps_shared(handle, range[0] + (range[1] - range[0]) / 2, size) && maps_shared(handle, range[1] - size, size));
+    CHECK(call_info(&alias, 2, CURRENT_PROCESS, 0) == 0 && call_info(&alias_size, 3, CURRENT_PROCESS, 0) == 0);
+    CHECK(call_info(&heap, 4, CURRENT_PROCESS, 0) == 0 && call_info(&heap_size, 5, CURRENT_PROCESS, 0) == 0);
+    CHECK(call_info(&all, 12, CURRENT_PROCESS, 0) == 0 && call_info(&all_size, 13, CURRENT_PROCESS, 0) == 0);
+    int places = 0;
+    for (u64 at = all + 0x10000000; at + size <= all + all_size; at += 0x10000000) {
+        if (at + size > alias && at < alias + alias_size) continue;
+        if (at + size > heap && at < heap + heap_size) continue;
+        if (!query_is(at, FREE, NONE)) continue;
+        CHECK(maps_shared(handle, at, size));
+        places++;
+    }
+    CHECK(places > 0);
+    CHECK(call_map_shared(handle, alias + UNIT, size, R) == INVALID_MEMORY_REGION);
+    CHECK(call_map_shared(handle, heap + heap_size - UNIT, size, R) == INVALID_MEMORY_REGION);
+    return call_close(handle, 0, 0, 0) == 0;
 }
 
 static int heap_in_use(void) {
@@ -247,7 +274,7 @@ static int bad_pointers(void) {
 }
 
 HIDDEN int fixture_entry(void) {
-    static int (*volatile const tests[])(void) = {heap, queries, permissions, attributes, mappings, old_ranges, heap_in_use, physical, information, bad_pointers};
+    static int (*volatile const tests[])(void) = {heap, queries, permissions, attributes, mappings, old_ranges, shared_memory, heap_in_use, physical, information, bad_pointers};
     for (u32 i = 0; i < sizeof tests / sizeof *tests; i++)
         if (!tests[i]()) return (int)i + 1;
     return 0;

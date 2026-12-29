@@ -115,8 +115,8 @@ priv fn Scene.wave(s: Scene, i: u64, place: u64, at: u64, size: u64, first: u32,
     put(s.voice(i) + 60, word(s.voice(i) + 60) + 1)
 }
 
-priv fn Scene.send(s: Scene, started: bool = true) -> u32 needs { host.C, host.Call, std.Unsafe } {
-    let result = update(s.core, started, s.input, s.size, s.output, s.answer)
+priv fn Scene.send(s: Scene, started: bool = true, renders: bool = false) -> u32 needs { host.C, host.Call, std.Unsafe } {
+    let result = update(s.core, started, started || renders, s.input, s.size, s.output, s.answer)
     // What the SDK does after an update that went well.
     if result == OK {
         for i in 0..s.words[4].to_u64() {
@@ -178,8 +178,8 @@ test "an update that makes no sense is refused, and nothing outside it is read" 
                 put(s.input + at, right)
             }
         }
-        assert update(s.core, true, s.input, s.size - 16, s.output, s.answer) == BAD_UPDATE && update(s.core, true, s.input, 8, s.output, s.answer) == BAD_UPDATE
-        assert update(s.core, true, s.input, s.size, s.output, s.answer - 16) == BAD_UPDATE
+        assert update(s.core, true, true, s.input, s.size - 16, s.output, s.answer) == BAD_UPDATE && update(s.core, true, true, s.input, 8, s.output, s.answer) == BAD_UPDATE
+        assert update(s.core, true, true, s.input, s.size, s.output, s.answer - 16) == BAD_UPDATE
         // More buffers than there are, in one mix and in all.
         put(s.mix_place(0) + MIX_BUFFERS, 25)
         assert s.send() == BAD_UPDATE
@@ -497,11 +497,11 @@ test "mixes go on to others, the farthest first, with a volume for each pair of 
 }
 
 /// Asks for a pool to be in `state`, and gives the answer.
-priv fn Scene.ask(s: Scene, state: u32) -> u32 needs { host.C, host.Call, std.Unsafe } {
-    put_long(s.pool(0), s.memory)
-    put_long(s.pool(0) + 8, 0x1_0000)
+priv fn Scene.ask(s: Scene, state: u32, at: u64 = 0, size: u64 = 0x1_0000, started: bool = true, renders: bool = false) -> u32 needs { host.C, host.Call, std.Unsafe } {
+    put_long(s.pool(0), s.memory + at)
+    put_long(s.pool(0) + 8, size)
     put(s.pool(0) + 16, state)
-    if s.send() == OK { word(s.output + HEADER_BYTES) } else { 99 }
+    if s.send(started, renders) == OK { word(s.output + HEADER_BYTES) } else { 99 }
 }
 
 test "pools are attached at once, and not detached while a voice may read there" {
@@ -523,6 +523,43 @@ test "pools are attached at once, and not detached while a voice may read there"
             put(s.pool(0) + 16, ASKS_ATTACH)
             assert s.send() == BAD_UPDATE
         }
+    } }
+}
+
+test "pools with what a loop begins with, what a sink fills and what a fading frame reads aren't detached" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        let s = new_scene(parameter(1, 0, 0, 2))?
+        for i in 0..0x1000u64 { put_byte(s.memory + SOUND + i, 0) }
+        // Samples, coefficients and context in a pool each. Of the samples only the last bytes.
+        let (samples, table, context) = (SOUND + 0x1000 - 8, SOUND + 0x2000, SOUND + 0x3000)
+        s.play(0, 6)
+        s.wave(0, 0, s.memory + samples, 160, 0, 280, true)
+        put_long(s.voice(0) + 72, s.memory + table)
+        put_long(s.voice(0) + 80, 32)
+        put_long(s.voice(0) + 96 + 32, s.memory + context)
+        let ring = s.sink_place(1)
+        put_byte(ring, 2)
+        put_byte(ring + 1, 1)
+        put_long(ring + 32, s.memory + RING)
+        put(ring + 32 + RING_SIZE * 4, 0x1800)
+        put(ring + 32 + RING_CHANNELS * 4, 2)
+        assert s.send() == OK && s.errors() == 0
+        let _ = s.render()
+        for at in [SOUND, SOUND + 0x1000, table, context, RING, RING + 0x1000] {
+            assert s.ask(ASKS_DETACH, at, 0x1000) == 0
+            // A stop is followed by a frame.
+            assert s.ask(ASKS_DETACH, at, 0x1000, false, true) == 0
+            assert s.ask(ASKS_DETACH, at, 0x1000, false) == DETACHED
+        }
+        for at in [SOUND + 0x4000, RING - 0x1000, RING + 0x2000] { assert s.ask(ASKS_DETACH, at, 0x1000) == DETACHED }
+        // Once the voice and the sink are gone, nothing is left.
+        put_byte(s.voice(0) + 9, 0)
+        put_byte(ring + 1, 0)
+        assert s.send() == OK
+        for at in [SOUND, SOUND + 0x1000, table, context, RING, RING + 0x1000] { assert s.ask(ASKS_DETACH, at, 0x1000) == DETACHED }
+        // The coefficients that a voice of whole samples names aren't read.
+        s.play(0, 2)
+        assert s.send() == OK && s.ask(ASKS_DETACH, table, 0x1000) == DETACHED
     } }
 }
 
@@ -624,6 +661,62 @@ test "Aux gives the program the mix and plays what comes back, around the end of
         assert s.send() == OK && take_strange(s.core) == STRANGE_EFFECT && take_strange(s.core) == 0 && near(s.render()[200], 10_000, 20)
         // Stopped, an effect is out of use at once.
         assert s.send(false) == OK && s.effect_state(0) == DISABLED
+    } }
+}
+
+/// Turns effect `i` off the way the SDK does.
+priv fn Scene.turn_off(s: Scene, i: u64) needs { std.Unsafe } {
+    put_byte(s.effect(i) + 1, 0)
+    put_byte(s.effect(i) + 2, 0)
+}
+
+test "an effect that goes off is out of use after a frame, though it never ran" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        // Neither ring is there, only one is, and both are but the mix isn't used.
+        for (send, back, mix) in [(0x4000_0000u64, 0x4000_0000u64, 0u32), (SEND, 0x4000_0000, 0), (0x4000_0000, BACK, 0), (SEND, BACK, 1)] {
+            let s = new_scene(parameter(1, 1, 1))?
+            s.add_aux(0, 0, 1, 1300, [0, 1], [0, 1])
+            put_long(s.effect(0) + 32 + 0x40, s.memory + send)
+            put_long(s.effect(0) + 32 + 0x50, s.memory + back)
+            put(s.effect(0) + 4, mix)
+            assert s.send() == OK && s.effect_state(0) == ENABLED
+            let _ = s.render()
+            s.turn_off(0)
+            assert s.send() == OK && s.effect_state(0) == ENABLED
+            let _ = s.render()
+            assert s.send() == OK && s.effect_state(0) == DISABLED
+        }
+    } }
+}
+
+test "the rings of an effect that is off are the program's again, but not before they were reset" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        // Turned off while it runs, in the frame that fades after a stop, and when no frame comes any more.
+        for (started, renders) in [(true, true), (false, true), (false, false)] {
+            let s = new_scene(parameter(1, 0, 1))?
+            s.add_aux(0, 0, 1, 1300, [0, 1], [0, 1])
+            assert s.send() == OK
+            let _ = s.render()
+            let headers = [s.memory + SEND + 0x44, s.memory + BACK + 0x40]
+            for at in headers { assert word(at) == 480 }
+            s.turn_off(0)
+            // The answer to the same message comes before the last access, unless there is none.
+            let first = s.ask(ASKS_DETACH, SEND, 0x2_0000, started, renders)
+            if renders {
+                assert first == 0 && word(headers[0]) == 480
+                assert s.ask(ASKS_DETACH, SEND, 0x2_0000, started, renders) == 0
+                let _ = s.render()
+                assert word(headers[0]) == 0 && word(headers[1]) == 0
+                assert s.ask(ASKS_DETACH, SEND, 0x2_0000, started, renders) == DETACHED
+            } else { assert first == DETACHED && word(headers[0]) == 0 && word(headers[1]) == 0 }
+            // From here on it is about something else.
+            for i in 0..0x2_0000u64 { put_byte(s.memory + SEND + i, 0x55) }
+            for _ in 0..3u64 {
+                assert s.send() == OK
+                let _ = s.render()
+            }
+            for i in 0..0x2_0000u64 { assert byte(s.memory + SEND + i) == 0x55 }
+        }
     } }
 }
 
@@ -789,7 +882,7 @@ priv fn frames_of_all(is_shut: bool) -> Vec<i32> needs { host.C, host.Call, std.
             host.at<u64>(s.guard).write_at(2, s.memory)
             assert host.C.mprotect(s.memory, PROGRAM_BYTES, host.PROT_NONE) == 0
         }
-        let result = update(s.core, true, s.input, s.size, s.output, s.answer)
+        let result = update(s.core, true, true, s.input, s.size, s.output, s.answer)
         render(s.core, s.frame)
         host.at<u64>(s.guard).write_at(2, 0)
         assert host.C.mprotect(s.memory, PROGRAM_BYTES, host.READ_WRITE) == 0
@@ -817,18 +910,49 @@ test "the program's memory is only used while it can't be freed" {
     } }
 }
 
-test "a ring that comes back smaller" {
+test "a ring that comes back smaller, or without room or channels" {
     provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
         let s = new_scene(parameter(1, 0, 0))?
         let at = s.sink_place(1)
         put_byte(at, 2)
         put_long(at + 32, s.memory + RING)
         put(at + 32 + RING_CHANNELS * 4, 1)
-        for (size, is_used) in [(4800u32, 1u8), (4800, 0), (960, 1), (961, 1)] {
+        for (size, is_used, channels) in [(4800u32, 1u8, 1u32), (4800, 0, 1), (960, 1, 1), (0, 0, 1), (961, 1, 1), (0, 0, 0), (1, 1, 0), (0, 0, 0), (0, 1, 0), (0, 0, 0), (2, 1, 0), (0, 0, 0), (1, 1, 2), (0, 0, 0), (961, 1, 0xFFFF_FFFF)] {
             put_byte(at + 1, is_used)
+            put(at + 32 + RING_CHANNELS * 4, channels)
             put(at + 32 + RING_SIZE * 4, size)
             assert s.send() == OK
             for _ in 0..7u64 { let _ = s.render() }
+        }
+    } }
+}
+
+test "numbers that aren't any, and sizes that no memory has, do no harm" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        let strange: [u32; 6] = [0x7FC0_0000, 0xFFC0_0000, 0x7F80_0000, 0xFF80_0000, 0x7F7F_FFFF, 0xFFFF_FFFF]
+        for bits in strange {
+            let s = new_scene(parameter(2, 1, 1))?
+            for i in 0..2u64 {
+                s.play(i, 5)
+                for k in 0..480u64 { put(s.memory + SOUND + k * 4, bits) }
+                s.wave(i, 0, s.memory + SOUND, 1920, 0, 480, true)
+            }
+            s.add_aux(0, 0, 1, 1300, [0, 1], [2, 3])
+            put_byte(s.sink_place(1), 2)
+            put_byte(s.sink_place(1) + 1, 1)
+            put_long(s.sink_place(1) + 32, s.memory + RING)
+            put(s.sink_place(1) + 32 + RING_SIZE * 4, 4800)
+            put(s.sink_place(1) + 32 + RING_CHANNELS * 4, 2)
+            // Each number of the voices, the mix, the effect and the sink in turn.
+            for at in [0u64, s.channel(0) + 4, s.voice(0) + 28, s.voice(0) + 32, s.mix_place(0), s.effect(0) + 32 + 0x30, s.effect(0) + 32 + 0x38, s.sink_place(0) + 0x120, s.voice(0) + 12, s.voice(0) + 60, s.voice(0) + 64, s.voice(0) + 80, s.effect(0) + 24, s.effect(0) + 4, s.voice(0) + 88, s.mix_place(0) + MIX_TARGET] {
+                let before = if at == 0 { 0 } else { word(at) }
+                if at != 0 { put(at, bits) }
+                for _ in 0..3u64 {
+                    let _ = s.send()
+                    let _ = s.render()
+                }
+                if at != 0 { put(at, before) }
+            }
         }
     } }
 }

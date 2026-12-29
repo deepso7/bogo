@@ -19,6 +19,7 @@ pub fn render(core: u64, to: u64) needs { host.C, host.Call, std.Unsafe } {
         if volume != 1.0 { for i in 0..count { scale(c.buffer_at(first + i), c.samples.to_u64(), volume, volume) } }
         for i in 0..c.sinks.to_u64() { c.sink(c.sink_at(i), first, count, to) }
     }
+    c.settle_effects()
     host.at<Core>(core).write(Core { frames: c.frames + 1, ..c })
 }
 
@@ -52,7 +53,30 @@ priv fn Core.finish_mix(c: Core, i: u32) needs { host.C, host.Call, std.Unsafe }
         if e.is_lost != 0 { continue }
         // Others let the sound through as it is.
         if e.kind == AUX { c.aux(e, first, count) }
-        host.at<Effect>(at).write(Effect { state: if e.is_on != 0 { RUNS } else { IS_OFF }, ..e })
+        if e.is_on != 0 { host.at<Effect>(at).write(Effect { state: RUNS, ..e }) }
+    }
+}
+
+/// After a frame, what is off is out of use, wherever it is: also in a mix that isn't used, or if its memory was
+/// never there. Otherwise a program that waits for that could never take it out.
+priv fn Core.settle_effects(c: Core) needs { host.Call, std.Unsafe } {
+    for i in 0..c.effects.to_u64() {
+        let e = host.at<Effect>(c.effect_at(i)).read()
+        if e.kind == 0 || e.is_on != 0 { continue }
+        if e.owes_reset != 0 { c.reset_rings(e) }
+        host.at<Effect>(c.effect_at(i)).write(Effect { state: IS_OFF, owes_reset: 0, ..e })
+    }
+}
+
+/// The last time that the renderer touches the rings of an Aux effect that is off. A console does it in each frame,
+/// but the program may use the memory for something else as soon as it knows that the effect is off.
+fn Core.reset_rings(c: Core, e: Effect) needs { host.Call, std.Unsafe } {
+    if e.is_lost != 0 { return }
+    host.at<u64>(c.copied_at).write(0)
+    let (send, back) = aux_places(e)
+    for ring in [send, back] {
+        let _ = c.store(ring + RING_OWN + RING_READ, c.copied_at, 8)
+        let _ = c.store(ring + RING_OWN + RING_SUM, c.copied_at, 4)
     }
 }
 
@@ -81,21 +105,15 @@ priv const RING_SUM: u64 = 12
 priv fn Core.aux(c: Core, e: Effect, first: u64, count: u64) needs { host.C, host.Call, std.Unsafe } {
     let (send, back) = aux_places(e)
     let (room, channels, samples) = (e.own[AUX_ROOM].to_u64(), std.num.min(e.own[AUX_CHANNELS].to_u64(), MAX_BUFFERS), c.samples.to_u64())
-    let size = AUX_HEADER + room * 4
-    if !c.allows(send, size, true) || !c.allows(back, size, true) { return }
-    let own = c.copied_at
     if e.is_on == 0 {
-        host.at<u64>(own).write(0)
-        for ring in [send, back] {
-            let _ = c.store(ring + RING_OWN + RING_READ, own, 8)
-            let _ = c.store(ring + RING_OWN + RING_SUM, own, 4)
-        }
         for k in 0..channels {
             let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
             if from != to && from < count && to < count { let _ = host.C.copy(c.buffer_at(first + to), c.buffer_at(first + from), samples * 4) }
         }
         return
     }
+    let (size, own) = (aux_bytes(e), c.copied_at)
+    if !c.allows(send, size, true) || !c.allows(back, size, true) { return }
     if !c.fetch(send + RING_OWN + RING_WRITTEN, own, 4) || !c.fetch(back + RING_OWN + RING_READ, own + 4, 4) { return }
     let (written, read, all) = (word(own).to_u64(), word(own + 4).to_u64(), channels * samples)
     if all == 0 || written > room || read > room || all > room { return }
@@ -169,7 +187,7 @@ priv fn Core.add_side(c: Core, input: u64, first: u64, count: u64, volume: f32, 
 /// Writes the mix to memory that the program reads: the frame of one channel after that of the other, in 16
 /// bits.
 priv fn Core.ring(c: Core, at: u64, s: Sink, first: u64, count: u64) needs { host.Call, std.Unsafe } {
-    let (ring, size, samples) = (s.own[0].to_u64() | s.own[1].to_u64() << 32, s.own[RING_SIZE].to_u64(), c.samples.to_u64())
+    let (ring, size, samples) = (ring_place(s), s.own[RING_SIZE].to_u64(), c.samples.to_u64())
     let channels = std.num.min(s.own[RING_CHANNELS].to_u64(), MAX_CHANNELS)
     let bytes = channels * samples * 2
     if bytes == 0 || size < bytes { return }

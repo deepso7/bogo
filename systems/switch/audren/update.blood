@@ -66,17 +66,18 @@ fn output_bytes(voices: u64, sinks: u64, effects: u64) -> u64 {
 }
 
 /// Takes the `size` bytes at `input`, and writes the answer to the `room` bytes at `output`, both the
-/// program's. `started` says whether the renderer runs. Answers a result.
+/// program's. `started` says whether the renderer runs, and `renders` whether any frame may still come: one does after
+/// a stop, to fade. Answers a result.
 ///
 /// If the update makes no sense, a part of it may have been taken, as on a console.
-pub fn update(core: u64, started: bool, input: u64, size: u64, output: u64, room: u64) -> u32 needs { host.C, host.Call, std.Unsafe } {
+pub fn update(core: u64, started: bool, renders: bool, input: u64, size: u64, output: u64, room: u64) -> u32 needs { host.C, host.Call, std.Unsafe } {
     let c = host.at<Core>(core).read()
     if size < HEADER_BYTES + BEHAVIOUR_BYTES || size > c.output_at - c.input_at { return BAD_UPDATE }
     // A copy, which the program can't change while it is read, and whose numbers are where they should be.
     if !c.fetch(input, c.input_at, size) { return BAD_UPDATE }
     let _ = host.C.set(c.output_at, 0, c.end - c.output_at)
     let u = Update { from: c.input_at + HEADER_BYTES + BEHAVIOUR_BYTES, to: c.output_at + HEADER_BYTES, errors: 0, listed: [0; 20], total: 0 }
-    let result = c.take(mut u, started, size)
+    let result = c.take(mut u, started, renders, size)
     host.at<Core>(core).write(c)
     if result != OK { return result }
     if u.total > room { return BAD_UPDATE }
@@ -109,7 +110,7 @@ priv fn Core.answered(c: Core, mut u: Update, part: u64, size: u64) needs { std.
     u.to += size
 }
 
-priv fn Core.take(mut c: Core, mut u: Update, started: bool, size: u64) -> u32 needs { host.C, host.Call, std.Unsafe } {
+priv fn Core.take(mut c: Core, mut u: Update, started: bool, renders: bool, size: u64) -> u32 needs { host.C, host.Call, std.Unsafe } {
     let (voices, effects, sinks, mixes) = (c.voices.to_u64(), c.effects.to_u64(), c.sinks.to_u64(), c.mixes.to_u64())
     let (pools, splitters) = (c.size_of_part(POOLS), if c.revision >= 2 { c.size_of_part(SPLITTERS) } else { 0 })
     let expected = HEADER_BYTES + BEHAVIOUR_BYTES + pools + voices * (CHANNEL_BYTES + VOICE_BYTES) + effects * EFFECT_BYTES + splitters + mixes * MIX_BYTES + sinks * SINK_BYTES + MEASURE_BYTES
@@ -122,7 +123,7 @@ priv fn Core.take(mut c: Core, mut u: Update, started: bool, size: u64) -> u32 n
     put(c.output_at, c.revision_name)
 
     for i in 0..pools / POOL_BYTES {
-        let answer = c.take_pool(u.from + i * POOL_BYTES, started)
+        let answer = c.take_pool(u.from + i * POOL_BYTES, renders)
         if answer == BAD_UPDATE { return BAD_UPDATE }
         put(u.to + i * POOL_ANSWER, answer)
     }
@@ -138,7 +139,7 @@ priv fn Core.take(mut c: Core, mut u: Update, started: bool, size: u64) -> u32 n
     u.from += voices * VOICE_BYTES
     c.answered(mut u, VOICES, voices * VOICE_ANSWER)
 
-    for i in 0..effects { put(u.to + i * EFFECT_ANSWER, c.take_effect(mut u, c.effect_at(i), u.from + i * EFFECT_BYTES, started)) }
+    for i in 0..effects { put(u.to + i * EFFECT_ANSWER, c.take_effect(mut u, c.effect_at(i), u.from + i * EFFECT_BYTES, started, renders)) }
     u.from += effects * EFFECT_BYTES
     c.answered(mut u, EFFECTS, effects * EFFECT_ANSWER)
 
@@ -175,28 +176,36 @@ priv const ASKS_ATTACH: u32 = 4
 priv const ATTACHED: u32 = 5
 
 /// 0 leaves a pool as it is, and the program asks again.
-priv fn Core.take_pool(c: Core, at: u64, started: bool) -> u32 needs { host.Call, std.Unsafe } {
+priv fn Core.take_pool(c: Core, at: u64, renders: bool) -> u32 needs { host.Call, std.Unsafe } {
     let (address, size, state) = (long(at), long(at + 8), word(at + 0x10))
     if state != ASKS_ATTACH && state != ASKS_DETACH { return 0 }
     if address == 0 || size == 0 || address % image.GUEST_PAGE != 0 || size % image.GUEST_PAGE != 0 || address >= host.ADDRESS_END || size >= host.ADDRESS_END { return BAD_UPDATE }
     if state == ASKS_ATTACH { return if c.allows(address, size, false) { ATTACHED } else { 0 } }
-    // The program frees it next. A stopped renderer reads nothing.
-    if started && c.uses(address, address + size) { 0 } else { DETACHED }
+    // The program frees it next. Without frames nothing is read or written.
+    if renders && c.uses(address, address + size) { 0 } else { DETACHED }
 }
 
-/// Whether a voice or an effect may still read something there.
+/// Whether some of `size` bytes at `at`, or at least the first, lie there.
+priv fn overlaps(at: u64, size: u64, from: u64, to: u64) -> bool { at != 0 && at < to && std.u64.saturating_add(at, std.num.max(size, 1)) > from }
+
+/// Whether the next frame may still read or write something there: each kind of memory that a frame touches.
 priv fn Core.uses(c: Core, from: u64, to: u64) -> bool needs { std.Unsafe } {
     for i in 0..c.voices.to_u64() {
         let v = host.at<Voice>(c.voice_at(i)).read()
         if v.in_use == 0 { continue }
-        if v.table >= from && v.table < to { return true }
-        for w in v.wave { if w.at >= from && w.at < to { return true } }
+        if v.format == ADPCM && overlaps(v.table, v.table_size, from, to) { return true }
+        // A loop reads its context again in each round.
+        for w in v.wave { if overlaps(w.at, w.size, from, to) || overlaps(w.context, CONTEXT_BYTES, from, to) { return true } }
     }
     for i in 0..c.effects.to_u64() {
         let e = host.at<Effect>(c.effect_at(i)).read()
-        if e.kind != AUX || e.is_on == 0 { continue }
+        if e.kind != AUX || e.is_lost != 0 || (e.is_on == 0 && e.owes_reset == 0) { continue }
         let (send, back) = aux_places(e)
-        if (send >= from && send < to) || (back >= from && back < to) { return true }
+        if overlaps(send, aux_bytes(e), from, to) || overlaps(back, aux_bytes(e), from, to) { return true }
+    }
+    for i in 0..c.sinks.to_u64() {
+        let s = host.at<Sink>(c.sink_at(i)).read()
+        if s.kind == CIRCULAR && s.is_used != 0 && s.is_lost == 0 && overlaps(ring_place(s), s.own[RING_SIZE].to_u64(), from, to) { return true }
     }
     false
 }
@@ -286,7 +295,10 @@ priv fn filter_number(n: i16) -> f32 { n.to_f32() / 16384.0 }
 priv fn Core.take_wave(c: Core, mut u: Update, mut v: Voice, i: u64, at: u64, is_ready: bool) needs { host.Call, std.Unsafe } {
     let w = v.wave[i]
     // It was played.
-    if !is_ready && w.is_sent != 0 { w.at = 0 }
+    if !is_ready && w.is_sent != 0 {
+        w.at = 0
+        w.context = 0
+    }
     let (address, size) = (long(at), long(at + 8))
     // The SDK marks what it has sent before. Only if it couldn't be used then, it is taken again.
     if (byte(at + 26) != 0 && w.is_lost == 0) || (address == 0 && size == 0) {
@@ -338,11 +350,13 @@ const AUX_HEADER: u64 = 0x80
 /// Where the two rings of an Aux effect are: one to the program and one back.
 fn aux_places(e: Effect) -> (u64, u64) { (e.own[AUX_SEND].to_u64() | e.own[AUX_SEND + 1].to_u64() << 32, e.own[AUX_RETURN].to_u64() | e.own[AUX_RETURN + 1].to_u64() << 32) }
 
+fn aux_bytes(e: Effect) -> u64 { AUX_HEADER + e.own[AUX_ROOM].to_u64() * 4 }
+
 priv const ENABLED: u32 = 3
 priv const DISABLED: u32 = 4
 
 /// Answers its state. A program that takes an effect out turns it off, and waits until that is answered.
-priv fn Core.take_effect(mut c: Core, mut u: Update, effect: u64, at: u64, started: bool) -> u32 needs { host.C, host.Call, std.Unsafe } {
+priv fn Core.take_effect(mut c: Core, mut u: Update, effect: u64, at: u64, started: bool, renders: bool) -> u32 needs { host.C, host.Call, std.Unsafe } {
     let kind = byte(at)
     let e = host.at<Effect>(effect).read()
     if kind != e.kind { e.state = NEVER_RAN }
@@ -354,14 +368,18 @@ priv fn Core.take_effect(mut c: Core, mut u: Update, effect: u64, at: u64, start
     for i in 0..40u64 { e.own[i] = word(at + 32 + i * 4) }
     if kind == AUX && is_first {
         let (send, back) = aux_places(e)
-        let size = AUX_HEADER + e.own[AUX_ROOM].to_u64() * 4
         e.is_lost = 0
         for place in [send, back] {
-            if place % 4 != 0 || !c.allows(place, size, true) {
+            if place % 4 != 0 || !c.allows(place, aux_bytes(e), true) {
                 e.is_lost = 1
                 u.error(place)
             }
         }
+    }
+    e.owes_reset = if kind != AUX { 0 } else if is_first || e.is_on != 0 { 1 } else { e.owes_reset }
+    if e.owes_reset != 0 && e.is_on == 0 && !renders {
+        c.reset_rings(e)
+        e.owes_reset = 0
     }
     if kind > AUX || kind == 1 { c.strange |= STRANGE_EFFECT }
     host.at<Effect>(effect).write(e)
@@ -435,6 +453,7 @@ priv fn Core.sort_effects(c: Core, mix: u64) needs { host.C, std.Unsafe } {
 const RING_SIZE: u64 = 2
 const RING_CHANNELS: u64 = 3
 const RING_INPUTS: u64 = 7
+fn ring_place(s: Sink) -> u64 { s.own[0].to_u64() | s.own[1].to_u64() << 32 }
 /// Parts of a device's: how many channels, which, and how six become two.
 const DEVICE_CHANNELS: u64 = 64
 const DEVICE_INPUTS: u64 = 65
@@ -452,7 +471,7 @@ priv fn Core.take_sink(c: Core, mut u: Update, sink: u64, at: u64) -> u32 needs 
         s.is_lost = 0
         for i in 0..72u64 { s.own[i] = word(at + 32 + i * 4) }
         if kind == CIRCULAR && is_used != 0 {
-            let ring = s.own[0].to_u64() | s.own[1].to_u64() << 32
+            let ring = ring_place(s)
             if ring % 2 != 0 || !c.allows(ring, s.own[RING_SIZE].to_u64(), true) {
                 s.is_lost = 1
                 u.error(ring)

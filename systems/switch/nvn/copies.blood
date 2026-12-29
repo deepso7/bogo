@@ -13,6 +13,36 @@ priv fn Box.meets(a: Box, b: Box) -> bool {
     same && share(x.layer, a.depth, y.layer, b.depth) && share(a.area.x, a.area.width, b.area.x, b.area.width) && share(a.area.y, a.area.height, b.area.y, b.area.height)
 }
 
+/// Whether a copy from layer to layer would read what it has written, as `to` is the same memory in another shape.
+/// A volume counts as a whole.
+priv fn Box.runs_into(from: Box, to: Box, backwards: bool) -> bool {
+    let (a, b) = (from.slice.texture, to.slice.texture)
+    let same = gfx.Texture { format: a.format, ..b } == a
+    if from.depth < 2 || same || !shares_memory(a, b) { return false }
+    for k in 1..from.depth {
+        let .Some(read) = from.span_of(if backwards { from.depth - 1 - k } else { k }) else { return false }
+        for n in 0..k {
+            let .Some(written) = to.span_of(n) else { return false }
+            if read.overlaps(written) { return true }
+        }
+    }
+    false
+}
+
+priv fn shares_memory(a: gfx.Texture, b: gfx.Texture) -> bool {
+    try { gfx.Span { at: a.at, bytes: storage_bytes(a)? }.overlaps(gfx.Span { at: b.at, bytes: storage_bytes(b)? }) } catch { _ => false }
+}
+
+/// Where the level is in the box's layer `k`.
+priv fn Box.span_of(b: Box, k: u32) -> Option<gfx.Span> {
+    let (t, layer) = (b.slice.texture, b.layer(k).layer)
+    let places = provide { textures.BlockLinear } { try { t.places()? } catch { _ => return .None } }
+    if b.slice.level >= t.levels { return .None }
+    let l = places.levels[b.slice.level]
+    let before = if t.form is .Volume { 0 } else { layer.to_u64() * places.layer_bytes }
+    .Some(gfx.Span { at: t.at + before + l.offset, bytes: l.bytes })
+}
+
 /// Whether two ranges, each a start and a length, have something in common.
 priv fn share(a: u32, m: u32, b: u32, n: u32) -> bool { a.to_u64() < b.to_u64() + n.to_u64() && b.to_u64() < a.to_u64() + m.to_u64() }
 
@@ -85,7 +115,7 @@ priv fn Follower.copy_textures(mut f: Follower, flags: u32, at: u64) needs { Nat
         return
     }
     // Layer after layer, it would read what it has just written.
-    if from.meets(to) {
+    if from.meets(to) || from.runs_into(to, flags & MIRROR_Z != 0) {
         f.c.missing(NOTE_COPY, 2) { "a copy of part of a texture onto itself" }
         return
     }

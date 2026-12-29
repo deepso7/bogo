@@ -5,7 +5,7 @@
 // that, and 10 checks what that left. 11 commits without files to spare.
 #define MEMORY_FUNCTIONS
 #include "both.h"
-#include "newer.h"
+#include "older.h"
 #include "big.h"
 #include "model.h"
 
@@ -51,7 +51,7 @@ EXPORT void nnMain(void) {
         if (get_ready() == 0 && each_change() && random_work(3000)) call_print((u64)"worked well\n", 12, 0, 0);
         return;
     }
-    if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && one_mount_for_each_call() && each_change() && random_work(200) && applet_and_pad() && sound() && rarer() && online_library() && others() && newer()) call_print((u64)"started well\n", 13, 0, 0);
+    if (started() && replaced() && get_ready() == 0 && user_and_rom() && saves() && one_mount_for_each_call() && each_change() && random_work(200) && applet_and_pad() && sound() && rarer() && online_library() && others() && newer() && older()) call_print((u64)"started well\n", 13, 0, 0);
 }
 
 // Offset 0 of the module, where a program without `nnMain` would start.

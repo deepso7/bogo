@@ -12,7 +12,7 @@ namespace switch.audio
 /// Nobody changes it while the renderer is open.
 @repr(C) @derive(Copy)
 struct Renderer {
-    /// `FREE`, `TAKEN`, `STAND_IN` or `BUSY`.
+    /// `FREE`, `TAKEN`, `STAND_IN`, `BUSY` or `OWN`.
     kind: u32
     /// The handle that signals the program's event, or 0.
     event: u32
@@ -24,6 +24,10 @@ struct Renderer {
     known: Known
     /// Memory of ours for the thread, `OWN_BYTES`. The next renderer in this place uses it again.
     own: u64
+    /// For `OWN`, the records of `switch.audren`. And while its SDK opens it, the number of the program's
+    /// thread that does, plus 1.
+    core: u64
+    opener: u64
 }
 
 const FREE: u32 = 0
@@ -33,14 +37,17 @@ const TAKEN: u32 = 1
 const STAND_IN: u32 = 2
 /// It is being opened or closed, and no call finds it.
 const BUSY: u32 = 3
+/// bogo renders; see own.blood.
+const OWN: u32 = 4
 
-const NO_RENDERER: Renderer = Renderer { kind: FREE, event: 0, handle: [0, 0], program: 0, known: Known { from: 0, to: 0, rate: 0, samples: 0, channels: 0 }, own: 0 }
+const NO_RENDERER: Renderer = Renderer { kind: FREE, event: 0, handle: [0, 0], program: 0, known: Known { from: 0, to: 0, rate: 0, samples: 0, channels: 0 }, own: 0, core: 0, opener: 0 }
 
 /// What the thread and the program's calls share. The program's own kind of lock guards it, at
 /// `PROGRAM_LOCK`, because the holder calls the SDK: that lock pauses with the program, and a thread
-/// that waits for it lends the holder its importance. A stand-in has no such lock and uses the table's.
+/// that waits for it lends the holder its importance. A stand-in has no such lock and uses the table's, and
+/// a renderer of bogo's own has one in its own memory.
 @repr(C) @derive(Copy)
-priv struct Shared {
+struct Shared {
     started: u32
     /// It was stopped, and the sound has yet to fade.
     fading: u32
@@ -67,9 +74,12 @@ priv const OWN_PARAMETER: u64 = 0x140
 priv const OWN_HANDLE: u64 = 0x1C0
 /// The `Numbers` for the report, guarded by the line's lock.
 priv const OWN_NUMBERS: u64 = 0x200
-priv const OWN_WEIGHTS: u64 = 0x400
+/// Only for `OWN`: its lock and its thread.
+const OWN_LOCK: u64 = 0x300
+const OWN_THREAD: u64 = 0x380
+const OWN_WEIGHTS: u64 = 0x400
 /// Samples at 32 kHz, with some of the frame before in front.
-priv const OWN_LOW: u64 = 0x1000
+const OWN_LOW: u64 = 0x1000
 /// The frame on its way out: 240 pairs of numbers.
 priv const OWN_FRAME: u64 = 0x2000
 priv const FRAME: u64 = 240
@@ -89,7 +99,8 @@ priv const MOST_MEMORY: u64 = 0x1000_0000
 // Opening
 
 fn Call.work_size(c: Call) -> u64 needs { host.Native } {
-    let .Some(p) = c.get<[u32; 16]>(c.arg(0)) else { return c.bad_pointer() }
+    let .Some(p) = c.parameter(c.arg(0)) else { return c.bad_pointer() }
+    if c.f.needs_service() { return std.num.max(system_size(p) ?? 0, PROGRAM_BYTES) }
     if problem_with(p) is .None && p[PROCESSOR_WORD] == 0 {
         if system_size(p) is .Some(size) { return std.num.max(size, PROGRAM_BYTES) }
     }
@@ -117,13 +128,12 @@ priv fn on_main(p: [u32; 16]) -> [u32; 16] {
 }
 
 fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 needs { host.Native } {
-    let to = c.arg(0)
-    if !c.put<[u64; 2]>(to, [0, 0]) { return c.bad_pointer() }
-    let .Some(p) = c.get<[u32; 16]>(parameter) else { return c.bad_pointer() }
+    if !c.put_handle([0, 0]) { return c.bad_pointer() }
+    let .Some(p) = c.parameter(parameter) else { return c.bad_pointer() }
     let theirs = if event == 0 { OPEN } else { OPEN_WITH_EVENT }
     if p[PROCESSOR_WORD] == 1 && c.f.theirs[theirs] != 0 {
         c.once(.OwnRenderer, "the program renders some of its sound itself, which bogo leaves to it and doesn't play")
-        return if event == 0 { c.theirs(OPEN, [to, parameter, work, size]) } else { c.theirs(OPEN_WITH_EVENT, [to, event, parameter, work, size]) }
+        return if event == 0 { c.theirs(OPEN, [c.arg(0), parameter, work, size]) } else { c.theirs(OPEN_WITH_EVENT, [c.arg(0), event, parameter, work, size]) }
     }
     let .Some(i) = c.take_place() else {
         c.say("more than $MAX_RENDERERS renderers at once")
@@ -139,19 +149,20 @@ fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 n
     }
     // From here on the program gets a renderer, even if it is one that plays nothing.
     let r = Renderer { event: handle, program: work, ..c.with_table({ t => t.renderers[i] }) }
+    let is_own = c.f.needs_service()
     let why = missing(c.f, 0, RENDERER_NEEDS)
-    let problem = if !why.is_empty() { "this program's SDK has no renderer for the main processor that bogo knows. It lacks $why" }
+    let problem = if is_own { c.open_own(i, mut r, parameter, work, size) } else if !why.is_empty() { "this program's SDK has no renderer for the main processor that bogo knows. It lacks $why" }
         else if problem_with(p) is .Some(it) { "the program's SDK is one that bogo doesn't know: its AudioRendererParameter $it" }
         else if !c.prepare_program(work, size) { "the program set aside too little memory for its thread" }
         else { c.open_theirs(p, mut r) }
     if problem.is_empty() {
-        r.kind = TAKEN
+        r.kind = if is_own { OWN } else { TAKEN }
         c.set_place(i, r)
-        problem = c.start_thread(i, r)
+        problem = if is_own { c.start_own_thread(i, r) } else { c.start_thread(i, r) }
         if !problem.is_empty() {
             c.set_place(i, Renderer { kind: BUSY, ..r })
             let _ = c.theirs(CLOSE, r.handle)
-            c.give_back(mut r)
+            if is_own { free_core(mut r) } else { c.give_back(mut r) }
         }
     }
     if !problem.is_empty() {
@@ -159,13 +170,21 @@ fn Call.open(c: Call, event: u64, parameter: u64, work: u64, size: u64) -> u64 n
         r.handle = [r.own, r.own]
         c.set_place(i, r)
         c.say("no sound from the renderer: $problem. The program goes on in silence")
-    } else { c.say("the program's own SDK renders ${p[RATE_WORD]} Hz, ${p[CHANNELS_WORD]} channels, up to ${p[4]} voices and ${p[6]} effects") }
-    let _ = c.put(to, r.handle)
+    } else { c.say("${if is_own { "bogo" } else { "the program's own SDK" }} renders ${p[RATE_WORD]} Hz, ${p[CHANNELS_WORD]} channels, up to ${p[4]} voices and ${p[6]} effects") }
+    let _ = c.put_handle(r.handle)
     SUCCESS
 }
 
+/// In SDKs that leave the rendering to the console a handle is only 8 bytes long, and what is behind it is the
+/// program's.
+priv fn Call.put_handle(c: Call, handle: [u64; 2]) -> bool needs { host.Native } { if c.f.needs_service() { c.put(c.arg(0), handle[0]) } else { c.put(c.arg(0), handle) } }
+
+priv fn Call.parameter(c: Call, at: u64) -> Option<[u32; 16]> needs { host.Native } {
+    if c.f.needs_service() { .Some(in_new_places(c.get<[u32; 13]>(at)?)) } else { c.get<[u32; 16]>(at) }
+}
+
 /// The place's own memory stays with it.
-priv fn Call.set_place(c: Call, i: u64, r: Renderer) needs { host.C, std.Unsafe } { c.with_table({ t => t.renderers[i] = Renderer { own: t.renderers[i].own, ..r } }) }
+fn Call.set_place(c: Call, i: u64, r: Renderer) needs { host.C, std.Unsafe } { c.with_table({ t => t.renderers[i] = Renderer { own: t.renderers[i].own, ..r } }) }
 
 /// A free place, whose memory may be there already.
 priv fn Call.take_place(c: Call) -> Option<u64> needs { host.Native } {
@@ -175,6 +194,7 @@ priv fn Call.take_place(c: Call) -> Option<u64> needs { host.Native } {
             let own = if t.renderers[i].own != 0 { t.renderers[i].own } else { host.allocate(OWN_BYTES) ?? return .None }
             let _ = host.C.set(own, 0, OWN_BYTES)
             write_weights(own + OWN_WEIGHTS)
+            let _ = host.C.mutex_init(own + OWN_LOCK, 0)
             t.renderers[i].own = own
             t.renderers[i].kind = BUSY
             return .Some(i)
@@ -249,24 +269,25 @@ priv fn Call.start_thread(c: Call, i: u64, r: Renderer) -> str needs { host.Nati
 
 /// The renderer of the handle in the first two registers, if it is one of ours.
 priv fn Call.renderer(c: Call) -> Option<(u64, Renderer)> needs { host.Native } {
-    let handle = [c.arg(0), c.arg(1)]
+    // Where a handle has only one part, the second register is about something else.
+    let handle = [c.arg(0), if c.f.needs_service() { 0 } else { c.arg(1) }]
     c.with_table { t =>
-        for i in 0..MAX_RENDERERS { if is_open(t.renderers[i]) && t.renderers[i].handle == handle { return .Some((i, t.renderers[i])) } }
+        for i in 0..MAX_RENDERERS { if is_open(t.renderers[i]) && t.renderers[i].handle[0] == handle[0] && (handle[1] == 0 || t.renderers[i].handle[1] == handle[1]) { return .Some((i, t.renderers[i])) } }
         .None
     }
 }
 
-priv fn is_open(r: Renderer) -> bool { r.kind == TAKEN || r.kind == STAND_IN }
+priv fn is_open(r: Renderer) -> bool { r.kind == TAKEN || r.kind == STAND_IN || r.kind == OWN }
 
 /// Passes a call with a handle on to the SDK as it is.
 priv fn Call.pass(c: Call, which: u64) -> u64 needs { host.Native } {
     if c.f.theirs[which] == 0 { SUCCESS } else { c.theirs(which, [c.arg(0), c.arg(1), c.arg(2)]) }
 }
 
-priv fn Call.hold(c: Call, r: Renderer) needs { host.Native } { let _ = if r.kind == STAND_IN { host.C.mutex_lock(c.f.lock).to_u64() } else { c.theirs(LOCK, [r.program + PROGRAM_LOCK]) } }
-priv fn Call.release(c: Call, r: Renderer) needs { host.Native } { let _ = if r.kind == STAND_IN { host.C.mutex_unlock(c.f.lock).to_u64() } else { c.theirs(UNLOCK, [r.program + PROGRAM_LOCK]) } }
+priv fn Call.hold(c: Call, r: Renderer) needs { host.Native } { let _ = if r.kind != TAKEN { host.C.mutex_lock(if r.kind == OWN { r.own + OWN_LOCK } else { c.f.lock }).to_u64() } else { c.theirs(LOCK, [r.program + PROGRAM_LOCK]) } }
+priv fn Call.release(c: Call, r: Renderer) needs { host.Native } { let _ = if r.kind != TAKEN { host.C.mutex_unlock(if r.kind == OWN { r.own + OWN_LOCK } else { c.f.lock }).to_u64() } else { c.theirs(UNLOCK, [r.program + PROGRAM_LOCK]) } }
 
-priv fn shared_of(r: Renderer) -> std.ffi.MutPtr<Shared> needs { std.Unsafe } { host.at<Shared>(r.own + OWN_SHARED) }
+fn shared_of(r: Renderer) -> std.ffi.MutPtr<Shared> needs { std.Unsafe } { host.at<Shared>(r.own + OWN_SHARED) }
 
 /// While it is stopped, a renderer computes nothing and its event stays silent, as on a Switch: the
 /// voices go on where they were.
@@ -274,8 +295,10 @@ fn Call.set_started(c: Call, on: bool) -> u64 needs { host.Native } {
     let which = if on { START } else { STOP }
     let .Some(found) = c.renderer() else { return c.pass(which) }
     let r = found.1
+    // The SDK sends messages for this one, which take the lock.
+    let asked = if r.kind == OWN { c.pass(which) } else { SUCCESS }
     c.hold(r)
-    let answer = if r.kind == TAKEN { c.pass(which) } else { SUCCESS }
+    let answer = if r.kind == TAKEN { c.pass(which) } else { asked }
     // Stopping answers nothing.
     let result = if on { answer } else { SUCCESS }
     if result & 0xFFFF_FFFF == SUCCESS {
@@ -304,6 +327,8 @@ fn Call.state(c: Call) -> u64 needs { host.Native } {
 fn Call.update(c: Call) -> u64 needs { host.Native } {
     let .Some(found) = c.renderer() else { return c.pass(UPDATE) }
     let r = found.1
+    // `update_service` does the rest.
+    if r.kind == OWN { return c.pass(UPDATE) }
     c.hold(r)
     let result = if r.kind == TAKEN { c.pass(UPDATE) } else { SUCCESS }
     if result & 0xFFFF_FFFF == SUCCESS {
@@ -335,6 +360,12 @@ fn Call.close(c: Call) -> u64 needs { host.Native } {
         c.release(r)
         c.give_back(mut r)
     }
+    if r.kind == OWN {
+        host.Call.store(c.host.routines.store, r.own + OWN_CLOSING, 1)
+        let _ = host.C.pthread_join(host.at<u64>(r.own + OWN_THREAD).read(), 0)
+        let _ = c.pass(CLOSE)
+        free_core(mut r)
+    }
     c.set_place(i, NO_RENDERER)
     SUCCESS
 }
@@ -345,11 +376,11 @@ fn Call.close(c: Call) -> u64 needs { host.Native } {
 /// program's lock.
 priv fn Call.render(c: Call, r: Renderer, to: u64) needs { host.Native } {
     let start = host.monotonic()
-    let result = c.theirs(EXECUTE, r.handle) & 0xFFFF_FFFF
+    let result = if r.kind == OWN { SUCCESS } else { c.theirs(EXECUTE, r.handle) & 0xFFFF_FFFF }
     let s = shared_of(r).read()
     s.rendered += 1
     let _ = host.C.set(to, 0, FRAME * 8)
-    if result != SUCCESS { c.once(.BadFrame, "the program's SDK fails to render, with ${host.hex(result)}") } else {
+    if r.kind == OWN { c.render_own(r, to) } else if result != SUCCESS { c.once(.BadFrame, "the program's SDK fails to render, with ${host.hex(result)}") } else {
         // Nothing much can be in it before the program has said what to play.
         if s.list == 0 && s.updated != 0 && (s.rendered % 16 == 0 || s.rendered < 16) { s.list = find_list(r.known) ?? 0 }
         let found: Option<Found> = if s.list == 0 { .None } else { read_list(s.list, r.known) }
@@ -653,7 +684,8 @@ fn Call.run_renderer(c: Call, i: u64) needs { host.Native } {
     if i >= MAX_RENDERERS { return }
     let r = c.with_table({ t => t.renderers[i] })
     // It may be closing already.
-    if (r.kind != TAKEN && r.kind != BUSY) || r.program == 0 || host.Call.swap(c.host.routines.swap, r.own + OWN_CLOSING + 4, 0, 1) != 0 { return }
+    if c.guest == 0 { r.kind = OWN }
+    if (r.kind != TAKEN && r.kind != OWN && r.kind != BUSY) || (r.program == 0 && r.kind != OWN) || host.Call.swap(c.host.routines.swap, r.own + OWN_CLOSING + 4, 0, 1) != 0 { return }
     host.name_thread("bogo renderer")
     host.set_own_nice(NICE)
     let (line, clock) = (c.f.line, c.host.clock)

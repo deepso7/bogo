@@ -27,6 +27,9 @@ struct Fixed {
     theirs: [u64; 24]
     /// Where it has `UPSAMPLER`, or 0.
     upsampler: u64
+    /// Where `bogo_audio_own_thread` and `bogo_audio_allows` are.
+    own_thread: u64
+    own_allows: u64
 }
 
 /// Prepares the records. `bell` is the address of a semaphore, and `handheld` whether the console is in somebody's hands.
@@ -35,17 +38,20 @@ pub fn new_audio(line: u64, bell: u64, handheld: bool) -> Audio needs { host.C, 
     let page = image.align_up(host.allocate(image.HOST_PAGE * 2)?, image.HOST_PAGE)
     let _ = host.C.mutex_init(page + 0x800, 0)
     let table = host.allocate(std.mem.size_of<Table>())?
-    host.at<Fixed>(page).write(Fixed { line, bell, lock: page + 0x800, table, told: page + 0x900, handheld: if handheld { 1 } else { 0 }, host: 0, render: 0, theirs: [0; 24], upsampler: 0 })
+    host.at<Fixed>(page).write(Fixed { line, bell, lock: page + 0x800, table, told: page + 0x900, handheld: if handheld { 1 } else { 0 }, host: 0, render: 0, theirs: [0; 24], upsampler: 0, own_thread: 0, own_allows: 0 })
     host.at<Table>(table).write(NEW_TABLE)
     Audio { address: page }
 }
 
-/// Finds what the program's SDK can do, once it is loaded. Call it before the program runs.
-pub fn connect(a: Audio, p: host.Program) needs { host.C, std.Unsafe } {
+/// Finds what the program's SDK can do, once it is loaded. Call it before the program runs. `thread` and
+/// `allows` are the addresses of `bogo_audio_own_thread` and `bogo_audio_allows`.
+pub fn connect(a: Audio, p: host.Program, thread: u64, allows: u64) needs { host.C, std.Unsafe } {
     let f = host.at<Fixed>(a.address).read()
     for i in 0..THEIRS.len() { f.theirs[i] = p.exports.lookup(THEIRS[i]) ?? 0 }
     f.upsampler = p.exports.lookup(UPSAMPLER) ?? 0
     f.host = p.host
+    f.own_thread = thread
+    f.own_allows = allows
     f.render = host.address_of(host.at<host.Host>(p.host).read(), RENDER)
     host.at<Fixed>(a.address).write(f)
 }
@@ -178,11 +184,11 @@ pub fn functions(a: Audio, call: u64, render: u64) -> Vec<host.Function> {
 
 /// A call by the program. `x` is the address of its registers.
 @derive(Copy)
-struct Call { f: Fixed, guest: u64, host: host.Host, x: u64, function: u64 }
+struct Call { f: Fixed, guest: u64, host: host.Host, x: u64, address: u64, function: u64 }
 
 fn call_at(ctx: u64, guest: u64, data: u64) -> Call needs { std.Unsafe } {
     let address = host.align_down(data, image.HOST_PAGE)
-    Call { f: host.at<Fixed>(address).read(), guest, host: host.host_of(guest), x: ctx, function: data - address }
+    Call { f: host.at<Fixed>(address).read(), guest, host: host.host_of(guest), x: ctx, address, function: data - address }
 }
 
 /// `data` is the address of the `Fixed`, plus the function's place in `CALLS`.
@@ -274,10 +280,10 @@ fn Call.say(c: Call, text: str) needs { host.Native } { host.say(c.host, "audio:
 
 /// Said the first time only.
 @derive(Copy)
-enum Once { BadPointer, NoResult, NoSink, BadFrame, OwnRenderer, Upsampler, NoOpus, NoEvent, Undersized }
+enum Once { BadPointer, NoResult, NoSink, BadFrame, OwnRenderer, Upsampler, NoOpus, NoEvent, Undersized, Effect, Format, Splitter }
 
 fn Call.once(c: Call, what: Once, text: str) needs { host.Native } {
-    let n: u64 = match what { .BadPointer => 0, .NoResult => 1, .NoSink => 2, .BadFrame => 3, .OwnRenderer => 4, .Upsampler => 5, .NoOpus => 6, .NoEvent => 7, .Undersized => 8 }
+    let n: u64 = match what { .BadPointer => 0, .NoResult => 1, .NoSink => 2, .BadFrame => 3, .OwnRenderer => 4, .Upsampler => 5, .NoOpus => 6, .NoEvent => 7, .Undersized => 8, .Effect => 9, .Format => 10, .Splitter => 11 }
     let told = host.at<u8>(c.f.told + n)
     if told.read() != 0 { return }
     told.write(1)

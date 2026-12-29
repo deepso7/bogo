@@ -1,0 +1,94 @@
+/// The messages of `audren:u`, which an SDK sends that leaves sound to the console. What they do is in
+/// `switch.audio`.
+///
+/// The commands and what goes with each are from Ryujinx (src/Ryujinx.Horizon/Audio and
+/// src/Ryujinx.HLE/HOS/Services/Audio), see NOTICE, and were compared with the SDK 0.12.14.
+namespace switch.sdk
+
+const RENDERER_SERVICE: str = "audren:u"
+
+/// Module 153: what the program wants can't be done, and there is no room for another renderer.
+priv const BAD_ARGUMENT: u32 = 2 << 9 | 153
+priv const TOO_MANY: u32 = 8 << 9 | 153
+/// Module 10: no such command.
+priv const NO_COMMAND: u32 = 221 << 9 | 10
+
+/// bogo can't answer what the program asks: the log says so, and the SDK gets an error.
+fn Call.not_understood(c: Call, what: str) -> u64 needs { host.Native } {
+    c.once("the program sends the console's sound renderer $what")
+    INVALID_HANDLE
+}
+
+/// A request to a session of kind `kind`. The program can write to the `room` bytes at `at`, where the answer
+/// goes too.
+fn Call.ask_renderer(c: Call, kind: u8, at: u64, room: u64) -> u64 needs { host.Native } {
+    let reply = try { c.renderer_reply(kind, switch.services.read_request(host.read_bytes(at, room), false, at)?)? } catch { switch.services.Refused { why } => return c.not_understood(why) }
+    let answer = reply.bytes(false)
+    if answer.len() > room { return c.not_understood("a message without room for the answer") }
+    let _ = host.C.copy_in(at, answer)
+    SUCCESS
+}
+
+priv fn Call.renderer_reply(c: Call, kind: u8, r: switch.services.Request) -> switch.services.Reply needs { host.Native } fails { switch.services.Refused } {
+    let reply = match r.action {
+        .Control => c.control_renderer(kind, r)
+        .Command => if kind == RENDERERS { c.command_manager(r)? } else { c.command_renderer((kind - RENDERER).to_u64(), r)? }
+        .CloseSession | .CloseObject => switch.services.Reply {}
+    }
+    if reply.result == NO_COMMAND { let _ = c.not_understood("command ${r.command}, which bogo doesn't know") }
+    reply
+}
+
+priv fn number_reply(v: u64, size: u64) -> switch.services.Reply {
+    let data: Vec<u8> = []
+    for i in 0..size { data.push((v >> i * 8 & 0xFF).to_u8()) }
+    switch.services.Reply { data }
+}
+
+/// To the session itself: a copy of it, and how much it takes by pointer, which is nothing.
+priv fn Call.control_renderer(c: Call, kind: u8, r: switch.services.Request) -> switch.services.Reply needs { host.Native } {
+    match r.command {
+        2 | 4 => if c.take_session(kind) is .Some(handle) { switch.services.Reply { moves: [handle] } } else { switch.services.Reply { result: TOO_MANY } }
+        3 => number_reply(0, 2)
+        _ => switch.services.Reply { result: NO_COMMAND }
+    }
+}
+
+/// The parameter of commands 0 and 1.
+priv fn parameter_of(r: switch.services.Request) -> [u32; 13] fails { switch.services.Refused } {
+    let p: [u32; 13] = [0; 13]
+    for i in 0..13u64 { p[i] = r.word(i * 4)? }
+    p
+}
+
+priv fn Call.command_manager(c: Call, r: switch.services.Request) -> switch.services.Reply needs { host.Native } fails { switch.services.Refused } {
+    match r.command {
+        0 => {
+            let p = parameter_of(r)?
+            let .Some(i) = switch.audio.open_service(c.s.audio, c.guest, p) else { return switch.services.Reply { result: BAD_ARGUMENT } }
+            if c.take_session(RENDERER + i.to_u8()) is .Some(handle) { switch.services.Reply { moves: [handle] } } else { switch.services.Reply { result: TOO_MANY } }
+        }
+        1 => {
+            let size = switch.audio.service_size(parameter_of(r)?)
+            if size == 0 { switch.services.Reply { result: BAD_ARGUMENT } } else { number_reply(size, 8) }
+        }
+        _ => switch.services.Reply { result: NO_COMMAND }
+    }
+}
+
+priv fn Call.command_renderer(c: Call, i: u64, r: switch.services.Request) -> switch.services.Reply needs { host.Native } fails { switch.services.Refused } {
+    match r.command {
+        4 | 10 => {
+            let (input, output) = (r.input(0)?, r.output(0)?)
+            if !host.can_read(c.guest, input.at, input.size) || !host.can_write(c.guest, output.at, output.size) { return switch.services.Reply { result: BAD_ARGUMENT } }
+            switch.services.Reply { result: switch.audio.update_service(c.s.audio, i, input.at, input.size, output.at, output.size) ?? BAD_ARGUMENT }
+        }
+        // Start and stop: `switch.audio` has seen the program's call.
+        5 | 6 => switch.services.Reply {}
+        8 => {
+            switch.audio.set_service_limit(c.s.audio, i, r.word(0)?)
+            switch.services.Reply {}
+        }
+        _ => if switch.audio.service_number(c.s.audio, i, r.command) is .Some(v) { number_reply(v.to_u64(), 4) } else { switch.services.Reply { result: NO_COMMAND } }
+    }
+}

@@ -1,0 +1,175 @@
+/// A renderer of bogo's own, for a program whose SDK leaves that to the console. The SDK does what it always
+/// does: it writes down what the program wants, connects to the service `audren:u` and sends it messages.
+/// `switch.sdk` reads them, and calls the functions here. What is heard is made by `switch.audren`.
+///
+/// The thread is one of the host's, because the program's memory for the renderer belongs to the service as
+/// long as it is open. So is the lock, which nobody holds while the program's code runs.
+///
+/// What the service's commands mean is from Ryujinx (src/Ryujinx.HLE/HOS/Services/Audio/AudioRenderer), see
+/// NOTICE.
+namespace switch.audio
+
+/// Whether the SDK can't render itself, and asks a service.
+fn Fixed.needs_service(f: Fixed) -> bool { f.theirs[EXECUTE] == 0 && f.theirs[OPEN] != 0 }
+
+/// What the program passed as its `AudioRendererParameter`, with every number where SDKs since 8 have it. In
+/// older ones the revision comes two places earlier, and there is nothing behind it.
+fn in_new_places(p: [u32; 13]) -> [u32; 16] {
+    let out: [u32; 16] = [0; 16]
+    for i in 0..11u64 { out[i] = p[i] }
+    out[REVISION_WORDS[0]] = p[12]
+    out
+}
+
+/// Opens it in the SDK, which comes back to `open_service` before this is over. Answers what went wrong, or "".
+fn Call.open_own(c: Call, i: u64, mut r: Renderer, parameter: u64, work: u64, size: u64) -> str needs { host.Native } {
+    r.opener = host.thread_of(c.guest) + 1
+    c.set_place(i, r)
+    let result = c.theirs(OPEN, [c.arg(0), parameter, work, size]) & 0xFFFF_FFFF
+    r = c.with_table { t =>
+        t.renderers[i].opener = 0
+        t.renderers[i]
+    }
+    let handle = c.get<u64>(c.arg(0)) ?? 0
+    if result == SUCCESS && r.core != 0 {
+        r.handle = [handle, 0]
+        return ""
+    }
+    if result == SUCCESS { let _ = c.theirs(CLOSE, [handle]) }
+    free_core(mut r)
+    if result == SUCCESS { "its SDK asks for it in a way that bogo doesn't know" } else { "its SDK can't open the console's, with ${host.hex(result)}" }
+}
+
+fn free_core(mut r: Renderer) needs { host.C, std.Unsafe } {
+    if r.core != 0 { switch.audren.close(r.core) }
+    r.core = 0
+}
+
+/// Answers what went wrong, or "".
+fn Call.start_own_thread(c: Call, i: u64, r: Renderer) -> str needs { host.Native } {
+    locked(c.f.line, { => start_place(c.f.line, i) })
+    let id: u64 = 0
+    if host.C.pthread_create(mut id, 0, std.ffi.CFn.from_raw(c.f.own_thread), c.address + i) == 0 {
+        host.at<u64>(r.own + OWN_THREAD).write(id)
+        return ""
+    }
+    locked(c.f.line, { => end_place(c.f.line, c.host.clock, i) })
+    "there is no thread for it"
+}
+
+/// `data` is the address of the `Fixed`, plus the renderer's number.
+@c_fn("bogo_audio_own_thread")
+priv fn own_thread(data: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        let address = host.align_down(data, image.HOST_PAGE)
+        let f = host.at<Fixed>(address).read()
+        // Nothing here calls the program.
+        Call { f, guest: 0, host: host.at<host.Host>(f.host).read(), x: 0, address, function: 0 }.run_renderer(data - address)
+    } }
+    0
+}
+
+/// See `switch.audren.open`. `data` is the address of the `Host`.
+@c_fn("bogo_audio_allows")
+priv fn own_allows(data: u64, at: u64, size: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { host.Call } {
+        if host.guest_allows(host.at<host.Host>(data).read(), at, size & (1 << 56) - 1, (size >> 56).to_u32()) { 1 } else { 0 }
+    } }
+}
+
+/// Makes the next frame, as 240 pairs of numbers.
+fn Call.render_own(c: Call, r: Renderer, to: u64) needs { host.Native } {
+    if r.known.rate == 48000 { switch.audren.render(r.core, to) } else {
+        switch.audren.render(r.core, r.own + OWN_LOW + BEFORE_BYTES)
+        resample(r.own + OWN_WEIGHTS, r.own + OWN_LOW, r.known.samples.to_u64(), to)
+    }
+    let strange = switch.audren.take_strange(r.core)
+    if strange & switch.audren.STRANGE_EFFECT != 0 { c.once(.Effect, "the program uses an effect that bogo's renderer doesn't have. The sound goes past it") }
+    if strange & switch.audren.STRANGE_FORMAT != 0 { c.once(.Format, "a voice has samples in a form that bogo's renderer doesn't know, and is silent") }
+    if strange & switch.audren.STRANGE_SPLITTER != 0 { c.once(.Splitter, "a voice goes to a splitter, which bogo's renderer doesn't have, and is silent") }
+}
+
+// The service
+
+/// Whether bogo answers for `audren:u`. Otherwise the SDK renders, and nobody asks for the service.
+pub fn has_service(a: Audio) -> bool needs { std.Unsafe } { host.at<Fixed>(a.address).read().needs_service() }
+
+/// How much memory a program has to set aside, or 0 if bogo can't tell. `p` is the parameter as it is sent.
+pub fn service_size(p: [u32; 13]) -> u64 {
+    let all = in_new_places(p)
+    if problem_with(all) is .Some(_) { 0 } else { system_size(all) ?? 0 }
+}
+
+/// The service opens a renderer. Answers its number, or `.None` if the program doesn't come from
+/// `OpenAudioRenderer`, or bogo can't do what it wants; then the log says why.
+pub fn open_service(a: Audio, guest: u64, p: [u32; 13]) -> Option<u64> needs { host.Native } {
+    let f = host.at<Fixed>(a.address).read()
+    let c = Call { f, guest, host: host.host_of(guest), x: 0, address: a.address, function: 0 }
+    if switch.audren.problem_with(p) is .Some(problem) {
+        c.say("bogo's renderer can't do what the program wants: its AudioRendererParameter $problem")
+        return .None
+    }
+    let core = switch.audren.open(p, f.own_allows, f.host) ?? return .None
+    let found = c.with_table { t =>
+        for i in 0..MAX_RENDERERS {
+            let r = t.renderers[i]
+            if r.kind != BUSY || r.opener != host.thread_of(guest) + 1 || r.core != 0 { continue }
+            t.renderers[i].core = core
+            t.renderers[i].known = Known { from: 0, to: 0, rate: p[RATE_WORD], samples: p[SAMPLES_WORD], channels: p[CHANNELS_WORD] }
+            return .Some(i)
+        }
+        .None
+    }
+    if found is .None {
+        switch.audren.close(core)
+        c.say("the program opens a renderer by a way that bogo doesn't know")
+    }
+    found
+}
+
+/// The renderer with this number, if the service has one.
+priv fn own_at(f: Fixed, i: u64) -> Option<Renderer> needs { host.C, std.Unsafe } {
+    if i >= MAX_RENDERERS { return .None }
+    let _ = host.C.mutex_lock(f.lock)
+    let r = host.at<Table>(f.table).read().renderers[i]
+    let _ = host.C.mutex_unlock(f.lock)
+    if r.core == 0 { .None } else { .Some(r) }
+}
+
+/// Command 4: takes `size` bytes of what the program wants from `input`, and writes the answer to the `room`
+/// bytes at `output`. The caller has checked both. Answers a result, or `.None` without such a renderer.
+pub fn update_service(a: Audio, i: u64, input: u64, size: u64, output: u64, room: u64) -> Option<u32> needs { host.Native } {
+    let f = host.at<Fixed>(a.address).read()
+    let r = own_at(f, i)?
+    let _ = host.C.mutex_lock(r.own + OWN_LOCK)
+    let s = shared_of(r).read()
+    let result = switch.audren.update(r.core, s.started != 0, input, size, output, room)
+    if result == 0 {
+        shared_of(r).write(Shared { updated: 1, ..s })
+        if r.event != 0 { let _ = host.clear_signal(host.at<host.Host>(f.host).read(), r.event) }
+    }
+    let _ = host.C.mutex_unlock(r.own + OWN_LOCK)
+    .Some(result)
+}
+
+/// Commands 0, 1, 2, 3 and 9: samples a second and in a frame, buffers, the state, and the limit for a frame's
+/// time.
+pub fn service_number(a: Audio, i: u64, command: u32) -> Option<u32> needs { host.C, std.Unsafe } {
+    let r = own_at(host.at<Fixed>(a.address).read(), i)?
+    match command {
+        0 => .Some(switch.audren.rate_of(r.core))
+        1 => .Some(switch.audren.samples_of(r.core))
+        2 => .Some(switch.audren.buffers_of(r.core))
+        3 => .Some(if shared_of(r).read().started != 0 { 0 } else { 1 })
+        9 => .Some(switch.audren.limit_of(r.core))
+        _ => .None
+    }
+}
+
+/// Command 8. Voices are never dropped, so it is only remembered.
+pub fn set_service_limit(a: Audio, i: u64, limit: u32) needs { host.C, std.Unsafe } {
+    let r = own_at(host.at<Fixed>(a.address).read(), i) ?? return
+    let _ = host.C.mutex_lock(r.own + OWN_LOCK)
+    switch.audren.set_limit(r.core, limit)
+    let _ = host.C.mutex_unlock(r.own + OWN_LOCK)
+}

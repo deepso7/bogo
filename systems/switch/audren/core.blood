@@ -43,8 +43,10 @@ struct Core {
     unused: u32
     /// Frames ever made.
     frames: u64
-    /// `(data, address, size | permission << 56)`: whether the program may use this memory.
-    allows: u64
+    /// The only way to the program's memory, which the program may free at any moment:
+    /// `(data, address, own, size | permission << 56)` answers whether the program may use it, and unless
+    /// `own` is 0 copies from there to `own`, or from `own` if the permission is to write.
+    reach: u64
     data: u64
     // Addresses.
     voices_at: u64
@@ -68,6 +70,8 @@ struct Core {
     /// Decoded samples.
     decoded_at: u64
     /// An update and its answer.
+    /// What was last copied from the program's memory, or goes there next.
+    copied_at: u64
     input_at: u64
     output_at: u64
     /// Up to here.
@@ -206,6 +210,8 @@ const CIRCULAR: u32 = 2
 
 /// Room for decoded samples, like the console's: a voice that needs more in a frame is silent.
 const MOST_DECODED: u64 = 0x3F00
+/// As much of a voice with the most channels, in the largest format.
+priv const MOST_COPIED: u64 = MOST_DECODED * MAX_CHANNELS * 4
 
 /// What is wrong with a program's parameter, if bogo can't render that.
 pub fn problem_with(p: [u32]) -> Option<str> {
@@ -219,14 +225,14 @@ pub fn problem_with(p: [u32]) -> Option<str> {
     .None
 }
 
-/// A new renderer, or an error if there is no memory. `p` has no problem. `allows` is the address of a C
-/// function, see `Core.allows`, that gets `data` first.
-pub fn open(p: [u32], allows: u64, data: u64) -> u64 needs { host.C, std.Unsafe } fails { host.Error } {
+/// A new renderer, or an error if there is no memory. `p` has no problem. `reach` is the address of a C
+/// function, see `Core.reach`, that gets `data` first.
+pub fn open(p: [u32], reach: u64, data: u64) -> u64 needs { host.C, std.Unsafe } fails { host.Error } {
     let (samples, buffers, mixes, voices, sinks, effects) = (p[1].to_u64(), p[2].to_u64(), p[3].to_u64() + 1, p[4].to_u64(), p[5].to_u64(), p[6].to_u64())
     let c = Core {
         rate: p[0], samples: p[1], buffers: p[2], mixes: p[3] + 1, voices: p[4], sinks: p[5], effects: p[6], revision: (p[REVISION_WORD] >> 24) - 0x30, revision_name: p[REVISION_WORD]
-        strange: 0, limit: 100, unused: 0, frames: 0, allows, data, voices_at: 0, channels_at: 0, states_at: 0, mixes_at: 0, offsets_at: 0, sorted_at: 0, sorted: 0, order_at: 0
-        effects_at: 0, sinks_at: 0, buffers_at: 0, fading_at: 0, decoded_at: 0, input_at: 0, output_at: 0, end: 0
+        strange: 0, limit: 100, unused: 0, frames: 0, reach, data, voices_at: 0, channels_at: 0, states_at: 0, mixes_at: 0, offsets_at: 0, sorted_at: 0, sorted: 0, order_at: 0
+        effects_at: 0, sinks_at: 0, buffers_at: 0, fading_at: 0, decoded_at: 0, copied_at: 0, input_at: 0, output_at: 0, end: 0
     }
     // The first time only to see how much it is.
     let size = c.place(0, samples, buffers, mixes, voices, sinks, effects)
@@ -241,7 +247,7 @@ pub fn open(p: [u32], allows: u64, data: u64) -> u64 needs { host.C, std.Unsafe 
 priv fn Core.place(mut c: Core, at: u64, samples: u64, buffers: u64, mixes: u64, voices: u64, sinks: u64, effects: u64) -> u64 {
     let next = at + std.mem.size_of<Core>()
     let take = [voices * std.mem.size_of<Voice>(), voices * std.mem.size_of<Channel>(), voices * std.mem.size_of<Progress>(), mixes * MIX_BYTES, mixes * 4, mixes * 4, mixes * effects * 4
-        effects * std.mem.size_of<Effect>(), sinks * std.mem.size_of<Sink>(), (buffers + 1) * samples * 4, buffers * 4, MOST_DECODED * 2, input_bytes(voices, mixes, sinks, effects), output_bytes(voices, sinks, effects)]
+        effects * std.mem.size_of<Effect>(), sinks * std.mem.size_of<Sink>(), (buffers + 1) * samples * 4, buffers * 4, MOST_DECODED * 2, MOST_COPIED, input_bytes(voices, mixes, sinks, effects), output_bytes(voices, sinks, effects)]
     let where: Vec<u64> = []
     for bytes in take {
         next = image.align_up(next, 64)
@@ -260,8 +266,9 @@ priv fn Core.place(mut c: Core, at: u64, samples: u64, buffers: u64, mixes: u64,
     c.buffers_at = where[9]
     c.fading_at = where[10]
     c.decoded_at = where[11]
-    c.input_at = where[12]
-    c.output_at = where[13]
+    c.copied_at = where[12]
+    c.input_at = where[13]
+    c.output_at = where[14]
     c.end = next
     next - at
 }
@@ -282,11 +289,25 @@ pub fn buffers_of(core: u64) -> u32 needs { std.Unsafe } { host.at<Core>(core).r
 pub fn limit_of(core: u64) -> u32 needs { std.Unsafe } { host.at<Core>(core).read().limit }
 pub fn set_limit(core: u64, limit: u32) needs { std.Unsafe } { host.at<Core>(core).write(Core { limit, ..host.at<Core>(core).read() }) }
 
-/// Whether the program itself could read this memory, or also write to it.
-fn Core.allows(c: Core, at: u64, size: u64, writes: bool) -> bool needs { host.Call } {
+/// Whether the program itself could read this memory now, or also write to it.
+fn Core.allows(c: Core, at: u64, size: u64, writes: bool) -> bool needs { host.Call } { c.touch(at, 0, size, writes) }
+
+/// Copies from the program's memory. False if the program can't read all of it.
+fn Core.fetch(c: Core, at: u64, own: u64, size: u64) -> bool needs { host.Call } { c.touch(at, own, size, false) }
+
+/// Copies to the program's memory. False if the program can't write to all of it.
+fn Core.store(c: Core, at: u64, own: u64, size: u64) -> bool needs { host.Call } { c.touch(at, own, size, true) }
+
+priv fn Core.touch(c: Core, at: u64, own: u64, size: u64, writes: bool) -> bool needs { host.Call } {
     if at == 0 || size == 0 || size >= host.ADDRESS_END || at >= host.ADDRESS_END { return false }
     let permission = if writes { host.READ_WRITE } else { host.READ }
-    host.Call.call(c.allows, c.data, at, size | permission.to_u64() << 56) != 0
+    host.Call.call4(c.reach, c.data, at, own, size | permission.to_u64() << 56) != 0
+}
+
+/// The same for `size` bytes of a ring that has `room`, from `place` on. `size` isn't more than `room`.
+fn Core.touch_ring(c: Core, ring: u64, room: u64, place: u64, own: u64, size: u64, writes: bool) -> bool needs { host.Call } {
+    let straight = std.num.min(size, room - place)
+    (straight == 0 || c.touch(ring + place, own, straight, writes)) && (straight == size || c.touch(ring, own + straight, size - straight, writes))
 }
 
 // Short names for what is read and written everywhere.

@@ -258,8 +258,8 @@ priv fn Core.read_waves(c: Core, v: Voice, channel: u64, mut p: Progress, wanted
         let i = p.wave.to_u64()
         if p.ready[i] == 0 { break }
         let w = v.wave[i]
-        if p.offset == 0 && w.context != 0 && c.allows(w.context, CONTEXT_BYTES, false) {
-            let from = host.at<i16>(w.context)
+        if p.offset == 0 && w.context != 0 && c.fetch(w.context, c.copied_at, CONTEXT_BYTES) {
+            let from = host.at<i16>(c.copied_at)
             p.scale = from.read().to_u32() & 0xFF
             p.before = [from.read_at(1).to_i32(), from.read_at(2).to_i32()]
         }
@@ -295,25 +295,29 @@ priv fn Core.read_wave(c: Core, v: Voice, w: Wave, channel: u64, mut p: Progress
     let (channels, out) = (v.channels.to_u64(), host.at<i16>(to))
     let size: u64 = if v.format == FLOAT { 4 } else { 2 }
     let from = w.at + first * channels * size
-    if v.format != FLOAT && v.format != PCM16 || from % size != 0 || !c.allows(from, count * channels * size, false) { return 0 }
+    if v.format != FLOAT && v.format != PCM16 || !c.fetch(from, c.copied_at, count * channels * size) { return 0 }
     if v.format == FLOAT {
-        let floats = host.at<f32>(from)
+        let floats = host.at<f32>(c.copied_at)
         for i in 0..count { out.write_at(i, std.num.max(std.num.min(floats.read_at(i * channels + channel) * 32767.0, 32767.0), -32768.0).to_i16()) }
         return count
     }
-    let numbers = host.at<i16>(from)
+    let numbers = host.at<i16>(c.copied_at)
     for i in 0..count { out.write_at(i, numbers.read_at(i * channels + channel)) }
     count
 }
+
+/// 16 pairs of coefficients: a scale can't name more.
+priv const MOST_TABLE: u64 = 64
 
 /// Nintendo's ADPCM: eight bytes for 14 samples. The first byte has a scale and which two of the voice's
 /// coefficients to use; then four bits a sample.
 priv fn Core.read_adpcm(c: Core, v: Voice, w: Wave, mut p: Progress, first: u64, count: u64, to: u64) -> u64 needs { host.Call, std.Unsafe } {
     let from = w.at + first / 14 * 8
     let end = w.at + bytes_for(ADPCM, (first + count).to_u32())
-    if !c.allows(from, end - from, false) || !c.allows(v.table, v.table_size, false) || v.table % 2 != 0 { return 0 }
-    let (bytes, out, table) = (host.at<u8>(from), host.at<i16>(to), host.at<i16>(v.table))
-    let numbers = v.table_size / 2
+    let table_size = std.num.min(v.table_size, MOST_TABLE)
+    if !c.fetch(v.table, c.copied_at, table_size) || !c.fetch(from, c.copied_at + MOST_TABLE, end - from) { return 0 }
+    let (bytes, out, table) = (host.at<u8>(c.copied_at + MOST_TABLE), host.at<i16>(to), host.at<i16>(c.copied_at))
+    let numbers = table_size / 2
     let (scale, one, two) = (p.scale, p.before[0].to_i64(), p.before[1].to_i64())
     let (a, b) = coefficients(table, numbers, scale)
     // The place in half bytes, behind the group's first byte.

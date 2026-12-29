@@ -83,10 +83,12 @@ priv fn Core.aux(c: Core, e: Effect, first: u64, count: u64) needs { host.C, hos
     let (room, channels, samples) = (e.own[AUX_ROOM].to_u64(), std.num.min(e.own[AUX_CHANNELS].to_u64(), MAX_BUFFERS), c.samples.to_u64())
     let size = AUX_HEADER + room * 4
     if !c.allows(send, size, true) || !c.allows(back, size, true) { return }
+    let own = c.copied_at
     if e.is_on == 0 {
+        host.at<u64>(own).write(0)
         for ring in [send, back] {
-            host.at<u64>(ring + RING_OWN + RING_READ).write(0)
-            put(ring + RING_OWN + RING_SUM, 0)
+            let _ = c.store(ring + RING_OWN + RING_READ, own, 8)
+            let _ = c.store(ring + RING_OWN + RING_SUM, own, 4)
         }
         for k in 0..channels {
             let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
@@ -94,20 +96,29 @@ priv fn Core.aux(c: Core, e: Effect, first: u64, count: u64) needs { host.C, hos
         }
         return
     }
-    let (written, read) = (word(send + RING_OWN + RING_WRITTEN).to_u64(), word(back + RING_OWN + RING_READ).to_u64())
-    if room == 0 || written > room || read > room || channels * samples > room { return }
+    if !c.fetch(send + RING_OWN + RING_WRITTEN, own, 4) || !c.fetch(back + RING_OWN + RING_READ, own + 4, 4) { return }
+    let (written, read, all) = (word(own).to_u64(), word(own + 4).to_u64(), channels * samples)
+    if all == 0 || written > room || read > room || all > room { return }
+    // First what comes back, then what goes out.
+    let (coming, going) = (own, own + all * 4)
+    if !c.touch_ring(back + AUX_HEADER, room * 4, read * 4, coming, all * 4, false) { return }
+    let _ = host.C.set(going, 0, all * 4)
     for k in 0..channels {
         let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
         if from >= count || to >= count { continue }
         let (source, target) = (host.at<f32>(c.buffer_at(first + from)), host.at<f32>(c.buffer_at(first + to)))
-        let (out, back_in) = (host.at<i32>(send + AUX_HEADER), host.at<i32>(back + AUX_HEADER))
+        let (out, back_in) = (host.at<i32>(going), host.at<i32>(coming))
         for i in 0..samples {
-            out.write_at((written + k * samples + i) % room, source.read_at(i).to_i32())
-            target.write_at(i, back_in.read_at((read + k * samples + i) % room).to_f32())
+            out.write_at(k * samples + i, source.read_at(i).to_i32())
+            target.write_at(i, back_in.read_at(k * samples + i).to_f32())
         }
     }
-    put(send + RING_OWN + RING_WRITTEN, ((written + channels * samples) % room).to_u32())
-    put(back + RING_OWN + RING_READ, ((read + channels * samples) % room).to_u32())
+    let _ = c.touch_ring(send + AUX_HEADER, room * 4, written * 4, going, all * 4, true)
+    // The program may read what lies before this place, so it goes last.
+    put(own, ((written + all) % room).to_u32())
+    put(own + 4, ((read + all) % room).to_u32())
+    let _ = c.store(send + RING_OWN + RING_WRITTEN, own, 4)
+    let _ = c.store(back + RING_OWN + RING_READ, own + 4, 4)
 }
 
 /// The numbers of the buffers are bytes: 24 to take from, then 24 to put into.
@@ -160,15 +171,19 @@ priv fn Core.add_side(c: Core, input: u64, first: u64, count: u64, volume: f32, 
 priv fn Core.ring(c: Core, at: u64, s: Sink, first: u64, count: u64) needs { host.Call, std.Unsafe } {
     let (ring, size, samples) = (s.own[0].to_u64() | s.own[1].to_u64() << 32, s.own[RING_SIZE].to_u64(), c.samples.to_u64())
     let channels = std.num.min(s.own[RING_CHANNELS].to_u64(), MAX_CHANNELS)
-    if size < channels * samples * 2 || !c.allows(ring, size, true) { return }
-    let (out, room, next) = (host.at<i16>(ring), size / 2, s.next.to_u64() / 2)
+    let bytes = channels * samples * 2
+    if bytes == 0 || size < bytes { return }
+    let (out, room) = (host.at<i16>(c.copied_at), size / 2 * 2)
+    // The ring may be a smaller one than in the last frame.
+    let next = s.next.to_u64() % room
     for k in 0..channels {
         let input = sink_input(s, RING_INPUTS, k)
         for i in 0..samples {
             let v = if input < count { host.at<f32>(c.buffer_at(first + input)).read_at(i) } else { 0.0 }
-            out.write_at((next + k * samples + i) % room, std.num.max(std.num.min(v, 32767.0), -32768.0).to_i16())
+            out.write_at(k * samples + i, std.num.max(std.num.min(v, 32767.0), -32768.0).to_i16())
         }
     }
-    let after = ((next + channels * samples) % room * 2).to_u32()
+    if !c.touch_ring(ring, room, next, c.copied_at, bytes, true) { return }
+    let after = ((next + bytes) % room).to_u32()
     host.at<Sink>(at).write(Sink { next: after, next_before: s.next, written: s.next_before, ..s })
 }

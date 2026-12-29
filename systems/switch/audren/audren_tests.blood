@@ -1,19 +1,24 @@
 /// A made-up program: it writes updates the way the SDK does, and knows what must come back.
 namespace switch.audren
 
-/// The memory that the program has: from, to, and how often it was asked for.
-@c_fn("bogo_audren_test_allows")
-priv fn test_allows(data: u64, at: u64, size: u64) -> u64 {
-    provide { std.Unsafe } {
-        let n = size & (1 << 56) - 1
-        host.at<u64>(data).write_at(2, long(data + 16) + 1)
-        if at >= long(data) && at + n <= long(data + 8) { 1 } else { 0 }
+/// See `Core.reach`. `data` has where the program's memory begins and ends. And if there is a third number, the
+/// memory from there on is gone whenever this isn't running.
+@c_fn("bogo_audren_test_reach")
+priv fn test_reach(data: u64, at: u64, own: u64, size: u64) -> u64 {
+    provide { host.C, std.Unsafe } {
+        let (bytes, writes, shut) = (size & (1 << 56) - 1, (size >> 56).to_u32() == host.READ_WRITE, long(data + 16))
+        if at < long(data) || at + bytes > long(data + 8) { return 0 }
+        if own == 0 { return 1 }
+        if shut != 0 { let _ = host.C.mprotect(shut, PROGRAM_BYTES, host.READ_WRITE) }
+        let _ = if writes { host.C.copy(at, own, bytes) } else { host.C.copy(own, at, bytes) }
+        if shut != 0 { let _ = host.C.mprotect(shut, PROGRAM_BYTES, host.PROT_NONE) }
+        1
     }
 }
 
-priv shareable extern service Tests { @c_symbol("bogo_audren_test_allows") fn allows() -> std.ffi.CFn<fn(u64, u64, u64) -> u64> }
+priv shareable extern service Tests { @c_symbol("bogo_audren_test_reach") fn reach() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64> }
 
-priv const PROGRAM_BYTES: u64 = 0x20_0000
+priv const PROGRAM_BYTES: u64 = 0x40_0000
 
 /// Where the program has what it needs, from the start of its memory.
 priv const TABLE: u64 = 0x100
@@ -21,6 +26,8 @@ priv const SOUND: u64 = 0x1000
 priv const SEND: u64 = 0x10_0000
 priv const BACK: u64 = 0x11_0000
 priv const RING: u64 = 0x12_0000
+priv const INPUT: u64 = 0x20_0000
+priv const OUTPUT: u64 = 0x30_0000
 
 priv struct Scene {
     core: u64, words: [u32; 13], guard: u64, memory: u64
@@ -36,10 +43,10 @@ priv fn new_scene(words: [u32; 13]) -> Scene needs { host.C, std.Unsafe, Tests }
     host.at<u64>(guard).write_at(0, memory)
     host.at<u64>(guard).write_at(1, memory + PROGRAM_BYTES)
     assert problem_with(words) is .None
-    let core = open(words, Tests.allows().raw(), guard)?
+    let core = open(words, Tests.reach().raw(), guard)?
     let (voices, effects, mixes) = (words[4].to_u64(), words[6].to_u64(), words[3].to_u64() + 1)
     let size = input_bytes(voices, mixes, 2, effects) - SPLITTER_ROOM
-    let s = Scene { core, words, guard, memory, input: host.allocate(size)?, size, output: host.allocate(0x1_0000)?, answer: output_bytes(voices, 2, effects) - (if words[12] >> 24 >= 0x35 { 0u64 } else { FRAMES_ANSWER }), frame: host.allocate(0x1000)? }
+    let s = Scene { core, words, guard, memory, input: memory + INPUT, size, output: memory + OUTPUT, answer: output_bytes(voices, 2, effects) - (if words[12] >> 24 >= 0x35 { 0u64 } else { FRAMES_ANSWER }), frame: host.allocate(0x1000)? }
     let i = s.input
     for (at, value) in [(0u64, words[12].to_u64()), (BEHAVIOUR, BEHAVIOUR_BYTES), (POOLS, most_pools(voices, effects) * POOL_BYTES), (VOICES, voices * VOICE_BYTES), (CHANNELS, voices * CHANNEL_BYTES), (EFFECTS, effects * EFFECT_BYTES), (MIXES, mixes * MIX_BYTES), (SINKS, 2 * SINK_BYTES), (MEASURE, MEASURE_BYTES), (TOTAL, size), (HEADER_BYTES, words[12].to_u64())] { put(i + at, value.to_u32()) }
     // The final mix has two buffers, and a device plays them.
@@ -534,9 +541,15 @@ test "memory that the program doesn't have is an error, and never read" {
         assert s.send() == OK && s.errors() == 0
         assert near(s.left()[100], 5000, 10)
         // It goes while it plays: silence, and the wave comes back.
-        host.at<u64>(s.guard).write_at(1, s.memory + 16)
+        host.at<u64>(s.guard).write_at(0, s.memory + INPUT)
         assert s.left()[100] == 0 && s.send() == OK && s.played(0) == (240, 1)
-        host.at<u64>(s.guard).write_at(1, s.memory + PROGRAM_BYTES)
+        host.at<u64>(s.guard).write_at(0, s.memory)
+        // The message itself isn't there.
+        for place in [s.memory + INPUT + 1, s.memory + PROGRAM_BYTES] {
+            host.at<u64>(s.guard).write_at(0, place)
+            assert s.send() == BAD_UPDATE
+        }
+        host.at<u64>(s.guard).write_at(0, s.memory)
         // Samples behind the end of the wave's memory.
         s.wave(0, 1, s.memory + SOUND, 100, 0, 51)
         assert s.send() == OK && s.errors() == 1
@@ -742,6 +755,80 @@ test "the cost of a frame" {
             for _ in 0..400u64 { assert s.send() == OK }
             let updates = (host.monotonic() - again) / 400
             assert took < 5_000_000 && updates < 5_000_000
+        }
+    } }
+}
+
+/// What is heard, sent to a ring and written to the program in ten frames that use all the program's memory there
+/// is to use. If `is_shut`, the memory is there only while it is copied.
+priv fn frames_of_all(is_shut: bool) -> Vec<i32> needs { host.C, host.Call, std.Unsafe, Tests } fails { host.Error } {
+    let s = new_scene(parameter(3, 0, 1, 2))?
+    for i in 0..0x4000u64 { put_byte(s.memory + SOUND + i, (i * 37 % 100).to_u8()) }
+    for i in 0..16u64 { host.at<i16>(s.memory + TABLE).write_at(i, 500) }
+    for i in 0..3u64 { s.play(i, [5u8, 2, 6][i], 0.25) }
+    for i in 0..1200u64 { put_float(s.memory + SOUND + 0x4000 + i * 4, 0.1) }
+    s.wave(0, 0, s.memory + SOUND + 0x4000, 4800, 0, 1200, true)
+    s.wave(1, 0, s.memory + SOUND, 0x4000, 0, 700, true)
+    s.wave(2, 0, s.memory + SOUND, 0x4000, 0, 700, true)
+    put_long(s.voice(2) + 72, s.memory + TABLE)
+    put_long(s.voice(2) + 80, 32)
+    put_long(s.voice(2) + 96 + 32, s.memory + TABLE + 64)
+    s.add_aux(0, 0, 1, 1000, [0, 1], [1, 0])
+    let sink = s.sink_place(1)
+    put_byte(sink, 2)
+    put_byte(sink + 1, 1)
+    put_long(sink + 32, s.memory + RING)
+    put(sink + 32 + RING_SIZE * 4, 2000)
+    put(sink + 32 + RING_CHANNELS * 4, 2)
+    put_byte(sink + 32 + RING_INPUTS * 4 + 1, 1)
+    let all: Vec<i32> = []
+    for n in 0..10u64 {
+        // The last ones with the effect off.
+        if n == 7 { put_byte(s.effect(0) + 2, 0) }
+        if is_shut {
+            host.at<u64>(s.guard).write_at(2, s.memory)
+            assert host.C.mprotect(s.memory, PROGRAM_BYTES, host.PROT_NONE) == 0
+        }
+        let result = update(s.core, true, s.input, s.size, s.output, s.answer)
+        render(s.core, s.frame)
+        host.at<u64>(s.guard).write_at(2, 0)
+        assert host.C.mprotect(s.memory, PROGRAM_BYTES, host.READ_WRITE) == 0
+        assert result == OK && s.errors() == 0
+        for i in 0..3u64 {
+            put_byte(s.voice(i) + 8, 0)
+            put_byte(s.voice(i) + 96 + 26, 1)
+        }
+        for i in 0..480u64 { all.push(host.at<i32>(s.frame).read_at(i)) }
+        for i in 0..1040u64 { all.push(host.at<i32>(s.memory + SEND).read_at(i)) }
+        for i in 0..500u64 { all.push(host.at<i32>(s.memory + RING).read_at(i)) }
+        for i in 0..(s.answer / 4) { all.push(host.at<i32>(s.output).read_at(i)) }
+    }
+    all
+}
+
+test "the program's memory is only used while it can't be freed" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        let (open, shut) = (frames_of_all(false)?, frames_of_all(true)?)
+        assert open.len() == shut.len() && open.len() > 20_000
+        for i in 0..open.len() { assert open[i] == shut[i] }
+        // Something is heard, sent to the effect and written to the ring.
+        let last = shut.len() / 10 * 9
+        for (from, to) in [(last, last + 480), (520u64, 1500u64), (last + 1540, last + 2000)] { assert [i for i in from..to if shut[i] != 0].len() > 100 }
+    } }
+}
+
+test "a ring that comes back smaller" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        let s = new_scene(parameter(1, 0, 0))?
+        let at = s.sink_place(1)
+        put_byte(at, 2)
+        put_long(at + 32, s.memory + RING)
+        put(at + 32 + RING_CHANNELS * 4, 1)
+        for (size, is_used) in [(4800u32, 1u8), (4800, 0), (960, 1), (961, 1)] {
+            put_byte(at + 1, is_used)
+            put(at + 32 + RING_SIZE * 4, size)
+            assert s.send() == OK
+            for _ in 0..7u64 { let _ = s.render() }
         }
     } }
 }

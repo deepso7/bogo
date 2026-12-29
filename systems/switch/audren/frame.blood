@@ -1,0 +1,209 @@
+/// One frame: all voices, then the mixes with their effects from the farthest to the final one, then the
+/// sinks.
+///
+/// From Ryujinx (src/Ryujinx.Audio/Renderer/Server/CommandGenerator.cs and the commands in Dsp/Command),
+/// see NOTICE.
+namespace switch.audren
+
+/// Makes the next 5 ms and writes what goes to the device to `to`: for each sample left and right, as numbers
+/// of 32 bits that may be larger than 16 bits allow. There are `samples_of` of them. `fades` says that the renderer
+/// was stopped, and this frame is only for the sound to fade.
+pub fn render(core: u64, to: u64, fades: bool) needs { host.C, host.Call, std.Unsafe } {
+    let c = host.at<Core>(core).read()
+    let _ = host.C.set(c.buffers_at, 0, c.buffers.to_u64() * c.samples.to_u64() * 4)
+    let _ = host.C.set(to, 0, c.samples.to_u64() * 8)
+    c.play_voices()
+    for i in 0..c.sorted { c.mix_down(word(c.sorted_at + i * 4), fades) }
+    c.finish_mix(0, fades)
+    if c.buffers_of_mix(0) is .Some((first, count)) {
+        let volume = float(c.mix_at(0) + MIX_VOLUME)
+        if volume != 1.0 { for i in 0..count { scale(c.buffer_at(first + i), c.samples.to_u64(), volume, volume) } }
+        for i in 0..c.sinks.to_u64() { c.sink(c.sink_at(i), first, count, to) }
+    }
+    if !fades { c.settle_effects() }
+    host.at<Core>(core).write(Core { frames: c.frames + 1, ..c })
+}
+
+/// Works on mix `i`, and adds it to the mix that it goes to.
+priv fn Core.mix_down(c: Core, i: u32, fades: bool) needs { host.C, host.Call, std.Unsafe } {
+    c.finish_mix(i, fades)
+    let at = c.mix_at(i.to_u64())
+    let target = word(at + MIX_TARGET)
+    if target == i { return }
+    let .Some((first, count)) = c.buffers_of_mix(i) else { return }
+    let .Some((to, wide)) = c.buffers_of_mix(target) else { return }
+    let volume = float(at + MIX_VOLUME)
+    for a in 0..count {
+        for b in 0..wide {
+            let v = volume * float(at + MIX_VOLUMES + (a * MAX_BUFFERS + b) * 4)
+            if v != 0.0 { let _ = add_sound(c.buffer_at(first + a), c.buffer_at(to + b), c.samples.to_u64(), v, v) }
+        }
+    }
+}
+
+/// Everything is in the mix. Lets what stopped fade, and applies the effects.
+priv fn Core.finish_mix(c: Core, i: u32, fades: bool) needs { host.C, host.Call, std.Unsafe } {
+    let .Some((first, count)) = c.buffers_of_mix(i) else { return }
+    for k in 0..count { c.fade(first + k) }
+    let effects = c.effects.to_u64()
+    for k in 0..effects {
+        let n = word(c.order_at + (i.to_u64() * effects + k) * 4)
+        if n == 0 { break }
+        let e = host.at<Effect>(c.effect_at(n.to_u64() - 1)).read()
+        // Others let the sound through as it is.
+        if e.kind != AUX { continue }
+        // After a stop nothing touches the rings, as on a console: the program may have been told that they are its own.
+        let exchanged = !fades && e.is_on != 0 && e.has_rings != 0 && c.exchange(e, first, count)
+        if !exchanged { c.pass_by(e, first, count) }
+    }
+}
+
+/// After a frame, no effect that is off has rings any more, also in a mix that isn't used. Otherwise a program that
+/// waits for that could never take it out.
+priv fn Core.settle_effects(c: Core) needs { host.Call, std.Unsafe } {
+    for i in 0..c.effects.to_u64() {
+        let e = host.at<Effect>(c.effect_at(i)).read()
+        if e.is_on == 0 && e.has_rings != 0 { host.at<Effect>(c.effect_at(i)).write(c.let_go(e)) }
+    }
+}
+
+/// The last time that the renderer touches the rings of an Aux effect that is off. A console does it in each frame,
+/// but the program may use the memory for something else as soon as it knows that the effect is off.
+fn Core.let_go(c: Core, e: Effect) -> Effect needs { host.Call, std.Unsafe } {
+    host.at<u64>(c.copied_at).write(0)
+    let (send, back) = aux_places(e)
+    for ring in [send, back] {
+        let _ = c.store(ring + RING_OWN + RING_READ, c.copied_at, 8)
+        let _ = c.store(ring + RING_OWN + RING_SUM, c.copied_at, 4)
+    }
+    Effect { has_rings: 0, ..e }
+}
+
+/// A sound that ends in the middle would click. What it had last goes back to 0 in some milliseconds.
+priv fn Core.fade(c: Core, buffer: u64) needs { std.Unsafe } {
+    let left = float(c.fading_at + buffer * 4)
+    if left == 0.0 { return }
+    let less: f32 = if c.rate == 48000 { 0.962189 } else { 0.943695 }
+    let out = host.at<f32>(c.buffer_at(buffer))
+    for i in 0..c.samples.to_u64() {
+        left *= less
+        out.write_at(i, out.read_at(i) + left)
+    }
+    host.at<f32>(c.fading_at + buffer * 4).write(if left < 0.5 && left > -0.5 { 0.0 } else { left })
+}
+
+// Aux: the program works on the sound itself. The renderer writes to one ring and reads from another, both as
+// numbers of 32 bits, with the samples of one channel after those of the other in each frame.
+
+/// Where the renderer's own part of a ring's header is, and in that how far it has read and written.
+priv const RING_OWN: u64 = 0x40
+priv const RING_READ: u64 = 0
+priv const RING_WRITTEN: u64 = 4
+priv const RING_SUM: u64 = 12
+
+/// Without the rings, the sound goes from the buffers that the effect takes from to those that it puts into.
+priv fn Core.pass_by(c: Core, e: Effect, first: u64, count: u64) needs { host.C, std.Unsafe } {
+    for k in 0..std.num.min(e.own[AUX_CHANNELS].to_u64(), MAX_BUFFERS) {
+        let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
+        if from != to && from < count && to < count { let _ = host.C.copy(c.buffer_at(first + to), c.buffer_at(first + from), c.samples.to_u64() * 4) }
+    }
+}
+
+/// Answers whether it was done. If not, the buffers are as they were.
+priv fn Core.exchange(c: Core, e: Effect, first: u64, count: u64) -> bool needs { host.C, host.Call, std.Unsafe } {
+    let (send, back) = aux_places(e)
+    let (room, channels, samples) = (e.own[AUX_ROOM].to_u64(), std.num.min(e.own[AUX_CHANNELS].to_u64(), MAX_BUFFERS), c.samples.to_u64())
+    let (size, own) = (aux_bytes(e), c.copied_at)
+    if !c.allows(send, size, true) || !c.allows(back, size, true) { return false }
+    if !c.fetch(send + RING_OWN + RING_WRITTEN, own, 4) || !c.fetch(back + RING_OWN + RING_READ, own + 4, 4) { return false }
+    let (written, read, all) = (word(own).to_u64(), word(own + 4).to_u64(), channels * samples)
+    if all == 0 || written > room || read > room || all > room { return false }
+    // First what comes back, then what goes out.
+    let (coming, going) = (own, own + all * 4)
+    if !c.touch_ring(back + AUX_HEADER, room * 4, read * 4, coming, all * 4, false) { return false }
+    let _ = host.C.set(going, 0, all * 4)
+    for k in 0..channels {
+        let (from, to) = (aux_buffer(e, k), aux_buffer(e, MAX_BUFFERS + k))
+        if from >= count || to >= count { continue }
+        let (source, target) = (host.at<f32>(c.buffer_at(first + from)), host.at<f32>(c.buffer_at(first + to)))
+        let (out, back_in) = (host.at<i32>(going), host.at<i32>(coming))
+        for i in 0..samples {
+            out.write_at(k * samples + i, source.read_at(i).to_i32())
+            target.write_at(i, back_in.read_at(k * samples + i).to_f32())
+        }
+    }
+    let _ = c.touch_ring(send + AUX_HEADER, room * 4, written * 4, going, all * 4, true)
+    // The program may read what lies before this place, so it goes last.
+    put(own, ((written + all) % room).to_u32())
+    put(own + 4, ((read + all) % room).to_u32())
+    let _ = c.store(send + RING_OWN + RING_WRITTEN, own, 4)
+    let _ = c.store(back + RING_OWN + RING_READ, own + 4, 4)
+    true
+}
+
+/// The numbers of the buffers are bytes: 24 to take from, then 24 to put into.
+priv fn aux_buffer(e: Effect, k: u64) -> u64 { (e.own[k / 4] >> (k % 4 * 8).to_u32() & 0xFF).to_u64() }
+
+// Sinks
+
+priv fn Core.sink(c: Core, at: u64, first: u64, count: u64, to: u64) needs { host.Call, std.Unsafe } {
+    let s = host.at<Sink>(at).read()
+    if s.is_used == 0 || s.is_lost != 0 { return }
+    if s.kind == DEVICE { c.device(s, first, count, to) }
+    if s.kind == CIRCULAR { c.ring(at, s, first, count) }
+}
+
+priv fn sink_input(s: Sink, from: u64, k: u64) -> u64 { (s.own[from + k / 4] >> (k % 4 * 8).to_u32() & 0xFF).to_u64() }
+
+/// Six channels become two: how much of the front, the centre, the bass and the back.
+priv const SHARES: [f32; 4] = [1.0, 0.707, 0.251, 0.707]
+
+priv fn Core.device(c: Core, s: Sink, first: u64, count: u64, to: u64) needs { std.Unsafe } {
+    let channels = std.num.min(s.own[DEVICE_CHANNELS].to_u64(), MAX_CHANNELS)
+    if channels == 0 { return }
+    for side in 0..2u64 {
+        if channels != 6 {
+            // One channel goes to both sides.
+            c.add_side(sink_input(s, DEVICE_INPUTS, std.num.min(side, channels - 1)), first, count, 1.0, to + side * 4)
+            continue
+        }
+        // The last byte of that word says whether the program brings its own shares.
+        let own = s.own[DEVICE_MIXES] >> 24 != 0
+        for (part, input) in [(0u64, side), (1, 2), (2, 3), (3, 4 + side)] {
+            c.add_side(sink_input(s, DEVICE_INPUTS, input), first, count, if own { std.f32.from_bits(s.own[DEVICE_SHARES + part]) } else { SHARES[part] }, to + side * 4)
+        }
+    }
+}
+
+/// Far more than a sample can be, and little enough that sums fit.
+priv const LOUDEST: f32 = 8_388_607.0
+
+priv fn Core.add_side(c: Core, input: u64, first: u64, count: u64, volume: f32, to: u64) needs { std.Unsafe } {
+    if input >= count { return }
+    let (p, out) = (host.at<f32>(c.buffer_at(first + input)), host.at<i32>(to))
+    for i in 0..c.samples.to_u64() {
+        out.write_at(i * 2, std.i32.saturating_add(out.read_at(i * 2), std.num.max(std.num.min(p.read_at(i) * volume, LOUDEST), -LOUDEST).to_i32()))
+    }
+}
+
+/// Writes the mix to memory that the program reads: the frame of one channel after that of the other, in 16
+/// bits.
+priv fn Core.ring(c: Core, at: u64, s: Sink, first: u64, count: u64) needs { host.Call, std.Unsafe } {
+    let (ring, size, samples) = (ring_place(s), s.own[RING_SIZE].to_u64(), c.samples.to_u64())
+    let channels = std.num.min(s.own[RING_CHANNELS].to_u64(), MAX_CHANNELS)
+    let bytes = channels * samples * 2
+    if bytes == 0 || size < bytes { return }
+    let (out, room) = (host.at<i16>(c.copied_at), size / 2 * 2)
+    // The ring may be a smaller one than in the last frame.
+    let next = s.next.to_u64() % room
+    for k in 0..channels {
+        let input = sink_input(s, RING_INPUTS, k)
+        for i in 0..samples {
+            let v = if input < count { host.at<f32>(c.buffer_at(first + input)).read_at(i) } else { 0.0 }
+            out.write_at(k * samples + i, std.num.max(std.num.min(v, 32767.0), -32768.0).to_i16())
+        }
+    }
+    if !c.touch_ring(ring, room, next, c.copied_at, bytes, true) { return }
+    let after = ((next + bytes) % room).to_u32()
+    host.at<Sink>(at).write(Sink { next: after, next_before: s.next, written: s.next_before, ..s })
+}

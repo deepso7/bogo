@@ -6,6 +6,7 @@ NVN, the Switch's own graphics library, on top of `switch.graphics`. Programs fi
 |---|---|
 | `system.blood` | Starting, how a call arrives, and the log |
 | `calls.blood` | Every function we have, and what it does with its arguments |
+| `version.blood` | The version of NVN that the program expects |
 | `unsupported.blood` | The names of those that do nothing yet |
 | `making.blood` | Devices, pools, textures, samplers and programs |
 | `sparse.blood` | Virtual pools: addresses that get memory later, in pages of other pools |
@@ -21,6 +22,7 @@ NVN, the Switch's own graphics library, on top of `switch.graphics`. Programs fi
 ```blood
 let n = nvn.new_nvn(graphics)?            // a switch.graphics.System
 options.functions = nvn.functions(n)      // for host.Options
+nvn.connect(n, program)                   // once it is loaded
 ```
 
 To add a function, move its name from `UNSUPPORTED` to `Function` and `FUNCTIONS`, and give it a line in a `match`.

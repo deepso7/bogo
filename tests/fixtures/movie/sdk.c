@@ -60,23 +60,22 @@ int find_number(const struct values *v, const char *name, s32 *value) {
 
 #define DECLARE_WORK(result, name, symbol, parameters, arguments) EXPORT result work_##name parameters __asm__("_ZN5movie11DecoderImpl" symbol);
 FUNCTIONS(DECLARE_WORK, u32)
-SDK(void, work_create, "_ZN5movie11DecoderImplC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", u32 *, s32, s32, s32, s32);
+SDK(void, work_create, "_ZN5movie11DecoderImpl" CONSTRUCTOR, u32 *, HOW);
 SDK(void, work_destroy, "_ZN5movie11DecoderImplD1Ev", u32 *);
 
 #define SOUND 0x534f554eu
 static void fail_loudly(void) { call_print((u64)"the Switch's own decoder was used\n", 34, 0, 0), call_break(1, 0, 0, 0); }
 static u32 pass(const u32 *d) { if (*d != SOUND) add_to(&counts.strangers, 1); return 100 + add_to(&counts.passed, 1); }
-NOINLINE void work_create(u32 *d, s32 type, s32 format, s32 mode, s32 priority) {
-    (void)format, (void)mode, (void)priority;
+#pragma clang diagnostic ignored "-Wunused-parameter"
+NOINLINE void work_create(u32 *d, HOW) {
     if (type < 4) fail_loudly();
     *d = SOUND, add_to(&counts.passed, 1);
 }
 NOINLINE void work_destroy(u32 *d) { pass(d), *d = 0; }
 #define WORK(result, name, symbol, parameters, arguments) NOINLINE result work_##name parameters { return pass(d); }
-#pragma clang diagnostic ignored "-Wunused-parameter"
 FUNCTIONS(WORK, u32)
 
-void create(struct decoder *d, s32 type, s32 format, s32 mode, s32 priority) { d->implementation = new_memory(0x200), work_create(d->implementation, type, format, mode, priority); }
+void create(struct decoder *d, HOW) { d->implementation = new_memory(0x200), work_create(d->implementation, HOW_IT_IS); }
 void destroy(struct decoder *d) { work_destroy(d->implementation), delete_memory(d->implementation), d->implementation = 0; }
 #define PASS_ON(result, name, symbol, parameters, arguments) result name parameters { d = ((struct decoder *)d)->implementation; return work_##name arguments; }
 FUNCTIONS(PASS_ON, u32)

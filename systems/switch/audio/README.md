@@ -6,6 +6,7 @@
 |---|---|
 | `audio.blood` | The records, the table of functions, and how a call finds its answer |
 | `renderer.blood` | Opening, updating and closing a renderer, and the thread that renders |
+| `own.blood` | The same for a program whose SDK can't render: `switch.audren` does it |
 | `list.blood` | Finds the finished frame in the SDK's memory |
 | `line.blood` | Mixes everything that plays, in time, and hands it to the machine |
 | `resample.blood` | From 32 kHz to 48 kHz |
@@ -25,6 +26,18 @@
 - **The event** belongs to the program alone. We keep only the handle that signals it. If there can't be one, opening fails, because the program would wait for it forever.
 - **Stopped,** a renderer computes nothing and its event stays silent, as on a Switch. Its voices go on where they were.
 - **The SDK's memory** is freed when the renderer closes or can't open.
+
+## A renderer of bogo's own
+
+An SDK without `ExecuteAudioRendererRendering`, such as 0.12.14, can't be asked. It writes down what the program wants and sends it to the service `audren:u`. bogo answers for that service, but only for such a program: nothing changes for the others.
+
+- **Opening** is passed on to the program's SDK, with the program's own memory. While it is at it, it connects to the service, and the thread it comes on says which renderer is meant.
+- **The program's event** is made by us, as for the others. The SDK opens the renderer without one.
+- **The thread** is one of the host's, and so is the lock: the program's memory belongs to the service while the renderer is open. The pace, the lead, fading and the line in the report are the same.
+- **Updates** come as messages. `switch.sdk` reads them, and `switch.audren` takes them under the lock, which also takes back the event's signal.
+- **Handles** have 8 bytes there, not 16. What is behind one is never touched.
+
+A program that wants what `switch.audren` can't do gets the silent renderer below.
 
 ## In time
 
@@ -48,8 +61,8 @@ If a function is missing, the parameter isn't one we know, or the SDK refuses, t
 
 ## Not there
 
-- SDKs older than 8, whose lists have another form. The log says so.
+- SDKs older than 8 that can render themselves, but whose lists have another form. The log says so. `switch.audren` could do their sound too, but nothing sends it there yet.
 - A program that renders by itself, or records what others play: passed on to its SDK, and not heard.
 - Opus for several streams at once, `nn::codec`'s C++ classes, and the forms new in SDK 21.
 - Sound for more than two loudspeakers. Six channels become two.
-- Homebrew's `audren:u`, which has no SDK to ask.
+- Homebrew's `audren:u`. `switch.audren` could answer it; `switch.services` doesn't use it yet.

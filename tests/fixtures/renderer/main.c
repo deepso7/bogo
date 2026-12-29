@@ -130,6 +130,39 @@ static int asks_later(void) {
     return 1;
 }
 
+static struct ring rings[2] __attribute__((aligned(0x1000)));
+
+// Serves the rings at each frame as a program does that has no more to tell the renderer: `frames` of them.
+static int serves(struct event *frame, u32 frames) {
+    for (u32 i = 0; i < frames; i++) {
+        u32 before = *(volatile u32 *)&rings[0].renderer.written;
+        CHECK(next_frame(frame) && next_frame(frame));
+        CHECK(*(volatile u32 *)&rings[0].renderer.written != before);
+    }
+    return 1;
+}
+
+// An effect that is set up before the start, and no update after it.
+static int without_updates(void) {
+    struct parameter p = usual();
+    struct handle h;
+    struct event frame;
+    struct config c = {.rings = rings, .aux_is_new = 1, .aux_is_on = 1};
+    p.effects = 1;
+    CHECK(open_with_event(&h, &frame, &p, work[0], sizeof work[0]) == 0 && update(h, &c) == 0 && c.aux_answer == 4);
+    CHECK(start_renderer(h) == 0 && serves(&frame, 10));
+    // Stopped, and told that the effect isn't in use.
+    stop_renderer(h);
+    CHECK(update(h, &c) == 0 && c.aux_answer == 4);
+    u32 written = *(volatile u32 *)&rings[0].renderer.written;
+    call_sleep(60 * MILLISECOND, 0, 0, 0), call_reset_signal(frame.reader, 0, 0, 0);
+    CHECK(*(volatile u32 *)&rings[0].renderer.written == written);
+    CHECK(start_renderer(h) == 0 && serves(&frame, 10) && update(h, &c) == 0 && c.aux_answer == 3);
+    close_renderer(h), close_event(&frame);
+    CHECK(sdk_counts()->wrong == 0);
+    return 1;
+}
+
 static int in_silence(void) {
     struct parameter p = usual();
     struct { struct handle h; u64 behind; } o = {.behind = 77};
@@ -157,7 +190,7 @@ EXPORT void nnMain(void) {
     u64 what = bogo_host_argument();
     make_tone();
     if (what == 1) { play_on(); return; }
-    if (what == 2 ? in_silence() : plays(48000) && plays(32000) && again_and_several() && asks_later()) call_print((u64)"renderer: all right\n", 20, 0, 0);
+    if (what == 2 ? in_silence() : plays(48000) && plays(32000) && again_and_several() && asks_later() && without_updates()) call_print((u64)"renderer: all right\n", 20, 0, 0);
 }
 
 HIDDEN int fixture_entry(void) { return 99; }

@@ -6,14 +6,15 @@
 namespace switch.audren
 
 /// Makes the next 5 ms and writes what goes to the device to `to`: for each sample left and right, as numbers
-/// of 32 bits that may be larger than 16 bits allow. There are `samples_of` of them.
-pub fn render(core: u64, to: u64) needs { host.C, host.Call, std.Unsafe } {
+/// of 32 bits that may be larger than 16 bits allow. There are `samples_of` of them. `fades` says that the renderer
+/// was stopped, and this frame is only for the sound to fade.
+pub fn render(core: u64, to: u64, fades: bool) needs { host.C, host.Call, std.Unsafe } {
     let c = host.at<Core>(core).read()
     let _ = host.C.set(c.buffers_at, 0, c.buffers.to_u64() * c.samples.to_u64() * 4)
     let _ = host.C.set(to, 0, c.samples.to_u64() * 8)
     c.play_voices()
-    for i in 0..c.sorted { c.mix_down(word(c.sorted_at + i * 4)) }
-    c.finish_mix(0)
+    for i in 0..c.sorted { c.mix_down(word(c.sorted_at + i * 4), fades) }
+    c.finish_mix(0, fades)
     if c.buffers_of_mix(0) is .Some((first, count)) {
         let volume = float(c.mix_at(0) + MIX_VOLUME)
         if volume != 1.0 { for i in 0..count { scale(c.buffer_at(first + i), c.samples.to_u64(), volume, volume) } }
@@ -24,8 +25,8 @@ pub fn render(core: u64, to: u64) needs { host.C, host.Call, std.Unsafe } {
 }
 
 /// Works on mix `i`, and adds it to the mix that it goes to.
-priv fn Core.mix_down(c: Core, i: u32) needs { host.C, host.Call, std.Unsafe } {
-    c.finish_mix(i)
+priv fn Core.mix_down(c: Core, i: u32, fades: bool) needs { host.C, host.Call, std.Unsafe } {
+    c.finish_mix(i, fades)
     let at = c.mix_at(i.to_u64())
     let target = word(at + MIX_TARGET)
     if target == i { return }
@@ -41,7 +42,7 @@ priv fn Core.mix_down(c: Core, i: u32) needs { host.C, host.Call, std.Unsafe } {
 }
 
 /// Everything is in the mix. Lets what stopped fade, and applies the effects.
-priv fn Core.finish_mix(c: Core, i: u32) needs { host.C, host.Call, std.Unsafe } {
+priv fn Core.finish_mix(c: Core, i: u32, fades: bool) needs { host.C, host.Call, std.Unsafe } {
     let .Some((first, count)) = c.buffers_of_mix(i) else { return }
     for k in 0..count { c.fade(first + k) }
     let effects = c.effects.to_u64()
@@ -50,7 +51,7 @@ priv fn Core.finish_mix(c: Core, i: u32) needs { host.C, host.Call, std.Unsafe }
         if n == 0 { break }
         let at = c.effect_at(n.to_u64() - 1)
         let e = host.at<Effect>(at).read()
-        if e.is_lost != 0 || e.rests != 0 { continue }
+        if e.is_lost != 0 || (fades && e.rests != 0) { continue }
         // Others let the sound through as it is.
         if e.kind == AUX { c.aux(e, first, count) }
         if e.is_on != 0 { host.at<Effect>(at).write(Effect { state: RUNS, ..e }) }

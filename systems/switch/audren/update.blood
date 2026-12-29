@@ -123,10 +123,11 @@ priv fn Core.take(mut c: Core, mut u: Update, started: bool, renders: bool, size
     put(c.output_at, c.revision_name)
 
     for i in 0..pools / POOL_BYTES {
-        let answer = c.take_pool(u.from + i * POOL_BYTES, renders)
+        let answer = c.take_pool(u.from + i * POOL_BYTES, started, renders)
         if answer == BAD_UPDATE { return BAD_UPDATE }
         put(u.to + i * POOL_ANSWER, answer)
     }
+    let pools_at = u.from
     u.from += pools
     c.answered(mut u, POOLS, pools / POOL_BYTES * POOL_ANSWER)
 
@@ -150,6 +151,11 @@ priv fn Core.take(mut c: Core, mut u: Update, started: bool, renders: bool, size
 
     for i in 0..sinks { put(u.to + i * SINK_ANSWER, c.take_sink(mut u, c.sink_at(i), u.from + i * SINK_BYTES)) }
     c.answered(mut u, SINKS, sinks * SINK_ANSWER)
+    // After the effects and sinks of the same message, which may still have them.
+    for i in 0..pools / POOL_BYTES {
+        let at = pools_at + i * POOL_BYTES
+        if word(c.output_at + HEADER_BYTES + i * POOL_ANSWER) == DETACHED { c.leave_pool(long(at), long(at) + long(at + 8)) }
+    }
 
     // Nothing was measured: 0 bytes.
     c.answered(mut u, MEASURE, MEASURE_ANSWER)
@@ -176,20 +182,20 @@ priv const ASKS_ATTACH: u32 = 4
 priv const ATTACHED: u32 = 5
 
 /// 0 leaves a pool as it is, and the program asks again.
-priv fn Core.take_pool(c: Core, at: u64, renders: bool) -> u32 needs { host.Call, std.Unsafe } {
+priv fn Core.take_pool(c: Core, at: u64, started: bool, renders: bool) -> u32 needs { host.Call, std.Unsafe } {
     let (address, size, state) = (long(at), long(at + 8), word(at + 0x10))
     if state != ASKS_ATTACH && state != ASKS_DETACH { return 0 }
     if address == 0 || size == 0 || address % image.GUEST_PAGE != 0 || size % image.GUEST_PAGE != 0 || address >= host.ADDRESS_END || size >= host.ADDRESS_END { return BAD_UPDATE }
     if state == ASKS_ATTACH { return if c.allows(address, size, false) { ATTACHED } else { 0 } }
     // The program frees it next. Without frames nothing is read or written.
-    if renders && c.uses(address, address + size) { 0 } else { DETACHED }
+    if renders && c.uses(address, address + size, started) { 0 } else { DETACHED }
 }
 
 /// Whether some of `size` bytes at `at`, or at least the first, lie there.
 priv fn overlaps(at: u64, size: u64, from: u64, to: u64) -> bool { at != 0 && at < to && std.u64.saturating_add(at, std.num.max(size, 1)) > from }
 
 /// Whether the next frame may still read or write something there: each kind of memory that a frame touches.
-priv fn Core.uses(c: Core, from: u64, to: u64) -> bool needs { std.Unsafe } {
+priv fn Core.uses(c: Core, from: u64, to: u64, started: bool) -> bool needs { std.Unsafe } {
     for i in 0..c.voices.to_u64() {
         let v = host.at<Voice>(c.voice_at(i)).read()
         if v.in_use == 0 { continue }
@@ -199,15 +205,34 @@ priv fn Core.uses(c: Core, from: u64, to: u64) -> bool needs { std.Unsafe } {
     }
     for i in 0..c.effects.to_u64() {
         let e = host.at<Effect>(c.effect_at(i)).read()
-        if e.kind != AUX || e.is_lost != 0 || e.rests != 0 || (e.is_on == 0 && e.owes_reset == 0) { continue }
-        let (send, back) = aux_places(e)
-        if overlaps(send, aux_bytes(e), from, to) || overlaps(back, aux_bytes(e), from, to) { return true }
+        if e.kind != AUX || e.is_lost != 0 || (!started && e.rests != 0) || (e.is_on == 0 && e.owes_reset == 0) { continue }
+        if e.touches(from, to) { return true }
     }
     for i in 0..c.sinks.to_u64() {
         let s = host.at<Sink>(c.sink_at(i)).read()
-        if s.kind == CIRCULAR && s.is_used != 0 && s.is_lost == 0 && overlaps(ring_place(s), s.own[RING_SIZE].to_u64(), from, to) { return true }
+        if s.is_lost == 0 && s.touches(from, to) { return true }
     }
     false
+}
+
+priv fn Effect.touches(e: Effect, from: u64, to: u64) -> bool {
+    let (send, back) = aux_places(e)
+    e.kind == AUX && (overlaps(send, aux_bytes(e), from, to) || overlaps(back, aux_bytes(e), from, to))
+}
+
+priv fn Sink.touches(s: Sink, from: u64, to: u64) -> bool { s.kind == CIRCULAR && s.is_used != 0 && overlaps(ring_place(s), s.own[RING_SIZE].to_u64(), from, to) }
+
+/// The program has a pool back, and may free it. What would write there if the renderer is started again does
+/// nothing until a later update still has it.
+priv fn Core.leave_pool(c: Core, from: u64, to: u64) needs { std.Unsafe } {
+    for i in 0..c.effects.to_u64() {
+        let e = host.at<Effect>(c.effect_at(i)).read()
+        if e.touches(from, to) { host.at<Effect>(c.effect_at(i)).write(Effect { is_lost: 1, owes_reset: 0, ..e }) }
+    }
+    for i in 0..c.sinks.to_u64() {
+        let s = host.at<Sink>(c.sink_at(i)).read()
+        if s.touches(from, to) { host.at<Sink>(c.sink_at(i)).write(Sink { is_lost: 1, ..s }) }
+    }
 }
 
 // Voices
@@ -361,7 +386,8 @@ priv fn Core.take_effect(mut c: Core, mut u: Update, effect: u64, at: u64, start
     let kind = byte(at)
     let e = host.at<Effect>(effect).read()
     if kind != e.kind { e.state = NEVER_RAN }
-    let is_first = kind != e.kind || byte(at + 1) != 0 || e.is_lost != 0
+    let was_lost = e.is_lost != 0
+    let is_first = kind != e.kind || byte(at + 1) != 0 || was_lost
     e.kind = kind
     e.is_on = byte(at + 2)
     e.mix = word(at + 4)
@@ -377,7 +403,7 @@ priv fn Core.take_effect(mut c: Core, mut u: Update, effect: u64, at: u64, start
             }
         }
     }
-    e.owes_reset = if kind != AUX { 0 } else if is_first || e.is_on != 0 { 1 } else { e.owes_reset }
+    e.owes_reset = if kind != AUX { 0 } else if e.is_on != 0 || (is_first && !was_lost) { 1 } else { e.owes_reset }
     if e.owes_reset != 0 && e.is_on == 0 && !started {
         c.reset_rings(e)
         e.owes_reset = 0

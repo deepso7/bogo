@@ -15,6 +15,9 @@ struct handle { void *renderer; };
 #define VOICES 2
 struct wave { const s16 *samples; u32 count; u8 loops; };
 struct voice { u8 used, is_new, state, first; u32 waves; struct wave wave[4]; float volume; };
+// One of an Aux effect's two: the program's part, the renderer's, and the samples.
+#define RING_ROOM 4800
+struct ring { struct { u32 read, written, unused[14]; } program, renderer; s32 samples[RING_ROOM]; };
 // What the program wants, and what it was told.
 struct config {
     struct voice voice[VOICES];
@@ -23,6 +26,10 @@ struct config {
     u32 pool_state;
     u64 played[VOICES];
     u32 finished[VOICES], pool_answer;
+    // An Aux effect of both buffers, if the renderer was opened with one: 3 or 4 is the answer about it.
+    struct ring *rings;
+    u8 aux_is_new, aux_is_on;
+    u32 aux_answer;
 };
 struct event;
 

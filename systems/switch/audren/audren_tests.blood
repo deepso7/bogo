@@ -127,8 +127,8 @@ priv fn Scene.send(s: Scene, started: bool = true, renders: bool = false) -> u32
     result
 }
 
-priv fn Scene.render(s: Scene) -> Vec<i32> needs { host.C, host.Call, std.Unsafe } {
-    render(s.core, s.frame)
+priv fn Scene.render(s: Scene, fades: bool = false) -> Vec<i32> needs { host.C, host.Call, std.Unsafe } {
+    render(s.core, s.frame, fades)
     [host.at<i32>(s.frame).read_at(i) for i in 0..480u64]
 }
 
@@ -550,6 +550,8 @@ test "pools with what a loop begins with, what a sink fills and what a fading fr
             // A stop is followed by a frame.
             assert s.ask(ASKS_DETACH, at, 0x1000, false, true) == 0
             assert s.ask(ASKS_DETACH, at, 0x1000, false) == DETACHED
+            // In the next one the sink still has its memory, so it uses that again.
+            assert s.ask(DETACHED, at, 0x1000) == 0
         }
         for at in [SOUND + 0x4000, RING - 0x1000, RING + 0x2000] { assert s.ask(ASKS_DETACH, at, 0x1000) == DETACHED }
         // Once the voice and the sink are gone, nothing is left.
@@ -737,15 +739,74 @@ test "after a stop no frame touches the rings of an effect that the program was 
             assert s.send(false, true) == OK && s.effect_state(0) == DISABLED
             for i in 0..0x2_0000u64 { put_byte(s.memory + SEND + i, 0x55) }
             // The frame that fades.
-            let _ = s.render()
+            let _ = s.render(true)
             for i in 0..0x2_0000u64 { assert byte(s.memory + SEND + i) == 0x55 }
             assert s.ask(ASKS_DETACH, SEND, 0x2_0000, false, true) == DETACHED
             if turns_off { continue }
             // Started again, it goes on.
+            put(s.pool(0) + 16, DETACHED)
             for i in 0..0x2_0000u64 { put_byte(s.memory + SEND + i, 0) }
             assert s.send() == OK && s.effect_state(0) == ENABLED
             let _ = s.render()
             assert word(s.memory + SEND + 0x44) == 480
+        }
+    } }
+}
+
+test "an effect that was set up before the start runs from the first frame, without another update" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        let s = new_scene(parameter(1, 0, 1))?
+        s.add_aux(0, 0, 1, 1300, [0, 1], [0, 1])
+        let headers = [s.memory + SEND + 0x44, s.memory + BACK + 0x40]
+        // Until the start the answer is that it isn't in use, as on a console.
+        for state in [ASKS_ATTACH, 0u32] { let _ = s.ask(state, SEND, 0x2_0000, false) }
+        assert s.effect_state(0) == DISABLED
+        for n in 1..3u32 {
+            let _ = s.render()
+            for at in headers { assert word(at) == n * 480 }
+        }
+        // Stopped: one frame fades, and leaves the rings alone. Started again, it goes on, still without an update.
+        assert s.send(false, true) == OK && s.effect_state(0) == DISABLED
+        let _ = s.render(true)
+        for at in headers { assert word(at) == 960 }
+        let _ = s.render()
+        for at in headers { assert word(at) == 1440 % 1300 }
+        // It runs, so the next update can't give the memory back.
+        assert s.ask(ASKS_DETACH, SEND, 0x2_0000) == 0
+    } }
+}
+
+test "what the program has back stays untouched after a start, until an update has it again" {
+    provide { host.C, std.Unsafe, Tests } { provide { host.Call } {
+        // Afterwards the effect and the sink are left as they are, or turned off.
+        for turns_off in [false, true] {
+            let s = new_scene(parameter(1, 0, 1, 2))?
+            s.add_aux(0, 0, 1, 1300, [0, 1], [0, 1])
+            let ring = s.sink_place(1)
+            put_byte(ring, 2)
+            put_byte(ring + 1, 1)
+            put_long(ring + 32, s.memory + RING)
+            put(ring + 32 + RING_SIZE * 4, 0x1800)
+            put(ring + 32 + RING_CHANNELS * 4, 2)
+            assert s.send() == OK && s.errors() == 0
+            let _ = s.render()
+            assert s.ask(ASKS_DETACH, 0, 0x20_0000, false) == DETACHED
+            put(s.pool(0) + 16, DETACHED)
+            let places = [(SEND, 0x2_0000u64), (RING, 0x1800)]
+            for (at, size) in places { for i in 0..size { put_byte(s.memory + at + i, 0x55) } }
+            if turns_off {
+                s.turn_off(0)
+                put_byte(ring + 1, 0)
+                assert s.send(false) == OK && s.effect_state(0) == DISABLED
+            }
+            for _ in 0..3u64 { let _ = s.render() }
+            for (at, size) in places { for i in 0..size { assert byte(s.memory + at + i) == 0x55 } }
+            if turns_off { continue }
+            // The program still has them in an update, so they are to be used.
+            for (at, size) in places { for i in 0..size { put_byte(s.memory + at + i, 0) } }
+            assert s.send() == OK && s.errors() == 0
+            let _ = s.render()
+            assert word(s.memory + SEND + 0x44) == 480 && s.effect_state(0) == ENABLED
         }
     } }
 }
@@ -872,7 +933,7 @@ test "the cost of a frame" {
             }
             assert s.send() == OK
             let from = host.monotonic()
-            for _ in 0..400u64 { render(s.core, s.frame) }
+            for _ in 0..400u64 { render(s.core, s.frame, false) }
             let took = (host.monotonic() - from) / 400
             let again = host.monotonic()
             for _ in 0..400u64 { assert s.send() == OK }
@@ -913,7 +974,7 @@ priv fn frames_of_all(is_shut: bool) -> Vec<i32> needs { host.C, host.Call, std.
             assert host.C.mprotect(s.memory, PROGRAM_BYTES, host.PROT_NONE) == 0
         }
         let result = update(s.core, true, true, s.input, s.size, s.output, s.answer)
-        render(s.core, s.frame)
+        render(s.core, s.frame, false)
         host.at<u64>(s.guard).write_at(2, 0)
         assert host.C.mprotect(s.memory, PROGRAM_BYTES, host.READ_WRITE) == 0
         assert result == OK && s.errors() == 0

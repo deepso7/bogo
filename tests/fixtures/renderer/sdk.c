@@ -92,8 +92,8 @@ static void number(u8 *at, float v) { *(float *)at = v; }
 u32 update(struct handle h, struct config *c) {
     struct renderer *r = h.renderer;
     static u8 in[0x2000] __attribute__((aligned(16))), out[0x1000] __attribute__((aligned(16)));
-    const u32 pools = 4 * VOICES;
-    const u32 sizes[9] = {0x10, pools * 0x20, VOICES * 0x170, VOICES * 0x70, 0, 0x930, 0x140, 0x10, 0};
+    const u32 effects = (u32)r->p.effects, pools = 4 * VOICES + effects;
+    const u32 sizes[9] = {0x10, pools * 0x20, VOICES * 0x170, VOICES * 0x70, effects * 0xc0, 0x930, 0x140, 0x10, 0};
     u32 total = 0x40;
     for (u32 i = 0; i < sizeof in; i++) in[i] = 0;
     for (u32 i = 0; i < 9; i++) word(in + 4 + i * 4, sizes[i]), total += sizes[i];
@@ -115,16 +115,24 @@ u32 update(struct handle h, struct config *c) {
         v->is_new = 0;
         for (u32 k = 0; k < 4; k++) v->wave[k].samples = 0;
     }
+    if (effects) {
+        at[0] = 2, at[1] = c->aux_is_new, at[2] = c->aux_is_on, c->aux_is_new = 0;
+        // Buffers 0 and 1, from and to.
+        at[32 + 1] = 1, at[32 + 24 + 1] = 1, word(at + 32 + 0x30, 2), word(at + 32 + 0x34, (u32)r->p.rate), word(at + 32 + 0x38, RING_ROOM);
+        for (u32 i = 0; i < 2; i++) *(u64 *)(at + 32 + 0x40 + i * 0x10) = (u64)&c->rings[i], *(u64 *)(at + 32 + 0x48 + i * 0x10) = (u64)c->rings[i].samples;
+        at += 0xc0;
+    }
     number(at, 1), word(at + 4, (u32)r->p.rate), word(at + 8, 2), at[12] = 1, word(at + 0x924, 0x7fffffff), at += 0x930;
     at[0] = 1, at[1] = 1, word(at + 0x120, 2), at[0x125] = 1;
     u32 result = ask(r->session, 4, 0, 0, 0, in, total, out, sizeof out, 0, 0);
     if (result != 0) return result;
-    const u32 back[9] = {0xb0, pools * 0x10, VOICES * 0x10, 0, 0, 0, 0x20, 0x10, 0};
+    const u32 back[9] = {0xb0, pools * 0x10, VOICES * 0x10, 0, effects * 0x10, 0, 0x20, 0x10, 0};
     total = 0x40;
     for (u32 i = 0; i < 9; i++) total += back[i], add_to(&counts.wrong, *(u32 *)(out + 4 + i * 4) != back[i]);
     add_to(&counts.wrong, *(u32 *)(out + 0x3c) != total);
     // Errors about addresses.
     add_to(&counts.wrong, *(u32 *)(out + total - 0x10) != 0);
+    if (effects) c->aux_answer = *(u32 *)(out + 0x40 + back[1] + back[2]);
     c->pool_answer = *(u32 *)(out + 0x40);
     for (u32 i = 0; i < VOICES; i++) c->played[i] = *(u64 *)(out + 0x40 + back[1] + i * 0x10), c->finished[i] = *(u32 *)(out + 0x48 + back[1] + i * 0x10);
     return 0;

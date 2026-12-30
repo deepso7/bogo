@@ -28,9 +28,23 @@ static void waits_for_lock(void *argument) {
     lock(&taken, *(u32 *)argument);
 }
 
+static volatile u32 crashing;
+
+// Goes on while the others stand still, and in one run ends the program meanwhile.
 static void answers_nobody(void *argument) {
+    (void)argument;
     bogo_host_spoil(NO_SIGNALS);
-    runs(argument);
+    add_to((u32 *)&ready, 1);
+    while (!crashing) __asm__ volatile("" : : : "memory");
+    call_sleep(100 * MILLISECOND, 0, 0, 0);
+    if (bogo_host_argument() == 3) call_exit_process(0, 0, 0, 0);
+    for (;;) __asm__ volatile("" : : : "memory");
+}
+
+static void crashes(void *argument) {
+    (void)argument;
+    crashing = 1;
+    *(volatile u32 *)0x30 = 1;
 }
 
 // Its frame record is nowhere.
@@ -46,8 +60,24 @@ static int start(u32 i, void (*entry)(void *)) {
     return call_start_thread(handles[i], 0, 0, 0) == 0;
 }
 
+static void crashes_soon(void *argument) {
+    call_sleep(100 * MILLISECOND, 0, 0, 0);
+    crashes(argument);
+}
+
+// The first thread returns while another one's crash is being reported.
+static int returns_meanwhile(void) {
+    // A new thread would get no signals either.
+    if (!start(0, crashes_soon)) return 1;
+    bogo_host_spoil(NO_SIGNALS);
+    while (!crashing) __asm__ volatile("" : : : "memory");
+    call_sleep(100 * MILLISECOND, 0, 0, 0);
+    return 0;
+}
+
 HIDDEN int fixture_entry(u64 zero, u32 self) {
     (void)zero;
+    if (bogo_host_argument() == 4) return returns_meanwhile();
     taken = self;
     if (!start(0, runs) || !start(1, waits_for_lock) || !start(2, answers_nobody) || !start(3, has_no_frames)) return 1;
     while (ready < 4) call_sleep(MILLISECOND, 0, 0, 0);
@@ -56,6 +86,6 @@ HIDDEN int fixture_entry(u64 zero, u32 self) {
     case 1: bogo_host_spoil(THREAD_LIST); break;
     case 2: bogo_host_spoil(WAITS); break;
     }
-    *(volatile u32 *)0x30 = 1;
+    crashes(0);
     return 99;
 }

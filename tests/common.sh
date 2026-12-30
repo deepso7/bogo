@@ -283,6 +283,11 @@ test_crash_report() {
     # The list of threads is lost, and then the function that says what they wait for.
     crash_and_read "$1" 1 "$whole*threads were at the crash isn't known"
     crash_and_read "$1" 2 "$whole"
+    # Another thread ends the program meanwhile, and then the first one returns.
+    for ending in 3 4; do
+        crash_and_read "$1" $ending "*result: crashed: *"
+        case $output in *"result: exited"* | *"result: returned"*) fail "$1 crash $ending: the program ended twice" "$output" ;; esac
+    done
     faults=
 }
 

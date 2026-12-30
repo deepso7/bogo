@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
+fixtures="start threads jobs memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files

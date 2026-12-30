@@ -1494,6 +1494,88 @@ test "a buffer bound past the end of its memory pool is clamped to what is in th
     } }
 }
 
+test "unbinding a written storage buffer refuses the next dispatch instead of writing the old one" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b, out) = (s.r, s.r.buffer, s.r.memory + NUMBERS_AT + 0x400)
+        let numbers = r.compute_program(24, 2, NUMBERS, 0xC0FFEE)
+        s.go() {
+            r.run("nvnCommandBufferBindProgram", [b, numbers, 0x20])
+            for k in 0..2u64 { r.run("nvnCommandBufferBindUniformBuffer", [b, 5, k, r.memory + UNIFORMS + 0x400, 64]) }
+            r.run("nvnCommandBufferBindStorageBuffer", [b, 5, 1, out, 0x200])
+            r.run("nvnCommandBufferDispatchCompute", [b, 1, 1, 1])
+        }
+        assert host.at<u32>(out + 32).read() == 0xC0FFEE
+        host.at<u32>(out + 32).write(0)
+        s.go() {
+            r.run("nvnCommandBufferBindStorageBuffer", [b, 5, 1, 0, 0])
+            r.run("nvnCommandBufferDispatchCompute", [b, 1, 1, 1])
+        }
+        assert host.at<u32>(out + 32).read() == 0 && r.said(NOTE_STORAGE)
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "removing an adjacent pool invalidates the follower's cached span" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let r = s.r
+        let area = image.align_up(host.allocate(0x6000)?, 0x1000)
+        let (pool_a, pool_b, builder) = (r.object(40), r.object(41), r.object(3))
+        for (pool, at) in [(pool_a, area), (pool_b, area + 0x2000)] {
+            r.run("nvnMemoryPoolBuilderSetDefaults", [builder])
+            r.run("nvnMemoryPoolBuilderSetStorage", [builder, at, 0x2000])
+            r.run("nvnMemoryPoolBuilderSetFlags", [builder, 0x22])
+            assert r.call("nvnMemoryPoolInitialize", [pool, builder]) == 1
+        }
+        let q = host.at<Queue>(s.queue).read()
+        let to = switch.graphics.new_list(r.c.graphics()) ?? { fail host.bad("no list") }
+        let f = Follower {
+            c: r.c, graphics: r.c.graphics(), to, s: host.at<State>(q.state).read(), lower_left: true
+            changed: ALL, changed_buffers: 0xFFFF, changed_uniforms: EVERY_STAGE, changed_handles: EVERY_STAGE
+            draw_needs: [], compute_needs: [], passed: Map.new(), condition: 0, counts: [0; 3], announced: [], fence: 0
+            recent: [gfx.Span { at: 0, bytes: 0 }; 8], recent_next: 0, recent_version: 0, owner: q.state, after_share: 0
+        }
+        // Merged 16 KB span covers area + 0x1A00 .. + 1872.
+        assert f.real_part(Constants { at: area + 0x1A00, bytes: 1872 }).bytes == 1872
+        // Removing pool_b leaves only 0x600 (1536) bytes in pool_a; the follower's cache must invalidate.
+        r.run("nvnMemoryPoolFinalize", [pool_b])
+        assert f.real_part(Constants { at: area + 0x1A00, bytes: 1872 }).bytes == 1536
+        let _ = f.to.send(f.graphics)
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "storage bindings that differ only above 64 KB are not deduplicated as the same" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let r = s.r
+        let area = image.align_up(host.allocate(0x4_0000)?, 0x1000)
+        let (big_pool, builder) = (r.object(40), r.object(3))
+        r.run("nvnMemoryPoolBuilderSetDefaults", [builder])
+        r.run("nvnMemoryPoolBuilderSetStorage", [builder, area, 0x3_0000])
+        r.run("nvnMemoryPoolBuilderSetFlags", [builder, 0x22])
+        assert r.call("nvnMemoryPoolInitialize", [big_pool, builder]) == 1
+        let q = host.at<Queue>(s.queue).read()
+        let to = switch.graphics.new_list(r.c.graphics()) ?? { fail host.bad("no list") }
+        let f = Follower {
+            c: r.c, graphics: r.c.graphics(), to, s: host.at<State>(q.state).read(), lower_left: true
+            changed: ALL, changed_buffers: 0xFFFF, changed_uniforms: EVERY_STAGE, changed_handles: EVERY_STAGE
+            draw_needs: [], compute_needs: [], passed: Map.new(), condition: 0, counts: [0; 3], announced: [], fence: 0
+            recent: [gfx.Span { at: 0, bytes: 0 }; 8], recent_next: 0, recent_version: 0, owner: q.state, after_share: 0
+        }
+        let need = switch.graphics.Need { stage: .Compute, kind: .Storage, slot: 0x8000_0320, written: 1 }
+        f.s.storage[2 * 16 + 1] = Constants { at: area, bytes: 0x2_0000 }
+        f.pass_need(need)
+        let after_first = f.to.used()
+        f.s.storage[2 * 16 + 1] = Constants { at: area, bytes: 0x1_0000 }
+        f.pass_need(need)
+        assert f.to.used() > after_first
+        let _ = f.to.send(f.graphics)
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
 test "four samples for each pixel, averaged" {
     provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
         let s = scene()?

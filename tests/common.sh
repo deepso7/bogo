@@ -374,6 +374,34 @@ test_start_politely() {
 
 install_again() { output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$@" 2>&1); }
 
+# An old, wrong-target or damaged pack is refused by the installer before it touches any device.
+test_install_check() {
+    game=$WORK/install-check
+    rm -rf "$game" && mkdir -p "$game/exefs" "$game/romfs"
+    cp "$WORK/modules/start/"* "$game/exefs"
+    cp -r "$root/tests/fixtures/rom/." "$game/romfs"
+    "$WORK/bogo" pack "$game/exefs" "$game/romfs" -o "$game/out" >/dev/null
+    # Version 2 module header: refused by install.sh (without a device) and by install.py --make-way.
+    cp -r "$game/out" "$game/old"
+    python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[4]=2; open(p,"wb").write(b)' "$game/old/pack/modules/00-main.bmod"
+    output=$(WORK=$WORK "$root/apps/android/install.sh" no-device "$game/old" 2>&1) && fail "install.sh accepted an older pack" "$output" || true
+    case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "install.sh with an older pack" "$output" ;; esac
+    output=$(ADB=/bin/false python3 "$root/apps/android/install.py" "$game/old" --make-way 2>&1) && fail "install.py --make-way accepted an older pack" "$output" || true
+    case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "install.py --make-way with an older pack" "$output" ;; esac
+    # Wrong target (linux-test).
+    cp -r "$game/out" "$game/linux"
+    sed -i 's/"android"/"linux-test"/' "$game/linux/pack/pack.json"
+    output=$(WORK=$WORK "$root/apps/android/install.sh" no-device "$game/linux" 2>&1) && fail "install.sh accepted a linux-test pack" "$output" || true
+    case $output in *"not android"*) ;; *) fail "install.sh with a linux-test pack" "$output" ;; esac
+    # Valid v3 header, damaged body: caught by bogo verify before touching the device.
+    cp -r "$game/out" "$game/damaged"
+    python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)' "$game/damaged/pack/modules/00-main.bmod"
+    output=$(WORK=$WORK "$root/apps/android/install.sh" no-device "$game/damaged" 2>&1) && fail "install.sh accepted a damaged pack" "$output" || true
+    case $output in *"SHA-256"*) ;; *) fail "install.sh with a damaged pack" "$output" ;; esac
+    rm -rf "$game"
+    echo "qemu: the installer refuses old, wrong-target and damaged packs before touching a device"
+}
+
 # From two folders to a game that runs in the app, after a copy that was cut off.
 test_install() {
     game=$WORK/game
@@ -388,6 +416,12 @@ test_install() {
     install_again "$game/out" || { fail "installing a game" "$output"; return; }
     case $output in *"going on after 1 MB"*"result: returned 0"*) ;; *) fail "installing a game" "$output" ;; esac
     test_start_politely "$game/out"
+    # An older pack with a ready APK (no BOGO) is refused before anything on the device is touched.
+    cp -r "$game/out" "$game/old"
+    python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[4]=2; open(p,"wb").write(b)' "$game/old/pack/modules/00-main.bmod"
+    install_again "$game/old" && fail "installing an older pack with a ready APK" "$output" || true
+    case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "installing an older pack with a ready APK" "$output" ;; esac
+    on_device "[ -f $app_files/pack/pack.json ]" || fail "installing an older pack removed the installed pack" ""
     on_device "touch $app_files/pack/from-tests"
     there=$(on_device "cd $app_files/rom && find . -type f -exec sha256sum {} +" | LC_ALL=C sort)
     here=$(cd "$game/out/rom" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)

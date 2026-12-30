@@ -13,6 +13,8 @@
 # save is on the disk.
 #
 # APK is an app that is built already; otherwise this builds it, with the tools tests/common.sh names.
+# BOGO is the matching host `bogo` binary for verifying the local pack when APK is set. Without it,
+# install.py still checks pack.json and every module header against this repository's pack version.
 # APP is the name of an app beside bogo's own, for a game that shouldn't share it. It needs an APK of that name.
 set -eu
 [ $# -ge 2 ] || { sed -n '2,/^set -eu/s/^# \{0,1\}//p' "$0" | sed '$d' >&2; exit 2; }
@@ -29,10 +31,23 @@ export APP
 app=$APP
 [ -z "${APK:-}" ] || [ "$("$BUILD_TOOLS/aapt2" dump packagename "$APK")" = "$APP" ] || stop "$APK isn't $APP"
 
+if [ "$1" != --report ]; then
+    [ -f "$1/pack/pack.json" ] && [ -d "$1/rom" ] || stop "$1 isn't what 'bogo pack EXEFS ROMFS -o $1' writes: it needs the folders pack and rom"
+    python3 "$root/apps/android/install.py" "$@" --check
+    if [ -z "${APK:-}" ]; then
+        mkdir -p "$WORK"
+        build bogo.main -o "$WORK/bogo"
+        said=$("$WORK/bogo" verify "$1/pack" 2>&1) || stop "$said"
+    elif [ -n "${BOGO:-}" ]; then
+        said=$("$BOGO" verify "$1/pack" 2>&1) || stop "$said"
+    else
+        echo "note: APK was given without BOGO, so only pack.json and the module headers were checked against this repo's pack version" >&2
+    fi
+fi
+
 lock_device
 check_android
 if [ "$1" != --report ]; then
-    [ -f "$1/pack/pack.json" ] && [ -d "$1/rom" ] || stop "$1 isn't what 'bogo pack EXEFS ROMFS -o $1' writes: it needs the folders pack and rom"
     mkdir -p "$WORK"
     [ -n "${APK:-}" ] || build_app
     python3 "$root/apps/android/install.py" "$@" --make-way

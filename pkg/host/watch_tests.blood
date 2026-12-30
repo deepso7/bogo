@@ -149,13 +149,65 @@ test "the report tells what watching cost and saved for each picture" {
     } }
     let mb: u64 = 0x10_0000
     let tally = WatchTally { changes: 9, unwatched: 0, clean_looks: 80, clean_bytes: 1700 * mb, looks: 20, bytes: 40 * mb, armed: 1300, unwritten: 2560, missed: 0, ns: 5_000_000 }
-    let line = watch_line(WatchFigures { tally, faults: 1255, handling: 2_000_000 }, NO_FIGURES, PageCounts { clean: 256 * 100, written: 128, hot: 256 }, 4096, 10, 400)
+    let line = watch_line(WatchFigures { tally, faults: 1255, handling: 2_000_000 }, NO_FIGURES, PageCounts { clean: 256 * 100, written: 128, hot: 256 }, 4096, 10, 400, false)
     assert line == "write-watch, for each of 10 pictures: 125.5 faults (at most 400) with 0.2 ms in the handler, 130.0 pages armed, 0.5 ms for 10.0 looks. 170.0 MB clean, 4.0 MB not, of which 1.0 on pages nobody wrote. Now 100.0 MB clean, 0.5 written, 1.0 hot"
-    assert watch_line(NO_FIGURES, NO_FIGURES, PageCounts { clean: 0, written: 0, hot: 0 }, 4096, 0, 0).starts_with("write-watch, without a picture: 0.0 faults")
+    assert watch_line(NO_FIGURES, NO_FIGURES, PageCounts { clean: 0, written: 0, hot: 0 }, 4096, 0, 0, true).starts_with("write-watch, without a picture: 0.0 faults")
+    assert watch_line(WatchFigures { tally: WatchTally { missed: 3, ..tally }, faults: 0, handling: 0 }, NO_FIGURES, PageCounts { clean: 0, written: 0, hot: 0 }, 4096, 1, 0, true).ends_with(" 0.0 hot. 3 writes missed so far, in 1700.0 MB")
+}
+
+test "a translator can be split across reads and an incomplete map is unsafe" {
+    provide { C, std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/maps"
+        assert may_be_translated(-1, 8)
+        for (text, unsafe_map) in [("", true), ("1000-2000 r-xp /lib.so\n2000-3000 r-xp /lib", true),
+            ("1000-2000 r-xp /lib.so\n", false), ("1000-2000 r-xp /libndk_translation.so\n", true),
+            ("1000-2000 r-xp /lib.so\n2000-3000 r-xp /libhoudini.so\n", true)] {
+            std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(text)))?
+            for size in [1u64, 8, 0x4000] {
+                let fd = with_name(path) { p => C.openat(AT_CWD, p, O_CLOEXEC, 0) }
+                assert fd >= 0
+                defer { let _ = C.close(fd) }
+                assert may_be_translated(fd, size) == unsafe_map
+            }
+        }
+    }
+}
+
+shareable extern service FileDestination {
+    @c_symbol("bogo_test_writable_prefix") fn allows() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+}
+
+@c_fn("bogo_test_writable_prefix")
+priv fn writable_prefix(end: u64, address: u64, request: u64) -> u64 {
+    if request >> 56 == READ_WRITE.to_u64() && address + (request & 0x00FF_FFFF_FFFF_FFFF) <= end { 1 } else { 0 }
+}
+
+priv fn writable_until(h: Host, end: u64) -> Host needs { FileDestination } {
+    Host { system: System { allows: FileDestination.allows().raw(), data: end, ..h.system }, ..h }
+}
+
+test "a buffered read stops at the first chunk the program can no longer write" {
+    provide { C, Entry, std.Unsafe, FileDestination } { provide { Call } {
+        let chunk: u64 = 0x1_0000
+        let t = begin(.On, -1, 2 * chunk / C.page_size().to_u64())?
+        defer finish(t)
+        watch_add(t.h, t.at, t.page)
+        let fd = C.openat(AT_CWD, c"/dev/zero", O_CLOEXEC, 0)
+        assert fd >= 0
+        defer { let _ = C.close(fd) }
+        // The tail is still mapped on the host, but no longer writable in the guest's map.
+        let _ = C.set(t.at, 7, 2 * chunk)
+        let _ = t.arm(0, 1)
+        assert read_into_guest(writable_until(t.h, t.at + chunk), fd, t.at, 2 * chunk, 0) == chunk.to_i64()
+        assert at<u8>(t.at + chunk - 1).read() == 0 && at<u8>(t.at + chunk).read() == 7
+        assert read_into_guest(writable_until(t.h, t.at + t.page), fd, t.at, chunk, 0) == -1
+    } }
 }
 
 test "the host's own writes and files get into clean memory without a fault or an error" {
-    provide { C, Entry, std.Unsafe, std.sys.Host } { provide { Call } {
+    provide { C, Entry, std.Unsafe, std.sys.Host, FileDestination } { provide { Call } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/data.bin"
@@ -172,7 +224,7 @@ test "the host's own writes and files get into clean memory without a fault or a
         defer { let _ = C.close(fd) }
         // What Linux does by itself with such memory.
         assert C.pread(fd, t.at + 2 * t.page, 5, 0) == -1
-        let n = read_into_guest(t.h, fd, t.at + 3 * t.page - 2, 9, 0)
+        let n = read_into_guest(writable_until(t.h, t.at + 3 * t.page + 3), fd, t.at + 3 * t.page - 2, 9, 0)
         assert n == 5 && read_bytes(t.at + 3 * t.page - 2, 5) == std.slice.to_vec(b"hello")
         assert !t.is_clean(2, 1, look) && !t.is_clean(3, 1, look) && count_of(t.w.caught) == 0
         assert read_into_guest(t.h, -1, t.at, 5, 0) == -1

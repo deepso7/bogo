@@ -163,7 +163,7 @@ priv const SEGV_ACCERR: i32 = 2
 priv fn new_write_watch(host_at: u64, mode: WatchMode, for_tests: bool) -> u64 needs { Native } fails { Error } {
     if mode == .Off && !for_tests { return 0 }
     if !for_tests && is_translated_android() {
-        say(at<Host>(host_at).read(), "write-watch: off, because Android's translator for arm64 programs crashes when they use exclusive stores on read-only memory")
+        say(at<Host>(host_at).read(), "write-watch: off, because Android translation could not be ruled out and exclusive stores can crash the translator")
         return 0
     }
     let out = allocate(image.HOST_PAGE)?
@@ -207,23 +207,36 @@ priv fn count_of(semaphore: u64) -> u64 needs { C } {
     std.num.max(v[0], 0).to_u64()
 }
 
-/// Whether this process runs under an Android x86-to-arm64 binary translator (`libndk_translation` or `libhoudini`).
+/// On Android only a complete map without a translator is safe for exclusive stores.
 pub fn is_translated_android() -> bool needs { C } {
-    let fd = C.openat(AT_CWD, c"/proc/self/maps", O_CLOEXEC, 0)
-    if fd < 0 { return false }
-    let buf = Vec.zeroed_u8(0x4000)
-    let found = false
+    if !is_bionic() { return false }
     loop {
-        let n = C.read(fd, mut buf)
-        if n <= 0 { break }
-        let chunk = std.text.from_utf8_lossy(buf[..n.to_u64()])
-        if chunk.contains("libndk_translation") || chunk.contains("libhoudini") {
-            found = true
-            break
+        let fd = C.try_openat(AT_CWD, c"/proc/self/maps", O_CLOEXEC, 0) catch { e => 0 - e.code }
+        if fd == -4 { continue } // EINTR
+        if fd < 0 { return true }
+        defer { let _ = C.close(fd) }
+        return may_be_translated(fd, 0x4000)
+    }
+}
+
+/// A name can straddle reads. Only rule out translation at EOF after at least one complete line.
+priv fn may_be_translated(fd: i32, size: u64) -> bool needs { C } {
+    let buf = Vec.zeroed_u8(size)
+    let line: Vec<u8> = []
+    let seen = false
+    loop {
+        let n = C.try_read(fd, mut buf) catch { e => 0 - e.code.to_i64() }
+        if n == -4 { continue } // EINTR
+        if n < 0 { return true }
+        if n == 0 { return !seen || !line.is_empty() }
+        for byte in buf[..n.to_u64()] {
+            if byte != '\n' { line.push(byte); continue }
+            let text = std.text.from_utf8_lossy(line)
+            if text.contains("libndk_translation") || text.contains("libhoudini") { return true }
+            if !line.is_empty() { seen = true }
+            line.clear()
         }
     }
-    let _ = C.close(fd)
-    found
 }
 
 priv fn read_max_maps() -> u64 needs { C } {
@@ -570,7 +583,12 @@ pub fn read_into_guest(h: Host, fd: i32, to: u64, len: u64, offset: i64) -> i64 
         let n = C.pread_buf(fd, mut bytes, most, offset + done.to_i64())
         if n < 0 && done == 0 { return n }
         if n <= 0 { break }
-        let _ = C.copy_in(to + done, bytes[..n.to_u64()])
+        // Only the lent part is pinned. Check the whole chunk again after I/O and hold the
+        // memory lock through the copy. `prepare_write` has already released the watcher lock.
+        let address = to + done
+        if !while_allowed(h, address, n.to_u64(), READ_WRITE, { => let _ = C.copy_in(address, bytes[..n.to_u64()]) }) {
+            return if done == 0 { -1 } else { done.to_i64() }
+        }
         done += n.to_u64()
     }
     done.to_i64()
@@ -630,13 +648,15 @@ priv fn count_pages(w: WriteWatch) -> PageCounts needs { Native } {
 
 /// What the watcher did during `pictures` pictures, for one of them. `most` is how many faults the one with
 /// the most had. Without a picture it is for all of the time.
-priv fn watch_line(now: WatchFigures, before: WatchFigures, c: PageCounts, page: u64, pictures: u64, most: u64) -> str {
+priv fn watch_line(now: WatchFigures, before: WatchFigures, c: PageCounts, page: u64, pictures: u64, most: u64, check: bool) -> str {
     let n = std.num.max(pictures, 1)
     let (t, b) = (now.tally, before.tally)
     let looking = t.ns - b.ns
     let handling = now.handling - before.handling
     let time: str = if pictures == 0 { "without a picture" } else { "for each of $pictures pictures" }
-    "write-watch, $time: ${tenths((now.faults - before.faults) * 10 / n)} faults (at most $most) with ${milliseconds(handling / n)} ms in the handler, ${tenths((t.armed - b.armed) * 10 / n)} pages armed, ${milliseconds(looking / n)} ms for ${tenths((t.clean_looks + t.looks - b.clean_looks - b.looks) * 10 / n)} looks. ${megabytes((t.clean_bytes - b.clean_bytes) / n)} MB clean, ${megabytes((t.bytes - b.bytes) / n)} MB not, of which ${megabytes((t.unwritten - b.unwritten) * page / n)} on pages nobody wrote. Now ${megabytes(c.clean * page)} MB clean, ${megabytes(c.written * page)} written, ${megabytes(c.hot * page)} hot"
+    // Said each time, since a game that is closed or killed gets no line at its end.
+    let so_far = if check { ". ${t.missed} writes missed so far, in ${megabytes(t.clean_bytes)} MB" } else { "" }
+    "write-watch, $time: ${tenths((now.faults - before.faults) * 10 / n)} faults (at most $most) with ${milliseconds(handling / n)} ms in the handler, ${tenths((t.armed - b.armed) * 10 / n)} pages armed, ${milliseconds(looking / n)} ms for ${tenths((t.clean_looks + t.looks - b.clean_looks - b.looks) * 10 / n)} looks. ${megabytes((t.clean_bytes - b.clean_bytes) / n)} MB clean, ${megabytes((t.bytes - b.bytes) / n)} MB not, of which ${megabytes((t.unwritten - b.unwritten) * page / n)} on pages nobody wrote. Now ${megabytes(c.clean * page)} MB clean, ${megabytes(c.written * page)} written, ${megabytes(c.hot * page)} hot$so_far"
 }
 
 priv fn megabytes(bytes: u64) -> str { tenths(bytes * 10 / 0x10_0000) }

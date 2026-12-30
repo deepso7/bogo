@@ -1490,6 +1490,146 @@ test "facts that a command repeats change nothing, and others make programs stal
     } }
 }
 
+test "a picture over 100 ms gets a line with its times and waits, at most a few a second" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let t = gfx.Times { recording: 710_200_000, submission: 800_000, waiting: 1_500_000 }
+        let w = gfx.Work { pipelines: 145, compiling: 668_000_000, comparing: 2_100_000, texturing: 400_000 }
+        let none = slow_line(715_000_000, t, w, 0, ProgramWaits {})
+        assert none == "graphics: slow picture 715.0 ms: recording 710.2 (compiling 145 pipelines 668.0, comparing 2.1, uploads 0.4), submission 0.8, waiting 1.5, shaders 0.0; program waited: nothing"
+        let waits = ProgramWaits { fence: 701_500_000, frames: 12_300_000 }
+        let some = slow_line(765_300_000, t, w, 10_000_000, waits)
+        assert some.contains("765.3 ms") && some.contains("submission 0.8") && some.contains("shaders 10.0") && some.contains(", other 42.8") && some.contains("program waited (thread time): fence 701.5 ms, frames 12.3 ms")
+        // Compute pipeline compilation happens outside `Gpu.submit` and is counted once, not inside `recording` or `other`.
+        let comp_work = gfx.Work { compute_pipelines: 1, compute_compiling: 120_000_000 }
+        let comp = slow_line(130_000_000, gfx.Times {}, comp_work, 0, ProgramWaits {})
+        assert comp == "graphics: slow picture 130.0 ms: recording 0.0 (compiling 0 pipelines 0.0, comparing 0.0, uploads 0.0), compute 1 pipelines 120.0, submission 0.0, waiting 0.0, shaders 0.0, other 10.0; program waited: nothing"
+        assert !work_line(2, gfx.Times {}, gfx.Work {}).contains(", compute ")
+        let avg = work_line(2, gfx.Times {}, comp_work)
+        assert avg.contains("compiling 0.0 pipelines 0.0.") && avg.ends_with(", compute 0.5 pipelines 60.0")
+
+        // Finding 2 (overlapping threads): A enters at 0 ms, B at 600 ms, A leaves at 610 ms, sampled at 620 ms -> 610 + 20 = 630 ms thread time.
+        let r = rig("")?
+        let t0: u64 = 1_000_000_000
+        let _ = host.C.mutex_lock(r.g.lock)
+        enter_wait(r.g, WAIT_FENCE, t0)
+        enter_wait(r.g, WAIT_FENCE, t0 + 600_000_000)
+        leave_wait(r.g, WAIT_FENCE, t0 + 610_000_000)
+        let s_overlap = advance_waits(host.at<Shared>(r.g.shared).read(), t0 + 620_000_000)
+        host.at<Shared>(r.g.shared).write(s_overlap)
+        leave_wait(r.g, WAIT_FENCE, t0 + 620_000_000)
+        let _ = host.C.mutex_unlock(r.g.lock)
+        assert s_overlap.waits.fence == 630_000_000
+
+        // Finding 3 (wait spanning a picture boundary): starts at 0 ms, picture 1 at 600 ms sees 600 ms; ends at 620 ms, picture 2 at 750 ms sees 20 ms (not 620 ms).
+        let _ = host.C.mutex_lock(r.g.lock)
+        let w_base = host.at<Shared>(r.g.shared).read().waits
+        enter_wait(r.g, WAIT_FENCE, t0 + 1_000_000_000)
+        let pic1 = advance_waits(host.at<Shared>(r.g.shared).read(), t0 + 1_600_000_000)
+        host.at<Shared>(r.g.shared).write(pic1)
+        leave_wait(r.g, WAIT_FENCE, t0 + 1_620_000_000)
+        let pic2 = advance_waits(host.at<Shared>(r.g.shared).read(), t0 + 1_750_000_000)
+        host.at<Shared>(r.g.shared).write(pic2)
+        let _ = host.C.mutex_unlock(r.g.lock)
+        assert pic1.waits.since(w_base).fence == 600_000_000
+        assert pic2.waits.since(pic1.waits).fence == 20_000_000
+
+        // Live wait is counted, while an already-done fence costs nothing.
+        let render = renderer_of(r)
+        let list = new_list(r.system) ?? { fail host.bad("no list") }
+        let fence = list.send(r.system) ?? 0
+        let before_live = shared_of(r.g).waits
+        assert wait_fence(r.g, fence, .Some(host.monotonic() + 20_000_000)) == .Some(false)
+        let after_block = shared_of(r.g).waits
+        assert after_block.since(before_live).fence >= 10_000_000 && after_block.frames == 0
+        run_next(mut render)
+        wait_done(r, mut render, fence)
+        assert wait_fence(r.g, fence, .Some(host.monotonic() + 20_000_000)) == .Some(true)
+        assert shared_of(r.g).waits == after_block
+
+        // Finding 1, 4 & rate limit: first picture (seeded on open) and post-recovery first picture get a line,
+        // and `count_frame` runs after `Present` so a slow present is counted on its own picture.
+        let report_path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-slow-${host.monotonic()}.txt"
+        let fd = host.open_report(report_path)
+        assert fd >= 0
+        let h = host.at<host.Host>(r.g.host).read()
+        host.at<host.Host>(r.g.host).write(host.Host { report: fd, ..h })
+        // End-to-end `show` + `run` on the very first picture (seeded on `open()`): `count_frame` runs
+        // AFTER `submit` (so `prev.work.submissions` includes the Present submission) and reports the slow first picture.
+        assert render.prev.at > 0
+        let _ = host.C.nanosleep([0, 120_000_000], 0)
+        let slice = gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }
+        let show_fence = send_picture(r.g, slice)
+        let subs_before = render.gpu[0].work().submissions
+        run_next(mut render)
+        assert render.prev.work.submissions > subs_before
+        wait_done(r, mut render, show_fence)
+
+        // After GPU recovery, `prev.at` is seeded anew so the very next slow picture is reported too.
+        render.recover()
+        assert render.prev.at > 0
+        let base_work = render.gpu[0].work()
+        let base_times = render.gpu[0].times()
+        let first_at = render.prev.at + 300_000_000
+        render.say_slow(first_at, base_times, base_work, 0, after_block)
+        // +50 ms: ordinary, no line.
+        render.say_slow(first_at + 50_000_000, base_times, base_work, 0, after_block)
+        // +120 ms (170 ms after last slow line, under SLOW_GAP_NS): rate-limited.
+        render.say_slow(first_at + 170_000_000, base_times, base_work, 0, after_block)
+        // +150 ms (320 ms after last slow line): reported again with submission & present waiting.
+        let slow_present = gfx.Times { submission: base_times.submission + 4_000_000, waiting: base_times.waiting + 140_000_000, ..base_times }
+        render.say_slow(first_at + 320_000_000, slow_present, base_work, 0, after_block)
+
+        let _ = host.C.close(fd)
+        let text = std.sys.Fs.read_text(report_path) ?? ""
+        let _ = try std.sys.Fs.remove(report_path)
+        let lines = [l.clone() for l in text.split("\n") if l.contains("graphics: slow picture ")]
+        assert lines.len() == 3
+        assert lines[0].contains("graphics: slow picture ")
+        assert lines[1].contains("300.0 ms")
+        assert lines[2].contains("submission 4.0, waiting 140.0")
+        render.close_gpu()
+    } }
+}
+
+test "the averages after losing the GPU don't count what the last one did" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-averages-${host.monotonic()}.txt"
+        let fd = host.open_report(path)
+        assert fd >= 0
+        let h = host.at<host.Host>(r.g.host).read()
+        host.at<host.Host>(r.g.host).write(host.Host { report: fd, ..h })
+        // The last one made a compute pipeline, but the next one is soon past its submissions and its time.
+        render.last.at = host.monotonic() - 2 * WORK_NS
+        render.last.times = gfx.Times { recording: 1 }
+        render.last.work = gfx.Work { submissions: 1, compute_pipelines: 1, compute_compiling: 120_000_000 }
+        render.pictures = 100
+        render.left_out = [("Draw: no program is set", 3)]
+        let before = render.gpu[0].times()
+        render.recover()
+        assert render.left_out.is_empty() && render.worked == before.recording + before.submission
+        let slice = gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }
+        for _ in 0..2u32 {
+            let _ = send_copy(r, r.memory + BOX, r.memory + RESULT)
+            let shown = send_picture(r.g, slice)
+            for _ in 0..2u32 { run_next(mut render) }
+            wait_done(r, mut render, shown)
+            assert render.gpu[0].work().submissions > 1 && render.gpu[0].times().recording > 1
+            // The first picture starts the five seconds, and the second comes after them.
+            if render.pictures == 1 { render.last.at -= WORK_NS }
+        }
+        let _ = host.C.close(fd)
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let _ = try std.sys.Fs.remove(path)
+        let lines = [l.clone() for l in text.split("\n") if l.contains("graphics work: ")]
+        assert lines.len() == 1 && render.pictures == 0
+        assert text.contains("graphics: left out in 100 pictures: 3 x Draw: no program is set")
+        assert lines[0].contains(work_line(2, render.last.times, render.last.work)) && !lines[0].contains(", compute ")
+        render.close_gpu()
+    } }
+}
+
 test "a refused command in a long list is dropped in place, and what follows still runs" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?

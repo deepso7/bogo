@@ -8,6 +8,12 @@ priv enum Twist {
     None, Indexed, WideIndices, Base, Doubled, UpsideDown, CullsBack, OtherBuffer, Counted, NoAlpha, GuestVertices, LaterVertices
     /// One of several levels; the memory of the others has something newer too.
     FirstLevel, SecondLevel
+    /// Two triangles that have an edge in common, and a depth target that the draw only looks at.
+    Box, LooksAtDepth
+    /// They don't: the corners there are other vertices, one goes the other way around, or it's one of them twice.
+    BoxApart, BoxTurned, BoxHalf
+    /// A corner of the box is too far in.
+    BoxDented
     // Those that don't, or where it isn't sure.
     Shifted, Slanted, Small, Culled, TooNear, TooFar, Behind, Blended, Masked, Scissored, SmallViewport, DepthTested, StencilTested
     Discards, BranchDiscards, WritesBuffer, Instances, TwoTriangles, Strip, Uniform, Branches, PerInstance, ShortFormat
@@ -35,11 +41,12 @@ priv enum Twist {
 
 /// Whether the move is skipped.
 priv fn Twist.is_covered(t: Twist) -> bool {
-    t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .TwoTargets | .AddsToOther | .FirstLevel | .SecondLevel | .SecondLayer
+    t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .TwoTargets | .AddsToOther | .FirstLevel | .SecondLevel | .SecondLayer | .Box | .LooksAtDepth
     | .OnFar | .OnNear | .BelowZero | .Difference | .UniformStill | .UniformConstant | .UniformCopied | .UniformComputed | .UniformLater
 }
 
-priv const ALL_TWISTS: [Twist; 86] = [
+priv const ALL_TWISTS: [Twist; 92] = [
+    .Box, .LooksAtDepth, .BoxApart, .BoxTurned, .BoxHalf, .BoxDented
     .None, .Indexed, .WideIndices, .Base, .Doubled, .UpsideDown, .CullsBack, .OtherBuffer, .Counted, .NoAlpha, .GuestVertices, .LaterVertices
     .Shifted, .Slanted, .Small, .Culled, .TooNear, .TooFar, .Behind, .Blended, .Masked, .Scissored, .SmallViewport, .DepthTested, .StencilTested
     .Discards, .BranchDiscards, .WritesBuffer, .Instances, .TwoTriangles, .Strip, .Uniform, .Branches, .PerInstance, .ShortFormat
@@ -260,6 +267,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
     b.g.set_covering(how)
     let vertex = match t {
         .Doubled => doubling_vertex()
+        .LooksAtDepth => looking_vertex()
         .Uniform => moving_vertex()
         .Branches => branching_vertex()
         _ => if t.sums() is .Some(by) { calculating_vertex(t, by) } else if t.added().is_some() { adding_vertex(t is .UniformRow) } else { plain_vertex() }
@@ -298,13 +306,26 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
             for k in 0..4u64 { out[2 * 32 + 8 + k] = words([0x3F80_0002])[k] }
             out
         }
-        .TwoTriangles | .Strip => box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0])
+        .TwoTriangles | .Strip | .Box | .BoxApart | .BoxTurned | .BoxHalf => box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0])
+        .BoxDented => {
+            let out = box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0])
+            for k in 0..4u64 { out[5 * 32 + k] = words([(1.0 - one_pixel).to_bits()])[k] }
+            out
+        }
         _ => if t.sums().is_some() || t.added().is_some() { large(0.0, 0.0, 1.0, 1.0, 1.0) } else { large() }
     }
     b.write(VERTICES, vertices)
     if t is .Base { b.write(VERTICES + 32, large()) }
     if t is .Indexed | .Base | .GpuIndices { b.write(INDICES, [0, 0, 1, 0, 2, 0]) }
     if t is .WideIndices { b.write(INDICES, words([0, 1, 2])) }
+    let corners: [u32; 6] = match t {
+        .BoxApart => [0, 1, 2, 3, 4, 5]
+        .BoxTurned => [0, 1, 2, 2, 5, 1]
+        .BoxHalf => [0, 1, 2, 2, 1, 0]
+        _ => [0, 1, 2, 2, 1, 5]
+    }
+    let is_box = t is .Box | .BoxApart | .BoxTurned | .BoxHalf | .BoxDented
+    if is_box { b.write(INDICES, words(corners)) }
     // What a shader copies later. Where it goes, there is a triangle that covers everything.
     b.write(SOURCE, large(one_pixel * 4.0, 0.0, 0.0, 1.0, 1.0))
     if t is .GpuIndices { b.write(SOURCE, [0, 0, 1, 0, 1, 0, 0, 0]) }
@@ -326,6 +347,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
     b.write(VERTICES + 0x800, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 0.0, 0.0, 0.0]))
     let depth: Option<Slice> = if t is .DepthTested | .StencilTested { .Some(Slice { texture: target(DEPTH_TARGET, if t is .StencilTested { .D32FloatS8 } else { .D32Float }) }) } else { .None }
     if t is .StencilTested { depth = .Some(Slice { texture: Texture { at: DEPTH_TARGET, format: .D32FloatS8, width: SIDE, height: SIDE, layout: .Linear { stride: SIDE * 8 } } }) }
+    if t is .LooksAtDepth { depth = .Some(Slice { texture: target(DEPTH_TARGET, .D32Float) }) }
     if t is .SharesDepth { depth = .Some(Slice { texture: target(TARGET + 0x800, .D32Float) }) }
     let level: u32 = if t is .SecondLevel | .SecondLevelScissored { 1 } else { 0 }
     let colors: Vec<Slice> = [Slice { texture: to, level }]
@@ -377,6 +399,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         }
         .WritesBuffer => { commands.push(.SetStorage { stage: .Fragment, slot: 9, span: Span { at: COPY, bytes: 64 } }) }
         .Uniform => { commands.push(.SetConstants { stage: .Vertex, slot: 2, bytes: floats([one_pixel, 0.0, 0.0, 0.0]) }) }
+        .LooksAtDepth => { commands.push(.SetTexture { stage: .Vertex, slot: 8, view_: View { texture: target(DEPTH_TARGET, .D32Float) }, sampler: Sampler {} }) }
         .ReadsTarget => { commands.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: target(TARGET + 0x800) }, sampler: Sampler {} }) }
         .OtherBuffer => { commands.push(.SetStorage { stage: .Fragment, slot: 9, span: Span { at: TARGET, bytes: 64 } }) }
         .PerInstance => {
@@ -395,6 +418,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
     }
     if t is .Indexed | .Base | .GpuIndices { commands.push(.SetIndexBuffer { span: Span { at: INDICES, bytes: 6 }, wide: false }) }
     if t is .WideIndices { commands.push(.SetIndexBuffer { span: Span { at: INDICES, bytes: 12 }, wide: true }) }
+    if is_box { commands.push(.SetIndexBuffer { span: Span { at: INDICES, bytes: 24 }, wide: true }) }
     if t is .GuestVertices | .LaterVertices {
         // The guest has another triangle first, and puts the right one there between two lists.
         b.write(VERTICES, large(one_pixel * 4.0, 0.0, 0.0, 1.0, 1.0))
@@ -406,6 +430,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
     commands.push(match t {
         .Indexed | .WideIndices | .GpuIndices => .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 0, instances: 1, first_instance: 0, restart: false }
         .Base => .DrawIndexed { shape: .Triangles, first: 0, count: 3, base: 1, instances: 1, first_instance: 0, restart: false }
+        .Box | .BoxApart | .BoxTurned | .BoxHalf | .BoxDented => .DrawIndexed { shape: .Triangles, first: 0, count: 6, base: 0, instances: 1, first_instance: 0, restart: false }
         .Instances => .Draw { shape: .Triangles, first: 0, count: 3, instances: 2, first_instance: 0 }
         .TwoTriangles => draw(0, 6)
         .Strip => .Draw { shape: .TriangleStrip, first: 0, count: 4, instances: 1, first_instance: 0 }
@@ -577,7 +602,7 @@ test "a proof is about the copies of uniforms that it read" {
         b.g.submit(commands)?
         // From here on it's as inside a list.
         b.g.begin()?
-        let few = Few { first: 0, base: 0, indexed: false, restart: false, shape: .Triangles }
+        let few = Few { first: 0, count: 3, base: 0, indexed: false, restart: false, shape: .Triangles }
         b.g.few = .Some(few)
         // As a draw does first.
         let _ = b.g.buffer(Span { at: VERTICES, bytes: 96 })?

@@ -54,8 +54,23 @@ priv fn remember(h: Host, guest: u64, ctx: u64, code: u32) needs { std.Unsafe } 
     }
 }
 
-/// A new thread may get the number of one that ended.
-priv fn forget_calls(h: Host, i: u64) needs { C } { let _ = C.set(h.recent + i * RECENT_SIZE, 0, RECENT_SIZE) }
+/// Clears the call ring when a thread ends. Marks stay (labeled ended) until another thread takes the slot.
+priv fn forget_calls(h: Host, i: u64) needs { Native } {
+    let list = h.recent + i * RECENT_SIZE
+    let _ = C.set(list, 0, MARK_ENDED)
+    Call.store(h.routines.store, list + MARK_ENDED, 1)
+}
+
+/// Clears any previous thread's marks when a new thread takes slot `i`, before it can make one.
+priv fn clear_marks(h: Host, i: u64) needs { Native } {
+    let list = h.recent + i * RECENT_SIZE
+    for k in 0..MARK_KINDS * KEPT_MARKS {
+        store_long(h.routines, list + MARKS + k * std.mem.size_of<Mark>(), 0)
+    }
+    let _ = Call.call(h.routines.fence, 0, 0, 0)
+    let _ = C.set(list + MARK_COUNTS, 0, RECENT_SIZE - MARK_COUNTS)
+    Call.store(h.routines.store, list + MARK_ENDED, 0)
+}
 
 /// The last calls of every thread that has made any, `most` each, the newest last. The threads go on
 /// meanwhile, so an entry may be a little off.
@@ -86,40 +101,75 @@ priv fn call_name(h: Host, r: Recent) -> str needs { C, std.Unsafe } {
 
 // What a thread did to things that only one thread at a time may use
 
-/// Behind a thread's last calls: how many marks of each kind there were, then the newest few of each.
+/// Behind a thread's last calls: whether the thread in this slot ended, how many marks of each kind
+/// there were, then the newest few of each.
+priv const MARK_ENDED: u64 = 528
 priv const MARK_COUNTS: u64 = 536
 priv const MARKS: u64 = 576
 pub const MARK_KINDS: u64 = 3
 priv const KEPT_MARKS: u64 = 4
 
+/// `time` comes first and is written last with release (`0` while being overwritten), so `marks` can
+/// read a consistent snapshot without taking a lock during a crash.
 @repr(C) @derive(Copy)
-priv struct Mark { value: u64, time: u64, call: Recent }
+priv struct Mark { time: u64, value: u64, call: Recent }
 
 /// Notes that the call `guest` is in does something with `value`, for the report of a crash. The last calls
 /// alone don't say with what, and calls of other kinds soon push them out. `kind` is below `MARK_KINDS`.
-pub fn mark(guest: u64, kind: u64, value: u64) needs { C, std.Unsafe } {
+pub fn mark(guest: u64, kind: u64, value: u64) needs { Native } {
     let h = host_of(guest)
     // What others do while a crash is being reported would only hide what led to it.
-    if at<u32>(h.crashed).read() != 0 { return }
+    if Call.load(h.routines.load, h.crashed) != 0 { return }
     let list = h.recent + thread_of(guest) * RECENT_SIZE
     let count = at<u64>(list + MARK_COUNTS + kind * 8)
     let n = count.read()
-    at<Mark>(list + MARKS).write_at(kind * KEPT_MARKS + n % KEPT_MARKS, Mark { value, time: monotonic(), call: at<Recent>(list + 16).read_at(at<u64>(list).read()) })
+    let entry = list + MARKS + (kind * KEPT_MARKS + n % KEPT_MARKS) * std.mem.size_of<Mark>()
+    let call = at<Recent>(list + 16).read_at(at<u64>(list).read())
+    let t = monotonic()
+    let stamp = if t == 0 { 1 } else { t }
+    // Hide the slot before overwriting, with a full fence so plain stores can't move ahead on arm64.
+    store_long(h.routines, entry, 0)
+    let _ = Call.call(h.routines.fence, 0, 0, 0)
+    at<u64>(entry + 8).write(value)
+    at<Recent>(entry + 16).write(call)
+    store_long(h.routines, entry, stamp)
     count.write(n + 1)
 }
 
+/// Reads one mark consistently without locking, or `.None` if empty or mid-overwrite.
+priv fn read_mark(r: Routines, entry: u64) -> Option<Mark> needs { Native } { read_mark_checking(r, entry, false, 0) }
+
+priv fn read_mark_checking(r: Routines, entry: u64, tamper: bool, tamper_time: u64) -> Option<Mark> needs { Native } {
+    let t1 = load_long(r, entry)
+    if t1 == 0 { return .None }
+    let value = at<u64>(entry + 8).read()
+    let call = at<Recent>(entry + 16).read()
+    if tamper { store_long(r, entry, tamper_time) }
+    let _ = Call.call(r.fence, 0, 0, 0)
+    let t2 = load_long(r, entry)
+    if t2 != t1 { return .None }
+    .Some(Mark { time: t1, value, call })
+}
+
 /// The marks of all threads in the order of their times.
-pub fn marks(h: Host) -> str needs { C, std.Unsafe } {
-    let all: Vec<(u64, Mark)> = []
-    for i in 0..MAX_THREADS { for k in 0..MARK_KINDS * KEPT_MARKS {
-        let m = at<Mark>(h.recent + i * RECENT_SIZE + MARKS).read_at(k)
-        if m.time != 0 { all.push((i, m)) }
-    } }
+pub fn marks(h: Host) -> str needs { Native } {
+    let all: Vec<(u64, bool, Mark)> = []
+    for i in 0..MAX_THREADS {
+        let list = h.recent + i * RECENT_SIZE
+        let ended = Call.load(h.routines.load, list + MARK_ENDED) != 0
+        for k in 0..MARK_KINDS * KEPT_MARKS {
+            let entry = list + MARKS + k * std.mem.size_of<Mark>()
+            if read_mark(h.routines, entry) is .Some(m) { all.push((i, ended, m)) }
+        }
+    }
     if all.is_empty() { return "" }
-    all.sort_by_key({ m => m.1.time })
-    let newest = all[all.len() - 1].1.time
+    all.sort_by_key({ m => m.2.time })
+    let newest = all[all.len() - 1].2.time
     let out = "what each thread last did with what only one may use at a time, in ns before the newest:\n"
-    for (i, m) in all { out.push("  ${newest - m.time}: guest thread $i, ${call_name(h, m.call)} with ${hex(m.value)}\n") }
+    for (i, ended, m) in all {
+        let who = if ended { "guest thread $i (ended)" } else { "guest thread $i" }
+        out.push("  ${newest - m.time}: $who, ${call_name(h, m.call)} with ${hex(m.value)}\n")
+    }
     out
 }
 

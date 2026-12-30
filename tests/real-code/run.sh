@@ -53,7 +53,7 @@ measure() {
 }
 
 check() {
-    [ -e "$corpus/survey" ] || build_survey
+    build_survey
     cd "$corpus"
     for f in ${SAMPLE:-switch/homebrew/nx-hbmenu switch/homebrew/Checkpoint switch/homebrew/JKSV switch/libraries/ffmpeg}; do
         ./survey dump "$f.nro" dump

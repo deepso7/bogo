@@ -94,6 +94,7 @@ priv fn Gpu.show_target(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Err
     }
     if other { g.leave_pass()? } else if same is .Some(n) {
         g.state.clear_colors[k] = g.state.clear_colors[n]
+        g.state.clears_at[k] = g.state.clears_at[n]
         g.state.clear_colors[n] = .None
     }
     g.state.hidden = (g.state.hidden | out) & ~(1 << k.to_u32())
@@ -203,11 +204,12 @@ fn Gpu.clear_color(mut g: Gpu, asked: u32, value: [u32; 4]) needs { Native, Tili
     if !g.state.drawing && g.state.covers(g.state.colors[target]) {
         g.forget_small_clears(g.state.colors[target])
         g.state.clear_colors[target] = .Some(value)
+        g.state.clears_at[target] = g.at
         if g.covering is .Check { g.check_clear(target, value)? }
         return
     }
     if g.can_wait(g.state.colors[target])? {
-        g.small_clears.push(SmallClear { target: g.state.colors[target], area: g.state.visible(), value })
+        g.small_clears.push(SmallClear { target: g.state.colors[target], area: g.state.visible(), value, at: g.at })
         return
     }
     g.enter_pass()?
@@ -224,6 +226,7 @@ fn Gpu.clear_depth(mut g: Gpu, depth: Option<f32>, stencil: Option<u32>) needs {
     }
     if !g.state.drawing && g.state.covers(target) {
         if depth.is_some() && !has_stencil { g.forget_small_clears(target) }
+        g.state.clears_at[8] = g.at
         if depth is .Some(d) { g.state.clear_depth = .Some(d) }
         if has_stencil && stencil is .Some(s) { g.state.clear_stencil = .Some(s) }
         return
@@ -233,16 +236,16 @@ fn Gpu.clear_depth(mut g: Gpu, depth: Option<f32>, stencil: Option<u32>) needs {
     if has_stencil && stencil.is_some() { aspect |= vk.IMAGE_ASPECT_STENCIL_BIT }
     if aspect == 0 { return }
     if !has_stencil && g.can_wait(target)? {
-        g.small_clears.push(SmallClear { target, area: g.state.visible(), value: [(depth ?? 0.0).to_bits(), 0, 0, 0] })
+        g.small_clears.push(SmallClear { target, area: g.state.visible(), value: [(depth ?? 0.0).to_bits(), 0, 0, 0], at: g.at })
         return
     }
     g.enter_pass()?
     g.clear_now(vk.ClearAttachment { aspect_mask: aspect, clear_value: [(depth ?? 0.0).to_bits(), stencil ?? 0, 0, 0] })
 }
 
-/// A clear of part of a target. The first word of `value` is the depth if it has one.
+/// A clear of part of a target. The first word of `value` is the depth if it has one, and `at` is its place in the list.
 @derive(Copy)
-struct SmallClear { target: Slice, area: Area, value: [u32; 4] }
+struct SmallClear { target: Slice, area: Area, value: [u32; 4], at: u64 }
 
 /// Whether a clear of part of a target should wait. Programs clear one with a scissor that is left from another,
 /// and then all of it. Done at once, the first would need what is in the target's memory.
@@ -257,6 +260,14 @@ priv fn Gpu.can_wait(mut g: Gpu, target: Slice) -> bool needs { Native, Tiling }
 
 /// Once all of a target is cleared, what small ones did to it doesn't matter.
 priv fn Gpu.forget_small_clears(mut g: Gpu, target: Slice) { g.small_clears = [c for c in g.small_clears if c.target != target] }
+
+/// A clear that waited can't be done. The list goes on without it, as what comes now is another command, or none.
+/// Fails only if nothing can be done any more.
+priv fn Gpu.leave_out_clear(mut g: Gpu, at: u64, e: Error) fails { Error } {
+    if g.d.lost { fail e.clone() }
+    g.work.refused += 1
+    g.skipped.push((at, e.problem.clone()))
+}
 
 /// Does the small clears that wait, and leaves everything set as it was.
 fn Gpu.do_small_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
@@ -294,7 +305,13 @@ priv fn Gpu.do_each(mut g: Gpu, clears: [SmallClear]) needs { Native, Tiling } f
             g.state.depth = if is_depth { .Some(c.target) } else { .None }
         }
         g.state.scissor = c.area
-        g.enter_pass()?
+        try { g.enter_pass()? } catch {
+            e => {
+                g.end_pass()
+                g.leave_out_clear(c.at, e)?
+                continue
+            }
+        }
         g.clear_now(vk.ClearAttachment { aspect_mask: if is_depth { vk.IMAGE_ASPECT_DEPTH_BIT } else { vk.IMAGE_ASPECT_COLOR_BIT }, color_attachment: 0, clear_value: c.value })
     }
     g.end_pass()
@@ -458,15 +475,21 @@ priv fn Gpu.used_spans(mut g: Gpu, program: u32, stages: [Stage], reads: [Access
     spans
 }
 
-/// Does the clears that still wait for a pass.
+/// Does the clears that still wait for a pass. If that can't be done, it can't be done later either, so the list
+/// goes on without them.
 fn Gpu.do_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if !g.clears_wait() { return }
     g.state.leave_colors(false)
-    // If this can't be done, it can't be done later either.
     try { g.enter_pass()? } catch {
         e => {
+            let lost: Vec<u64> = []
+            for k in 0..9u64 {
+                let waits = if k < 8 { g.state.clear_colors[k].is_some() } else { g.state.clear_depth.is_some() || g.state.clear_stencil.is_some() }
+                if waits && !lost.contains(g.state.clears_at[k]) { lost.push(g.state.clears_at[k]) }
+            }
             g.state.forget_clears()
-            fail e
+            g.end_pass()
+            for at in lost { g.leave_out_clear(at, e)? }
         }
     }
 }

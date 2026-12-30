@@ -429,6 +429,63 @@ test "a move that is owed brings what was there when it was left, whatever happe
     } }
 }
 
+/// Where a clear is that can't be done, because it needs a move and there is no memory for that.
+@derive(Copy, Eq, Show)
+priv enum Failing {
+    /// A small one, or one of all of its target, after everything else in the list.
+    Last, LastWhole
+    /// Before a copy that has nothing to do with it.
+    BeforeCopy
+    /// Before another one that waits as well.
+    BeforeClear
+}
+
+test "a clear that waits and then can't be done is left out alone, and named" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked, Fakes } {
+        for how in [Failing.Last, .LastWhole, .BeforeCopy, .BeforeClear] {
+            let b = Bench.open()?
+            let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+            b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+            let drawn = setup(target(), p, 192)
+            add(mut drawn, [.SetScissor(whole()), draw(0, 6), .CopyFromTexture { from: Slice { texture: target() }, area: whole(), to: Pixels { at: RESULT, stride: SIDE * 4 } }])
+            // Every slot gets the memory that this needs.
+            for _ in 0..SLOTS { b.g.submit(drawn)? }
+            let want = owe_a_layer(mut b)?
+            b.write(RESULT, [7u8; 4096])
+            let commands = drawn.clone()
+            if how != .BeforeCopy { commands.push(.Signal(1)) }
+            let area = if how is .LastWhole { Area { width: 16, height: 16 } } else { Area { width: 2, height: 2 } }
+            add(mut commands, [.SetTargets { colors: [Slice { texture: three_levels(), level: 1 }], depth: .None }, .SetScissor(area), .ClearColor { target: 0, value: [0; 4] }])
+            let at = commands.len() - 1
+            if how is .BeforeCopy { add(mut commands, [.CopyBuffer { from: Span { at: VERTICES, bytes: 192 }, to: COPY }, .Signal(1)]) }
+            if how is .BeforeClear { add(mut commands, [.SetTargets { colors: [Slice { texture: target() }], depth: .None }, .SetScissor(Area { x: 3, y: 4, width: 1, height: 1 }), .ClearColor { target: 0, value: color(1.0, 0.0, 0.0, 1.0) }]) }
+
+            let real = b.g.d.f.create_buffer_at
+            if b.g.moves is .Some(m) { b.g.retire(.Buffer { handle: m.buffer, piece: m.piece }) }
+            b.g.moves = .None
+            b.g.d.f.create_buffer_at = Fakes.submit().raw()
+            let refused = b.g.work().refused
+            let result = try b.g.submit(commands)
+            b.g.d.f.create_buffer_at = real
+            assert "$how: ${result is .Ok(_)}" == "$how: true"
+            let left_out = b.g.take_skipped()
+            assert "$how: ${[x.0 for x in left_out]}, ${b.g.work().refused - refused}" == "$how: [$at], 1"
+
+            b.g.wait(1)?
+            assert "$how: ${b.g.is_done(1)?}, ${b.read(RESULT, 4096) == all_of([0, 255, 0, 255])[..4096]}" == "$how: true, true"
+            if how is .BeforeCopy { assert b.read(COPY, 192) == b.read(VERTICES, 192) }
+            // The next list works, and nothing else is lost: not what the move brings, nor the other clear.
+            let picture = b.g.read(Slice { texture: target() })?
+            assert pixel(picture, 3, 4) == if how is .BeforeClear { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] }
+            assert pixel(picture, 4, 4) == [0, 255, 0, 255]
+            let got: Vec<u8> = []
+            for layer in 0..2u32 { for x in b.g.read(Slice { texture: two_layers(), layer })? { got.push(x) } }
+            assert "$how: ${got == want}, ${b.g.messages()}" == "$how: true, "
+            b.close()?
+        }
+    } }
+}
+
 test "a GPU lost while a move is owed still gives memory back" {
     provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked, Fakes } {
         let b = Bench.open()?

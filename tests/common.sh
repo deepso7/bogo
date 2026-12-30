@@ -442,6 +442,10 @@ test_nvn() {
         case $output in *"doesn't cover"*) fail "$1 nvn 2, $how: a draw doesn't cover its target" "$output" ;; esac
     done
     capture "$1" usual
+    # Which command buffers came before the crash.
+    [ "$1" = shell ] && return
+    nvn="guest thread 0, nvnCommandBuffer"
+    expect "$1" nvn 3 71 "*crash: invalid memory access*result: crashed: *" && wait_for_report "$1" "*only one may use*: ${nvn}BeginRecording with 0x*: ${nvn}Finalize with 0x*  0: ${nvn}EndRecording with 0x0*result: crashed: *" || true
 }
 
 # What the graphics do besides drawing: `usual` for nothing, or a word that systems/switch/graphics/capture.blood knows.

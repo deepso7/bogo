@@ -28,3 +28,33 @@ test "a report starts empty, adds lines with their time, and stops growing" {
         let _ = C.close(file)
     }
 }
+
+/// `5 0x102` for a line that says thread 5 did something with 0x102.
+priv fn who_and_what(line: str) -> str { "${line.split("guest thread ")[1].split(",")[0]} ${line.split(" with ")[1]}" }
+
+test "what threads did last is told in the order of time, up to a crash" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let host = new_host(Options { functions: [] })?
+        let h = at<Host>(host).read()
+        assert marks(h) == ""
+        let guests = [allocate(image.HOST_PAGE)?, allocate(image.HOST_PAGE)?]
+        for i in 0..2u64 {
+            at<u64>(guests[i]).write(host)
+            at<u64>(guests[i] + GUEST_INDEX).write(i + 5)
+        }
+        for n in 0..6u64 { mark(guests[0], 0, 0x100 + n) }
+        mark(guests[1], 1, 0x102)
+        // The mark before the crash stays, however many calls of another kind follow it.
+        for n in 0..50u64 { mark(guests[0], 2, 0x200 + n) }
+        at<u32>(h.crashed).write(1)
+        mark(guests[1], 0, 0x300)
+        let lines = marks(h).split("\n")
+        assert lines.len() == 11 && lines[0].starts_with("what each thread last did") && lines[9].starts_with("  0: ") && lines[10] == ""
+        let said: Vec<str> = [who_and_what(lines[i]) for i in 1..10]
+        assert said == ["5 0x102", "5 0x103", "5 0x104", "5 0x105", "6 0x102", "5 0x22e", "5 0x22f", "5 0x230", "5 0x231"]
+        // Nothing of it is taken for a call, nor left to the next thread with this number.
+        assert recent_calls(h, 16) == ""
+        forget_calls(h, 5)
+        assert !marks(h).contains("thread 5")
+    } }
+}

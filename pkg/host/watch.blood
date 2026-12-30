@@ -73,7 +73,8 @@ priv struct WriteWatch {
     words: u64
     /// Address of `MAX_WATCHED` times `Watched`.
     ranges: u64
-    /// Address of `RETRY_SLOTS` times four words: thread, pc, address and `OPENED`.
+    /// Address of `RETRY_SLOTS` times `RETRY_BYTES`, by thread: thread, pc, address and `OPENED` of the last
+    /// fault that came too late, and at `HANDLING` the nanoseconds in the handler.
     retries: u64
     /// Addresses of semaphores, as counters that a signal handler may use: how many handlers are
     /// running, and how many writes they caught.
@@ -101,27 +102,52 @@ priv const COUNT_AT: u64 = 32
 priv struct Watched { active: u64, from: u64, to: u64, pages: u64, pages_bytes: u64 }
 
 @repr(C) @derive(Copy)
-priv struct WatchTally { changes: u64, arms: u64, hot: u64, unwatched: u64, looks: u64, bytes: u64, missed: u64 }
+priv struct WatchTally {
+    /// Of protection.
+    changes: u64
+    /// Ranges that there was no room for.
+    unwatched: u64
+    /// Looks that found all of their range clean.
+    clean_looks: u64
+    clean_bytes: u64
+    /// The others: calls of `arm`.
+    looks: u64
+    bytes: u64
+    /// Pages.
+    armed: u64
+    /// Pages in `bytes` that were clean, so that a smaller range or an older copy was the reason to read them.
+    unwritten: u64
+    missed: u64
+    /// Time in `is_clean`, `arm` and `prepare_write`.
+    ns: u64
+}
 
 priv const MAX_WATCHED: u64 = 128
 priv const WATCHED_BYTES: u64 = 40
 priv const RETRY_SLOTS: u64 = 256
-priv const RETRY_BYTES: u64 = 32
+priv const RETRY_BYTES: u64 = 64
+priv const HANDLING: u64 = 32
 
-/// Bytes for each page: its state, and the number of the look that made it clean or hot.
+/// Bytes for each page: its state, and the number that `next_state` needs.
 priv const PAGE_WORDS: u64 = 16
 
-// The lowest bits of a page's state. Above them is how often in a row it was written soon after it
-// became clean.
+// The lowest bits of a page's state.
 priv const PAGE_KIND: u64 = 3
 priv const PAGE_OPEN: u64 = 0
 priv const PAGE_CLEAN: u64 = 1
 priv const PAGE_WRITTEN: u64 = 2
+/// It was written soon after it became clean the last time.
 priv const ONCE_SOON: u64 = 4
+/// Open because that happened twice in a row.
+priv const HOT: u64 = 8
+/// How often it became hot again at its next chance, in steps of `HOT_AGAIN`.
+priv const HOT_TIMES: u64 = 0x70
+priv const HOT_AGAIN: u64 = 0x10
+priv const MOST_TIMES: u64 = 0x40
 
 // A fault costs about as much as comparing the page ten times (1.4 to 1.9 us and 0.17 us on a device
-// with an Adreno 750). So a page that is written soon again, twice in a row, is left open for a while.
-priv const HOT: u64 = 2 * ONCE_SOON
+// with an Adreno 750). So a page that is written soon again, twice in a row, is left open for a while:
+// 4 to 8 seconds, and twice as long whenever it is written soon after that, up to 2 minutes.
 priv const SOON: u64 = 500_000_000
 priv const STAYS_HOT: u64 = 4_000_000_000
 
@@ -345,6 +371,7 @@ priv fn switch_off(w: WriteWatch, reason: str) needs { Native } {
 priv fn prepare_write(w: WriteWatch, address: u64, bytes: u64) needs { Native } {
     let end = address + bytes
     if w.words == 0 || !is_watched(w, address, end) { return }
+    let began = monotonic()
     let _ = C.mutex_lock(w.lock)
     for i in 0..MAX_WATCHED {
         let r = watched(w, i)
@@ -363,7 +390,15 @@ priv fn prepare_write(w: WriteWatch, address: u64, bytes: u64) needs { Native } 
             let place = r.pages + p * PAGE_WORDS
             poke(place, peek(place) & ~PAGE_KIND)
         }
+        let t = at<WatchTally>(w.tally).read()
+        at<WatchTally>(w.tally).write(WatchTally { changes: t.changes + 1, ..t })
     }
+    unlock_timed(w, began)
+}
+
+priv fn unlock_timed(w: WriteWatch, began: u64) needs { Native } {
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { ns: t.ns + (monotonic() - began), ..t })
     let _ = C.mutex_unlock(w.lock)
 }
 
@@ -371,14 +406,15 @@ priv fn prepare_write(w: WriteWatch, address: u64, bytes: u64) needs { Native } 
 /// the look `since`. A later look of somebody else's makes a page clean for them, not for this one.
 priv fn is_clean(w: WriteWatch, address: u64, bytes: u64, since: u64) -> bool needs { Native } {
     if w.words == 0 || bytes == 0 { return false }
+    let began = monotonic()
     let _ = C.mutex_lock(w.lock)
     let mode = peek(w.words + MODE)
     let clean = mode != 0 && nobody_handles(w, PATIENCE) && all_clean(w, address, address + bytes, since)
     if clean && mode == 1 {
         let t = at<WatchTally>(w.tally).read()
-        at<WatchTally>(w.tally).write(WatchTally { looks: t.looks + 1, bytes: t.bytes + bytes, ..t })
+        at<WatchTally>(w.tally).write(WatchTally { clean_looks: t.clean_looks + 1, clean_bytes: t.clean_bytes + bytes, ..t })
     }
-    let _ = C.mutex_unlock(w.lock)
+    unlock_timed(w, began)
     clean
 }
 
@@ -397,25 +433,34 @@ priv fn all_clean(w: WriteWatch, from: u64, to: u64, since: u64) -> bool needs {
 }
 
 /// The state that a page should have for the look `now`. `number` is that of the look that made it
-/// clean or hot.
+/// clean, or when a hot one gets its next chance.
 priv fn next_state(state: u64, number: u64, now: u64) -> u64 {
-    let soon = state & ~PAGE_KIND
-    let passed = std.u64.saturating_sub(now, number)
+    let times = state & HOT_TIMES
     match state & PAGE_KIND {
         PAGE_CLEAN => state
         PAGE_WRITTEN => {
-            if passed >= SOON { return PAGE_CLEAN }
-            if soon + ONCE_SOON >= HOT { PAGE_OPEN | HOT } else { PAGE_CLEAN | (soon + ONCE_SOON) }
+            if std.u64.saturating_sub(now, number) >= SOON { return PAGE_CLEAN }
+            if state & ONCE_SOON != 0 { PAGE_OPEN | HOT | times } else { PAGE_CLEAN | ONCE_SOON | times }
         }
-        // One more chance after a while: a single write soon after makes it hot again.
-        _ => if soon < HOT { PAGE_CLEAN | soon } else if passed >= STAYS_HOT { PAGE_CLEAN | (HOT - ONCE_SOON) } else { state }
+        _ => {
+            if state & HOT == 0 { return PAGE_CLEAN | state }
+            if now < number { state } else { PAGE_CLEAN | ONCE_SOON | std.num.min(times + HOT_AGAIN, MOST_TIMES) }
+        }
     }
+}
+
+/// When page `p`, which is hot now, gets its next chance. Pages that became hot together get it at
+/// different times, since each may cost a fault again.
+priv fn next_chance(state: u64, p: u64, now: u64) -> u64 {
+    let time = STAYS_HOT << ((state & HOT_TIMES) / HOT_AGAIN)
+    now + time + p * 0x9E37_79B1 % 1024 * (time / 1024)
 }
 
 /// Makes the pages of `[address, address + bytes)` read-only, but for hot ones, and answers the number of
 /// this look.
 priv fn arm(w: WriteWatch, address: u64, bytes: u64) -> u64 needs { Native } {
     if w.words == 0 || bytes == 0 { return 0 }
+    let began = monotonic()
     let _ = C.mutex_lock(w.lock)
     let now = std.num.max(monotonic(), peek(w.words + LOOK) + 1)
     poke(w.words + LOOK, now)
@@ -426,61 +471,79 @@ priv fn arm(w: WriteWatch, address: u64, bytes: u64) -> u64 needs { Native } {
         if r.meets(address, address + bytes) { arm_range(w, r, address, address + bytes, now) }
     }
     let on = peek(w.words + MODE) != 0
-    let _ = C.mutex_unlock(w.lock)
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { looks: t.looks + 1, bytes: t.bytes + bytes, ..t })
+    unlock_timed(w, began)
     if on { now } else { 0 }
 }
 
 priv fn arm_range(w: WriteWatch, r: Watched, from: u64, to: u64, now: u64) needs { Native } {
     let (first, past) = r.pages_in(w.page, from, to)
-    // The first page of those marked as clean that aren't read-only yet.
+    // The first page of a row that all become clean, or all become hot.
     let start = first
+    let row = PAGE_WRITTEN
+    let unwritten: u64 = 0
     for p in first..past {
         let place = r.pages + p * PAGE_WORDS
         let state = peek(place)
         let next = next_state(state, peek(place + 8), now)
-        if state & PAGE_KIND != PAGE_CLEAN && next & PAGE_KIND == PAGE_CLEAN {
+        if state & PAGE_KIND == PAGE_CLEAN { unwritten += 1 }
+        let kind = if next == state { PAGE_WRITTEN } else { next & PAGE_KIND }
+        if kind != row {
+            if !end_row(w, r, row, start, p, now) { return }
+            start = p
+            row = kind
+        }
+        if kind == PAGE_CLEAN {
             poke(place + 8, now)
             poke(place, next)
-            continue
-        }
-        if start < p && !close_pages(w, r, start, p) { return }
-        start = p + 1
-        if state & PAGE_KIND == PAGE_WRITTEN {
-            // It can still be read-only, if a late fault marked it as written just after it was closed.
-            if C.mprotect(r.from + p * w.page, w.page, PROT_RW) != 0 {
-                switch_off(w, "Linux refused to make memory writable")
-                return
-            }
-            tell_opened(w)
-            poke(place + 8, now)
-            put(place, next)
-            let t = at<WatchTally>(w.tally).read()
-            at<WatchTally>(w.tally).write(WatchTally { hot: t.hot + 1, changes: t.changes + 1, ..t })
         }
     }
-    if start < past { let _ = close_pages(w, r, start, past) }
+    if !end_row(w, r, row, start, past, now) { return }
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { unwritten: t.unwritten + unwritten, ..t })
 }
 
-/// Makes the pages `[first, past)` of `r`, which are marked as clean, read-only. False if the watcher is
-/// off now.
-priv fn close_pages(w: WriteWatch, r: Watched, first: u64, past: u64) -> bool needs { Native } {
-    let t = at<WatchTally>(w.tally).read()
-    let changes = t.changes + count_of(w.caught)
-    if changes >= peek(w.words + COUNT_AT) {
-        let maps = count_vmas()
-        if maps >= w.max_maps / 2 {
-            switch_off(w, "$maps memory mappings, of at most ${w.max_maps}")
-            return false
-        }
-        // A change of protection adds two mappings at most, so this counts again long before the half.
-        poke(w.words + COUNT_AT, changes + (w.max_maps / 2 - maps) / 4 + 1)
-    }
+/// Changes the protection of the pages `[first, past)` of `r`: `row` is what they become, or
+/// `PAGE_WRITTEN` if nothing changes. False if the watcher is off now.
+priv fn end_row(w: WriteWatch, r: Watched, row: u64, first: u64, past: u64, now: u64) -> bool needs { Native } {
+    if row == PAGE_WRITTEN || first == past { return true }
+    if !has_room(w) { return false }
     std.sync.fence(.SeqCst)
-    if C.mprotect(r.from + first * w.page, (past - first) * w.page, PROT_R) != 0 {
-        switch_off(w, "Linux refused to make memory read-only")
+    // A page that becomes hot can still be read-only, if a late fault marked it as written just after it was closed.
+    if C.mprotect(r.from + first * w.page, (past - first) * w.page, if row == PAGE_CLEAN { PROT_R } else { PROT_RW }) != 0 {
+        switch_off(w, "Linux refused to change the protection of memory")
         return false
     }
-    at<WatchTally>(w.tally).write(WatchTally { changes: t.changes + 1, arms: t.arms + 1, ..t })
+    let t = at<WatchTally>(w.tally).read()
+    let count = past - first
+    if row == PAGE_CLEAN {
+        at<WatchTally>(w.tally).write(WatchTally { changes: t.changes + 1, armed: t.armed + count, ..t })
+        return true
+    }
+    tell_opened(w)
+    std.sync.fence(.SeqCst)
+    for p in first..past {
+        let place = r.pages + p * PAGE_WORDS
+        let next = PAGE_OPEN | HOT | peek(place) & HOT_TIMES
+        poke(place + 8, next_chance(next, p, now))
+        poke(place, next)
+    }
+    at<WatchTally>(w.tally).write(WatchTally { changes: t.changes + 1, ..t })
+    true
+}
+
+/// False if there are so many mappings that the watcher is off now.
+priv fn has_room(w: WriteWatch) -> bool needs { Native } {
+    let changes = at<WatchTally>(w.tally).read().changes + count_of(w.caught)
+    if changes < peek(w.words + COUNT_AT) { return true }
+    let maps = count_vmas()
+    if maps >= w.max_maps / 2 {
+        switch_off(w, "$maps memory mappings, of at most ${w.max_maps}")
+        return false
+    }
+    // A change of protection adds two mappings at most, so this counts again long before the half.
+    poke(w.words + COUNT_AT, changes + (w.max_maps / 2 - maps) / 4 + 1)
     true
 }
 
@@ -517,7 +580,7 @@ priv fn note_verified(w: WriteWatch, bytes: u64) needs { Native } {
     if w.words == 0 { return }
     let _ = C.mutex_lock(w.lock)
     let t = at<WatchTally>(w.tally).read()
-    at<WatchTally>(w.tally).write(WatchTally { looks: t.looks + 1, bytes: t.bytes + bytes, ..t })
+    at<WatchTally>(w.tally).write(WatchTally { clean_looks: t.clean_looks + 1, clean_bytes: t.clean_bytes + bytes, ..t })
     let _ = C.mutex_unlock(w.lock)
 }
 
@@ -530,18 +593,66 @@ priv fn note_missed(w: WriteWatch, address: u64, bytes: u64, offset: u64) needs 
     say(at<Host>(w.host).read(), "ERROR: write-watch missed write #${t.missed + 1} at ${hex(address + offset)}, in ${hex(address)} to ${hex(address + bytes)}")
 }
 
-/// For the end of the report, or nothing if nobody watched. Without the lock, which a crash may never
-/// give back.
+/// All that the watcher counted since the start.
+@derive(Copy)
+priv struct WatchFigures { tally: WatchTally, faults: u64, handling: u64 }
+
+priv const NO_FIGURES: WatchFigures = WatchFigures {
+    tally: WatchTally { changes: 0, unwatched: 0, clean_looks: 0, clean_bytes: 0, looks: 0, bytes: 0, armed: 0, unwritten: 0, missed: 0, ns: 0 }
+    faults: 0, handling: 0
+}
+
+/// Without the lock, which a crash may never give back.
+priv fn watch_figures(w: WriteWatch) -> WatchFigures needs { Native } {
+    let handling: u64 = 0
+    for i in 0..RETRY_SLOTS { handling += peek(w.retries + i * RETRY_BYTES + HANDLING) }
+    WatchFigures { tally: at<WatchTally>(w.tally).read(), faults: count_of(w.caught), handling }
+}
+
+/// Pages that are watched, by what they are now.
+@derive(Copy)
+priv struct PageCounts { clean: u64, written: u64, hot: u64 }
+
+priv fn count_pages(w: WriteWatch) -> PageCounts needs { Native } {
+    let c = PageCounts { clean: 0, written: 0, hot: 0 }
+    let _ = C.mutex_lock(w.lock)
+    for i in 0..MAX_WATCHED {
+        let r = watched(w, i)
+        if r.active == 0 { continue }
+        for p in 0..(r.to - r.from) / w.page {
+            let state = peek(r.pages + p * PAGE_WORDS)
+            if state & PAGE_KIND == PAGE_CLEAN { c.clean += 1 } else if state & HOT != 0 { c.hot += 1 } else { c.written += 1 }
+        }
+    }
+    let _ = C.mutex_unlock(w.lock)
+    c
+}
+
+/// What the watcher did during `pictures` pictures, for one of them. `most` is how many faults the one with
+/// the most had. Without a picture it is for all of the time.
+priv fn watch_line(now: WatchFigures, before: WatchFigures, c: PageCounts, page: u64, pictures: u64, most: u64) -> str {
+    let n = std.num.max(pictures, 1)
+    let (t, b) = (now.tally, before.tally)
+    let looking = t.ns - b.ns
+    let handling = now.handling - before.handling
+    let time: str = if pictures == 0 { "without a picture" } else { "for each of $pictures pictures" }
+    "write-watch, $time: ${tenths((now.faults - before.faults) * 10 / n)} faults (at most $most) with ${milliseconds(handling / n)} ms in the handler, ${tenths((t.armed - b.armed) * 10 / n)} pages armed, ${milliseconds(looking / n)} ms for ${tenths((t.clean_looks + t.looks - b.clean_looks - b.looks) * 10 / n)} looks. ${megabytes((t.clean_bytes - b.clean_bytes) / n)} MB clean, ${megabytes((t.bytes - b.bytes) / n)} MB not, of which ${megabytes((t.unwritten - b.unwritten) * page / n)} on pages nobody wrote. Now ${megabytes(c.clean * page)} MB clean, ${megabytes(c.written * page)} written, ${megabytes(c.hot * page)} hot"
+}
+
+priv fn megabytes(bytes: u64) -> str { tenths(bytes * 10 / 0x10_0000) }
+
+/// For the end of the report, or nothing if nobody watched.
 priv fn watch_summary(h: Host) -> str needs { Native } {
     let w = watch_of(h)
     if w.words == 0 { return "" }
-    let t = at<WatchTally>(w.tally).read()
+    let f = watch_figures(w)
+    let t = f.tally
     let mode = match peek(w.words + MODE) {
         0 => "switched off"
         1 => "on"
         _ => "check"
     }
-    "write-watch ($mode): ${t.bytes} bytes in ${t.looks} looks were clean, ${t.missed} missed (${count_of(w.caught)} faults, ${t.arms} arms, ${t.hot} hot, ${t.unwatched} ranges not watched)\n"
+    "write-watch ($mode): ${megabytes(t.clean_bytes)} MB in ${t.clean_looks} looks were clean, ${t.missed} missed (${f.faults} faults with ${milliseconds(f.handling)} ms in the handler, ${t.armed} pages armed, ${milliseconds(t.ns)} ms for looks, ${t.unwatched} ranges not watched)\n"
 }
 
 // For the signal handler. It can use neither `std.Unsafe` nor `Call`.
@@ -553,7 +664,11 @@ priv fn watch_on_fault(w: WriteWatch, signal: i32, info: SignalInfo, pc: u64) ->
     if w.words == 0 || signal != SEGV_SIGNAL || info.code != SEGV_ACCERR || info.address == pc { return false }
     let _ = C.sem_post(w.running)
     std.sync.fence(.SeqCst)
-    let handled = catch_write(w, info.address) || retry_once(w, pc, info.address)
+    let began = monotonic()
+    let place = retry_place(w, C.gettid().to_u64())
+    let handled = catch_write(w, info.address) || retry_once(w, place, pc, info.address)
+    // Threads that share a place can lose a little of this, which only the report shows.
+    poke(place + HANDLING, peek(place + HANDLING) + std.u64.saturating_sub(monotonic(), began))
     std.sync.fence(.SeqCst)
     let _ = C.sem_trywait(w.running)
     handled
@@ -596,18 +711,20 @@ priv fn open_all(w: WriteWatch, from: u64, to: u64, pages: u64) -> bool needs { 
     true
 }
 
+@inline
+priv fn retry_place(w: WriteWatch, thread: u64) -> u64 { w.retries + thread % RETRY_SLOTS * RETRY_BYTES }
+
 /// A page can become writable while a fault on it is on its way here, and then the write only has to be
 /// tried again. If the same one fails again and no page became writable since, it is a mistake.
-priv fn retry_once(w: WriteWatch, pc: u64, address: u64) -> bool needs { C } {
+priv fn retry_once(w: WriteWatch, place: u64, pc: u64, address: u64) -> bool needs { C } {
     std.sync.fence(.Acquire)
     let opened = peek(w.words + OPENED)
     if opened == 0 { return false }
     let me = C.gettid().to_u64()
-    let place = w.retries + me % RETRY_SLOTS * RETRY_BYTES
     let last: [u64; 4] = [0; 4]
-    let _ = C.copy_out_words(mut last, place, RETRY_BYTES)
+    let _ = C.copy_out_words(mut last, place, 32)
     if last[0] == me && last[1] == pc && last[2] == address && last[3] == opened { return false }
-    let _ = C.copy_words(place, [me, pc, address, opened], RETRY_BYTES)
+    let _ = C.copy_words(place, [me, pc, address, opened], 32)
     true
 }
 

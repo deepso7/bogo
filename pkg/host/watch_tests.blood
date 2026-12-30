@@ -68,32 +68,90 @@ test "a look of one copy doesn't make memory clean for another copy" {
     } }
 }
 
-test "a page that is written again and again is left alone for a while" {
+test "a page that is written again and again is left alone for longer and longer" {
     let first = next_state(PAGE_OPEN, 0, 1000)
     assert first == PAGE_CLEAN && next_state(first, 1000, 2000) == first
     let once = next_state(PAGE_WRITTEN, 1000, 2000)
     assert once == PAGE_CLEAN | ONCE_SOON && next_state(once, 2000, 3000) == once
-    let hot = next_state(PAGE_WRITTEN | ONCE_SOON, 2000, 3000)
-    assert hot == PAGE_OPEN | HOT && next_state(hot, 3000, 2999 + STAYS_HOT) == hot
-    // Then a single write soon after is enough.
-    let tried = next_state(hot, 3000, 3000 + STAYS_HOT)
-    assert tried & PAGE_KIND == PAGE_CLEAN && next_state(tried ^ PAGE_CLEAN | PAGE_WRITTEN, 1000, 2000) == hot
+    let state = next_state(PAGE_WRITTEN | ONCE_SOON, 2000, 3000)
+    assert state == PAGE_OPEN | HOT
+    let longest: u64 = 0
+    for _ in 0..8 {
+        let chance = next_chance(state, 5, 3000)
+        assert chance >= longest && chance >= 3000 + STAYS_HOT && next_state(state, chance, chance - 1) == state
+        longest = chance
+        // Then a single write soon after is enough.
+        let tried = next_state(state, chance, chance)
+        assert tried & PAGE_KIND == PAGE_CLEAN
+        state = next_state(tried ^ PAGE_CLEAN | PAGE_WRITTEN, chance, chance + 1000)
+        assert state & PAGE_KIND == PAGE_OPEN && state & HOT != 0
+    }
+    assert longest >= 60 * SECOND && longest < 130 * SECOND
     // What was clean for long before it was written starts again.
-    assert next_state(PAGE_WRITTEN | ONCE_SOON, 1000, 1000 + SOON) == PAGE_CLEAN
+    assert next_state(PAGE_WRITTEN | ONCE_SOON | MOST_TIMES, 1000, 1000 + SOON) == PAGE_CLEAN
+    // 16 MB that became hot together: nowhere near all of it gets its chance in one picture.
+    let (now, most) = (0u64, 0u64)
+    while now < 3 * STAYS_HOT {
+        let count: u64 = 0
+        for p in 0..4096u64 {
+            let chance = next_chance(HOT, p, 0)
+            if chance >= now && chance < now + 50_000_000 { count += 1 }
+        }
+        most = std.num.max(most, count)
+        now += 50_000_000
+    }
+    assert most < 100
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let t = begin(.On, -1, 1)?
+        let t = begin(.On, -1, 3)?
         defer finish(t)
-        watch_add(t.h, t.at, t.page)
-        let now = t.arm(0, 1)
-        let page = watched(t.w, 0).pages
+        watch_add(t.h, t.at, 3 * t.page)
+        let now = t.arm(0, 3)
+        let pages = watched(t.w, 0).pages
+        for p in 0..2u64 {
+            t.write(p)
+            // As if all of this took no time, however busy the machine is.
+            poke(pages + p * PAGE_WORDS, PAGE_WRITTEN | ONCE_SOON)
+            poke(pages + p * PAGE_WORDS + 8, now + SOON)
+        }
+        let changes = at<WatchTally>(t.w.tally).read().changes
+        let look = t.arm(0, 3)
+        assert peek(pages) == PAGE_OPEN | HOT && peek(pages + PAGE_WORDS) == PAGE_OPEN | HOT
+        // Both at once.
+        assert at<WatchTally>(t.w.tally).read().changes == changes + 1
+        assert !t.is_clean(0, 1, look) && !t.is_clean(1, 1, look) && t.is_clean(2, 1, look)
         t.write(0)
-        // As if all of this took no time, however busy the machine is.
-        poke(page, PAGE_WRITTEN | ONCE_SOON)
-        poke(page + 8, now + SOON)
-        assert !t.is_clean(0, 1, t.arm(0, 1)) && peek(page) == PAGE_OPEN | HOT
-        t.write(0)
-        assert count_of(t.w.caught) == 1
+        t.write(1)
+        assert count_of(t.w.caught) == 2
+        let c = count_pages(t.w)
+        assert c.hot == 2 && c.clean == 1 && c.written == 0
     } }
+}
+
+test "the report tells what watching cost and saved for each picture" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = begin(.On, -1, 4)?
+        defer finish(t)
+        watch_add(t.h, t.at, 4 * t.page)
+        let look = t.arm(0, 4)
+        t.write(0)
+        t.write(1)
+        assert !t.is_clean(0, 4, look) && t.is_clean(2, 2, look)
+        let _ = t.arm(0, 4)
+        let f = watch_figures(t.w)
+        assert f.faults == 2 && f.handling > 0 && f.tally.ns > 0 && f.tally.armed == 6 && f.tally.unwritten == 2
+        assert f.tally.looks == 2 && f.tally.bytes == 8 * t.page && f.tally.clean_looks == 1 && f.tally.clean_bytes == 2 * t.page
+        assert at<Counted>(t.h.watch).read().most_faults == 0
+        count_picture(t.h, 0)
+        t.write(0)
+        count_picture(t.h, 0)
+        let counted = at<Counted>(t.h.watch).read()
+        assert counted.most_faults == 2 && counted.faults == 3
+    } }
+    let mb: u64 = 0x10_0000
+    let tally = WatchTally { changes: 9, unwatched: 0, clean_looks: 80, clean_bytes: 1700 * mb, looks: 20, bytes: 40 * mb, armed: 1300, unwritten: 2560, missed: 0, ns: 5_000_000 }
+    let line = watch_line(WatchFigures { tally, faults: 1255, handling: 2_000_000 }, NO_FIGURES, PageCounts { clean: 256 * 100, written: 128, hot: 256 }, 4096, 10, 400)
+    assert line == "write-watch, for each of 10 pictures: 125.5 faults (at most 400) with 0.2 ms in the handler, 130.0 pages armed, 0.5 ms for 10.0 looks. 170.0 MB clean, 4.0 MB not, of which 1.0 on pages nobody wrote. Now 100.0 MB clean, 0.5 written, 1.0 hot"
+    assert watch_line(NO_FIGURES, NO_FIGURES, PageCounts { clean: 0, written: 0, hot: 0 }, 4096, 0, 0).starts_with("write-watch, without a picture: 0.0 faults")
 }
 
 test "the host's own writes and files get into clean memory without a fault or an error" {
@@ -164,7 +222,7 @@ test "checking tells about missed writes, and too many mappings switch the watch
         defer finish(t)
         defer { let _ = C.close(t.h.report) }
         note_verified(t.w, 0x20_0000)
-        assert watch_summary(t.h).contains("write-watch (check): 2097152 bytes in 1 looks were clean, 0 missed")
+        assert watch_summary(t.h).contains("write-watch (check): 2.0 MB in 1 looks were clean, 0 missed")
         note_missed(t.w, 0x1000, 0x4000, 0x120)
         assert watch_summary(t.h).contains("1 missed")
         assert std.sys.Fs.read_text(path)?.contains("ERROR: write-watch missed write #1 at 0x1120, in 0x1000 to 0x5000")

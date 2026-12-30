@@ -184,6 +184,9 @@ priv struct Counted {
     pipelines: u64
     pipeline_ns: u64
     pipeline_longest: u64
+    /// Of the `WriteWatch`: how many there were at the last picture, and the most of one since the last line.
+    faults: u64
+    most_faults: u64
 }
 
 /// The `Counted`, its lock and the `Pace` share a piece of memory.
@@ -220,7 +223,8 @@ pub fn count_picture(h: Host, work: u64) needs { Native } {
     let p = at<Pace>(h.watch + WATCH_PACE).read()
     let line = p.count(clock_time(h.clock), work)
     at<Pace>(h.watch + WATCH_PACE).write(p)
-    change_watch(h, { w => Counted { pictures: w.pictures + 1, ..w } })
+    let faults = if h.write_watch != 0 { count_of(watch_of(h).caught) } else { 0 }
+    change_watch(h, { w => Counted { pictures: w.pictures + 1, faults, most_faults: std.num.max(w.most_faults, faults - w.faults), ..w } })
     if line is .Some(text) { say(h, text) }
 }
 
@@ -247,15 +251,22 @@ priv fn watch_thread(host_at: u64) -> u64 {
         let h = at<Host>(host_at).read()
         let (shown, still) = (0u64, 0u64)
         let (looks, counted) = (0u64, 0u64)
+        let watch = watch_of(h)
+        let figures = NO_FIGURES
         while true {
             sleep_on(h.clock, WATCH_NS)
-            let w = Counted { pictures: 0, gpu_bytes: 0, pipelines: 0, pipeline_ns: 0, pipeline_longest: 0 }
+            let w = Counted { pictures: 0, gpu_bytes: 0, pipelines: 0, pipeline_ns: 0, pipeline_longest: 0, faults: 0, most_faults: 0 }
             change_watch(h, { now =>
                 w = now
-                Counted { pipelines: 0, pipeline_ns: 0, pipeline_longest: 0, ..now }
+                Counted { pipelines: 0, pipeline_ns: 0, pipeline_longest: 0, most_faults: 0, ..now }
             })
             note(h, memory_line(proc_text(c"/proc/self/status"), proc_text(c"/proc/meminfo"), w.gpu_bytes))
             if w.pipelines > 0 { note(h, "pipelines: ${w.pipelines} made in ${milliseconds(w.pipeline_ns)} ms, longest ${milliseconds(w.pipeline_longest)} ms") }
+            if watch.words != 0 {
+                let f = watch_figures(watch)
+                note(h, watch_line(f, figures, count_pages(watch), watch.page, w.pictures - shown, w.most_faults))
+                figures = f
+            }
             still = if w.pictures == shown { still + 1 } else { 0 }
             shown = w.pictures
             looks += 1

@@ -3,7 +3,7 @@ namespace host
 /// A host that watches, with the signal handler, and `pages` pages of memory.
 priv struct Watching { h: Host, w: WriteWatch, at: u64, page: u64, before: [u64; 19] }
 
-priv fn start_watching(mode: WatchMode, report: i32, pages: u64) -> Watching needs { Native, Entry } fails { Error } {
+priv fn begin(mode: WatchMode, report: i32, pages: u64) -> Watching needs { Native, Entry } fails { Error } {
     let host_at = new_host(Options { functions: [], report, write_watch: mode, watch_for_tests: true })?
     let h = at<Host>(host_at).read()
     let page = C.page_size().to_u64()
@@ -13,7 +13,7 @@ priv fn start_watching(mode: WatchMode, report: i32, pages: u64) -> Watching nee
     Watching { h, w: watch_of(h), at: allocate(pages * page)?, page, before }
 }
 
-priv fn stop_watching(t: Watching) needs { C } { let _ = C.sigaction(SEGV_SIGNAL, t.before, 0) }
+priv fn finish(t: Watching) needs { C } { let _ = C.sigaction(SEGV_SIGNAL, t.before, 0) }
 
 priv fn Watching.write(t: Watching, page: u64) needs { std.Unsafe } { at<u8>(t.at + page * t.page + 7).write(1) }
 priv fn Watching.arm(t: Watching, first: u64, count: u64) -> u64 needs { Native } { arm(t.w, t.at + first * t.page, count * t.page) }
@@ -31,8 +31,8 @@ test "writes are only watched if somebody asks for it" {
 
 test "a write to a clean page makes that page alone unclean, and partial pages never are clean" {
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let t = start_watching(.On, -1, 8)?
-        defer stop_watching(t)
+        let t = begin(.On, -1, 8)?
+        defer finish(t)
         assert write_watcher(t.h).mode == 1 && write_watcher(t.h).page_bytes == t.page
         // The whole pages of it are 1 to 5.
         watch_add(t.h, t.at + 128, 5 * t.page + 512 + (t.page - 128))
@@ -55,8 +55,8 @@ test "a write to a clean page makes that page alone unclean, and partial pages n
 
 test "a look of one copy doesn't make memory clean for another copy" {
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let t = start_watching(.On, -1, 2)?
-        defer stop_watching(t)
+        let t = begin(.On, -1, 2)?
+        defer finish(t)
         watch_add(t.h, t.at, 2 * t.page)
         let image = t.arm(0, 2)
         let buffer = t.arm(0, 2)
@@ -81,8 +81,8 @@ test "a page that is written again and again is left alone for a while" {
     // What was clean for long before it was written starts again.
     assert next_state(PAGE_WRITTEN | ONCE_SOON, 1000, 1000 + SOON) == PAGE_CLEAN
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let t = start_watching(.On, -1, 1)?
-        defer stop_watching(t)
+        let t = begin(.On, -1, 1)?
+        defer finish(t)
         watch_add(t.h, t.at, t.page)
         let now = t.arm(0, 1)
         let page = watched(t.w, 0).pages
@@ -102,8 +102,8 @@ test "the host's own writes and files get into clean memory without a fault or a
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/data.bin"
         std.sys.Fs.write(path, std.slice.to_vec(b"hello"))?
-        let t = start_watching(.On, -1, 4)?
-        defer stop_watching(t)
+        let t = begin(.On, -1, 4)?
+        defer finish(t)
         watch_add(t.h, t.at, 4 * t.page)
         let look = t.arm(0, 4)
         prepare_write(t.w, t.at + t.page, 1)
@@ -123,8 +123,8 @@ test "the host's own writes and files get into clean memory without a fault or a
 
 test "a late fault is tried again, and a real mistake isn't" {
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let t = start_watching(.On, -1, 1)?
-        defer stop_watching(t)
+        let t = begin(.On, -1, 1)?
+        defer finish(t)
         let info = SignalInfo { signal: SEGV_SIGNAL, error: 0, code: SEGV_ACCERR, unused: 0, address: t.at }
         let pc = t.at + 0x1_0000
         // No page became writable yet, so no fault can be late.
@@ -144,8 +144,8 @@ test "a late fault is tried again, and a real mistake isn't" {
 
 test "nothing is clean while a handler runs" {
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let t = start_watching(.On, -1, 1)?
-        defer stop_watching(t)
+        let t = begin(.On, -1, 1)?
+        defer finish(t)
         watch_add(t.h, t.at, t.page)
         let look = t.arm(0, 1)
         let _ = C.sem_post(t.w.running)
@@ -160,8 +160,8 @@ test "checking tells about missed writes, and too many mappings switch the watch
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/report.txt"
-        let t = start_watching(.Check, open_report(path), 2)?
-        defer stop_watching(t)
+        let t = begin(.Check, open_report(path), 2)?
+        defer finish(t)
         defer { let _ = C.close(t.h.report) }
         note_verified(t.w, 0x20_0000)
         assert watch_summary(t.h).contains("write-watch (check): 2097152 bytes in 1 looks were clean, 0 missed")
@@ -182,8 +182,8 @@ test "checking tells about missed writes, and too many mappings switch the watch
 
 test "at the limit of mappings one fault opens the whole range" {
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let t = start_watching(.On, -1, 3)?
-        defer stop_watching(t)
+        let t = begin(.On, -1, 3)?
+        defer finish(t)
         watch_add(t.h, t.at, 3 * t.page)
         let look = t.arm(0, 3)
         let r = watched(t.w, 0)

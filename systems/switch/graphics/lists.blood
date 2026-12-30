@@ -19,6 +19,8 @@ struct Graphics {
     lists: u64
     jobs: u64
     ranges: u64
+    /// Sorted, merged `gfx.Span`s of `ranges`, up to `Shared.span_count`.
+    spans: u64
     programs: u64
     /// `MAX_LISTS` times `LIST_BYTES`.
     commands: u64
@@ -45,6 +47,7 @@ priv const STATE_ENDED: u32 = 4
 struct Shared {
     state: u32
     range_count: u32
+    span_count: u32
     program_count: u32
     /// Programs the shader thread has finished with.
     prepared: u32
@@ -349,7 +352,10 @@ fn add_range(g: Graphics, guest: u64, r: Range) -> bool needs { host.Native } {
             host.at<Range>(g.ranges).write_at(s.range_count.to_u64(), r)
             host.at<Shared>(g.shared).write(Shared { range_count: s.range_count + 1, ..s })
             // One job however many parts are new: the renderer may hear of the others again.
-            if !lent.is_empty() { let _ = add_job(g, NEW_MEMORY, NO_PICTURE, false, r) }
+            if !lent.is_empty() {
+                rebuild_spans(g)
+                let _ = add_job(g, NEW_MEMORY, NO_PICTURE, false, r)
+            }
             if concerns_quiet(g, r) { let _ = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
             break
         }
@@ -396,6 +402,7 @@ fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
         ranges.write_at(count - 1, rest)
         host.at<Shared>(g.shared).write(Shared { range_count: s.range_count, ..host.at<Shared>(g.shared).read() })
     }
+    if !gone.is_empty() { rebuild_spans(g) }
     let _ = wait_until(g, .None, { s => s.done >= last })
     for p in gone { host.give_back(guest, p.at, p.bytes) }
     let after = host.at<Shared>(g.shared).read()
@@ -450,6 +457,40 @@ fn quiet_parts(g: Graphics, r: Range) -> Vec<Range> needs { host.C, std.Unsafe }
         let at = std.num.max(q.at, r.at)
         out.append_copy(without(g, Range { at, bytes: std.num.min(q.at + q.bytes, r.at + r.bytes) - at }, false))
     }
+    let _ = host.C.mutex_unlock(g.lock)
+    out
+}
+
+/// Keeps `g.spans` sorted and merged, for fast lookups. The caller holds `g.lock`.
+priv fn rebuild_spans(g: Graphics) needs { std.Unsafe } {
+    let s = host.at<Shared>(g.shared).read()
+    let all: Vec<gfx.Span> = []
+    for i in 0..s.range_count.to_u64() {
+        let r = host.at<Range>(g.ranges).read_at(i)
+        all.push(gfx.Span { at: r.at, bytes: r.bytes })
+    }
+    all.sort_by_key({ p => p.at })
+    let out = host.at<gfx.Span>(g.spans)
+    let count: u64 = 0
+    for p in all {
+        if count > 0 {
+            let last = out.read_at(count - 1)
+            if p.at <= last.end() {
+                out.write_at(count - 1, gfx.Span { at: last.at, bytes: std.num.max(last.end(), p.end()) - last.at })
+                continue
+            }
+        }
+        out.write_at(count, p)
+        count += 1
+    }
+    host.at<Shared>(g.shared).write(Shared { span_count: count.to_u32(), ..s })
+}
+
+/// Registered memory spans, sorted and merged.
+fn known_spans(g: Graphics) -> Vec<gfx.Span> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let n = host.at<Shared>(g.shared).read().span_count.to_u64()
+    let out: Vec<gfx.Span> = [host.at<gfx.Span>(g.spans).read_at(k) for k in 0..n]
     let _ = host.C.mutex_unlock(g.lock)
     out
 }

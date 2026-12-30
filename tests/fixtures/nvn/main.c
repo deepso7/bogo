@@ -3,7 +3,7 @@
 // or the number of the first test that failed.
 //
 // With 1 as the host's argument it goes on showing the picture, to look at. With 2 it only draws on the far plane, so
-// that what bogo says about covered targets is about that.
+// that what bogo says about covered targets is about that. With 3 it ends a command buffer that is nowhere, for the report.
 #define MEMORY_FUNCTIONS
 #include "nvn.h"
 #include "places.h"
@@ -876,6 +876,14 @@ static int turns_around(void) {
 HIDDEN int fixture_entry(void) {
     int (*const tests[])(void) = {finds_functions, calls_what_is_missing, starts, makes_textures, makes_programs, draws, knows_corners_and_places, draws_slices, covers_all_or_most, clears_one_layer, leaves_out_comparing, reads_its_own_target, draws_depth_first, copies_pieces, fills_lists, shows, turns_around};
     int (*const far_plane[])(void) = {finds_functions, starts, makes_textures, makes_programs, covers_on_the_far_plane};
+    if (bogo_host_argument() == 3) {
+        commands c = {0};
+        if (!finds_functions()) return 1;
+        nvnCommandBufferBeginRecording(&c);
+        nvnCommandBufferFinalize(&c);
+        nvnCommandBufferEndRecording(0);
+        return 2;
+    }
     if (bogo_host_argument() == 2) {
         for (u32 i = 0; i < sizeof far_plane / sizeof far_plane[0]; i++) if (!far_plane[i]()) return (int)i + 1;
         return 0;

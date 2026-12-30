@@ -58,6 +58,8 @@ With `"start_incomplete": true` a program starts even if it needs functions that
 
 With `"silent": true` a program plays its sound as always, but nobody hears it. That is for tests: the device's volume stays as it is.
 
+With `"write_watch": "on"` the host finds out which of the memory that graphics keeps copies of was written, so that the rest needn't be compared for each picture. It makes such memory read-only and catches the first write to each page. With `"check"` all of it is compared nevertheless, and the report says what would have been missed. It is `"off"` unless the settings say otherwise, and always off where Android translates arm64 programs for another processor: the translator crashes when a program uses an exclusive store on read-only memory.
+
 With `"handheld": true` a program hears that the console is in somebody's hands instead of on a television, and many draw fewer pixels then: 1280 by 720 instead of 1920 by 1080. It can use the touch screen then, too. See "Docked or handheld" in `systems/switch/sdk`.
 
 Sound goes out in the device's own bursts, with an exclusive stream where the device allows one. Its buffer starts at two bursts and grows by one whenever it runs empty. What runs empty in the first half second after a start or a pause doesn't count for that: a device counts a gap for each pause, and the delay would grow with every one. A buffer that has grown stays as large for as long as its stream lives, even if one short stall was the reason: trying a smaller one could be heard. At each pause the log says how large the buffer is, how often the device ran out in all, and how long after it last went on that first happened, in milliseconds of sound.

@@ -99,11 +99,24 @@ priv fn install_routines(arm: bool, target: image.Target) -> Routines needs { C 
 
 /// Calls `handler` with a signal handler's three arguments and `record` as the fourth, since Blood
 /// has no global variables for a handler to look in.
-priv fn install_signal_entry(handler: u64, record: u64) -> u64 needs { C } fails { Error } {
+priv fn install_signal_entry(handler: u64, record: u64) -> u64 needs { C, Entry, std.Unsafe } fails { Error } {
     let p = CodePage { bytes: std.bytes.Bytes.new() }
-    // ldr x3, record; ldr x16, handler; br x16; nop
-    let _ = add_words(mut p, [0x5800_0083, 0x5800_00B0, 0xD61F_0200, 0xD503_201F])
-    p.bytes.push_u64_le(record)
-    p.bytes.push_u64_le(handler)
+    if is_arm64() {
+        // ldr x3, record; ldr x16, handler; br x16; nop
+        let _ = add_words(mut p, [0x5800_0083, 0x5800_00B0, 0xD61F_0200, 0xD503_201F])
+        p.bytes.push_u64_le(record)
+        p.bytes.push_u64_le(handler)
+    } else {
+        // Linux puts the second argument right behind the third, which is shorter here than `MachineState`,
+        // and Blood refuses arguments that overlap. So the handler gets a copy of it:
+        // push [rsi + 16]; push [rsi + 8]; push [rsi]; mov rsi, rsp
+        p.bytes.push_bytes(b"\xFF\x76\x10\xFF\x76\x08\xFF\x36\x48\x89\xE6")
+        // mov rcx, record; mov rax, handler; call rax; add rsp, 24; ret
+        p.bytes.push_bytes(b"\x48\xB9")
+        p.bytes.push_u64_le(record)
+        p.bytes.push_bytes(b"\x48\xB8")
+        p.bytes.push_u64_le(handler)
+        p.bytes.push_bytes(b"\xFF\xD0\x48\x83\xC4\x18\xC3")
+    }
     install(p)?
 }

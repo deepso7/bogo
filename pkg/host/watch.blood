@@ -1,0 +1,749 @@
+/// Tells which host pages of lent guest memory were written since somebody last looked at them, so
+/// that unchanged memory needn't be compared. Whole host pages inside a lent range are made read-only,
+/// and `on_signal` catches the first write to each. Off unless `WatchMode` says otherwise.
+///
+/// What keeps this right while the program's threads write at any time:
+/// - Only whole host pages inside a lent range are ever read-only. What shares a page with other
+///   memory, such as stacks and locks, is left to comparing.
+/// - A page is marked clean before it becomes read-only and read after that, so a write is either
+///   seen by that read or faults.
+/// - A page that isn't watched (`PAGE_OPEN`) is writable before it is marked so. A fault on one is
+///   thus either late, from before the change, or the program's own mistake. `retry_once` tells which.
+/// - The handler counts itself while it runs, and a page only passes for clean while none runs, since
+///   the handler makes a page writable a moment before it can mark it as written.
+/// - The handler takes no lock, allocates nothing and touches only memory that is never unmapped
+///   while it runs.
+/// - Near the limit of mappings that Linux allows, or if `mprotect` fails, the watcher switches itself
+///   off and the program goes on.
+namespace host
+
+/// How the host watches lent guest memory for writes. `Check` leaves the comparing to the caller, who
+/// tells about every change that this would have missed.
+@derive(Copy, Eq, Show)
+pub enum WatchMode { Off, On, Check }
+
+/// For whoever keeps copies of lent memory, as addresses, so that it needn't know this package. All
+/// zeros mean that nobody watches.
+@repr(C) @derive(Copy)
+pub struct WriteWatcher {
+    pub data: u64
+    /// 0 = off, 1 = on, 2 = check.
+    pub mode: u32
+    pub unused: u32
+    /// The size of a host page. Only whole ones are ever clean.
+    pub page_bytes: u64
+    /// `(data, address, bytes, since) -> 0 or 1`: whether nobody wrote there since the `arm` that
+    /// answered `since`.
+    pub is_clean: u64
+    /// `(data, address, bytes) -> number of this look`, or 0 if the watcher is off. Call it before
+    /// reading all of the range.
+    pub arm: u64
+    /// `(data, address, bytes)`: before the host itself writes there, which is cheaper than a fault for
+    /// each page and doesn't count as the program's writing.
+    pub prepare_write: u64
+    /// `(data, bytes)`: with `Check`, that a clean range was indeed the same.
+    pub note_verified: u64
+    /// `(data, address, bytes, offset)`: with `Check`, that a clean range had changed at `offset`.
+    pub note_missed: u64
+}
+
+pub const NO_WATCHER: WriteWatcher = WriteWatcher { data: 0, mode: 0, unused: 0, page_bytes: 0, is_clean: 0, arm: 0, prepare_write: 0, note_verified: 0, note_missed: 0 }
+
+pub fn parse_watch_mode(text: str) -> Option<WatchMode> {
+    if text == "off" { .Some(.Off) } else if text == "on" { .Some(.On) } else if text == "check" { .Some(.Check) } else { .None }
+}
+
+priv fn mode_number(m: WatchMode) -> u64 {
+    match m {
+        .Off => 0
+        .On => 1
+        .Check => 2
+    }
+}
+
+/// Where everything is. None of it changes, so the signal handler has a copy.
+@repr(C) @derive(Copy)
+priv struct WriteWatch {
+    host: u64
+    /// Address of a mutex for all but the handler.
+    lock: u64
+    page: u64
+    max_maps: u64
+    /// Address of the words below.
+    words: u64
+    /// Two tables of watched ranges, see `watch_ranges.blood`.
+    ranges: u64
+    /// Address of `RETRY_SLOTS` times `RETRY_BYTES`, by thread: thread, pc, address and `OPENED` of the last
+    /// fault that came too late, and at `HANDLING` the nanoseconds in the handler.
+    retries: u64
+    /// Addresses of semaphores, as counters that a signal handler may use: how many handlers are
+    /// running, and how many writes they caught.
+    running: u64
+    caught: u64
+    /// Address of a `WatchTally`.
+    tally: u64
+}
+
+priv const NO_WATCH: WriteWatch = WriteWatch { host: 0, lock: 0, page: 0, max_maps: 0, words: 0, ranges: 0, retries: 0, running: 0, caught: 0, tally: 0 }
+
+// Words that change, by their offset.
+priv const MODE: u64 = 0
+/// Counts up whenever pages were made writable other than by the handler.
+priv const OPENED: u64 = 8
+/// Whether the handler ran into the limit of mappings.
+priv const FULL: u64 = 16
+/// The number of the last look: nanoseconds on `monotonic`, but never the same twice.
+priv const LOOK: u64 = 24
+/// How many changes of protection may pass before the mappings are counted again.
+priv const COUNT_AT: u64 = 32
+
+/// Lent whole pages `[from, to)`. `pages` is the address of `PAGE_WORDS` for each.
+@repr(C) @derive(Copy)
+struct Watched { from: u64, to: u64, pages: u64, pages_bytes: u64 }
+
+@repr(C) @derive(Copy)
+priv struct WatchTally {
+    /// Of protection.
+    changes: u64
+    /// Ranges that there was no room for.
+    unwatched: u64
+    /// Looks that found all of their range clean.
+    clean_looks: u64
+    clean_bytes: u64
+    /// The others: calls of `arm`.
+    looks: u64
+    bytes: u64
+    /// Pages.
+    armed: u64
+    /// Pages in `bytes` that were clean, so that a smaller range or an older copy was the reason to read them.
+    unwritten: u64
+    missed: u64
+    /// Time in `is_clean`, `arm` and `prepare_write`.
+    ns: u64
+}
+
+const WATCHED_BYTES: u64 = 32
+priv const RETRY_SLOTS: u64 = 256
+priv const RETRY_BYTES: u64 = 64
+priv const HANDLING: u64 = 32
+
+/// Bytes for each page: its state, and the number that `next_state` needs.
+priv const PAGE_WORDS: u64 = 16
+
+// The lowest bits of a page's state.
+priv const PAGE_KIND: u64 = 3
+priv const PAGE_OPEN: u64 = 0
+priv const PAGE_CLEAN: u64 = 1
+priv const PAGE_WRITTEN: u64 = 2
+/// It was written soon after it became clean the last time.
+priv const ONCE_SOON: u64 = 4
+/// Open because that happened twice in a row.
+priv const HOT: u64 = 8
+/// How often it became hot again at its next chance, in steps of `HOT_AGAIN`.
+priv const HOT_TIMES: u64 = 0x70
+priv const HOT_AGAIN: u64 = 0x10
+priv const MOST_TIMES: u64 = 0x40
+
+// A fault costs about as much as comparing the page ten times (1.4 to 1.9 us and 0.17 us on a device
+// with an Adreno 750). So a page that is written soon again, twice in a row, is left open for a while:
+// 4 to 8 seconds, and twice as long whenever it is written soon after that, up to 2 minutes.
+priv const SOON: u64 = 500_000_000
+priv const STAYS_HOT: u64 = 4_000_000_000
+
+/// How often to wait for handlers before a page passes for written.
+priv const PATIENCE: u32 = 64
+
+priv const DEFAULT_MAX_MAPS: u64 = 65530
+priv const SEGV_SIGNAL: i32 = 11
+/// The memory is there, but not for writing.
+priv const SEGV_ACCERR: i32 = 2
+
+/// `for_tests` lets fixtures switch the watcher on themselves. Don't run those under Android translation.
+priv fn new_write_watch(host_at: u64, mode: WatchMode, for_tests: bool) -> u64 needs { Native } fails { Error } {
+    if mode == .Off && !for_tests { return 0 }
+    if !for_tests && is_translated_android() {
+        say(at<Host>(host_at).read(), "write-watch: off, because Android translation could not be ruled out and faults in exclusive stores or native memcpy can crash the translator")
+        return 0
+    }
+    let out = allocate(image.HOST_PAGE)?
+    let w = WriteWatch {
+        host: host_at, lock: out + 512, page: C.page_size().to_u64(), max_maps: read_max_maps(), words: out + 1024
+        ranges: range_tables()?, retries: allocate(RETRY_SLOTS * RETRY_BYTES)?
+        running: out + 640, caught: out + 768, tally: out + 1152
+    }
+    let _ = C.mutex_init(w.lock, 0)
+    for counter in [w.running, w.caught] { let _ = C.sem_init(counter, 0, 0) }
+    put(w.words + TABLE, w.ranges)
+    at<WriteWatch>(out).write(w)
+    put(w.words + MODE, mode_number(mode))
+    out
+}
+
+priv fn watch_of(h: Host) -> WriteWatch needs { std.Unsafe } { if h.write_watch == 0 { NO_WATCH } else { at<WriteWatch>(h.write_watch).read() } }
+
+// Words that several threads use. Copying one aligned word is a single move, and this is also what the
+// signal handler can do.
+
+@inline
+priv fn peek(address: u64) -> u64 needs { C } {
+    let v: [u64; 1] = [0]
+    let _ = C.copy_out_words(mut v, address, 8)
+    v[0]
+}
+
+@inline
+priv fn poke(address: u64, value: u64) needs { C } { let _ = C.copy_words(address, [value], 8) }
+
+/// Like `poke`, after everything written before.
+@inline
+priv fn put(address: u64, value: u64) needs { C } {
+    std.sync.fence(.Release)
+    poke(address, value)
+}
+
+priv fn count_of(semaphore: u64) -> u64 needs { C } {
+    let v: [i32; 1] = [0]
+    let _ = C.sem_getvalue(semaphore, mut v)
+    std.num.max(v[0], 0).to_u64()
+}
+
+/// Require a complete map without an Android translator. Exclusive stores can crash it, and a
+/// fault in its native memcpy need not reach the translated program's signal handler.
+pub fn is_translated_android() -> bool needs { C } {
+    if !is_bionic() { return false }
+    loop {
+        let fd = C.try_openat(AT_CWD, c"/proc/self/maps", O_CLOEXEC, 0) catch { e => 0 - e.code }
+        if fd == -4 { continue } // EINTR
+        if fd < 0 { return true }
+        defer { let _ = C.close(fd) }
+        return may_be_translated(fd, 0x4000)
+    }
+}
+
+/// A name can straddle reads. Only rule out translation at EOF after at least one complete line.
+priv fn may_be_translated(fd: i32, size: u64) -> bool needs { C } {
+    let buf = Vec.zeroed_u8(size)
+    let line: Vec<u8> = []
+    let seen = false
+    loop {
+        let n = C.try_read(fd, mut buf) catch { e => 0 - e.code.to_i64() }
+        if n == -4 { continue } // EINTR
+        if n < 0 { return true }
+        if n == 0 { return !seen || !line.is_empty() }
+        for byte in buf[..n.to_u64()] {
+            if byte != '\n' { line.push(byte); continue }
+            let text = std.text.from_utf8_lossy(line)
+            if text.contains("libndk_translation") || text.contains("libhoudini") { return true }
+            if !line.is_empty() { seen = true }
+            line.clear()
+        }
+    }
+}
+
+priv fn read_max_maps() -> u64 needs { C } {
+    let text = proc_text(c"/proc/sys/vm/max_map_count").trim().clone()
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let n = parsed ?? DEFAULT_MAX_MAPS
+    if n < 1024 { DEFAULT_MAX_MAPS } else { n }
+}
+
+priv fn count_vmas() -> u64 needs { C } {
+    let fd = C.openat(AT_CWD, c"/proc/self/maps", O_CLOEXEC, 0)
+    if fd < 0 { return 0 }
+    let buf = Vec.zeroed_u8(0x4000)
+    let lines: u64 = 0
+    loop {
+        let n = C.read(fd, mut buf)
+        if n <= 0 { break }
+        for i in 0..n.to_u64() { if buf[i] == '\n' { lines += 1 } }
+    }
+    let _ = C.close(fd)
+    lines
+}
+
+/// The callbacks, or `NO_WATCHER` if nobody watches.
+pub fn write_watcher(h: Host) -> WriteWatcher needs { Native, Entry } {
+    let w = watch_of(h)
+    if w.words == 0 { return NO_WATCHER }
+    let mode = peek(w.words + MODE)
+    if mode == 0 { return NO_WATCHER }
+    WriteWatcher {
+        data: h.write_watch, mode: mode.to_u32(), unused: 0, page_bytes: w.page
+        is_clean: Entry.watch_is_clean().raw()
+        arm: Entry.watch_arm().raw()
+        prepare_write: Entry.watch_prepare_write().raw()
+        note_verified: Entry.watch_note_verified().raw()
+        note_missed: Entry.watch_note_missed().raw()
+    }
+}
+
+priv fn set_watch_mode(w: WriteWatch, mode: u64) needs { C } { put(w.words + MODE, mode) }
+
+// Ranges. See watch_ranges.blood for publication and lifetime.
+
+/// The whole pages of `r` that `[from, to)` touches, by number.
+priv fn Watched.pages_in(r: Watched, page: u64, from: u64, to: u64) -> (u64, u64) {
+    let first = align_down(std.num.max(from, r.from), page)
+    let end = image.align_up(std.num.min(to, r.to), page)
+    ((first - r.from) / page, (end - r.from) / page)
+}
+
+/// Watches the whole pages in `[address, address + bytes)`, which the program can write to. They start
+/// as not clean. If there is no room, they just stay so.
+priv fn watch_add(h: Host, address: u64, bytes: u64) needs { Native } {
+    let w = watch_of(h)
+    if w.words == 0 { return }
+    let from = image.align_up(address, w.page)
+    let to = align_down(address + bytes, w.page)
+    if from >= to { return }
+    let _ = C.mutex_lock(w.lock)
+    try_range(w, from, to)
+    let _ = C.mutex_unlock(w.lock)
+}
+
+fn try_range(w: WriteWatch, from: u64, to: u64) needs { Native } {
+    if !add_range(w, from, to) {
+        let t = at<WatchTally>(w.tally).read()
+        at<WatchTally>(w.tally).write(WatchTally { unwatched: t.unwatched + 1, ..t })
+    }
+}
+
+/// Stops watching the pages touched by a return, before the memory gets another use.
+pub fn watch_remove(h: Host, address: u64, bytes: u64) needs { Native } {
+    let w = watch_of(h)
+    if w.words == 0 || bytes == 0 { return }
+    let _ = C.mutex_lock(w.lock)
+    remove_ranges(w, address, address + bytes)
+    let _ = C.mutex_unlock(w.lock)
+}
+
+/// Whether there is a moment when no handler runs. What handlers did before it can be seen after this.
+priv fn nobody_handles(w: WriteWatch, patience: u32) -> bool needs { C } {
+    std.sync.fence(.SeqCst)
+    for _ in 0..patience {
+        if count_of(w.running) == 0 {
+            std.sync.fence(.SeqCst)
+            return true
+        }
+        let _ = C.sched_yield()
+    }
+    false
+}
+
+/// Call it after pages became writable, and before their state says so.
+priv fn tell_opened(w: WriteWatch) needs { C } { put(w.words + OPENED, peek(w.words + OPENED) + 1) }
+
+/// Makes all pages writable for good.
+priv fn switch_off(w: WriteWatch, reason: str) needs { Native } {
+    let table = current_table(w)
+    for i in 0..peek(table) {
+        let r = range_at(table, i)
+        let _ = C.mprotect(r.from, r.to - r.from, PROT_RW)
+    }
+    tell_opened(w)
+    std.sync.fence(.SeqCst)
+    for i in 0..peek(table) {
+        let r = range_at(table, i)
+        for p in 0..(r.to - r.from) / w.page { poke(r.pages + p * PAGE_WORDS, PAGE_OPEN) }
+    }
+    set_watch_mode(w, 0)
+    say(at<Host>(w.host).read(), "write-watch: switched off ($reason)")
+}
+
+/// Opens the pages of `[address, address + bytes)` before the host writes there.
+priv fn prepare_write(w: WriteWatch, address: u64, bytes: u64) needs { Native } {
+    let end = address + bytes
+    if w.words == 0 || bytes == 0 { return }
+    let began = monotonic()
+    let _ = C.mutex_lock(w.lock)
+    let table = current_table(w)
+    for i in first_range(table, address)..peek(table) {
+        let r = range_at(table, i)
+        if r.from >= end { break }
+        let (first, past) = r.pages_in(w.page, address, end)
+        let closed = false
+        for p in first..past { if peek(r.pages + p * PAGE_WORDS) & PAGE_KIND != PAGE_OPEN { closed = true } }
+        if !closed { continue }
+        if C.mprotect(r.from + first * w.page, (past - first) * w.page, PROT_RW) != 0 {
+            switch_off(w, "Linux refused to make memory writable")
+            break
+        }
+        tell_opened(w)
+        std.sync.fence(.SeqCst)
+        for p in first..past {
+            let place = r.pages + p * PAGE_WORDS
+            poke(place, peek(place) & ~PAGE_KIND)
+        }
+        let t = at<WatchTally>(w.tally).read()
+        at<WatchTally>(w.tally).write(WatchTally { changes: t.changes + 1, ..t })
+    }
+    unlock_timed(w, began)
+}
+
+priv fn unlock_timed(w: WriteWatch, began: u64) needs { Native } {
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { ns: t.ns + (monotonic() - began), ..t })
+    let _ = C.mutex_unlock(w.lock)
+}
+
+/// Whether every byte of `[address, address + bytes)` is in a watched whole page that nobody wrote since
+/// the look `since`. A later look of somebody else's makes a page clean for them, not for this one.
+priv fn is_clean(w: WriteWatch, address: u64, bytes: u64, since: u64) -> bool needs { Native } {
+    if w.words == 0 || bytes == 0 { return false }
+    let began = monotonic()
+    let _ = C.mutex_lock(w.lock)
+    let mode = peek(w.words + MODE)
+    let clean = mode != 0 && nobody_handles(w, PATIENCE) && all_clean(w, address, address + bytes, since)
+    if clean && mode == 1 {
+        let t = at<WatchTally>(w.tally).read()
+        at<WatchTally>(w.tally).write(WatchTally { clean_looks: t.clean_looks + 1, clean_bytes: t.clean_bytes + bytes, ..t })
+    }
+    unlock_timed(w, began)
+    clean
+}
+
+priv fn all_clean(w: WriteWatch, from: u64, to: u64, since: u64) -> bool needs { Native } {
+    let table = current_table(w)
+    let at = from
+    for i in first_range(table, from)..peek(table) {
+        let r = range_at(table, i)
+        if r.from > at { return false }
+        let (first, past) = r.pages_in(w.page, at, to)
+        for p in first..past {
+            let place = r.pages + p * PAGE_WORDS
+            if peek(place) & PAGE_KIND != PAGE_CLEAN || peek(place + 8) > since { return false }
+        }
+        if r.to >= to { return true }
+        at = r.to
+    }
+    false
+}
+
+/// The state that a page should have for the look `now`. `number` is that of the look that made it
+/// clean, or when a hot one gets its next chance.
+priv fn next_state(state: u64, number: u64, now: u64) -> u64 {
+    let times = state & HOT_TIMES
+    match state & PAGE_KIND {
+        PAGE_CLEAN => state
+        PAGE_WRITTEN => {
+            if std.u64.saturating_sub(now, number) >= SOON { return PAGE_CLEAN }
+            if state & ONCE_SOON != 0 { PAGE_OPEN | HOT | times } else { PAGE_CLEAN | ONCE_SOON | times }
+        }
+        _ => {
+            if state & HOT == 0 { return PAGE_CLEAN | state }
+            if now < number { state } else { PAGE_CLEAN | ONCE_SOON | std.num.min(times + HOT_AGAIN, MOST_TIMES) }
+        }
+    }
+}
+
+/// When page `p`, which is hot now, gets its next chance. Pages that became hot together get it at
+/// different times, since each may cost a fault again.
+priv fn next_chance(state: u64, p: u64, now: u64) -> u64 {
+    let time = STAYS_HOT << ((state & HOT_TIMES) / HOT_AGAIN)
+    now + time + p * 0x9E37_79B1 % 1024 * (time / 1024)
+}
+
+/// Makes the pages of `[address, address + bytes)` read-only, but for hot ones, and answers the number of
+/// this look.
+priv fn arm(w: WriteWatch, address: u64, bytes: u64) -> u64 needs { Native } {
+    if w.words == 0 || bytes == 0 { return 0 }
+    let began = monotonic()
+    let _ = C.mutex_lock(w.lock)
+    let now = std.num.max(monotonic(), peek(w.words + LOOK) + 1)
+    poke(w.words + LOOK, now)
+    if peek(w.words + MODE) != 0 && peek(w.words + FULL) != 0 { switch_off(w, "too many memory mappings") }
+    let table = current_table(w)
+    for i in first_range(table, address)..peek(table) {
+        let r = range_at(table, i)
+        if r.from >= address + bytes || peek(w.words + MODE) == 0 { break }
+        arm_range(w, r, address, address + bytes, now)
+    }
+    let on = peek(w.words + MODE) != 0
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { looks: t.looks + 1, bytes: t.bytes + bytes, ..t })
+    unlock_timed(w, began)
+    if on { now } else { 0 }
+}
+
+priv fn arm_range(w: WriteWatch, r: Watched, from: u64, to: u64, now: u64) needs { Native } {
+    let (first, past) = r.pages_in(w.page, from, to)
+    // The first page of a row that all become clean, or all become hot.
+    let start = first
+    let row = PAGE_WRITTEN
+    let unwritten: u64 = 0
+    for p in first..past {
+        let place = r.pages + p * PAGE_WORDS
+        let state = peek(place)
+        let next = next_state(state, peek(place + 8), now)
+        if state & PAGE_KIND == PAGE_CLEAN { unwritten += 1 }
+        let kind = if next == state { PAGE_WRITTEN } else { next & PAGE_KIND }
+        if kind != row {
+            if !end_row(w, r, row, start, p, now) { return }
+            start = p
+            row = kind
+        }
+        if kind == PAGE_CLEAN {
+            poke(place + 8, now)
+            poke(place, next)
+        }
+    }
+    if !end_row(w, r, row, start, past, now) { return }
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { unwritten: t.unwritten + unwritten, ..t })
+}
+
+/// Changes the protection of the pages `[first, past)` of `r`: `row` is what they become, or
+/// `PAGE_WRITTEN` if nothing changes. False if the watcher is off now.
+priv fn end_row(w: WriteWatch, r: Watched, row: u64, first: u64, past: u64, now: u64) -> bool needs { Native } {
+    if row == PAGE_WRITTEN || first == past { return true }
+    if !has_room(w) { return false }
+    std.sync.fence(.SeqCst)
+    // A page that becomes hot can still be read-only, if a late fault marked it as written just after it was closed.
+    if C.mprotect(r.from + first * w.page, (past - first) * w.page, if row == PAGE_CLEAN { PROT_R } else { PROT_RW }) != 0 {
+        switch_off(w, "Linux refused to change the protection of memory")
+        return false
+    }
+    let t = at<WatchTally>(w.tally).read()
+    let count = past - first
+    if row == PAGE_CLEAN {
+        at<WatchTally>(w.tally).write(WatchTally { changes: t.changes + 1, armed: t.armed + count, ..t })
+        return true
+    }
+    tell_opened(w)
+    std.sync.fence(.SeqCst)
+    for p in first..past {
+        let place = r.pages + p * PAGE_WORDS
+        let next = PAGE_OPEN | HOT | peek(place) & HOT_TIMES
+        poke(place + 8, next_chance(next, p, now))
+        poke(place, next)
+    }
+    at<WatchTally>(w.tally).write(WatchTally { changes: t.changes + 1, ..t })
+    true
+}
+
+/// False if there are so many mappings that the watcher is off now.
+priv fn has_room(w: WriteWatch) -> bool needs { Native } {
+    let changes = at<WatchTally>(w.tally).read().changes + count_of(w.caught)
+    if changes < peek(w.words + COUNT_AT) { return true }
+    let maps = count_vmas()
+    if maps >= w.max_maps / 2 {
+        switch_off(w, "$maps memory mappings, of at most ${w.max_maps}")
+        return false
+    }
+    // A change of protection adds two mappings at most, so this counts again long before the half.
+    poke(w.words + COUNT_AT, changes + (w.max_maps / 2 - maps) / 4 + 1)
+    true
+}
+
+/// Reads from a file to memory of the host's own, which is never read-only.
+pub fn read_into_host(fd: i32, to: u64, len: u64, offset: i64) -> i64 needs { C } { C.pread(fd, to, len, offset) }
+
+/// Reads from a file to memory that the program can write to. Where that is read-only Linux answers with
+/// an error or with less than there is, instead of a signal. Such memory gets a copy.
+pub fn read_into_guest(h: Host, fd: i32, to: u64, len: u64, offset: i64) -> i64 needs { Native } {
+    let w = watch_of(h)
+    if w.words == 0 { return C.pread(fd, to, len, offset) }
+    let done: u64 = 0
+    let opened = peek(w.words + OPENED)
+    if !is_watched(w, to, to + len) {
+        let n = C.pread(fd, to, len, offset)
+        // It may have become read-only meanwhile, and even writable again.
+        if n == len.to_i64() || !is_watched(w, to, to + len) && peek(w.words + OPENED) == opened { return n }
+        done = std.num.max(n, 0).to_u64()
+    }
+    prepare_write(w, to + done, len - done)
+    let bytes = Vec.zeroed_u8(std.num.min(len - done, 0x1_0000))
+    while done < len {
+        let most = std.num.min(len - done, bytes.len())
+        let n = C.pread_buf(fd, mut bytes, most, offset + done.to_i64())
+        if n < 0 && done == 0 { return n }
+        if n <= 0 { break }
+        // Only the lent part is pinned. Check the whole chunk again after I/O and hold the
+        // memory lock through the copy. `prepare_write` has already released the watcher lock.
+        let address = to + done
+        if !while_allowed(h, address, n.to_u64(), READ_WRITE, { => let _ = C.copy_in(address, bytes[..n.to_u64()]) }) {
+            return if done == 0 { -1 } else { done.to_i64() }
+        }
+        done += n.to_u64()
+    }
+    done.to_i64()
+}
+
+priv fn note_verified(w: WriteWatch, bytes: u64) needs { Native } {
+    if w.words == 0 { return }
+    let _ = C.mutex_lock(w.lock)
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { clean_looks: t.clean_looks + 1, clean_bytes: t.clean_bytes + bytes, ..t })
+    let _ = C.mutex_unlock(w.lock)
+}
+
+priv fn note_missed(w: WriteWatch, address: u64, bytes: u64, offset: u64) needs { Native } {
+    if w.words == 0 { return }
+    let _ = C.mutex_lock(w.lock)
+    let t = at<WatchTally>(w.tally).read()
+    at<WatchTally>(w.tally).write(WatchTally { missed: t.missed + 1, ..t })
+    let _ = C.mutex_unlock(w.lock)
+    say(at<Host>(w.host).read(), "ERROR: write-watch missed write #${t.missed + 1} at ${hex(address + offset)}, in ${hex(address)} to ${hex(address + bytes)}")
+}
+
+/// All that the watcher counted since the start.
+@derive(Copy)
+priv struct WatchFigures { tally: WatchTally, faults: u64, handling: u64 }
+
+priv const NO_FIGURES: WatchFigures = WatchFigures {
+    tally: WatchTally { changes: 0, unwatched: 0, clean_looks: 0, clean_bytes: 0, looks: 0, bytes: 0, armed: 0, unwritten: 0, missed: 0, ns: 0 }
+    faults: 0, handling: 0
+}
+
+/// Without the lock, which a crash may never give back.
+priv fn watch_figures(w: WriteWatch) -> WatchFigures needs { Native } {
+    let handling: u64 = 0
+    for i in 0..RETRY_SLOTS { handling += peek(w.retries + i * RETRY_BYTES + HANDLING) }
+    WatchFigures { tally: at<WatchTally>(w.tally).read(), faults: count_of(w.caught), handling }
+}
+
+/// Pages that are watched, by what they are now.
+@derive(Copy)
+priv struct PageCounts { clean: u64, written: u64, hot: u64 }
+
+priv fn count_pages(w: WriteWatch) -> PageCounts needs { Native } {
+    let c = PageCounts { clean: 0, written: 0, hot: 0 }
+    let _ = C.mutex_lock(w.lock)
+    let table = current_table(w)
+    for i in 0..peek(table) {
+        let r = range_at(table, i)
+        for p in 0..(r.to - r.from) / w.page {
+            let state = peek(r.pages + p * PAGE_WORDS)
+            if state & PAGE_KIND == PAGE_CLEAN { c.clean += 1 } else if state & HOT != 0 { c.hot += 1 } else { c.written += 1 }
+        }
+    }
+    let _ = C.mutex_unlock(w.lock)
+    c
+}
+
+/// What the watcher did during `pictures` pictures, for one of them. `most` is how many faults the one with
+/// the most had. Without a picture it is for all of the time.
+priv fn watch_line(now: WatchFigures, before: WatchFigures, c: PageCounts, page: u64, pictures: u64, most: u64, check: bool) -> str {
+    let n = std.num.max(pictures, 1)
+    let (t, b) = (now.tally, before.tally)
+    let looking = t.ns - b.ns
+    let handling = now.handling - before.handling
+    let time: str = if pictures == 0 { "without a picture" } else { "for each of $pictures pictures" }
+    // Said each time, since a game that is closed or killed gets no line at its end.
+    let so_far = if check { ". ${t.missed} writes missed so far, in ${megabytes(t.clean_bytes)} MB" } else { "" }
+    "write-watch, $time: ${tenths((now.faults - before.faults) * 10 / n)} faults (at most $most) with ${milliseconds(handling / n)} ms in the handler, ${tenths((t.armed - b.armed) * 10 / n)} pages armed, ${milliseconds(looking / n)} ms for ${tenths((t.clean_looks + t.looks - b.clean_looks - b.looks) * 10 / n)} looks. ${megabytes((t.clean_bytes - b.clean_bytes) / n)} MB clean, ${megabytes((t.bytes - b.bytes) / n)} MB not, of which ${megabytes((t.unwritten - b.unwritten) * page / n)} on pages nobody wrote. ${t.unwatched} ranges not watched. Now ${megabytes(c.clean * page)} MB clean, ${megabytes(c.written * page)} written, ${megabytes(c.hot * page)} hot$so_far"
+}
+
+priv fn megabytes(bytes: u64) -> str { tenths(bytes * 10 / 0x10_0000) }
+
+/// For the end of the report, or nothing if nobody watched.
+priv fn watch_summary(h: Host) -> str needs { Native } {
+    let w = watch_of(h)
+    if w.words == 0 { return "" }
+    let f = watch_figures(w)
+    let t = f.tally
+    let mode = match peek(w.words + MODE) {
+        0 => "switched off"
+        1 => "on"
+        _ => "check"
+    }
+    "write-watch ($mode): ${megabytes(t.clean_bytes)} MB in ${t.clean_looks} looks were clean, ${t.missed} missed (${f.faults} faults with ${milliseconds(f.handling)} ms in the handler, ${t.armed} pages armed, ${milliseconds(t.ns)} ms for looks, ${t.unwatched} ranges not watched)\n"
+}
+
+// For the signal handler. It can use neither `std.Unsafe` nor `Call`.
+
+/// Whether a signal was a write that the watcher waited for, or came too late, so that the thread can
+/// just go on.
+priv fn watch_on_fault(w: WriteWatch, signal: i32, info: SignalInfo, pc: u64) -> bool needs { C } {
+    // At `pc` itself it is a jump to where no code is.
+    if w.words == 0 || signal != SEGV_SIGNAL || info.code != SEGV_ACCERR || info.address == pc { return false }
+    let _ = C.sem_post(w.running)
+    std.sync.fence(.SeqCst)
+    let began = monotonic()
+    let place = retry_place(w, C.gettid().to_u64())
+    let handled = catch_write(w, info.address) || retry_once(w, place, pc, info.address)
+    // Threads that share a place can lose a little of this, which only the report shows.
+    poke(place + HANDLING, peek(place + HANDLING) + std.u64.saturating_sub(monotonic(), began))
+    std.sync.fence(.SeqCst)
+    let _ = C.sem_trywait(w.running)
+    handled
+}
+
+priv fn catch_write(w: WriteWatch, address: u64) -> bool needs { C } {
+    let table = current_table(w)
+    let i = first_range(table, address)
+    if i < peek(table) {
+        let place = table + 8 + i * WATCHED_BYTES
+        let (from, to, pages) = (peek(place), peek(place + 8), peek(place + 16))
+        if address < from { return false }
+        let p = (address - from) / w.page
+        let state = peek(pages + p * PAGE_WORDS)
+        if state & PAGE_KIND == PAGE_OPEN { return false }
+        // Marked before the page is writable, and again in case `arm` marked it as clean in between.
+        let written = state & ~PAGE_KIND | PAGE_WRITTEN
+        poke(pages + p * PAGE_WORDS, written)
+        std.sync.fence(.SeqCst)
+        if C.mprotect(from + p * w.page, w.page, PROT_RW) != 0 && !open_all(w, from, to, pages) { return false }
+        std.sync.fence(.SeqCst)
+        poke(pages + p * PAGE_WORDS, written)
+        if state & PAGE_KIND == PAGE_CLEAN { let _ = C.sem_post(w.caught) }
+        return true
+    }
+    false
+}
+
+/// At the limit of mappings Linux can't split one for a single page any more, but it can join them.
+priv fn open_all(w: WriteWatch, from: u64, to: u64, pages: u64) -> bool needs { C } {
+    poke(w.words + FULL, 1)
+    let count = (to - from) / w.page
+    for p in 0..count { poke(pages + p * PAGE_WORDS, PAGE_WRITTEN) }
+    std.sync.fence(.SeqCst)
+    if C.mprotect(from, to - from, PROT_RW) != 0 { return false }
+    std.sync.fence(.SeqCst)
+    for p in 0..count { poke(pages + p * PAGE_WORDS, PAGE_WRITTEN) }
+    true
+}
+
+@inline
+priv fn retry_place(w: WriteWatch, thread: u64) -> u64 { w.retries + thread % RETRY_SLOTS * RETRY_BYTES }
+
+/// A page can become writable while a fault on it is on its way here, and then the write only has to be
+/// tried again. If the same one fails again and no page became writable since, it is a mistake.
+priv fn retry_once(w: WriteWatch, place: u64, pc: u64, address: u64) -> bool needs { C } {
+    std.sync.fence(.Acquire)
+    let opened = peek(w.words + OPENED)
+    if opened == 0 { return false }
+    let me = C.gettid().to_u64()
+    let last: [u64; 4] = [0; 4]
+    let _ = C.copy_out_words(mut last, place, 32)
+    if last[0] == me && last[1] == pc && last[2] == address && last[3] == opened { return false }
+    let _ = C.copy_words(place, [me, pc, address, opened], 32)
+    true
+}
+
+// What `WriteWatcher` has the addresses of.
+
+@c_fn("bogo_watch_is_clean")
+priv fn c_watch_is_clean(watch: u64, address: u64, bytes: u64, since: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { Call } { if is_clean(at<WriteWatch>(watch).read(), address, bytes, since) { 1 } else { 0 } } }
+}
+
+@c_fn("bogo_watch_arm")
+priv fn c_watch_arm(watch: u64, address: u64, bytes: u64) -> u64 {
+    provide { C, std.Unsafe } { provide { Call } { arm(at<WriteWatch>(watch).read(), address, bytes) } }
+}
+
+@c_fn("bogo_watch_prepare_write")
+priv fn c_watch_prepare_write(watch: u64, address: u64, bytes: u64) {
+    provide { C, std.Unsafe } { provide { Call } { prepare_write(at<WriteWatch>(watch).read(), address, bytes) } }
+}
+
+@c_fn("bogo_watch_note_verified")
+priv fn c_watch_note_verified(watch: u64, bytes: u64) {
+    provide { C, std.Unsafe } { provide { Call } { note_verified(at<WriteWatch>(watch).read(), bytes) } }
+}
+
+@c_fn("bogo_watch_note_missed")
+priv fn c_watch_note_missed(watch: u64, address: u64, bytes: u64, offset: u64) {
+    provide { C, std.Unsafe } { provide { Call } { note_missed(at<WriteWatch>(watch).read(), address, bytes, offset) } }
+}

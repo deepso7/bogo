@@ -304,16 +304,20 @@ fn Gpu.retire_image(mut g: Gpu, k: u64) needs { Native } {
     g.images[k].live = false
 }
 
+/// A colour target that draws share a copy of, and its span in guest memory.
+@derive(Copy)
+struct OwnCopy { target: u64, copy: u64, span: Span }
+
 /// Copies what the draw being recorded reads of its own colour target `n`, whose image is `k`, and answers the copy.
 /// Fails before anything is recorded.
 fn Gpu.copy_target(mut g: Gpu, n: u64, k: u64) -> u64 needs { Native, Tiling } fails { Error } {
-    for c in g.own_copies { if c.0 == n { return c.1 } }
+    for c in g.own_copies { if c.target == n { return c.copy } }
     let slice = g.state.colors[n]
     let copy = g.image_for_copy(n, k, slice)?
     g.end_pass()
     g.copy_level(k, slice, copy)
     g.use_image(g.commands(), copy, Range { layer: 0, level: 0 }, SAMPLED)
-    g.own_copies.push((n, copy))
+    g.own_copies.push(OwnCopy { target: n, copy, span: g.images[k].span })
     g.work.own_copies += 1
     copy
 }
@@ -324,6 +328,11 @@ fn Gpu.forget_own_copies(mut g: Gpu) {
     g.own_copies.clear()
     g.state.ready = false
     g.state.prepared = .None
+}
+
+/// Drops shared copies if guest memory under one of them changed.
+fn Gpu.forget_own_copies_in(mut g: Gpu, span: Span) {
+    if g.own_copies.any({ c => c.span.overlaps(span) }) { g.forget_own_copies() }
 }
 
 /// Which of the copies is for scaling within a level. The others are for the colour targets.
@@ -357,7 +366,7 @@ priv fn Gpu.copy_level(mut g: Gpu, k: u64, s: Slice, copy: u64) needs { Native }
 
 /// Frees copies of targets that no draw needed for a while.
 fn Gpu.drop_copies(mut g: Gpu) needs { Native } {
-    let old = [k for k in g.copies if g.images[k].used + OLD < g.submission]
+    let old = [k for k in g.copies if g.images[k].used + OLD < g.submission && !g.own_copies.any({ c => c.copy == k })]
     if old.is_empty() { return }
     for k in old { g.retire_image(k) }
     g.copies = [k for k in g.copies if !old.contains(k)]
@@ -420,6 +429,7 @@ fn Gpu.upload_commands(mut g: Gpu, used: u64) -> u64 needs { Native, Tiling } fa
 }
 
 priv fn Gpu.upload(mut g: Gpu, k: u64, level: u32, layer: u32, from: u64) needs { Native, Tiling } fails { Error } {
+    g.forget_own_copies_in(g.images[k].span)
     let commands = g.upload_commands(g.images[k].used)?
     let t = g.images[k].texture
     let l = g.images[k].places.levels[level]

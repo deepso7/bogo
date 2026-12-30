@@ -31,8 +31,8 @@ priv struct Scene { r: Rig, queue: u64, target: u64, depth: u64, flat: u64 }
 
 priv const D24S8: u64 = 0x35
 
-priv fn scene() -> Scene needs { Rigged } fails { host.Error } {
-    let r = rig()?
+priv fn scene(cache: str = "") -> Scene needs { Rigged } fails { host.Error } {
+    let r = rig(cache)?
     let queue = r.make_queue()
     let (target, depth) = (r.make_texture(20, TARGET_AT, TINY, RGBA8), r.make_texture(21, DEPTH_AT, TINY, D24S8))
     r.run("nvnTexturePoolInitialize", [r.object(13), r.pool, TABLES, 300])
@@ -709,17 +709,151 @@ test "draws that read their own target share what a barrier left there" {
         // Each draw moves red to green, green to blue and blue to red.
         let turned = r.view(31) { v => r.run("nvnTextureViewSetSwizzle", [v, 4, 2, 3, 5]) }
         let own = s.use_texture(s.target, turned) { _ => {} }
-        for (barriers, color) in [(false, [0.0f32, 0.0, 1.0, 1.0]), (true, [0.0f32, 1.0, 0.0, 1.0])] {
+        for (between, color) in [(false, GREEN), (true, BLUE)] {
             s.finish() {
                 s.box(EVERYWHERE, RED)
                 r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
-                if barriers { r.run("nvnCommandBufferBarrier", [b, 0x12]) }
                 s.draw(plane, EVERYWHERE, 0.0, BLACK)
+                if between { r.run("nvnCommandBufferBarrier", [b, 0x12]) }
                 r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
             }
             assert s.wrong() { _, _ => bytes_of(color) } == 0
         }
         assert s.is_quiet()
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+priv fn Rig.submit_many(r: Rig, queue: u64, lists: [u64]) needs { Native } {
+    for k in 0..lists.len() { host.at<u64>(r.memory + LISTS).write_at(k, lists[k]) }
+    r.call("nvnQueueSubmitCommands", [queue, lists.len(), r.memory + LISTS])
+    let _ = r.call("nvnQueueFinish", [queue])
+}
+
+test "sharing copies of a target is the same when handles are submitted together or apart" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        let plane = r.program(23, 1, PLANE)
+        let turned = r.view(31) { v => r.run("nvnTextureViewSetSwizzle", [v, 4, 2, 3, 5]) }
+        let own = s.use_texture(s.target, turned) { _ => {} }
+        let with_barrier = r.record() { r.run("nvnCommandBufferBarrier", [b, 0x12]) }
+        let draws = r.record() {
+            s.start()
+            s.box(EVERYWHERE, RED)
+            r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+            s.draw(plane, EVERYWHERE, 0.0, BLACK)
+            r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+            s.read_back(s.target, 0, WHOLE, 0)
+        }
+        r.submit_many(s.queue, [with_barrier, draws])
+        let together = r.word(RESULT)
+        r.submit(s.queue, with_barrier)
+        r.submit(s.queue, draws)
+        let apart = r.word(RESULT)
+        let called = r.record() {
+            r.put<u64>(LISTS + 0x100, [with_barrier, draws])
+            r.run("nvnCommandBufferCallCommands", [b, 2, r.memory + LISTS + 0x100])
+        }
+        r.submit(s.queue, called)
+        let via_call = r.word(RESULT)
+        assert together == bytes_of(GREEN) && apart == together && via_call == together
+        // A barrier at the end of one handle lets draws in the next handle share what it left there.
+        let first_half = r.record() {
+            s.start()
+            s.box(EVERYWHERE, RED)
+            r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+            s.draw(plane, EVERYWHERE, 0.0, BLACK)
+            r.run("nvnCommandBufferBarrier", [b, 0x12])
+        }
+        let second_half = r.record() {
+            r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+            r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+            s.read_back(s.target, 0, WHOLE, 0)
+        }
+        r.submit_many(s.queue, [first_half, second_half])
+        let cross_together = r.word(RESULT)
+        r.submit(s.queue, first_half)
+        r.submit(s.queue, second_half)
+        let cross_apart = r.word(RESULT)
+        assert cross_together == bytes_of(BLUE) && cross_apart == cross_together
+        assert s.is_quiet()
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "capturing pass by pass gives the same picture as drawing whole for shared target copies" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call, std.sys.Host } {
+        let cache = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-nvn-cap-${host.monotonic()}"
+        std.sys.Fs.make_dir_all("$cache/capture")?
+        std.sys.Fs.write_atomic("$cache/capture/when", std.bytes.of_str("0"))?
+        let results: Vec<u32> = []
+        for captured in [false, true] {
+            let s = scene(if captured { cache.clone() } else { "" })?
+            let (r, b) = (s.r, s.r.buffer)
+            let plane = r.program(23, 1, PLANE)
+            let turned = r.view(31) { v => r.run("nvnTextureViewSetSwizzle", [v, 4, 2, 3, 5]) }
+            let own = s.use_texture(s.target, turned) { _ => {} }
+            let first = r.record() {
+                s.start()
+                s.box(EVERYWHERE, BLACK)
+            }
+            r.submit(s.queue, first)
+            let clock = host.host_of(r.c.guest).clock
+            let slice = gfx.Slice { texture: gfx.Texture { at: r.memory + TARGET_AT, format: .Rgba8, width: 16, height: 16, layout: .Tiled(0) } }
+            let f1 = switch.graphics.show(r.c.graphics(), slice, false)
+            assert switch.graphics.wait_for(r.c.graphics(), clock, f1, 10_000_000_000) == .Some(true)
+            // Barrier before SetRenderTargets: capture splits at SetTargets into a new submission.
+            let list = r.record() {
+                r.run("nvnCommandBufferBarrier", [b, 0x12])
+                s.start()
+                s.box(EVERYWHERE, RED)
+                r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+                s.draw(plane, EVERYWHERE, 0.0, BLACK)
+                r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+                s.read_back(s.target, 0, WHOLE, 0)
+            }
+            r.submit(s.queue, list)
+            let f2 = switch.graphics.show(r.c.graphics(), slice, false)
+            assert switch.graphics.wait_for(r.c.graphics(), clock, f2, 10_000_000_000) == .Some(true)
+            results.push(r.word(RESULT))
+            switch.graphics.end(s.r.c.graphics())
+        }
+        assert std.sys.Fs.exists("$cache/capture/1.txt")?
+        let _ = try std.sys.Fs.remove_tree(cache)
+        assert results[0] == bytes_of(GREEN) && results[1] == results[0]
+    } }
+}
+
+test "filling the internal command list before a barrier doesn't change what draws read" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        let plane = r.program(23, 1, PLANE)
+        let turned = r.view(31) { v => r.run("nvnTextureViewSetSwizzle", [v, 4, 2, 3, 5]) }
+        let own = s.use_texture(s.target, turned) { _ => {} }
+        // 32 KB update repeated 127 times leaves ~28 KB in the 4 MB writer: room for `Barrier` (1 KB),
+        // not for the next draw (32+ KB), so the barrier lands in the outgoing writer and the draws in the next.
+        let fill = r.record() { r.run("nvnCommandBufferUpdateUniformBuffer", [b, r.memory + TEXTURES, 0x8000, 0, 0x8000, r.memory + TEXTURES + 0x1_0000]) }
+        let setup = r.record() {
+            s.start()
+            s.box(EVERYWHERE, RED)
+            r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+        }
+        let work = r.record() {
+            r.run("nvnCommandBufferBarrier", [b, 0x12])
+            s.draw(plane, EVERYWHERE, 0.0, BLACK)
+            r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+            s.read_back(s.target, 0, WHOLE, 0)
+        }
+        r.submit_many(s.queue, [setup, work])
+        let plain = r.word(RESULT)
+        let many: Vec<u64> = [setup]
+        for _ in 0..127 { many.push(fill) }
+        many.push(work)
+        r.submit_many(s.queue, many)
+        let split = r.word(RESULT)
+        assert plain == bytes_of(GREEN) && split == plain && s.is_quiet()
         switch.graphics.end(s.r.c.graphics())
     } }
 }

@@ -190,24 +190,23 @@ test "after a barrier, draws share a copy of their target until something else m
         b.g.submit(commands)?
         let clear: Command = .ClearColor { target: 0, value: BLACK }
         let lists: Vec<(Vec<Command>, u8, u64, u64)> = []
-        // Without a barrier each draw adds to what the last one left.
+        // Without sharing each draw adds to what the last one left.
         lists.push(([clear.clone(), adds(0), draw(0, 6), adds(1), draw(0, 6)], 153, 2, 2))
-        // Between two barriers they add to the same, and the last one stays.
-        lists.push(([clear.clone(), .Barrier, adds(0), draw(0, 6), adds(1), draw(0, 6), draw(0, 6)], 102, 1, 1))
-        lists.push(([clear.clone(), .Barrier, adds(0), draw(0, 6), adds(1), draw(0, 6), .Barrier, draw(0, 6), .Barrier, .Barrier], 204, 2, 2))
-        // The one before the first barrier has a copy of its own.
-        lists.push(([clear.clone(), adds(0), draw(0, 6), .Barrier, draw(0, 6), adds(1), draw(0, 6)], 153, 2, 2))
-        // A clear, a change of targets or a copy needs none.
-        lists.push(([.Barrier, adds(0), draw(0, 6), clear.clone(), adds(0), draw(0, 6)], 51, 2, 2))
+        // With sharing on, draws between barriers add to the same copy, and the last one stays.
+        lists.push(([.ShareOwnTargets(true), clear.clone(), adds(0), draw(0, 6), adds(1), draw(0, 6), draw(0, 6)], 102, 1, 1))
+        lists.push(([clear.clone(), adds(0), draw(0, 6), adds(1), draw(0, 6), .Barrier, draw(0, 6), .Barrier, .Barrier], 204, 2, 2))
+        // A clear or a real change of targets needs no barrier.
+        lists.push(([adds(0), draw(0, 6), clear.clone(), adds(0), draw(0, 6)], 51, 2, 2))
         lists.push(([
-            clear.clone(), .Barrier, adds(0), draw(0, 6), .SetTargets { colors: [other], depth: .None }, .SetTargets { colors: [own], depth: .None }, adds(1), draw(0, 6)
+            clear.clone(), adds(0), draw(0, 6), .SetTargets { colors: [other], depth: .None }, .SetTargets { colors: [own], depth: .None }, adds(1), draw(0, 6)
         ], 153, 2, 2))
-        // The copy is still good after a draw that reads something else, with another state, and drawn again unchanged.
+        // The copy is still good after a draw that reads something else, with another state, same targets, a signal, and drawn again unchanged.
         lists.push(([
-            clear.clone(), .Barrier, adds(0), draw(0, 6), looks_at(other, 7, plain), adds(3), draw(0, 6), looks_at(own, 7, plain), .SetRaster(Raster { cull: .None }), adds(1), draw(0, 6), draw(0, 6)
+            clear.clone(), adds(0), draw(0, 6), looks_at(other, 7, plain), adds(3), draw(0, 6), looks_at(own, 7, plain), .SetTargets { colors: [own], depth: .None }, .Signal(99), .SetRaster(Raster { cull: .None }), adds(1), draw(0, 6), draw(0, 6)
         ], 102, 1, 2))
-        // Barriers end with their list.
-        lists.push(([clear.clone(), adds(0), draw(0, 6), draw(0, 6)], 102, 2, 2))
+        // Sharing stays across submissions until turned off.
+        lists.push(([adds(0), draw(0, 6)], 51, 0, 1))
+        lists.push(([.ShareOwnTargets(false), clear.clone(), adds(0), draw(0, 6), draw(0, 6)], 102, 2, 2))
         for k in 0..lists.len() {
             let before = b.g.work()
             b.g.submit(lists[k].0) catch { Error { problem, .. } => { assert problem == "$k" } }
@@ -219,6 +218,32 @@ test "after a barrier, draws share a copy of their target until something else m
             assert w.passes <= lists[k].3 + 1
         }
         assert b.g.take_loops().is_empty()
+        b.close()?
+    } }
+}
+
+test "a clear that a condition skips keeps the shared copy of its target" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(adding_fragment()))?
+        b.write(VERTICES, picture_box())
+        b.write(UNIFORMS, floats([0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0]))
+        // Unequal 64-bit numbers, so a `same: true` condition skips clears and draws.
+        b.write(RESULT, [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0])
+        let own = Slice { texture: target() }
+        let plain: [Part; 4] = [.R, .G, .B, .A]
+        let commands = setup(target(), p, 192)
+        add(mut commands, [.ShareOwnTargets(true), .ClearColor { target: 0, value: BLACK }, looks_at(own, 7, plain)])
+        b.g.submit(commands)?
+        let before = b.g.work()
+        b.g.submit([
+            .ClearColor { target: 0, value: BLACK }, .Barrier, adds(0), draw(0, 6)
+            .SetCondition(.Some(Condition { a: RESULT, b: RESULT + 8, same: true }))
+            .ClearColor { target: 0, value: [0x3F80_0000, 0, 0, 0x3F80_0000] }, draw(0, 6)
+            .SetCondition(.None), draw(0, 6)
+        ])?
+        let w = b.g.work().since(before)
+        assert pixel(b.g.read(own)?, 5, 5)[0] == 51 && w.own_copies == 1
         b.close()?
     } }
 }

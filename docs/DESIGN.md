@@ -135,6 +135,7 @@ Rules for generated code:
 
 - Every register and flag the original instruction doesn't write is preserved, including `x16`, `x17`, `x30`, NZCV, FPCR and FPSR.
 - Stubs may write at most 32 bytes below the guest's `sp` (`SPILL_BYTES`) and nothing else on the guest stack. Host signal handlers therefore always use an alternate stack.
+- Every load-exclusive with a store-exclusive gets acquire (`ldxr` becomes `ldaxr`), in place and in copies. Many programs take locks without it, and a processor that uses the freedom ARM gives it may then read what a lock guards before the lock is held.
 - No generated code touches memory between a load-exclusive and its store-exclusive, except inside the block's own loop if the whole sequence was copied. If that can't be proven, the module is refused, whether or not it has unwind data.
 - A host function that calls back into the guest first saves its current stack pointer in `BLOCK_HOST_SP`, and restores the old value afterwards.
 

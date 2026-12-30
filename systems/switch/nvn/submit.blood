@@ -34,6 +34,8 @@ struct State {
     /// Whether anything is drawn: one of `RENDER_*`.
     renders: u32
     counting: u32
+    /// Whether this queue has ever seen a barrier, so draws share their target's copy between them.
+    uses_barriers: u32
     draws: BoundProgram
     computes: BoundProgram
     vertex_buffers: [Constants; 16]
@@ -128,6 +130,9 @@ struct Follower {
     /// Recently seen registered spans, to avoid locking on repeated bindings in the same pools.
     recent: [gfx.Span; 8]
     recent_next: u64
+    /// Unique non-zero identity of this queue, and `to.used()` right after the initial `ShareOwnTargets`.
+    owner: u64
+    after_share: u64
 }
 
 /// What another program has other needs for: its own constants, and as much as it reads of the driver's.
@@ -138,7 +143,7 @@ const EVERY_STAGE: [u32; 3] = [0xFFFF_FFFF; 3]
 /// `nvnQueueSubmitCommands(queue, count, handles)`
 fn Call.submit(c: Call) needs { Native } {
     let q = host.at<Queue>(c.arg(0)).read()
-    if q.state == 0 { return }
+    if q.state == 0 || c.int(1) == 0 { return }
     let graphics = c.graphics()
     let .Some(to) = switch.graphics.new_list(graphics) else { return }
     let f = Follower {
@@ -146,7 +151,9 @@ fn Call.submit(c: Call) needs { Native } {
         changed: ALL, changed_buffers: 0xFFFF, changed_uniforms: EVERY_STAGE, changed_handles: EVERY_STAGE
         draw_needs: [], compute_needs: [], passed: Map.new(), condition: 0, counts: [0; 3], announced: [], fence: q.fence
         recent: [gfx.Span { at: 0, bytes: 0 }; 8], recent_next: 0
+        owner: q.state, after_share: 0
     }
+    f.begin_list()
     f.learn_needs()
     for k in 0..c.int(1).to_u64() {
         let good = each_piece(host.at<u64>(c.arg(2)).read_at(k)) { at, words => f.follow(at, words) }
@@ -157,7 +164,15 @@ fn Call.submit(c: Call) needs { Native } {
     host.at<Queue>(c.arg(0)).write(Queue { fence: f.fence, ..q })
 }
 
+priv fn Follower.begin_list(mut f: Follower) needs { std.Unsafe } {
+    // Once a queue uses barriers, draws share a copy of their target until the next barrier or queue switch.
+    f.to.add(.ShareOwnTargets(if f.s.uses_barriers != 0 { f.owner } else { 0 }))
+    f.after_share = f.to.used()
+}
+
 priv fn Follower.send(mut f: Follower) needs { Native } {
+    // An empty list must not send `ShareOwnTargets` and drop another queue's shared copy.
+    if f.to.used() == f.after_share { f.to.clear() }
     if f.to.send(f.graphics) is .Some(fence) { f.fence = fence }
 }
 
@@ -166,6 +181,7 @@ fn Follower.turn_over(mut f: Follower) needs { Native } {
     f.send()
     let .Some(to) = switch.graphics.new_list(f.graphics) else { return }
     f.to = to
+    f.begin_list()
     f.changed = ALL
     f.changed_buffers = 0xFFFF
     f.changed_uniforms = EVERY_STAGE
@@ -323,6 +339,14 @@ priv fn Follower.run(mut f: Follower, kind: u32, more: u32, at: u64, words: u32)
             f.turn_over()
             host.at<Sync>(address(w.read(), w.read_at(1))).write(Sync { fence: f.fence })
         }
+        BARRIER => {
+            f.reserve(2)
+            if more != 0 && f.s.uses_barriers == 0 {
+                f.s.uses_barriers = 1
+                f.to.add(.ShareOwnTargets(f.owner))
+            }
+            f.to.add(.Barrier)
+        }
         _ => return f.run_copy(kind, more, at, words)
     }
     true
@@ -331,7 +355,7 @@ priv fn Follower.run(mut f: Follower, kind: u32, more: u32, at: u64, words: u32)
 /// How many words must follow a record's first. More than any has for a kind that doesn't exist.
 priv fn fewest_words(kind: u32, more: u32) -> u32 {
     match kind {
-        RESET_COUNTER => 0
+        RESET_COUNTER | BARRIER => 0
         SET_IMAGE => 1
         CLEAR_DEPTH | DRAW | SET_SEPARATE | REPORT_COUNTER | SET_RENDER | FENCE_SYNC => 2
         SET_STATE => if more == STATE_BLEND || more == STATE_DEPTH { 2 } else { 1 }

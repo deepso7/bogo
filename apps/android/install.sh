@@ -37,17 +37,13 @@ if [ "$1" = --report ]; then
     [ $# -le 2 ] || stop "--report takes at most one file name, and no other options"
     case ${2:-} in -*) stop "--report takes at most one file name, and no other options" ;; esac
 else
-    [ -f "$1/pack/pack.json" ] && [ -d "$1/rom" ] || stop "$1 isn't what 'bogo pack EXEFS ROMFS -o $1' writes: it needs the folders pack and rom"
-    python3 "$root/apps/android/install.py" --check "$@"
     if [ -z "${APK:-}" ]; then
         mkdir -p "$WORK"
         build bogo.main -o "$WORK/bogo"
-        said=$("$WORK/bogo" verify "$1/pack" 2>&1) || stop "$said"
-    elif [ -n "${BOGO:-}" ]; then
-        said=$("$BOGO" verify "$1/pack" 2>&1) || stop "$said"
-    else
-        echo "note: APK was given without BOGO, so only pack.json and the module headers were checked against this repo's pack version" >&2
+        BOGO=$WORK/bogo
     fi
+    export BOGO=${BOGO:-}
+    python3 "$root/apps/android/install.py" --check "$@"
 fi
 
 lock_device

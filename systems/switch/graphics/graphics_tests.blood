@@ -1474,3 +1474,32 @@ test "facts that a command repeats change nothing, and others make programs stal
         assert changed > 500 && same > 500
     } }
 }
+
+test "a refused command in a long list is dropped in place, and what follows still runs" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let at = r.memory + RESULT
+        let commands: Vec<gfx.Command> = [.Announce { at, value: 1, adds: true }]
+        for _ in 0..2000u32 { commands.push(.SetScissor(gfx.Area { width: SIDE, height: SIDE })) }
+        // Unmapped SetStorage fails `check`: commands before it aren't re-checked or cloned, and commands after still run.
+        commands.push(.SetStorage { stage: .Compute, slot: 1, span: gfx.Span { at: 0x1000, bytes: 1872 } })
+        commands.push(.Announce { at: at + 4, value: 1, adds: true })
+        // A SetTargets outside memory fails `check`, replaces with no targets, and drops draws until the next valid SetTargets.
+        let bad_target = gfx.Slice { texture: gfx.Texture { at: 0x2000, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }
+        commands.push(.SetTargets { colors: [bad_target], depth: .None })
+        commands.push(.ClearColor { target: 0, value: [0; 4] })
+        commands.push(.SetTargets { colors: [gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }], depth: .None })
+        commands.push(.ClearColor { target: 0, value: [0; 4] })
+        commands.push(.Announce { at: at + 8, value: 1, adds: true })
+        commands.push(.Signal(1))
+        render.submit_whole(move commands)
+        let start = host.monotonic()
+        while (try render.gpu[0].is_done(1)) != .Ok(true) && host.monotonic() - start < 10_000_000_000 { rest() }
+        assert host.at<[u32; 3]>(at).read() == [1, 1, 1]
+        let left = left_out_line(render.left_out, 1)
+        assert left.contains("1 x SetStorage:") && left.contains("1 x SetTargets:") && left.contains("1 x ClearColor: there are no targets")
+        assert render.gpu[0].messages() == ""
+        render.close_gpu()
+    } }
+}

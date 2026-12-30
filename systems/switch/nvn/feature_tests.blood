@@ -709,10 +709,13 @@ test "draws that read their own target share what a barrier left there" {
         // Each draw moves red to green, green to blue and blue to red.
         let turned = r.view(31) { v => r.run("nvnTextureViewSetSwizzle", [v, 4, 2, 3, 5]) }
         let own = s.use_texture(s.target, turned) { _ => {} }
-        for (between, color) in [(false, GREEN), (true, BLUE)] {
+        // Before any barrier on a queue, each draw sees what the one before it wrote.
+        // Once the queue uses barriers, draws share a copy until the next barrier.
+        for (before, between, color) in [(false, false, BLUE), (true, false, GREEN), (false, true, BLUE)] {
             s.finish() {
                 s.box(EVERYWHERE, RED)
                 r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+                if before { r.run("nvnCommandBufferBarrier", [b, 0x12]) }
                 s.draw(plane, EVERYWHERE, 0.0, BLACK)
                 if between { r.run("nvnCommandBufferBarrier", [b, 0x12]) }
                 r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
@@ -746,16 +749,20 @@ test "sharing copies of a target is the same when handles are submitted together
             r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
             s.read_back(s.target, 0, WHOLE, 0)
         }
-        r.submit_many(s.queue, [with_barrier, draws])
+        // Fresh queue for each: together, apart, and via CallCommands all match.
+        let q1 = r.make_queue()
+        r.submit_many(q1, [with_barrier, draws])
         let together = r.word(RESULT)
-        r.submit(s.queue, with_barrier)
-        r.submit(s.queue, draws)
+        let q2 = r.make_queue()
+        r.submit(q2, with_barrier)
+        r.submit(q2, draws)
         let apart = r.word(RESULT)
+        let q3 = r.make_queue()
         let called = r.record() {
             r.put<u64>(LISTS + 0x100, [with_barrier, draws])
             r.run("nvnCommandBufferCallCommands", [b, 2, r.memory + LISTS + 0x100])
         }
-        r.submit(s.queue, called)
+        r.submit(q3, called)
         let via_call = r.word(RESULT)
         assert together == bytes_of(GREEN) && apart == together && via_call == together
         // A barrier at the end of one handle lets draws in the next handle share what it left there.

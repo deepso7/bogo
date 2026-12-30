@@ -34,6 +34,8 @@ struct State {
     /// Whether anything is drawn: one of `RENDER_*`.
     renders: u32
     counting: u32
+    /// Whether this queue has ever seen a barrier, so draws share their target's copy between them.
+    uses_barriers: u32
     draws: BoundProgram
     computes: BoundProgram
     vertex_buffers: [Constants; 16]
@@ -143,8 +145,8 @@ fn Call.submit(c: Call) needs { Native } {
         changed: ALL, changed_buffers: 0xFFFF, changed_uniforms: EVERY_STAGE, changed_handles: EVERY_STAGE
         draw_needs: [], compute_needs: [], passed: Map.new(), condition: 0, counts: [0; 3], announced: [], fence: q.fence
     }
-    // NVN only promises that a draw sees what was drawn before the last barrier.
-    f.to.add(.ShareOwnTargets(true))
+    // Once a queue uses barriers, draws share a copy of their target until the next barrier.
+    f.to.add(.ShareOwnTargets(f.s.uses_barriers != 0))
     f.learn_needs()
     for k in 0..c.int(1).to_u64() {
         let good = each_piece(host.at<u64>(c.arg(2)).read_at(k)) { at, words => f.follow(at, words) }
@@ -164,7 +166,7 @@ fn Follower.turn_over(mut f: Follower) needs { Native } {
     f.send()
     let .Some(to) = switch.graphics.new_list(f.graphics) else { return }
     f.to = to
-    f.to.add(.ShareOwnTargets(true))
+    f.to.add(.ShareOwnTargets(f.s.uses_barriers != 0))
     f.changed = ALL
     f.changed_buffers = 0xFFFF
     f.changed_uniforms = EVERY_STAGE
@@ -306,7 +308,11 @@ priv fn Follower.run(mut f: Follower, kind: u32, more: u32, at: u64, words: u32)
             host.at<Sync>(address(w.read(), w.read_at(1))).write(Sync { fence: f.fence })
         }
         BARRIER => {
-            f.reserve(1)
+            f.reserve(2)
+            if f.s.uses_barriers == 0 {
+                f.s.uses_barriers = 1
+                f.to.add(.ShareOwnTargets(true))
+            }
             f.to.add(.Barrier)
         }
         _ => return f.run_copy(kind, more, at, words)

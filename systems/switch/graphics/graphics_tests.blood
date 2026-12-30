@@ -1591,6 +1591,45 @@ test "a picture over 100 ms gets a line with its times and waits, at most a few 
     } }
 }
 
+test "the averages after losing the GPU don't count what the last one did" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-averages-${host.monotonic()}.txt"
+        let fd = host.open_report(path)
+        assert fd >= 0
+        let h = host.at<host.Host>(r.g.host).read()
+        host.at<host.Host>(r.g.host).write(host.Host { report: fd, ..h })
+        // The last one made a compute pipeline, but the next one is soon past its submissions and its time.
+        render.last.at = host.monotonic() - 2 * WORK_NS
+        render.last.times = gfx.Times { recording: 1 }
+        render.last.work = gfx.Work { submissions: 1, compute_pipelines: 1, compute_compiling: 120_000_000 }
+        render.pictures = 100
+        render.left_out = [("Draw: no program is set", 3)]
+        let before = render.gpu[0].times()
+        render.recover()
+        assert render.left_out.is_empty() && render.worked == before.recording + before.submission
+        let slice = gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }
+        for _ in 0..2u32 {
+            let _ = send_copy(r, r.memory + BOX, r.memory + RESULT)
+            let shown = send_picture(r.g, slice)
+            for _ in 0..2u32 { run_next(mut render) }
+            wait_done(r, mut render, shown)
+            assert render.gpu[0].work().submissions > 1 && render.gpu[0].times().recording > 1
+            // The first picture starts the five seconds, and the second comes after them.
+            if render.pictures == 1 { render.last.at -= WORK_NS }
+        }
+        let _ = host.C.close(fd)
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let _ = try std.sys.Fs.remove(path)
+        let lines = [l.clone() for l in text.split("\n") if l.contains("graphics work: ")]
+        assert lines.len() == 1 && render.pictures == 0
+        assert text.contains("graphics: left out in 100 pictures: 3 x Draw: no program is set")
+        assert lines[0].contains(work_line(2, render.last.times, render.last.work)) && !lines[0].contains(", compute ")
+        render.close_gpu()
+    } }
+}
+
 test "a refused command in a long list is dropped in place, and what follows still runs" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
         let r = rig("")?

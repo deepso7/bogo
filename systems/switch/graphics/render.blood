@@ -32,6 +32,8 @@ struct Renderer {
     /// Pictures since work was last said, and what had been done by then.
     pictures: u64
     last: Counts
+    /// How long this thread worked for devices that were lost.
+    worked: u64
     /// Counts at the last picture, how long this thread waited for shaders, and when a slow picture was last reported.
     prev: PictureCounts
     shader_wait: u64
@@ -90,7 +92,7 @@ const MOST_KINDS: u64 = 8
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, prev: PictureCounts {}, shader_wait: 0, last_slow: 0, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048], spare: []
+        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, worked: 0, prev: PictureCounts {}, shader_wait: 0, last_slow: 0, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048], spare: []
         waiting: [], shown: .None, compiled: Compiled {}, losses: 0, said: Set.new(), covers: false, colorless: false, capture: Capture { text: std.bytes.Bytes.new() }
     }
 }
@@ -710,7 +712,7 @@ priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
     let (now, waits) = snapshot_waits(r.g, h.clock)
     r.say_slow(now, spent, r.gpu[0].work(), r.shader_wait, waits)
     r.say_work(spent)
-    host.count_picture(h, spent.recording + spent.submission)
+    host.count_picture(h, r.worked + spent.recording + spent.submission)
 }
 
 /// Says once why a picture took more than `SLOW_NS`, at most a few times a second.
@@ -735,14 +737,16 @@ priv fn Renderer.say_work(mut r: Renderer, spent: gfx.Times) needs { Drawing } {
     let n = r.pictures
     r.last = Counts { at: now, times: spent, work }
     r.pictures = 0
-    if !r.left_out.is_empty() { say(r.g, left_out_line(r.left_out, n)) }
-    r.left_out.clear()
-    // A new device starts counting again.
-    if work.submissions < last.work.submissions || spent.recording < last.times.recording { return }
+    r.say_left_out(n)
     let done = work.since(last.work)
     say(r.g, work_line(n, gfx_since(spent, last.times), done))
     if watcher_of(r.g).mode == gfx.WATCH_CHECKED { say(r.g, "graphics watch: ${done.missed} bytes had changed in memory that was called clean, ${work.missed} since the start") }
     r.say_timings()
+}
+
+priv fn Renderer.say_left_out(mut r: Renderer, n: u64) needs { host.Native } {
+    if !r.left_out.is_empty() { say(r.g, left_out_line(r.left_out, n)) }
+    r.left_out.clear()
 }
 
 /// Says how long the GPU worked, and leaves a list of its passes in the capture's folder.
@@ -853,6 +857,8 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
     r.losses += 1
     say(r.g, "warning: graphics: the GPU stopped working, starting it again")
     for old in move std.mem.take(mut r.gpu) {
+        let spent = old.times()
+        r.worked += spent.recording + spent.submission
         if screen_of(r.g) is .Some(screen) { screen.leave(mut old) }
         old.close()
     }
@@ -861,6 +867,9 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
     // The next one counts from the start.
     r.compiled = Compiled {}
     r.prev = PictureCounts {}
+    r.say_left_out(r.pictures)
+    r.last = Counts {}
+    r.pictures = 0
     r.draws = Chosen { program: r.draws.program }
     r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {

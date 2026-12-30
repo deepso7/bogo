@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads jobs memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
+fixtures="start threads jobs watch memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -294,6 +294,17 @@ test_crash_report() {
 }
 
 crash_and_read() { expect "$1" crash "$2" 71 '*result: crashed: *' && wait_for_report "$1" "$3" || true; }
+
+# Write-watching: multi-threaded writes, concurrent pread, concurrent remove, wild jump, and a real crash.
+test_watch() {
+    expect "$1" watch 0 1 '*nothing provides:*main needs bogo_host_watch*' || true
+    faults=yes
+    expect "$1" watch 0 0 '*watch: ok*result: returned 0' && wait_for_report "$1" '*write-watch (check): verified 1 MB (1048576 bytes) in 1 clean looks, 0 missed*' || true
+    expect "$1" watch 1 71 '*crash: invalid memory access (signal 11)*result: crashed: *' || true
+    expect "$1" watch 2 71 '*crash: invalid memory access (signal 11) at address 0x30*result: crashed: *' && wait_for_report "$1" '*where the program'\''s threads were at the crash:*guest thread 0 (bogo guest 0) crashed, see above*guest thread 1 (bogo guest 1) runs*' || true
+    faults=
+    echo "$1: write-watch passed stress, pread, remove, wild jump and crash"
+}
 
 # Fetching a report, and starting a game, with a device that needs a second to end a report after a crash.
 test_late_report() {

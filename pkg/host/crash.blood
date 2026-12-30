@@ -36,6 +36,10 @@ priv struct Crash {
     answers: u64
     on_question: u64
     bionic: u64
+    /// Address of `WriteWatch`, or 0.
+    write_watch: u64
+    /// 1 on arm64, 0 on x86-64 (for reading PC from `MachineState`).
+    arm: u64
 }
 
 // Each stage may crash too, and must not cost the report what the one before it or after it says.
@@ -56,6 +60,7 @@ priv const SIGNALS: [(i32, str); 7] = [
 
 @c_fn("bogo_on_signal", signal_safe: true)
 priv fn on_signal(signal: i32, info: SignalInfo, mut state: MachineState, mut crash: Crash) needs { C } {
+    if watch_on_fault(crash.write_watch, signal, info, state, crash.arm) { return }
     if C.mutex_trylock(crash.lock) != 0 {
         if crash.thread == C.gettid() {
             if crash.stage == ASKING {
@@ -87,11 +92,13 @@ priv fn install_crash_handler(host_at: u64, bionic: bool) needs { C, Entry, std.
     let page = allocate(image.HOST_PAGE)?
     let lock = page + image.HOST_PAGE / 2
     let _ = C.mutex_init(lock, 0)
-    let q = prepare_questions(at<Host>(host_at).read().report)
+    let h = at<Host>(host_at).read()
+    let q = prepare_questions(h.report)
     at<Crash>(page).write(Crash {
         at: page, host: host_at, lock, stack_top: allocate(CRASH_STACK)? + CRASH_STACK, report: Entry.report_crash().raw(),
         thread: 0, signal: 0, address: 0, registers: [0; 33], stage: NOT_STARTED
         answers: q.answers, on_question: q.handler, bionic: if bionic { 1 } else { 0 }
+        write_watch: h.write_watch, arm: if is_arm64() { 1 } else { 0 }
     })
     let entry = install_signal_entry(Entry.on_signal().raw(), page)?
     for (signal, _) in SIGNALS {

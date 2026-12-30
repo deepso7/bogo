@@ -71,6 +71,7 @@ In an app, `picture_done` tells Android how long the program's busiest thread wo
 - every five seconds: the frames' times, memory, and how many pipelines were made in how long
 - when there has been no picture for ten seconds, and when the run stops or crashes: the last calls of each thread
 - when the run stops or crashes: which objects that only one thread may use at a time each thread used last, and when, such as NVN's command buffers. A crash because two threads shared one shows here (threads that ended before the crash keep their marks, labeled `(ended)`, until another thread takes their slot)
+- when `write_watch` is `"on"` or `"check"`: a summary line at the end with verified or skipped bytes, missed count, faults, arms and hot pages
 - when the program crashes, behind the result: where each of its threads was
 
 Lines are written at once, with the time in UTC, so a killed run leaves a report too. Nothing the program prints goes in, nor anything that is in its files. Registers do, in a crash. It stops growing at 4 MB.

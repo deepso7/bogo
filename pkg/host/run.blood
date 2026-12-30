@@ -22,6 +22,10 @@ pub struct Options {
     pub android_log: bool = false
     /// From `new_clock`, to pause the program with. 0 if nothing will.
     pub clock: u64 = 0
+    /// Whether to write-protect lent guest memory to track written pages (`Off` by default).
+    pub write_watch: WatchMode = .Off
+    /// For our own tests: allocate `WriteWatch` even when `write_watch` is `Off` or under x86 translation.
+    pub watch_for_tests: bool = false
 }
 
 /// A pack in memory. A system gets it ready to start.
@@ -101,19 +105,27 @@ pub fn new_host(o: Options) -> u64 needs { Native, Entry } fails { Error } {
     set_up_attributes(attributes)?
     let files = allocate(image.HOST_PAGE)?
     let clock = if o.clock != 0 { o.clock } else { new_clock()? }
-    at<Files>(files).write(Files { rom: root_or_none(o.rom)?, save: root_or_none(o.save)?, open: [OpenFile { descriptor: -1, writable: 0, generation: 0 }; 64] })
     let out = allocate(image.HOST_PAGE)?
+    let routines = routines_of(clock)
+    at<Files>(files).write(Files { host: out, rom: root_or_none(o.rom)?, save: root_or_none(o.save)?, open: [OpenFile { descriptor: -1, writable: 0, generation: 0 }; 64] })
     at<Host>(out).write(Host {
         system: NO_SYSTEM, lock, files, files_lock, ended: new_conditions(1)?, attributes, ending: shared + 512, crashed: shared + 576, calls: 0, call_count: 0
         slots: allocate(MAX_THREADS * SLOT_SIZE)?, alternate_stacks: allocate(MAX_THREADS * ALTERNATE_STACK)?
-        routines: routines_of(clock)
+        routines
         thread: Entry.thread().raw(), file_step: Entry.file_step().raw()
         modules: 0, module_count: 0, log: if o.android_log { find_android_log()? } else { 0 }
         block_slot: image.block_slot(if bionic { .Android } else { .LinuxTest }).to_u64()
         strict: if o.strict { 1 } else { 0 }, argument: o.argument, clock, hints: if o.android_log { new_hints()? } else { 0 }
         threads: allocate(MAX_THREADS * std.mem.size_of<LinuxThread>())?, report: o.report, unused: 0, watch: new_watch()?, recent: allocate(MAX_THREADS * RECENT_SIZE)?
         tallies: if o.calls && o.report >= 0 { allocate(ALL_TALLY_BYTES)? } else { 0 }
+        write_watch: 0
     })
+    let ww = if o.write_watch != .Off {
+        new_write_watch(out, routines, o.write_watch, o.watch_for_tests)?
+    } else if o.watch_for_tests {
+        allocate_write_watch(out, routines, 0)?
+    } else { 0 }
+    if ww != 0 { at<Host>(out).write(Host { write_watch: ww, ..at<Host>(out).read() }) }
     out
 }
 

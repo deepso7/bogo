@@ -10,6 +10,7 @@ pub shareable extern service Functions {
     @c_symbol("bogo_host_print") fn print() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("bogo_host_time") fn time() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("bogo_host_spoil") fn spoil() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("bogo_host_watch") fn watch() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("bogo_file_open") fn file_open() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("bogo_file_size") fn file_size() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("bogo_file_read") fn file_read() -> std.ffi.CFn<fn(u64, u64)>
@@ -35,7 +36,12 @@ pub fn test_functions() -> Vec<Function> needs { Functions } {
 
 /// What breaks the host on purpose, for the tests of its reports. No program gets it unless the user says
 /// so for this run.
-pub fn fault_functions() -> Vec<Function> needs { Functions } { [Function { name: "bogo_host_spoil", address: Functions.spoil().raw() }] }
+pub fn fault_functions() -> Vec<Function> needs { Functions } {
+    [
+        Function { name: "bogo_host_spoil", address: Functions.spoil().raw() }
+        Function { name: "bogo_host_watch", address: Functions.watch().raw() }
+    ]
+}
 
 /// `bogo_host_add(a, b) -> a + b`
 @c_fn("bogo_host_add") @overflow(wrap)
@@ -90,4 +96,46 @@ priv fn host_spoil(mut ctx: image.Context, guest: u64) {
             _ => at<Host>(host).write(Host { system: System { waiting: 0x10, ..h.system }, ..h })
         }
     }
+}
+
+/// `bogo_host_watch(op, a, b, c)`: drives `WriteWatch` directly from our own test fixture.
+/// Only provided under `--faults` / `files/faults`.
+@c_fn("bogo_host_watch")
+priv fn host_watch_op(mut ctx: image.Context, guest: u64) {
+    provide { C, std.Unsafe } { provide { Call } {
+        let h = host_of(guest)
+        let (op, a, b, c) = (ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3])
+        ctx.x[0] = match op {
+            0 => {
+                if h.write_watch != 0 {
+                    let w = at<WriteWatch>(h.write_watch).read()
+                    Call.store(w.store, h.write_watch + OFF_MODE, a.to_u32())
+                    1
+                } else { 0 }
+            }
+            1 => if watch_add(h, a, b) { 1 } else { 0 }
+            2 => {
+                watch_remove(h, a, b)
+                0
+            }
+            3 => is_clean_raw(h.write_watch, a, b)
+            4 => arm_raw(h.write_watch, a, b)
+            5 => {
+                watch_prepare_write(h, a, b)
+                0
+            }
+            6 => {
+                note_verified_raw(h.write_watch, a)
+                0
+            }
+            7 => {
+                note_missed_raw(h.write_watch, a, b, c)
+                0
+            }
+            8 => if h.write_watch != 0 { at<WriteWatch>(h.write_watch).read().faults } else { 0 }
+            9 => if h.write_watch != 0 { Call.load(h.routines.load, h.write_watch + OFF_MODE).to_u64() } else { 0 }
+            10 => C.page_size().to_u64()
+            _ => 0
+        }
+    } }
 }

@@ -312,6 +312,199 @@ test "clearing a layer needs nothing of what was there, and leaves the other as 
     } }
 }
 
+/// What happens while a move is owed.
+@derive(Copy, Eq, Show)
+priv enum Meanwhile {
+    /// A source is drawn to, as a whole or in part.
+    SourceCleared, SourceDrawn
+    ProcessorWrites, ProcessorReads
+    /// And then only the layer that has its contents is drawn to.
+    WritesAndDraws
+    /// The submission ends, and with `Ages` so many follow that images nobody uses are dropped.
+    Ends, Ages
+    /// A source or the target gets a new image, as a shader is about to write it.
+    SourceStored, TargetStored
+    /// The program takes back all of the memory, or what only the last piece of the target is in.
+    TakenBack, PartTakenBack
+    /// There is no memory for the move at first.
+    NoRoom
+}
+
+/// Has the second layer of `two_layers` wait for its contents, which only the GPU has as `three_levels`. Answers
+/// what must be in both layers.
+priv fn owe_a_layer(mut b: Bench) -> Vec<u8> needs { Native, Tiling } fails { Error } {
+    let (layers, levels) = (two_layers(), three_levels())
+    let guest: Vec<u8> = [(k % 251).to_u8() for k in 0..LAYER * 2]
+    b.write(CLEARED, guest)
+    let start: Vec<Command> = [.SetScissor(Area { width: 32, height: 32 })]
+    for level in 0..3u32 { add(mut start, [.SetTargets { colors: [Slice { texture: levels, level }], depth: .None }, .ClearColor { target: 0, value: color(1.0, level.to_f32(), 0.25, 0.0) }]) }
+    b.g.submit(start)?
+    let want: Vec<u8> = []
+    for level in 0..3u32 { for x in b.g.read(Slice { texture: levels, level })? { want.push(x) } }
+    for k in want.len()..LAYER * 2 { want.push(guest[k]) }
+    for k in 0..LAYER { want[k] = HALF_AND_QUARTER[k % 4] }
+    // The pass after it has the clear happen, so that only the other layer waits.
+    b.g.submit([
+        .SetTargets { colors: [Slice { texture: layers }], depth: .None }, .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }
+        .SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: BLACK }
+    ])?
+    assert b.g.owed is .Some(_)
+    assert b.read(CLEARED, LAYER * 2) == guest
+    want
+}
+
+test "a move that is owed brings what was there when it was left, whatever happens meanwhile" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked, Fakes } {
+        for how in [Meanwhile.SourceCleared, .SourceDrawn, .ProcessorWrites, .ProcessorReads, .WritesAndDraws, .Ends, .Ages, .SourceStored, .TargetStored, .TakenBack, .PartTakenBack, .NoRoom] {
+            let b = Bench.open()?
+            let want = owe_a_layer(mut b)?
+            let (layers, levels) = (two_layers(), three_levels())
+            match how {
+                .SourceCleared => {
+                    b.g.submit([.SetTargets { colors: [Slice { texture: levels, level: 1 }], depth: .None }, .SetScissor(Area { width: 32, height: 32 }), .ClearColor { target: 0, value: [0; 4] }])?
+                    for k in 0..1024u64 { want[LAYER + k] = 0 }
+                }
+                .SourceDrawn => {
+                    // The upper half of 16 rows of 64 bytes.
+                    b.g.submit([.SetTargets { colors: [Slice { texture: levels, level: 1 }], depth: .None }, .SetScissor(Area { width: 32, height: 8 }), .ClearColor { target: 0, value: [0; 4] }])?
+                    for k in 0..512u64 { want[LAYER + k] = 0 }
+                }
+                .ProcessorWrites => {
+                    // All of the layer is read again.
+                    b.write(CLEARED + LAYER + 512, [77u8; 512])
+                    for k in 0..LAYER { want[LAYER + k] = if k / 512 == 1 { 77 } else { ((LAYER + k) % 251).to_u8() } }
+                }
+                .WritesAndDraws => {
+                    b.write(CLEARED + LAYER + 512, [77u8; 512])
+                    b.g.submit([.SetTargets { colors: [Slice { texture: layers }], depth: .None }, .SetScissor(Area { width: 32, height: 8 }), .ClearColor { target: 0, value: [0; 4] }])?
+                    for k in 0..LAYER {
+                        if k < 1024 { want[k] = 0 }
+                        want[LAYER + k] = if k / 512 == 1 { 77 } else { ((LAYER + k) % 251).to_u8() }
+                    }
+                }
+                .ProcessorReads => {
+                    b.g.submit([.CopyBuffer { from: Span { at: CLEARED + LAYER, bytes: LAYER }, to: RESULT }, .Signal(1)])?
+                    b.g.wait(1)?
+                    assert "$how: ${b.read(RESULT, LAYER) == want[LAYER..]} ${b.read(CLEARED + LAYER, LAYER) == want[LAYER..]}" == "$how: true true"
+                }
+                .Ends | .Ages => {
+                    // Something else in the same memory has old images dropped.
+                    let more: u64 = if how is .Ages { 65 } else { 2 }
+                    for _ in 0..more { b.g.submit([.SetTargets { colors: [Slice { texture: target() }], depth: .None }, .ClearColor { target: 0, value: BLACK }])? }
+                    b.g.wait_all()?
+                    assert b.g.owed is .Some(_)
+                    if how is .Ages { b.g.make_known(Texture { at: CLEARED + LAYER, format: .Rgba8, width: 32, height: 32, layout: .Tiled(0) })? }
+                }
+                .SourceStored | .TargetStored => {
+                    b.g.begin()?
+                    let _ = b.g.storage_image(if how is .SourceStored { Texture { format: .R32Uint, ..levels } } else { layers })?
+                    b.g.end()?
+                }
+                .TakenBack => { b.g.remove_memory(Span { at: BASE, bytes: MEMORY })? }
+                .PartTakenBack => { b.g.remove_memory(Span { at: CLEARED + LAYER, bytes: LAYER })? }
+                .NoRoom => {
+                    let real = b.g.d.f.create_buffer_at
+                    b.g.d.f.create_buffer_at = Fakes.submit().raw()
+                    if b.g.moves is .Some(m) { b.g.retire(.Buffer { handle: m.buffer, piece: m.piece }) }
+                    b.g.moves = .None
+                    let refused = try b.g.read(Slice { texture: layers, layer: 1 })
+                    b.g.d.f.create_buffer_at = real
+                    assert refused is .Err(_) && b.g.owed is .Some(_)
+                }
+            }
+            if how is .TakenBack | .PartTakenBack {
+                // Now guest memory has it.
+                let from = if how is .TakenBack { 0 } else { LAYER }
+                assert "$how: ${b.read(CLEARED + from, LAYER * 2 - from) == want[from..]}" == "$how: true"
+                assert b.g.owed is .None
+            } else {
+                let got: Vec<u8> = []
+                for layer in 0..2u32 { for x in b.g.read(Slice { texture: layers, layer })? { got.push(x) } }
+                assert "$how: ${got == want}" == "$how: true"
+                assert b.g.owed is .None
+            }
+            assert "$how: ${b.g.messages()}" == "$how: "
+            b.close()?
+        }
+    } }
+}
+
+test "a GPU lost while a move is owed still gives memory back" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked, Fakes } {
+        let b = Bench.open()?
+        let _ = owe_a_layer(mut b)?
+        b.g.d.f.queue_submit_at = Fakes.submit().raw()
+        let lost = try b.g.read(Slice { texture: two_layers(), layer: 1 })
+        assert lost is .Err(_) && b.g.is_lost()
+        b.g.remove_memory(Span { at: BASE, bytes: MEMORY })?
+        // Neither waits for what no longer exists.
+        assert b.g.owed is .None
+        C.free(b.host)
+        assert b.g.messages() == ""
+        b.g.close()
+    } }
+}
+
+test "a small clear that waits is of its own target, wherever the targets go meanwhile" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
+        for forgotten in [false, true] {
+            let b = Bench.open()?
+            let (layers, levels) = (two_layers(), three_levels())
+            let other = Texture { at: OTHER_TARGET, format: .Rgba8, width: 16, height: 16, layout: .Tiled(0) }
+            let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+            b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0; 4]))
+            b.write(CLEARED, [0u8; 0x2000])
+            let start: Vec<Command> = [.SetScissor(Area { width: 32, height: 32 })]
+            for level in 0..3u32 { add(mut start, [.SetTargets { colors: [Slice { texture: levels, level }], depth: .None }, .ClearColor { target: 0, value: color(1.0, 1.0, 0.25, 0.0) }]) }
+            b.g.submit(start)?
+            let want: Vec<u8> = b.g.read(Slice { texture: levels })?
+            b.g.submit([
+                .SetTargets { colors: [Slice { texture: layers }], depth: .None }, .SetScissor(Area { x: 3, y: 2, width: 2, height: 1 }), .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }
+            ])?
+            // Every list ends with a submission, so this one starts with the next.
+            let commands: Vec<Command> = [
+                .SetScissor(Area { x: 9, y: 2, width: 2, height: 1 }), .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }
+                .SetTargets { colors: [Slice { texture: other }], depth: .None }, .SetScissor(Area { x: 5, y: 5, width: 1, height: 1 }), .ClearColor { target: 0, value: color(0.0, 1.0, 0.0, 1.0) }
+                .SetTargets { colors: [Slice { texture: layers }], depth: .None }, .SetScissor(Area { x: 20, y: 2, width: 1, height: 1 }), .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }
+            ]
+            if forgotten { add(mut commands, [.SetScissor(Area { width: 32, height: 32 }), .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }]) }
+            // Only now something is drawn, to one row.
+            add(mut commands, setup(layers, p, 192)[1..].to_vec())
+            add(mut commands, [.SetScissor(Area { y: 30, width: 32, height: 1 }), draw(0, 6)])
+            b.g.submit(commands)?
+            for y in 0..32u64 {
+                for x in 0..32u64 {
+                    let is_in = forgotten || y == 2 && (x == 3 || x == 4 || x == 9 || x == 10 || x == 20)
+                    for k in 0..4u64 { want[(y * 32 + x) * 4 + k] = if y == 30 { 0 } else if is_in { HALF_AND_QUARTER[k] } else { want[(y * 32 + x) * 4 + k] } }
+                }
+            }
+            assert "$forgotten: ${b.g.read(Slice { texture: layers })? == want}" == "$forgotten: true"
+            let beside = b.g.read(Slice { texture: other })?
+            assert pixel(beside, 5, 5, 16) == [0, 255, 0, 255] && pixel(beside, 6, 5, 16) != [0, 255, 0, 255]
+            b.close()?
+        }
+    } }
+}
+
+test "a small clear that waits comes before all that follows in the same memory" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
+        let b = Bench.open()?
+        let (layers, levels) = (two_layers(), three_levels())
+        let (green, red) = (color(0.0, 1.0, 0.0, 1.0), color(1.0, 0.0, 0.0, 1.0))
+        b.g.submit([.SetScissor(Area { width: 32, height: 32 }), .SetTargets { colors: [Slice { texture: levels }], depth: .None }, .ClearColor { target: 0, value: green }])?
+        // The last clear is of a part again, but it can't wait, as one of all of its target does.
+        b.g.submit([
+            .SetTargets { colors: [Slice { texture: layers }], depth: .None }, .SetScissor(Area { width: 1, height: 1 }), .ClearColor { target: 0, value: color(0.5, 0.25, 0.0, 0.0) }
+            .SetTargets { colors: [Slice { texture: levels }], depth: .None }, .SetScissor(Area { width: 32, height: 32 }), .ClearColor { target: 0, value: red }
+            .SetScissor(Area { y: 31, width: 32, height: 1 }), .ClearColor { target: 0, value: green }
+        ])?
+        let got = b.g.read(Slice { texture: levels })?
+        // Red has the lowest 11 bits, green the 11 after them.
+        for y in 0..32u64 { for x in 0..32u64 { assert "$x, $y: ${word_at(got, (y * 32 + x) * 4)}" == "$x, $y: ${if y == 31 { 0x1E0000u32 } else { 0x3C0u32 }}" } }
+        b.close()?
+    } }
+}
+
 test "clearing a slice of a volume leaves the others as they were" {
     provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
         let b = Bench.open()?

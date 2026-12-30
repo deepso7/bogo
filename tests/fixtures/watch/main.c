@@ -1,220 +1,172 @@
-// Tests host write-watching: interior whole-page alignment, hysteresis, multi-threaded writers with
-// concurrent arming, concurrent pread into watched pages, removing a range while writers write,
-// check-mode reporting, a wild jump into a watched page, and a real crash while ranges are watched.
-// Needs `bogo_host_watch`, which only runs with --faults / files/faults provide.
+// The host's watching for writes, as graphics uses it: two copies of the same memory must stay right while
+// threads write to it, files are read into it, and it is taken away and given back. With 1 it jumps into
+// watched memory, with 2 it crashes elsewhere while memory is watched, and with 3 it writes to its own code.
+// Needs `bogo_host_watch`, which only our tests get. Writes are plain stores, since Android's translator
+// can't do exclusive ones on read-only memory.
 #define MEMORY_FUNCTIONS
 #include "calls.h"
 
-enum {
-    W_SET_MODE = 0, W_ADD = 1, W_REMOVE = 2, W_IS_CLEAN = 3, W_ARM = 4,
-    W_PREPARE = 5, W_VERIFIED = 6, W_MISSED = 7, W_FAULTS = 8, W_MODE = 9, W_PAGE = 10,
-};
+enum { SET_MODE, ADD, REMOVE, IS_CLEAN, ARM, PREPARE, VERIFIED, MISSED, FAULTS, MODE, PAGE };
 
 #define MAX_PAGE 16384u
-#define RACE_PAGES 24u
-#define READ_PAGES 4u
-#define REM_PAGES 8u
+#define WRITTEN 24u
+#define READ 4u
+#define ALL (WRITTEN + READ)
 #define WRITERS 2u
-#define RACE_ITERS 6000u
+#define COPIES 2u
+#define ROUNDS 100u
+#define WRITES 200u
 
-static u8 pool[(RACE_PAGES + READ_PAGES + 4) * MAX_PAGE] __attribute__((aligned(MAX_PAGE)));
-static u8 rem_pool[REM_PAGES * MAX_PAGE] __attribute__((aligned(MAX_PAGE)));
-static u8 stacks[4][4096] __attribute__((aligned(16)));
-static u64 page_size;
+static u8 memory[(ALL + 1) * MAX_PAGE] __attribute__((aligned(MAX_PAGE)));
+static u8 stacks[3][4096] __attribute__((aligned(16)));
+static u32 handles[3];
+static u64 page;
+static u32 stop, trouble, ready;
 
-static u64 expected[WRITERS][RACE_PAGES];
-static u64 shadow[WRITERS][RACE_PAGES];
-static u32 writers_done;
-static u32 read_failed;
-static u32 read_done;
-static u32 rem_stop;
-static u32 crash_ready;
+static u64 last[WRITERS][WRITTEN];
+static struct { u64 look[ALL], seen[WRITERS][WRITTEN]; } copies[COPIES];
 
-static int start_thread(u32 i, void (*entry)(void *), void *arg) {
-    static u32 handles[4];
-    if (call_create_thread(&handles[i], entry, arg, stacks[i] + sizeof stacks[i], 44, (s32)(i % 3))) return 0;
+static const char name[] = "rom:/folder/hello.txt";
+static const char text[] = "Hello from a folder.\n";
+
+static int start(u32 i, void (*entry)(void *)) {
+    if (call_create_thread(&handles[i], entry, (void *)(u64)i, stacks[i] + sizeof stacks[i], 44, (s32)(i % 3))) return 0;
     return call_start_thread(handles[i], 0, 0, 0) == 0;
 }
 
-static void race_writer(void *arg) {
-    u32 id = (u32)(u64)arg;
-    u64 st = 0x9e3779b97f4a7c15ul ^ (id + 1);
-    for (u32 i = 0; i < RACE_ITERS; i++) {
-        st = st * 6364136223846793005ul + 1442695040888963407ul;
-        u64 p = (st >> 32) % RACE_PAGES;
-        u64 v = ++expected[id][p];
-        // Plain aligned store into watched page (no exclusives on watched pages so x86 translation works too).
-        volatile u64 *slot = (volatile u64 *)(pool + (1 + p) * page_size + (u64)id * 8);
-        *slot = v;
-        __asm__ volatile("dmb ishst" : : : "memory");
+static int join(u32 count) {
+    u32 index;
+    for (u32 i = 0; i < count; i++) {
+        if (call_wait(&index, &handles[i], 1, -1) != 0 || call_close(handles[i], 0, 0, 0) != 0) return 0;
     }
-    add_to(&writers_done, 1);
+    return 1;
 }
 
-static void file_reader(void *arg) {
-    (void)arg;
-    const char name[] = "rom:/folder/hello.txt";
-    const char want[] = "Hello from a folder.\n";
-    s64 fd = bogo_file_open(name, sizeof name - 1, 0);
-    if (fd < 0) { add_to(&read_failed, 1); add_to(&read_done, 1); return; }
-    for (u32 i = 0; i < 400; i++) {
-        u8 *dst = pool + (1 + RACE_PAGES + (i % READ_PAGES)) * page_size;
-        s64 n = bogo_file_read(fd, 0, dst, sizeof want - 1);
-        if (n != (s64)(sizeof want - 1)) { add_to(&read_failed, 1); break; }
-        for (u32 k = 0; k < sizeof want - 1; k++) {
-            if (dst[k] != (u8)want[k]) { add_to(&read_failed, 1); break; }
-        }
+static u64 *slot(u64 p, u32 writer) { return (u64 *)(memory + p * page) + writer; }
+
+static void writes(void *argument) {
+    u32 me = (u32)(u64)argument;
+    u64 random = 0x9e3779b97f4a7c15ul * (me + 1) + last[me][0];
+    for (u32 i = 0; i < WRITES; i++) {
+        random = random * 6364136223846793005ul + 1442695040888963407ul;
+        u64 p = (random >> 32) % WRITTEN;
+        *(volatile u64 *)slot(p, me) = ++last[me][p];
     }
-    bogo_file_close(fd);
-    add_to(&read_done, 1);
 }
 
-static void rem_writer(void *arg) {
-    u32 id = (u32)(u64)arg;
-    for (u32 i = 0; !load(&rem_stop); i++) {
-        u64 p = (i + id * 3) % REM_PAGES;
-        volatile u64 *slot = (volatile u64 *)(rem_pool + p * page_size + (u64)id * 8);
-        *slot = i + 1;
-    }
-    add_to(&writers_done, 1);
+static void read_once(s64 file, u8 *to) {
+    if (bogo_file_read(file, 0, to, sizeof text - 1) != (s64)(sizeof text - 1)) add_to(&trouble, 1);
+    for (u32 i = 0; i < sizeof text - 1; i++) if (to[i] != (u8)text[i]) { add_to(&trouble, 1); return; }
 }
 
-static void spins(void *arg) {
-    (void)arg;
-    add_to(&crash_ready, 1);
+static void reads(void *argument) {
+    (void)argument;
+    s64 file = bogo_file_open(name, sizeof name - 1, 0);
+    if (file < 0) { add_to(&trouble, 1); return; }
+    for (u64 i = 0; !load(&stop); i++) read_once(file, memory + (WRITTEN + i % READ) * page + 64);
+    bogo_file_close(file);
+}
+
+static void writes_on(void *argument) {
+    u32 me = (u32)(u64)argument;
+    for (u64 i = 0; !load(&stop); i++) *(volatile u64 *)slot((i + me * 3) % WRITTEN, me) = i;
+}
+
+static void spins(void *argument) {
+    (void)argument;
+    add_to(&ready, 1);
     for (;;) __asm__ volatile("" : : : "memory");
 }
 
-static int test_basic_and_hysteresis(void) {
-    // Misaligned span: interior whole pages start at pool + page_size.
-    CHECK(bogo_host_watch(W_ADD, (u64)pool + 128, (RACE_PAGES + READ_PAGES + 1) * page_size + 512) == 1);
-    u64 p1 = (u64)pool + page_size;
-    u64 p2 = (u64)pool + 2 * page_size;
-    CHECK(bogo_host_watch(W_IS_CLEAN, p1, page_size) == 0);
-    // Boundary slice [pool + 128, p1) is never reported clean.
-    CHECK(bogo_host_watch(W_ARM, (u64)pool + 128, 3 * page_size) == 0);
-    CHECK(bogo_host_watch(W_IS_CLEAN, (u64)pool + 128, page_size) == 0);
-    CHECK(bogo_host_watch(W_IS_CLEAN, p1, page_size) == 1);
-    CHECK(bogo_host_watch(W_IS_CLEAN, p2, page_size) == 1);
+static void look(u32 c, u64 p) {
+    u64 at = (u64)memory + p * page;
+    if (bogo_host_watch(IS_CLEAN, at, page, copies[c].look[p])) return;
+    copies[c].look[p] = bogo_host_watch(ARM, at, page, 0);
+    if (p >= WRITTEN) return;
+    for (u32 w = 0; w < WRITERS; w++) copies[c].seen[w][p] = *(volatile u64 *)slot(p, w);
+}
 
-    // First write faults once and dirties only p2.
-    u64 f0 = bogo_host_watch(W_FAULTS, 0, 0, 0);
-    *(volatile u8 *)(p2 + 5) = 0x42;
-    CHECK(*(volatile u8 *)(p2 + 5) == 0x42);
-    CHECK(bogo_host_watch(W_IS_CLEAN, p2, page_size) == 0);
-    CHECK(bogo_host_watch(W_IS_CLEAN, p1, page_size) == 1);
-    CHECK(bogo_host_watch(W_FAULTS, 0, 0, 0) == f0 + 1);
-
-    // Second dirty round demotes p2 to hot -> stays RW, stops faulting.
-    CHECK(bogo_host_watch(W_ARM, p2, page_size) == 1);
-    *(volatile u8 *)(p2 + 6) = 0x43;
-    CHECK(bogo_host_watch(W_FAULTS, 0, 0, 0) == f0 + 2);
-    CHECK(bogo_host_watch(W_ARM, p2, page_size) == 0);
-    CHECK(bogo_host_watch(W_IS_CLEAN, p2, page_size) == 0);
-    *(volatile u8 *)(p2 + 7) = 0x44;
-    CHECK(bogo_host_watch(W_FAULTS, 0, 0, 0) == f0 + 2);
-
-    bogo_host_watch(W_REMOVE, (u64)pool + 128, (RACE_PAGES + READ_PAGES + 1) * page_size + 512);
+static int one_page(void) {
+    u64 at = (u64)memory;
+    // Starts and ends inside pages. The whole ones are 1 and 2.
+    bogo_host_watch(ADD, at + 128, 3 * page, 0);
+    CHECK(!bogo_host_watch(IS_CLEAN, at + page, page, ~0ul));
+    u64 number = bogo_host_watch(ARM, at + 128, 3 * page, 0);
+    CHECK(number != 0 && bogo_host_watch(IS_CLEAN, at + page, 2 * page, number));
+    CHECK(!bogo_host_watch(IS_CLEAN, at + 128, page, number));
+    u64 faults = bogo_host_watch(FAULTS, 0, 0, 0);
+    *(volatile u8 *)(at + 5) = 1;
+    CHECK(bogo_host_watch(FAULTS, 0, 0, 0) == faults);
+    *(volatile u8 *)(at + page + 5) = 1;
+    *(volatile u8 *)(at + page + 6) = 1;
+    CHECK(bogo_host_watch(FAULTS, 0, 0, 0) == faults + 1);
+    CHECK(!bogo_host_watch(IS_CLEAN, at + page, page, number) && bogo_host_watch(IS_CLEAN, at + 2 * page, page, number));
+    bogo_host_watch(REMOVE, at, 4 * page, 0);
     return 1;
 }
 
-static int test_mt_and_pread(void) {
-    memset(pool, 0, sizeof pool);
-    memset(expected, 0, sizeof expected);
-    memset(shadow, 0, sizeof shadow);
-    store(&writers_done, 0);
-    store(&read_failed, 0);
-    store(&read_done, 0);
-
-    u64 base = (u64)pool + page_size;
-    u64 total_pages = RACE_PAGES + READ_PAGES;
-    CHECK(bogo_host_watch(W_ADD, base, total_pages * page_size) == 1);
-    CHECK(bogo_host_watch(W_ARM, base, total_pages * page_size) == 1);
-
-    CHECK(start_thread(0, race_writer, (void *)0));
-    CHECK(start_thread(1, race_writer, (void *)1));
-    CHECK(start_thread(2, file_reader, 0));
-
-    while (load(&writers_done) < WRITERS || load(&read_done) == 0) {
-        for (u64 p = 0; p < total_pages; p++) {
-            u64 at = base + p * page_size;
-            if (!bogo_host_watch(W_IS_CLEAN, at, page_size)) {
-                bogo_host_watch(W_ARM, at, page_size);
-                if (p < RACE_PAGES) {
-                    __asm__ volatile("dmb ishld" : : : "memory");
-                    for (u32 id = 0; id < WRITERS; id++) {
-                        shadow[id][p] = *(volatile u64 *)(at + (u64)id * 8);
-                    }
-                }
+// After each round nobody writes any more, so whatever a copy doesn't have then was missed.
+static int copies_stay_right(void) {
+    u64 faults = bogo_host_watch(FAULTS, 0, 0, 0);
+    for (u32 round = 0; round < ROUNDS; round++) {
+        bogo_host_watch(ADD, (u64)memory, ALL * page, 0);
+        store(&stop, 0);
+        CHECK(start(0, writes) && start(1, writes) && start(2, reads));
+        for (u32 i = 0; i < 8; i++) {
+            for (u32 c = 0; c < COPIES; c++) for (u64 p = 0; p < ALL; p++) look(c, p);
+        }
+        store(&stop, 1);
+        CHECK(join(3) && load(&trouble) == 0);
+        for (u32 c = 0; c < COPIES; c++) {
+            for (u64 p = 0; p < WRITTEN; p++) {
+                look(c, p);
+                for (u32 w = 0; w < WRITERS; w++) CHECK(copies[c].seen[w][p] == last[w][p]);
             }
         }
+        bogo_host_watch(REMOVE, (u64)memory, ALL * page, 0);
     }
-    // Final sweep: every page modified since our last arm must be non-clean.
-    for (u64 p = 0; p < RACE_PAGES; p++) {
-        u64 at = base + p * page_size;
-        if (!bogo_host_watch(W_IS_CLEAN, at, page_size)) {
-            for (u32 id = 0; id < WRITERS; id++) {
-                shadow[id][p] = *(volatile u64 *)(at + (u64)id * 8);
-            }
-        }
-    }
-    CHECK(load(&read_failed) == 0);
-    for (u64 p = 0; p < RACE_PAGES; p++) {
-        for (u32 id = 0; id < WRITERS; id++) CHECK(shadow[id][p] == expected[id][p]);
-    }
-    bogo_host_watch(W_REMOVE, base, total_pages * page_size);
+    CHECK(bogo_host_watch(FAULTS, 0, 0, 0) > faults);
     return 1;
 }
 
-static int test_concurrent_remove(void) {
-    store(&writers_done, 0);
-    store(&rem_stop, 0);
-    CHECK(start_thread(0, rem_writer, (void *)0));
-    CHECK(start_thread(1, rem_writer, (void *)1));
-    for (u32 r = 0; r < 20; r++) {
-        CHECK(bogo_host_watch(W_ADD, (u64)rem_pool, REM_PAGES * page_size) == 1);
-        bogo_host_watch(W_ARM, (u64)rem_pool, REM_PAGES * page_size);
-        call_sleep(MILLISECOND, 0, 0, 0);
-        bogo_host_watch(W_REMOVE, (u64)rem_pool, REM_PAGES * page_size);
+static int comes_and_goes(void) {
+    store(&stop, 0);
+    CHECK(start(0, writes_on) && start(1, writes_on) && start(2, reads));
+    for (u32 round = 0; round < 1000; round++) {
+        bogo_host_watch(ADD, (u64)memory, ALL * page, 0);
+        bogo_host_watch(ARM, (u64)memory, ALL * page, 0);
+        if (round % 3 == 0) bogo_host_watch(PREPARE, (u64)memory, ALL * page, 0);
+        if (round % 5 == 0) call_sleep(MILLISECOND / 10, 0, 0, 0);
+        bogo_host_watch(REMOVE, (u64)memory, ALL * page, 0);
     }
-    store(&rem_stop, 1);
-    while (load(&writers_done) < 2) call_sleep(MILLISECOND, 0, 0, 0);
+    store(&stop, 1);
+    CHECK(join(3) && load(&trouble) == 0);
     return 1;
 }
 
 HIDDEN int fixture_entry(void) {
-    page_size = bogo_host_watch(W_PAGE, 0, 0, 0);
-    CHECK(page_size == 4096 || page_size == 16384);
-    CHECK(bogo_host_watch(W_SET_MODE, 1, 0, 0) == 1);
+    page = bogo_host_watch(PAGE, 0, 0, 0);
+    CHECK(page == 4096 || page == 16384);
+    bogo_host_watch(SET_MODE, 1, 0, 0);
+    CHECK(bogo_host_watch(MODE, 0, 0, 0) == 1);
 
-    u64 arg = bogo_host_argument();
-    if (arg == 1) {
-        // Wild jump into a watched PROT_READ page must crash, never loop.
-        u64 target = (u64)pool + page_size;
-        *(volatile u32 *)target = 0xd65f03c0u; // ret
-        CHECK(bogo_host_watch(W_ADD, target, page_size) == 1);
-        CHECK(bogo_host_watch(W_ARM, target, page_size) == 1);
-        ((void (*)(void))target)();
-        return 99;
+    u64 what = bogo_host_argument();
+    if (what != 0) {
+        *(volatile u32 *)memory = 0xd65f03c0u; // ret
+        bogo_host_watch(ADD, (u64)memory, 2 * page, 0);
+        CHECK(bogo_host_watch(ARM, (u64)memory, 2 * page, 0) != 0);
+        CHECK(start(0, spins));
+        while (load(&ready) == 0) call_sleep(MILLISECOND, 0, 0, 0);
+        if (what == 1) ((void (*)(void))(u64)memory)();
+        // So that the write below could be a late one, for all the host knows.
+        bogo_host_watch(PREPARE, (u64)memory, page, 0);
+        *(volatile u32 *)(what == 2 ? 0x30ul : (u64)&fixture_entry) = 1;
+        return 9;
     }
-    if (arg == 2) {
-        // Real crash while watched pages are armed and another thread runs.
-        u64 target = (u64)pool + page_size;
-        CHECK(bogo_host_watch(W_ADD, target, 2 * page_size) == 1);
-        CHECK(bogo_host_watch(W_ARM, target, 2 * page_size) == 1);
-        CHECK(start_thread(0, spins, 0));
-        while (load(&crash_ready) == 0) call_sleep(MILLISECOND, 0, 0, 0);
-        *(volatile u32 *)0x30 = 1;
-        return 99;
-    }
-
-    if (!test_basic_and_hysteresis()) return 2;
-    if (!test_mt_and_pread()) return 3;
-    if (!test_concurrent_remove()) return 4;
-
-    // Exercise check-mode summary in the report.
-    CHECK(bogo_host_watch(W_SET_MODE, 2, 0, 0) == 1);
-    bogo_host_watch(W_VERIFIED, 0x100000, 0, 0);
+    CHECK(one_page() && copies_stay_right() && comes_and_goes());
+    CHECK(bogo_host_watch(MODE, 0, 0, 0) == 1);
+    bogo_host_watch(SET_MODE, 2, 0, 0);
+    bogo_host_watch(VERIFIED, 0x100000, 0, 0);
     call_print((u64)"watch: ok\n", 10, 0, 0);
     return 0;
 }

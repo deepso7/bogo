@@ -58,7 +58,7 @@ With `"start_incomplete": true` a program starts even if it needs functions that
 
 With `"silent": true` a program plays its sound as always, but nobody hears it. That is for tests: the device's volume stays as it is.
 
-With `"write_watch": "on"` or `"check"` (default `"off"`), the host write-protects whole interior host pages of lent guest memory to skip comparing unchanged textures and buffers (`"check"` still compares everything and reports any missed write, plus the verified total). It is disabled automatically under Android x86-to-arm64 translation (`libndk_translation` / `libhoudini`), where exclusive stores on read-only pages crash the translator.
+With `"write_watch": "on"` the host finds out which of the memory that graphics keeps copies of was written, so that the rest needn't be compared for each picture. It makes such memory read-only and catches the first write to each page. With `"check"` all of it is compared nevertheless, and the report says what would have been missed. It is `"off"` unless the settings say otherwise, and always off where Android translates arm64 programs for another processor: the translator crashes when a program uses an exclusive store on read-only memory.
 
 With `"handheld": true` a program hears that the console is in somebody's hands instead of on a television, and many draw fewer pixels then: 1280 by 720 instead of 1920 by 1080. It can use the touch screen then, too. See "Docked or handheld" in `systems/switch/sdk`.
 

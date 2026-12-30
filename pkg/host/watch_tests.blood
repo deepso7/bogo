@@ -1,134 +1,218 @@
 namespace host
 
-test "write watch parses modes and is off by default" {
-    assert parse_watch_mode("off") == .Some(.Off)
-    assert parse_watch_mode("on") == .Some(.On)
-    assert parse_watch_mode("check") == .Some(.Check)
+/// A host that watches, with the signal handler, and `pages` pages of memory.
+priv struct Watching { h: Host, w: WriteWatch, at: u64, page: u64, before: [u64; 19] }
+
+priv fn start_watching(mode: WatchMode, report: i32, pages: u64) -> Watching needs { Native, Entry } fails { Error } {
+    let host_at = new_host(Options { functions: [], report, write_watch: mode, watch_for_tests: true })?
+    let h = at<Host>(host_at).read()
+    let page = C.page_size().to_u64()
+    let before: [u64; 19] = [0; 19]
+    let _ = C.sigaction_get(SEGV_SIGNAL, 0, mut before)
+    install_crash_handler(host_at, is_bionic())?
+    Watching { h, w: watch_of(h), at: allocate(pages * page)?, page, before }
+}
+
+priv fn stop_watching(t: Watching) needs { C } { let _ = C.sigaction(SEGV_SIGNAL, t.before, 0) }
+
+priv fn Watching.write(t: Watching, page: u64) needs { std.Unsafe } { at<u8>(t.at + page * t.page + 7).write(1) }
+priv fn Watching.arm(t: Watching, first: u64, count: u64) -> u64 needs { Native } { arm(t.w, t.at + first * t.page, count * t.page) }
+priv fn Watching.is_clean(t: Watching, first: u64, count: u64, since: u64) -> bool needs { Native } { is_clean(t.w, t.at + first * t.page, count * t.page, since) }
+
+test "writes are only watched if somebody asks for it" {
+    assert parse_watch_mode("off") == .Some(.Off) && parse_watch_mode("on") == .Some(.On) && parse_watch_mode("check") == .Some(.Check)
     assert parse_watch_mode("yes").is_none() && parse_watch_mode("").is_none()
     provide { C, Entry, std.Unsafe } { provide { Call } {
-        let host_at = new_host(Options { functions: [] })?
-        let h = at<Host>(host_at).read()
+        let h = at<Host>(new_host(Options { functions: [] })?).read()
         assert h.write_watch == 0 && write_watcher(h).mode == 0 && watch_summary(h) == ""
+        assert std.mem.size_of<Watched>() == WATCHED_BYTES
     } }
 }
 
-test "write watch tracks interior pages, catches writes, guards pread, and demotes hot pages" {
+test "a write to a clean page makes that page alone unclean, and partial pages never are clean" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = start_watching(.On, -1, 8)?
+        defer stop_watching(t)
+        assert write_watcher(t.h).mode == 1 && write_watcher(t.h).page_bytes == t.page
+        // The whole pages of it are 1 to 5.
+        watch_add(t.h, t.at + 128, 5 * t.page + 512 + (t.page - 128))
+        assert !t.is_clean(1, 5, std.u64.MAX)
+        let look = arm(t.w, t.at + 128, 6 * t.page)
+        assert t.is_clean(1, 5, look) && !t.is_clean(0, 1, look) && !t.is_clean(1, 6, look)
+        t.write(0)
+        t.write(6)
+        assert count_of(t.w.caught) == 0
+        t.write(3)
+        t.write(3)
+        assert count_of(t.w.caught) == 1 && at<u8>(t.at + 3 * t.page + 7).read() == 1
+        assert !t.is_clean(1, 5, look) && !t.is_clean(3, 1, look) && t.is_clean(1, 2, look) && t.is_clean(4, 2, look)
+        watch_remove(t.h, t.at + t.page, t.page)
+        assert !t.is_clean(1, 2, look)
+        t.write(1)
+        assert count_of(t.w.caught) == 1
+    } }
+}
+
+test "a look of one copy doesn't make memory clean for another copy" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = start_watching(.On, -1, 2)?
+        defer stop_watching(t)
+        watch_add(t.h, t.at, 2 * t.page)
+        let image = t.arm(0, 2)
+        let buffer = t.arm(0, 2)
+        assert buffer > image && t.is_clean(0, 2, image) && t.is_clean(0, 2, buffer)
+        t.write(0)
+        assert !t.is_clean(0, 1, image)
+        let again = t.arm(0, 2)
+        assert t.is_clean(0, 2, again) && !t.is_clean(0, 2, buffer) && t.is_clean(1, 1, buffer)
+    } }
+}
+
+test "a page that is written again and again is left alone for a while" {
+    let first = next_state(PAGE_OPEN, 0, 1000)
+    assert first == PAGE_CLEAN && next_state(first, 1000, 2000) == first
+    let once = next_state(PAGE_WRITTEN, 1000, 2000)
+    assert once == PAGE_CLEAN | ONCE_SOON && next_state(once, 2000, 3000) == once
+    let hot = next_state(PAGE_WRITTEN | ONCE_SOON, 2000, 3000)
+    assert hot == PAGE_OPEN | HOT && next_state(hot, 3000, 2999 + STAYS_HOT) == hot
+    // Then a single write soon after is enough.
+    let tried = next_state(hot, 3000, 3000 + STAYS_HOT)
+    assert tried & PAGE_KIND == PAGE_CLEAN && next_state(tried ^ PAGE_CLEAN | PAGE_WRITTEN, 1000, 2000) == hot
+    // What was clean for long before it was written starts again.
+    assert next_state(PAGE_WRITTEN | ONCE_SOON, 1000, 1000 + SOON) == PAGE_CLEAN
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = start_watching(.On, -1, 1)?
+        defer stop_watching(t)
+        watch_add(t.h, t.at, t.page)
+        let now = t.arm(0, 1)
+        let page = watched(t.w, 0).pages
+        t.write(0)
+        // As if all of this took no time, however busy the machine is.
+        poke(page, PAGE_WRITTEN | ONCE_SOON)
+        poke(page + 8, now + SOON)
+        assert !t.is_clean(0, 1, t.arm(0, 1)) && peek(page) == PAGE_OPEN | HOT
+        t.write(0)
+        assert count_of(t.w.caught) == 1
+    } }
+}
+
+test "the host's own writes and files get into clean memory without a fault or an error" {
     provide { C, Entry, std.Unsafe, std.sys.Host } { provide { Call } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let data_path = "${temp.path()}/data.bin"
-        std.sys.Fs.write(data_path, std.slice.to_vec(b"hello-write-watch"))?
-        let host_at = new_host(Options { functions: [], write_watch: .On, watch_for_tests: true })?
-        let h = at<Host>(host_at).read()
-        let watcher = write_watcher(h)
-        assert watcher.mode == 1 && watcher.is_clean != 0 && watcher.arm != 0
-        let page = C.page_size().to_u64()
-        let buf = allocate(8 * page)?
-        defer { let _ = C.munmap(buf, 8 * page) }
-        let old: [u64; 19] = [0; 19]
-        let _ = C.sigaction_get(SEGV_SIGNAL, 0, mut old)
-        install_crash_handler(host_at, is_bionic())?
-        defer { let _ = C.sigaction(SEGV_SIGNAL, old, 0) }
-        // Register with misaligned start/end: interior whole pages are [buf + page, buf + 6*page).
-        assert watch_add(h, buf + 128, 5 * page + 512)
-        assert is_clean_raw(h.write_watch, buf + page, 4 * page) == 0
-        // Arm interior pages: partial boundary stays unclean, interior becomes clean.
-        assert arm_raw(h.write_watch, buf + 128, 5 * page + 512) == 0
-        assert is_clean_raw(h.write_watch, buf + 128, page) == 0
-        assert is_clean_raw(h.write_watch, buf + page, 4 * page) == 1
-
-        // First write to page 2 triggers SIGSEGV and marks only page 2 dirty.
-        at<u8>(buf + 2 * page + 7).write(0xAB)
-        assert at<u8>(buf + 2 * page + 7).read() == 0xAB
-        assert is_clean_raw(h.write_watch, buf + 2 * page, page) == 0
-        assert is_clean_raw(h.write_watch, buf + page, page) == 1
-        assert at<WriteWatch>(h.write_watch).read().faults == 1
-
-        // Second dirty cycle demotes page 2 to hot (stays RW, stops faulting).
-        assert arm_raw(h.write_watch, buf + 2 * page, page) == 1
-        at<u8>(buf + 2 * page + 8).write(0xCD)
-        assert at<WriteWatch>(h.write_watch).read().faults == 2
-        assert arm_raw(h.write_watch, buf + 2 * page, page) == 0
-        assert is_clean_raw(h.write_watch, buf + 2 * page, page) == 0
-        at<u8>(buf + 2 * page + 9).write(0xEF)
-        assert at<WriteWatch>(h.write_watch).read().faults == 2
-
-        // Guarded pread into armed clean page 3 succeeds without EFAULT and marks page 3 dirty.
-        assert is_clean_raw(h.write_watch, buf + 3 * page, page) == 1
-        let fd = with_name(data_path) { p => C.openat(AT_CWD, p, O_CLOEXEC, 0) }
+        let path = "${temp.path()}/data.bin"
+        std.sys.Fs.write(path, std.slice.to_vec(b"hello"))?
+        let t = start_watching(.On, -1, 4)?
+        defer stop_watching(t)
+        watch_add(t.h, t.at, 4 * t.page)
+        let look = t.arm(0, 4)
+        prepare_write(t.w, t.at + t.page, 1)
+        t.write(1)
+        assert !t.is_clean(1, 1, look) && t.is_clean(2, 2, look)
+        let fd = with_name(path) { p => C.openat(AT_CWD, p, O_CLOEXEC, 0) }
         assert fd >= 0
-        let n = read_into_guest(h, fd, buf + 3 * page, 17, 0)
-        let _ = C.close(fd)
-        assert n == 17 && std.text.from_utf8_lossy(read_bytes(buf + 3 * page, 17)) == "hello-write-watch"
-        assert is_clean_raw(h.write_watch, buf + 3 * page, page) == 0
-
-        // prepare_write unprotects clean page 4 without faulting.
-        let f_before = at<WriteWatch>(h.write_watch).read().faults
-        assert is_clean_raw(h.write_watch, buf + 4 * page, page) == 1
-        watch_prepare_write(h, buf + 4 * page, page)
-        at<u8>(buf + 4 * page).write(0x55)
-        assert at<WriteWatch>(h.write_watch).read().faults == f_before
-
-        // Removing restores PROT_RW across the whole range.
-        watch_remove(h, buf + 128, 5 * page + 512)
-        assert is_clean_raw(h.write_watch, buf + page, page) == 0
-        at<u8>(buf + page).write(0x77)
-        assert at<WriteWatch>(h.write_watch).read().faults == f_before
+        defer { let _ = C.close(fd) }
+        // What Linux does by itself with such memory.
+        assert C.pread(fd, t.at + 2 * t.page, 5, 0) == -1
+        let n = read_into_guest(t.h, fd, t.at + 3 * t.page - 2, 9, 0)
+        assert n == 5 && read_bytes(t.at + 3 * t.page - 2, 5) == std.slice.to_vec(b"hello")
+        assert !t.is_clean(2, 1, look) && !t.is_clean(3, 1, look) && count_of(t.w.caught) == 0
+        assert read_into_guest(t.h, -1, t.at, 5, 0) == -1
     } }
 }
 
-test "write watch check mode reports verified bytes and missed writes, and trips off near mapping limit" {
+test "a late fault is tried again, and a real mistake isn't" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = start_watching(.On, -1, 1)?
+        defer stop_watching(t)
+        let info = SignalInfo { signal: SEGV_SIGNAL, error: 0, code: SEGV_ACCERR, unused: 0, address: t.at }
+        let pc = t.at + 0x1_0000
+        // No page became writable yet, so no fault can be late.
+        assert !watch_on_fault(t.w, SEGV_SIGNAL, info, pc)
+        watch_add(t.h, t.at, t.page)
+        let _ = t.arm(0, 1)
+        assert !watch_on_fault(t.w, SEGV_SIGNAL, info, t.at) && !watch_on_fault(t.w, 7, info, pc)
+        assert !watch_on_fault(t.w, SEGV_SIGNAL, SignalInfo { code: 1, ..info }, pc)
+        prepare_write(t.w, t.at, 1)
+        assert watch_on_fault(t.w, SEGV_SIGNAL, info, pc) && !watch_on_fault(t.w, SEGV_SIGNAL, info, pc)
+        let _ = t.arm(0, 1)
+        watch_remove(t.h, t.at, t.page)
+        assert watch_on_fault(t.w, SEGV_SIGNAL, info, pc) && !watch_on_fault(t.w, SEGV_SIGNAL, info, pc)
+        assert count_of(t.w.running) == 0 && count_of(t.w.caught) == 0
+    } }
+}
+
+test "nothing is clean while a handler runs" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = start_watching(.On, -1, 1)?
+        defer stop_watching(t)
+        watch_add(t.h, t.at, t.page)
+        let look = t.arm(0, 1)
+        let _ = C.sem_post(t.w.running)
+        assert !t.is_clean(0, 1, look)
+        let _ = C.sem_trywait(t.w.running)
+        assert t.is_clean(0, 1, look)
+    } }
+}
+
+test "checking tells about missed writes, and too many mappings switch the watcher off" {
     provide { C, Entry, std.Unsafe, std.sys.Host } { provide { Call } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/report.txt"
-        let host_at = new_host(Options { functions: [], report: open_report(path), write_watch: .Check, watch_for_tests: true })?
-        let h = at<Host>(host_at).read()
-        note_verified_raw(h.write_watch, 0x20_0000)
-        assert watch_summary(h).contains("write-watch (check): verified 2 MB (2097152 bytes) in 1 clean looks, 0 missed")
-        note_missed_raw(h.write_watch, 0x1000, 0x4000, 0x120)
-        assert watch_summary(h).contains("1 missed")
-        let report = std.sys.Fs.read_text(path)?
-        assert report.contains("ERROR: write-watch missed write #1 at 0x1120 in [0x1000, 0x5000)")
-
-        // Trigger VMA limit trip cleanly: watcher switches off and restores PROT_RW.
-        let page = C.page_size().to_u64()
-        let buf = allocate(2 * page)?
-        defer { let _ = C.munmap(buf, 2 * page) }
-        assert watch_add(h, buf, 2 * page)
-        let w = at<WriteWatch>(h.write_watch).read()
-        at<WriteWatch>(h.write_watch).write(WriteWatch { max_maps: 2, mprotect_calls: VMA_CHECK_EVERY - 1, ..w })
-        assert arm_raw(h.write_watch, buf, 2 * page) == 0
-        assert Call.load(h.routines.load, h.write_watch + OFF_MODE) == 0
-        assert at<WriteWatch>(h.write_watch).read().tripped == 1
-        assert watch_summary(h).contains("switched off early")
-        // Page is still writable (never left PROT_READ).
-        at<u8>(buf).write(0x99)
-        assert at<u8>(buf).read() == 0x99
-        let _ = C.close(h.report)
+        let t = start_watching(.Check, open_report(path), 2)?
+        defer stop_watching(t)
+        defer { let _ = C.close(t.h.report) }
+        note_verified(t.w, 0x20_0000)
+        assert watch_summary(t.h).contains("write-watch (check): 2097152 bytes in 1 looks were clean, 0 missed")
+        note_missed(t.w, 0x1000, 0x4000, 0x120)
+        assert watch_summary(t.h).contains("1 missed")
+        assert std.sys.Fs.read_text(path)?.contains("ERROR: write-watch missed write #1 at 0x1120, in 0x1000 to 0x5000")
+        watch_add(t.h, t.at, 2 * t.page)
+        let look = t.arm(0, 1)
+        assert t.is_clean(0, 1, look)
+        poke(t.w.words + COUNT_AT, 0)
+        assert arm(WriteWatch { max_maps: 2, ..t.w }, t.at, 2 * t.page) == 0
+        assert write_watcher(t.h).mode == 0 && !t.is_clean(0, 1, look) && watch_summary(t.h).contains("switched off")
+        t.write(0)
+        t.write(1)
+        assert count_of(t.w.caught) == 0
     } }
 }
 
-priv fn check_direct_reads(dir: str, allowed: [str], mut bad: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    for entry in std.sys.Fs.list(dir)? {
-        let path = "$dir/${entry.name}"
+test "at the limit of mappings one fault opens the whole range" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = start_watching(.On, -1, 3)?
+        defer stop_watching(t)
+        watch_add(t.h, t.at, 3 * t.page)
+        let look = t.arm(0, 3)
+        let r = watched(t.w, 0)
+        assert open_all(t.w, r.from, r.to, r.pages) && !t.is_clean(0, 1, look) && !t.is_clean(2, 1, look)
+        t.write(2)
+        assert count_of(t.w.caught) == 0 && t.arm(0, 3) == 0 && write_watcher(t.h).mode == 0
+    } }
+}
+
+// Linux answers with an error if it should write to read-only memory, so nobody may let it write to the
+// program's memory but `read_into_guest`.
+priv fn find_direct_reads(folder: str, allowed: [str], mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list(folder)? {
+        let path = "$folder/${entry.name}"
         if entry.kind is .Dir {
-            check_direct_reads(path, allowed, mut bad)?
-        } else if entry.name.ends_with(".blood") && !entry.name.ends_with("_tests.blood") && entry.name != "tests.blood" {
-            if allowed.any({ a => path.ends_with(a) }) { continue }
+            find_direct_reads(path, allowed, mut found)?
+        } else if entry.name.ends_with(".blood") && !entry.name.ends_with("tests.blood") && !allowed.any({ a => path.ends_with(a) }) {
             let text = std.sys.Fs.read_text(path)?
-            if text.contains(".pread(") || text.contains(".read_to(") { bad.push(path) }
+            if text.contains(".pread(") || text.contains(".read_to(") { found.push(path) }
         }
     }
 }
 
-test "no code outside pkg/host calls pread or read_to directly" {
+test "files are only read into the program's memory in the one way that works" {
     provide { std.sys.Host } {
-        let base = if std.sys.Fs.exists("pkg/host/watch.blood")? { "." } else { "../.." }
-        assert std.sys.Fs.exists("$base/pkg/host/watch.blood")?
-        let allowed = ["pkg/host/watch.blood", "pkg/host/disk.blood", "pkg/host/native.blood", "pkg/host/crash_threads.blood"]
-        let bad: Vec<str> = []
-        for sub in ["pkg", "systems", "apps"] { check_direct_reads("$base/$sub", allowed, mut bad)? }
-        assert bad.is_empty()
+        let root = if std.sys.Fs.exists("pkg/host/watch.blood")? { "." } else { "../.." }
+        assert std.sys.Fs.exists("$root/pkg/host/watch.blood")?
+        let found: Vec<str> = []
+        for folder in ["pkg", "systems", "apps"] { find_direct_reads("$root/$folder", ["pkg/host/watch.blood", "pkg/host/disk.blood", "pkg/host/crash_threads.blood"], mut found)? }
+        assert found == []
     }
 }

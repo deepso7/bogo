@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
+fixtures="start threads memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -174,7 +174,9 @@ install_app() {
 # Running. Each `start_*`, some of which run.sh has, runs fixture $1 with number $2 and leaves its output
 # in $output and its exit status in $status. It starts with an empty save, unless keep_save is set. The
 # others in `save*` are those that `switch.sdk` keeps beside it.
+# With `faults` set, the fixture can break the host.
 keep_save=
+faults=
 empty_save='rm -rf save save.* && mkdir save'
 
 start_shell() {
@@ -183,7 +185,7 @@ start_shell() {
 }
 
 open_app() {
-    "$ADB" shell "am force-stop $app; cd $app_files; ${keep_save:-$empty_save}; rm -rf pack; cp -r packs/$1 pack; touch pack/from-tests; echo $2 >argument" </dev/null
+    "$ADB" shell "am force-stop $app; cd $app_files; ${keep_save:-$empty_save}; rm -rf pack; cp -r packs/$1 pack; touch pack/from-tests; echo $2 >argument; rm -f faults; ${faults:+touch faults}" </dev/null
     since=$("$ADB" shell "date +'%m-%d %H:%M:%S.%3N'" </dev/null)
     "$ADB" shell am start -n "$app/android.app.NativeActivity" >/dev/null </dev/null
 }
@@ -270,6 +272,66 @@ TABLE
 # Leaves in $output what the last run in qemu or the app left in its report.
 read_report() { if [ "$1" = qemu ]; then output=$(cat "$WORK/files/report.txt"); else output=$(on_device "cat $app_files/report.txt"); fi; }
 
+# What the report of a crash says about the other threads: one runs, one waits for a lock, one gets no
+# signals, and one has a wrong frame pointer. The rest must be there even if finding that out crashes.
+test_crash_report() {
+    expect "$1" crash 0 1 '*nothing provides:*main needs bogo_host_spoil*' || true
+    faults=yes
+    whole="crash: invalid memory access (signal 11) at address 0x30*guest thread 0,*result: crashed: *" at="  at main+0x* (original code)*perhaps called by main+0x"
+    said="$whole*where the program's threads were at the crash:*guest thread 0 (bogo guest 0) crashed, see above*guest thread 1 (bogo guest 1) runs*$at*  called by main+0x*guest thread 2 (bogo guest 2) is in the host*  in a host call from main+0x*guest thread 3 (bogo guest 3) didn't answer within 500 ms*guest thread 4 (bogo guest 4) runs*$at"
+    waits="*what they waited for just after it:*  guest thread 2 waits for the lock at 0x*, which thread 0 has"
+    crash_and_read "$1" 0 "$said$waits"
+    # The list of threads is cut off, and then the function that says what they wait for.
+    crash_and_read "$1" 1 "$whole*threads were at the crash isn't known"
+    case $output in *"didn't answer"*) fail "$1 crash 1: it says something about threads that nobody asked" "$output" ;; esac
+    crash_and_read "$1" 2 "$said"
+    # Another thread ends the program meanwhile, and then the first one returns.
+    for ending in 3 4; do
+        crash_and_read "$1" $ending "*result: crashed: *"
+        case $output in *"result: exited"* | *"result: returned"*) fail "$1 crash $ending: the program ended twice" "$output" ;; esac
+    done
+    faults=
+}
+
+crash_and_read() { expect "$1" crash "$2" 71 '*result: crashed: *' && wait_for_report "$1" "$3" || true; }
+
+# Fetching a report, and starting a game, with a device that needs a second to end a report after a crash.
+test_late_report() {
+    late=$WORK/late-report
+    rm -rf "$late" && mkdir -p "$late"
+    cat >"$late/adb" <<'ADB'
+#!/bin/sh
+here=$(dirname "$0")
+case $3 in
+pidof*) echo >>"$here/asked"; [ "$(wc -l <"$here/asked")" -ge 3 ] || echo 123 ;;
+cat*report.txt*)
+    echo "00:00:00.00 result: crashed: at main+0x10"
+    [ ! -f "$here/asked" ] || [ "$(wc -l <"$here/asked")" -lt 3 ] || echo "00:00:00.90 guest thread 1 runs" ;;
+*mWakefulness*) echo "mWakefulness=Awake" ;;
+esac
+ADB
+    chmod +x "$late/adb"
+    said=$(ADB=$late/adb ANDROID_SERIAL=none python3 "$root/apps/android/install.py" --report "$late/report.txt" 2>&1 && cat "$late/report.txt") || true
+    case $said in *"guest thread 1 runs"*) ;; *) fail "fetching a report that isn't whole yet" "$said" ;; esac
+    rm -f "$late/asked"
+    said=$(ADB=$late/adb ANDROID_SERIAL=none python3 -c 'import runpy, sys
+sys.argv = [sys.argv[1], "--report", sys.argv[2]]
+install = runpy.run_path(sys.argv[0])
+import os; os.remove(sys.argv[2].replace("report.txt", "asked"))
+install["start"](True)' "$root/apps/android/install.py" "$late/report.txt" 2>&1) || true
+    case $said in *"  00:00:00.90 guest thread 1 runs"*) ;; *) fail "starting a game that crashes" "$said" ;; esac
+}
+
+# The end of a report is written after the result that ends a run in the app.
+wait_for_report() {
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        read_report "$1"
+        case $output in *$2*) return ;; esac
+        sleep 0.5
+    done
+    fail "$1 report: a crash among threads" "$output"
+}
+
 # What the report of a run must say, and that nothing the program printed is in it.
 test_report() {
     before=$failures
@@ -285,6 +347,7 @@ test_report() {
     expect "$1" endings 11 71 '*result: crashed: *' || return 0
     read_report "$1"
     case $output in *"last calls of guest thread 0:"*"  bogo_host_call"*"crash: invalid memory access"*"which returns to main+0x"*"result: crashed: "*) ;; *) fail "$1 report: a crash" "$output" ;; esac
+    test_crash_report "$1"
     [ "$failures" != "$before" ] || echo "$1: the reports are complete"
 }
 

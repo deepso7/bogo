@@ -1,0 +1,251 @@
+/// Where the program's other threads were when one crashed, for the report.
+///
+/// The thread that crashed asks all others at once with a signal. Each notes its registers and stands
+/// still until their stacks have been read, or for a second at most. Any of them may hold any lock then,
+/// the allocator's too, so nothing up to there locks or allocates. All text is made after they go on.
+namespace host
+
+/// `SIGURG`, which does nothing unless somebody wants it. Android's runtime uses others.
+priv const ASK: i32 = 23
+/// `SIGALRM`
+priv const TOO_LATE: i32 = 14
+priv const SA_RESTART: u64 = 0x1000_0000
+/// `O_NONBLOCK | O_CLOEXEC`
+priv const PIPE_FLAGS: i32 = 0x8_0800
+
+priv const ANSWER_MS: u64 = 500
+/// Longer than anybody needs to read all stacks.
+priv const STAND_STILL_MS: u64 = 1000
+priv const MILLISECOND: u64 = 1_000_000
+
+/// The closest callers, and those at the other end: they tell what the thread is for.
+priv const NEAR: u64 = 6
+priv const FAR: u64 = 2
+priv const MAX_FRAMES: u64 = 256
+
+@repr(C) @derive(Copy)
+priv struct Answer {
+    /// Linux's number of the thread, or 0 if there is none.
+    id: i32
+    unused: u32
+    // The thread that is asked writes these four.
+    frame: u64
+    back: u64
+    pc: u64
+    sp: u64
+    // The rest is for the thread that asks.
+    state: u64
+    /// Where the program is: `pc`, or if that is in the host, where it called it.
+    place: u64
+    /// So many callers were found. `callers` has the first `NEAR` and the last `FAR` of them.
+    count: u64
+    callers: [u64; 8]
+}
+
+/// An `Answer` begins with its thread's number and has these behind it: a semaphore that says that it is
+/// given, and one that lets the thread go on. A handler may use both.
+priv const GIVEN: u64 = 128
+priv const GO_ON: u64 = 192
+priv const ANSWER_SIZE: u64 = 256
+
+// `Answer.state`
+priv const SILENT: u64 = 0
+priv const IN_PROGRAM: u64 = 1
+priv const IN_HOST: u64 = 2
+priv const CRASHED: u64 = 3
+
+/// The address of an `Answer` for each thread and room for a frame record. Linux gives it memory when it
+/// is first written to, in a crash.
+priv fn new_answers() -> u64 needs { C } fails { Error } { allocate((MAX_THREADS + 1) * ANSWER_SIZE)? }
+
+/// What asking needs: the address of the answers, and of the signal handler. Both are 0 if nobody is asked.
+@repr(C) @derive(Copy, Eq, Show)
+priv struct Questions { answers: u64, handler: u64 }
+
+/// Without a report there is nothing to ask for. Nor is this worth stopping a program that could run:
+/// if it fails, only the report of a crash is shorter.
+priv fn prepare_questions(report: i32) -> Questions needs { C, Entry } {
+    let none = Questions { answers: 0, handler: 0 }
+    if report < 0 { return none }
+    let answers = new_answers() catch { _ => return none }
+    Questions { answers, handler: install_signal_entry(Entry.on_question().raw(), answers) catch { _ => return none } }
+}
+
+priv fn frame_room(answers: u64) -> u64 { answers + MAX_THREADS * ANSWER_SIZE }
+
+/// Runs on the thread that is asked, on its signal stack.
+@c_fn("bogo_on_question", signal_safe: true)
+priv fn on_question(signal: i32, _info: u64, state: MachineState, answers: u64) needs { C } {
+    // Only after the report was written as far as it matters.
+    if signal == TOO_LATE { C.exit_now(EXIT_CRASHED) }
+    let me = C.gettid()
+    for i in 0..MAX_THREADS {
+        let a = answers + i * ANSWER_SIZE
+        let id: [i32; 1] = [0]
+        let _ = C.copy_id(mut id, a, 4)
+        if id[0] != me { continue }
+        let _ = C.copy_words(a + 8, [state.words[STATE_X0 + 29], state.words[STATE_X0 + 30], state.words[STATE_PC], state.words[STATE_SP]], 32)
+        let _ = C.sem_post(a + GIVEN)
+        let until = monotonic() + STAND_STILL_MS * MILLISECOND
+        while C.sem_trywait(a + GO_ON) != 0 && monotonic() < until { let _ = C.nanosleep([0, 1_000_000], 0) }
+        return
+    }
+}
+
+/// Fills in the answers, or answers false if it can't. `me` is Linux's number of the thread that crashed, and `entry` the handler.
+priv fn ask_threads(h: Host, answers: u64, me: i32, bionic: bool, entry: u64) -> bool needs { Native } {
+    let pipe: [i32; 2] = [-1, -1]
+    if C.pipe2(mut pipe, PIPE_FLAGS) != 0 || C.sigaction(ASK, signal_action(bionic, entry, SA_RESTART), 0) != 0 { return false }
+    for i in 0..MAX_THREADS {
+        let a = answers + i * ANSWER_SIZE
+        for semaphore in 0..2u64 { let _ = C.sem_init(a + GIVEN + semaphore * (GO_ON - GIVEN), 0, 0) }
+        // Without the lock: a number that is out of date gets no answer.
+        let id = at<LinuxThread>(h.threads).read_at(i).id
+        at<Answer>(a).write(Answer { id, unused: 0, frame: 0, back: 0, pc: 0, sp: 0, state: if id == me { CRASHED } else { SILENT }, place: 0, count: 0, callers: [0; 8] })
+    }
+    let asked = monotonic()
+    for i in 0..MAX_THREADS {
+        let a = answers + i * ANSWER_SIZE
+        let id = at<i32>(a).read()
+        if id != 0 && id != me && C.tgkill(C.getpid(), id, ASK) != 0 { at<i32>(a).write(0) }
+    }
+    let until = asked + ANSWER_MS * MILLISECOND
+    for i in 0..MAX_THREADS {
+        let a = answers + i * ANSWER_SIZE
+        let id = at<i32>(a).read()
+        if id == 0 || id == me { continue }
+        let given = C.sem_trywait(a + GIVEN) == 0
+        while !given && monotonic() < until {
+            let _ = C.nanosleep([0, 100_000], 0)
+            given = C.sem_trywait(a + GIVEN) == 0
+        }
+        if given {
+            read_stack(h, a, h.slots + i * SLOT_SIZE, frame_room(answers), pipe)
+            forget_if_late(a, asked + STAND_STILL_MS * MILLISECOND)
+        }
+    }
+    true
+}
+
+/// Nobody goes on by itself before `until`. After it the stack may have changed while it was read, so only
+/// what the thread said itself is kept.
+priv fn forget_if_late(a: u64, until: u64) needs { C, std.Unsafe } {
+    if monotonic() < until { return }
+    at<Answer>(a).write(Answer { place: 0, back: 0, count: 0, ..at<Answer>(a).read() })
+}
+
+/// Lets the threads go on.
+priv fn stop_asking(answers: u64) needs { C, std.Unsafe } {
+    for i in 0..MAX_THREADS { if at<i32>(answers + i * ANSWER_SIZE).read() != 0 { let _ = C.sem_post(answers + i * ANSWER_SIZE + GO_ON) } }
+}
+
+/// Notes where the thread of the answer at `a` is and what called it. `block` is its
+/// thread block.
+priv fn read_stack(h: Host, a: u64, block: u64, room: u64, pipe: [i32; 2]) needs { Native } {
+    let n = at<Answer>(a).read()
+    n.state = if module_at(h, n.pc) is .None { IN_HOST } else { IN_PROGRAM }
+    n.place = n.pc
+    if n.state == IN_HOST {
+        n.place = 0
+        if registers_of_call(block, n.sp) is .Some(context) {
+            let x = at<u64>(context)
+            n.place = x.read_at((image.CTX_PC / 8).to_u64())
+            n.frame = x.read_at(29)
+            n.back = x.read_at(30)
+        } else {
+            n.frame = 0
+            n.back = 0
+        }
+    }
+    let frame = n.frame
+    n.count = 0
+    while n.count < MAX_FRAMES && copy_frame(room, frame, pipe) {
+        let next = at<u64>(room).read()
+        let back = at<u64>(room).read_at(1)
+        if module_at(h, back) is .None { break }
+        if n.count < NEAR + FAR { n.callers[n.count] = back } else {
+            n.callers[NEAR] = n.callers[NEAR + 1]
+            n.callers[NEAR + 1] = back
+        }
+        n.count += 1
+        // Callers are further up the stack.
+        if next <= frame { break }
+        frame = next
+    }
+    at<Answer>(a).write(n)
+}
+
+/// Where a thread that is in the host saved its registers as it called it, if that call isn't over. The
+/// host's stack begins at the context then, and the gate puts the context of a call at only one place.
+/// After it, or between two, `Guest.context` still leads to an earlier one.
+priv fn registers_of_call(block: u64, sp: u64) -> Option<u64> needs { std.Unsafe } {
+    let context = at<Guest>(block + SLOT_GUEST).read().context
+    let host_sp = at<u64>(block + image.BLOCK_HOST_SP.to_u64()).read()
+    if context != 0 && context + rewrite.GATE_FRAME.to_u64() == host_sp && sp <= context { .Some(context) } else { .None }
+}
+
+/// Copies the frame record at `frame` through a pipe: Linux answers with an error where a load would
+/// crash.
+priv fn copy_frame(room: u64, frame: u64, pipe: [i32; 2]) -> bool needs { C } {
+    frame % 8 == 0 && frame != 0 && C.write_from(pipe[1], frame, 16) == 16 && C.read_to(pipe[0], room, 16) == 16
+}
+
+/// Adds what is known to the report. Each thread's lines are written at once, because this may not get
+/// to its end. What they wait for comes last: the system has to be asked for it.
+priv fn tell_threads(h: Host, answers: u64) needs { Native } {
+    note(h, "where the program's threads were at the crash:")
+    for i in 0..MAX_THREADS {
+        let a = at<Answer>(answers + i * ANSWER_SIZE).read()
+        if a.id != 0 { note(h, thread_lines(h, i, a, thread_name(a.id))) }
+    }
+    note(h, waits_of_threads(h, answers))
+}
+
+priv fn thread_lines(h: Host, i: u64, a: Answer, name: str) -> str needs { C, std.Unsafe } {
+    // It has no name any more if it has ended since.
+    let who = if name.is_empty() { "guest thread $i" } else { "guest thread $i ($name)" }
+    if a.state == CRASHED { return "$who crashed, see above" }
+    if a.state == SILENT { return "$who didn't answer within $ANSWER_MS ms" }
+    let out = "$who ${if a.state == IN_PROGRAM { "runs" } else { "is in the host" }}\n"
+    if a.state == IN_PROGRAM { out.push("  at ${describe(h, a.pc)}${after_function(h, a.pc)}\n") } else {
+        out.push("  at ${describe(h, a.pc)}\n")
+        if a.place != 0 { out.push("  in a host call from ${describe(h, a.place)}${after_function(h, a.place)}\n") }
+    }
+    // Only until the function calls another one. Then it is where that one returned to.
+    if module_at(h, a.back) is .Some(_) && (a.count == 0 || a.callers[0] != a.back) { out.push("  perhaps${caller_lines(h, [a.back])[1..]}") }
+    let kept = std.num.min(a.count, NEAR + FAR)
+    for k in 0..kept {
+        if k == NEAR && a.count > kept { out.push("  and ${a.count - kept} more, up to\n") }
+        out.push(caller_lines(h, [a.callers[k]]))
+    }
+    out
+}
+
+/// What the threads wait for in the system. They have gone on since, but one that waits mostly still does.
+priv fn waits_of_threads(h: Host, answers: u64) -> str needs { Native } {
+    let text = allocate(WAIT_TEXT) ?? 0
+    // Somebody may keep the lock, such as the thread that crashed.
+    if text == 0 || h.system.waiting == 0 || !lock_within(h.lock, ANSWER_MS) { return "what they waited for isn't known" }
+    let out: str = "what they waited for just after it:\n"
+    for i in 0..MAX_THREADS {
+        let a = at<Answer>(answers + i * ANSWER_SIZE).read()
+        if a.id == 0 || a.state != IN_HOST && a.state != SILENT { continue }
+        // It may have ended, and another one may have its place.
+        if at<LinuxThread>(h.threads).read_at(i).id != a.id { continue }
+        let size = Call.call(h.system.waiting, h.system.data, i, text)
+        if size > 0 { out.push("  guest thread $i ${std.text.from_utf8_lossy(read_bytes(text, std.num.min(size, WAIT_TEXT)))}\n") }
+    }
+    let _ = C.mutex_unlock(h.lock)
+    out
+}
+
+priv fn lock_within(mutex: u64, ms: u64) -> bool needs { C } {
+    for _ in 0..ms {
+        if C.mutex_trylock(mutex) == 0 { return true }
+        let _ = C.nanosleep([0, 1_000_000], 0)
+    }
+    false
+}
+
+/// The name that Linux knows the thread by. bogo gives it, not the program.
+priv fn thread_name(id: i32) -> str needs { C, std.Unsafe } { task_text(id, "comm").replace("\n", "") }

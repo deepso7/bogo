@@ -450,7 +450,7 @@ pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fail
 priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
     g.skipped.clear()
     check(commands, g.spans)?
-    if !g.state.share_own_targets { g.forget_own_copies() }
+    if g.state.share_owner == 0 { g.forget_own_copies() }
     g.round += 1
     g.moment += 1
     g.begin()?
@@ -484,12 +484,13 @@ fn Gpu.say_what_is_lost(mut g: Gpu) {
 pub fn Gpu.take_skipped(mut g: Gpu) -> Vec<(u64, str)> { std.mem.take(mut g.skipped) }
 
 /// Whether draws on both sides of a command may see the same copy of their targets.
-/// `SetTargets` drops copies itself when the targets actually change, and `ShareOwnTargets(false)` drops them too.
+/// `SetTargets` drops copies when targets change, `ShareOwnTargets` when off or switching stream,
+/// and `CopyFromTexture` only if its destination in guest memory overlaps a copied target.
 priv fn Command.keeps_own_copies(c: Command) -> bool {
     match c {
         .SetTargets { .. } | .SetViewport(_) | .SetScissor(_) | .SetProgram(_) | .SetComputeProgram(_) | .SetVertexLayout { .. } | .SetVertexBuffer { .. } | .SetIndexBuffer { .. }
         | .SetUniform { .. } | .SetConstants { .. } | .SetStorage { .. } | .SetTexture { .. } | .SetTexels { .. } | .SetImage { .. } | .SetImageTexels { .. }
-        | .SetRaster(_) | .SetDepth(_) | .SetBlend { .. } | .SetCondition(_) | .ShareOwnTargets(_) | .StartCounting | .StopCounting | .Signal(_)
+        | .SetRaster(_) | .SetDepth(_) | .SetBlend { .. } | .SetCondition(_) | .ShareOwnTargets(_) | .CopyFromTexture { .. } | .StartCounting | .StopCounting | .Signal(_)
         | .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => true
         _ => false
     }
@@ -515,7 +516,7 @@ fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
             return
         }
     }
-    if !g.state.share_own_targets || !c.keeps_own_copies() { g.forget_own_copies() }
+    if g.state.share_owner == 0 || !c.keeps_own_copies() { g.forget_own_copies() }
     match c {
         .SetTargets { colors, depth } => { g.set_targets(colors, depth)? }
         .ClearColor { target, value } => { g.clear_color(target, value)? }
@@ -550,9 +551,9 @@ fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
         .StopCounting => { g.stop_counting() }
         .WriteCount { at } => { g.write_count(at)? }
         .SetCondition(condition) => { g.state.condition = condition }
-        .ShareOwnTargets(on) => {
-            g.state.share_own_targets = on
-            if !on { g.forget_own_copies() }
+        .ShareOwnTargets(owner) => {
+            if owner == 0 || owner != g.state.share_owner { g.forget_own_copies() }
+            g.state.share_owner = owner
         }
         .Barrier => {}
         .Announce { at, value, adds } => {

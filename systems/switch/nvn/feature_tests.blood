@@ -872,6 +872,100 @@ test "filling the internal command list before a barrier doesn't change what dra
     } }
 }
 
+test "two queues don't share each other's target copy, and an empty submission doesn't drop one" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        let s = scene()?
+        let (r, b) = (s.r, s.r.buffer)
+        let plane = r.program(23, 1, PLANE)
+        let turned = r.view(31) { v => r.run("nvnTextureViewSetSwizzle", [v, 4, 2, 3, 5]) }
+        let own = s.use_texture(s.target, turned) { _ => {} }
+        let (q1, q2, q3) = (r.make_queue(40), r.make_queue(41), r.make_queue(42))
+        let enable = r.record() { r.run("nvnCommandBufferBarrier", [b, 0x12]) }
+        r.submit(q1, enable)
+        r.submit(q2, enable)
+        // Part 1: q1 and q2 both share and draw to the same target; q2 must not read q1's stale copy.
+        let draw_on_red = r.record() {
+            s.start()
+            s.box(EVERYWHERE, RED)
+            r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+            s.draw(plane, EVERYWHERE, 0.0, BLACK)
+        }
+        let draw_other = r.record() {
+            s.set_target(s.target, 0, s.depth)
+            r.run("nvnCommandBufferSetViewport", [b, 0, 0, TINY, TINY])
+            r.run("nvnCommandBufferSetScissor", [b, 0, 0, TINY, TINY])
+            r.run("nvnCommandBufferSetTexturePool", [b, r.object(13)])
+            r.run("nvnCommandBufferSetSamplerPool", [b, r.object(14)])
+            r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+            r.run("nvnCommandBufferBindUniformBuffer", [b, 0, 0, r.memory + UNIFORMS, 32])
+            r.run("nvnCommandBufferBindUniformBuffer", [b, 1, 0, r.memory + UNIFORMS + 256, 32])
+            r.run("nvnCommandBufferBindProgram", [b, plane, 31])
+            r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+            s.read_back(s.target, 0, WHOLE, 0)
+        }
+        r.submit(q1, draw_on_red)
+        r.submit(q2, draw_other)
+        assert r.word(RESULT) == bytes_of(BLUE)
+        // Part 2: an empty submission (0 handles, or an empty handle) on non-sharing q3 must not drop q1's copy.
+        let empty = r.record() {}
+        let second_draw = r.record() {
+            r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+            s.read_back(s.target, 0, WHOLE, 0)
+        }
+        r.submit(q1, draw_on_red)
+        r.call("nvnQueueSubmitCommands", [q3, 0, r.memory + LISTS])
+        r.submit(q3, empty)
+        r.submit(q1, second_draw)
+        assert r.word(RESULT) == bytes_of(GREEN) && s.is_quiet()
+        switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "capturing between two submissions keeps a shared target copy" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call, std.sys.Host } {
+        let cache = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-nvn-cap2-${host.monotonic()}"
+        std.sys.Fs.make_dir_all("$cache/capture")?
+        std.sys.Fs.write_atomic("$cache/capture/when", std.bytes.of_str("0"))?
+        let results: Vec<u32> = []
+        for captured in [false, true] {
+            let s = scene(if captured { cache.clone() } else { "" })?
+            let (r, b) = (s.r, s.r.buffer)
+            let plane = r.program(23, 1, PLANE)
+            let turned = r.view(31) { v => r.run("nvnTextureViewSetSwizzle", [v, 4, 2, 3, 5]) }
+            let own = s.use_texture(s.target, turned) { _ => {} }
+            let first = r.record() {
+                s.start()
+                s.box(EVERYWHERE, BLACK)
+            }
+            r.submit(s.queue, first)
+            let clock = host.host_of(r.c.guest).clock
+            let slice = gfx.Slice { texture: gfx.Texture { at: r.memory + TARGET_AT, format: .Rgba8, width: 16, height: 16, layout: .Tiled(0) } }
+            let f1 = switch.graphics.show(r.c.graphics(), slice, false)
+            assert switch.graphics.wait_for(r.c.graphics(), clock, f1, 10_000_000_000) == .Some(true)
+            let part1 = r.record() {
+                r.run("nvnCommandBufferBarrier", [b, 0x12])
+                s.start()
+                s.box(EVERYWHERE, RED)
+                r.run("nvnCommandBufferBindTexture", [b, 1, 0, own])
+                s.draw(plane, EVERYWHERE, 0.0, BLACK)
+            }
+            let part2 = r.record() {
+                r.run("nvnCommandBufferDrawArrays", [b, 5, 0, 4])
+                s.read_back(s.target, 0, WHOLE, 0)
+            }
+            r.submit(s.queue, part1)
+            r.submit(s.queue, part2)
+            let f2 = switch.graphics.show(r.c.graphics(), slice, false)
+            assert switch.graphics.wait_for(r.c.graphics(), clock, f2, 10_000_000_000) == .Some(true)
+            results.push(r.word(RESULT))
+            switch.graphics.end(s.r.c.graphics())
+        }
+        assert std.sys.Fs.exists("$cache/capture/1.txt")?
+        let _ = try std.sys.Fs.remove_tree(cache)
+        assert results[0] == bytes_of(GREEN) && results[1] == results[0]
+    } }
+}
+
 /// Draws with a program that looks at one texture, and reads the target back.
 priv fn Scene.show_texture(s: Scene, program: u64, handle: u64, value: [f32; 4]) needs { Native } {
     s.finish() {

@@ -69,6 +69,54 @@ struct Shared {
     left: u64
     /// Whether the render thread should end.
     quit: u32
+    /// How long the program's threads have waited for graphics, in nanoseconds.
+    waits: ProgramWaits
+    /// Threads currently blocked in each wait kind, and when the first of them started (monotonic ns).
+    blocked: [u32; 5]
+    blocked_since: [u64; 5]
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+struct ProgramWaits {
+    fence: u64 = 0
+    frames: u64 = 0
+    queue: u64 = 0
+    memory: u64 = 0
+    shaders: u64 = 0
+}
+
+const WAIT_FENCE: u32 = 0
+const WAIT_FRAMES: u32 = 1
+const WAIT_QUEUE: u32 = 2
+const WAIT_MEMORY: u32 = 3
+const WAIT_SHADERS: u32 = 4
+
+fn ProgramWaits.with_more(w: ProgramWaits, what: u32, ns: u64) -> ProgramWaits {
+    match what {
+        WAIT_FENCE => ProgramWaits { fence: w.fence + ns, ..w }
+        WAIT_FRAMES => ProgramWaits { frames: w.frames + ns, ..w }
+        WAIT_QUEUE => ProgramWaits { queue: w.queue + ns, ..w }
+        WAIT_MEMORY => ProgramWaits { memory: w.memory + ns, ..w }
+        WAIT_SHADERS => ProgramWaits { shaders: w.shaders + ns, ..w }
+        _ => w
+    }
+}
+
+fn ProgramWaits.since(a: ProgramWaits, b: ProgramWaits) -> ProgramWaits {
+    ProgramWaits {
+        fence: std.u64.saturating_sub(a.fence, b.fence), frames: std.u64.saturating_sub(a.frames, b.frames)
+        queue: std.u64.saturating_sub(a.queue, b.queue), memory: std.u64.saturating_sub(a.memory, b.memory)
+        shaders: std.u64.saturating_sub(a.shaders, b.shaders)
+    }
+}
+
+/// How long any thread is currently blocked in each wait kind at monotonic time `now`.
+fn active_waits(blocked: [u32; 5], since: [u64; 5], now: u64) -> ProgramWaits {
+    let out = ProgramWaits {}
+    for k in 0..5u32 {
+        if blocked[k] > 0 { out = out.with_more(k, std.u64.saturating_sub(now, since[k])) }
+    }
+    out
 }
 
 priv const MAX_LISTS: u64 = 32
@@ -133,6 +181,34 @@ fn wait_until(g: Graphics, until: Option<u64>, done: Shared -> bool) -> bool nee
     true
 }
 
+/// Records that a thread started waiting in `what` at `start`. The caller holds `g.lock`.
+priv fn enter_wait(g: Graphics, what: u32, start: u64) needs { std.Unsafe } {
+    let s = host.at<Shared>(g.shared).read()
+    let blocked = s.blocked
+    let since = s.blocked_since
+    if blocked[what] == 0 { since[what] = start }
+    blocked[what] += 1
+    host.at<Shared>(g.shared).write(Shared { blocked, blocked_since: since, ..s })
+}
+
+/// Records that a thread stopped waiting in `what` after `waited` ns. The caller holds `g.lock`.
+priv fn leave_wait(g: Graphics, what: u32, waited: u64) needs { std.Unsafe } {
+    let s = host.at<Shared>(g.shared).read()
+    let blocked = s.blocked
+    if blocked[what] > 0 { blocked[what] -= 1 }
+    host.at<Shared>(g.shared).write(Shared { waits: s.waits.with_more(what, waited), blocked, ..s })
+}
+
+/// Like `wait_until`, and counts how long it waited in `Shared.waits` if it had to block at all.
+fn wait_counted(g: Graphics, until: Option<u64>, what: u32, done: Shared -> bool) -> bool needs { host.C, std.Unsafe } {
+    if done(host.at<Shared>(g.shared).read()) { return true }
+    let start = host.monotonic()
+    enter_wait(g, what, start)
+    let out = wait_until(g, until, done)
+    leave_wait(g, what, std.u64.saturating_sub(host.monotonic(), start))
+    out
+}
+
 // Lists
 
 priv fn list_place(g: Graphics, i: u64) -> std.ffi.MutPtr<List> needs { std.Unsafe } { host.at<List>(g.lists + i * std.mem.size_of<List>()) }
@@ -153,7 +229,10 @@ fn begin_list(g: Graphics) -> Option<u64> needs { host.C, std.Unsafe } {
             out = .Some(generation.to_u64() * MAX_LISTS + i)
         }
         if out.is_some() || !sent { break }
+        let start = host.monotonic()
+        enter_wait(g, WAIT_QUEUE, start)
         let _ = host.C.cond_wait(g.progress, g.lock)
+        leave_wait(g, WAIT_QUEUE, std.u64.saturating_sub(host.monotonic(), start))
     }
     let _ = host.C.mutex_unlock(g.lock)
     out
@@ -237,7 +316,7 @@ priv fn job_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Job> needs { std.Unsafe
 
 /// Adds a job once there is room, and answers its fence. The caller holds the lock.
 priv fn add_job(g: Graphics, list: u64, picture: gfx.Slice = NO_PICTURE, upside_down: bool = false, range: Range = NOWHERE, part: gfx.Area = ALL_OF_IT) -> u64 needs { host.C, std.Unsafe } {
-    let _ = wait_until(g, .None, { s => s.jobs_added - s.jobs_taken < MAX_JOBS })
+    let _ = wait_counted(g, .None, WAIT_QUEUE, { s => s.jobs_added - s.jobs_taken < MAX_JOBS })
     let s = host.at<Shared>(g.shared).read()
     let fence = s.fence + 1
     job_place(g, s.jobs_added).write(Job { list, fence, picture, part, upside_down: if upside_down { 1 } else { 0 }, range })
@@ -269,7 +348,7 @@ fn send_picture(g: Graphics, picture: gfx.Slice, upside_down: bool = false, part
     let fence = add_job(g, NO_LIST, picture, upside_down, NOWHERE, part)
     let s = host.at<Shared>(g.shared).read()
     host.at<Shared>(g.shared).write(Shared { frames: [s.frames[1], fence], ..s })
-    let _ = wait_until(g, .None, { now => now.done >= s.frames[0] })
+    let _ = wait_counted(g, .None, WAIT_FRAMES, { now => now.done >= s.frames[0] })
     let _ = host.C.mutex_unlock(g.lock)
     fence
 }
@@ -279,7 +358,7 @@ fn send_picture(g: Graphics, picture: gfx.Slice, upside_down: bool = false, part
 fn wait_fence(g: Graphics, fence: u64, until: Option<u64>) -> Option<bool> needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(g.lock)
     let known = fence <= host.at<Shared>(g.shared).read().fence
-    let done = known && wait_until(g, until, { s => s.done >= fence })
+    let done = known && wait_counted(g, until, WAIT_FENCE, { s => s.done >= fence })
     let _ = host.C.mutex_unlock(g.lock)
     if known { .Some(done) } else { .None }
 }
@@ -329,7 +408,7 @@ priv const POLL_NS: u64 = 500_000
 priv const STEP_JOBS: u64 = 2
 
 /// Waits, holding the lock, until a step doesn't have to wait.
-priv fn wait_for_room(g: Graphics) needs { host.C, std.Unsafe } { let _ = wait_until(g, .None, { s => s.jobs_added - s.jobs_taken <= MAX_JOBS - STEP_JOBS }) }
+priv fn wait_for_room(g: Graphics) needs { host.C, std.Unsafe } { let _ = wait_counted(g, .None, WAIT_QUEUE, { s => s.jobs_added - s.jobs_taken <= MAX_JOBS - STEP_JOBS }) }
 
 /// Lets the GPU use memory in every list sent from now on, until `remove_range` for the same range.
 /// `guest` lends it. False if the system refuses, or if there are too many ranges.
@@ -356,7 +435,7 @@ fn add_range(g: Graphics, guest: u64, r: Range) -> bool needs { host.Native } {
         for p in lent { host.give_back(guest, p.at, p.bytes) }
         // Memory that `remove_range` is still waiting for can't be lent again until it was given back.
         if s.leaving == 0 { break }
-        let _ = wait_until(g, .None, { now => now.left != s.left })
+        let _ = wait_counted(g, .None, WAIT_MEMORY, { now => now.left != s.left })
     }
     let _ = host.C.mutex_unlock(g.lock)
     good
@@ -396,7 +475,7 @@ fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
         ranges.write_at(count - 1, rest)
         host.at<Shared>(g.shared).write(Shared { range_count: s.range_count, ..host.at<Shared>(g.shared).read() })
     }
-    let _ = wait_until(g, .None, { s => s.done >= last })
+    let _ = wait_counted(g, .None, WAIT_MEMORY, { s => s.done >= last })
     for p in gone { host.give_back(guest, p.at, p.bytes) }
     let after = host.at<Shared>(g.shared).read()
     host.at<Shared>(g.shared).write(Shared { leaving: after.leaving - 1, left: after.left + 1, ..after })

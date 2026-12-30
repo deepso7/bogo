@@ -32,6 +32,9 @@ struct Renderer {
     /// Pictures since work was last said, and what had been done by then.
     pictures: u64
     last: Counts
+    /// Counts at the last picture, and when a slow one was last reported.
+    prev: PictureCounts
+    last_slow: u64
     /// Commands that were left out since the last line about work, by what was wrong.
     left_out: Vec<(str, u64)> = []
     /// For drawing, and for compute shaders.
@@ -65,8 +68,14 @@ struct Renderer {
 @derive(Copy)
 priv struct Counts { at: u64 = 0, times: gfx.Times = gfx.Times {}, work: gfx.Work = gfx.Work {} }
 
+@derive(Copy)
+priv struct PictureCounts { at: u64 = 0, times: gfx.Times = gfx.Times {}, work: gfx.Work = gfx.Work {}, waits: ProgramWaits = ProgramWaits {} }
+
 /// How often there is a line about work.
 priv const WORK_NS: u64 = 5_000_000_000
+/// A picture longer than this gets a line of its own, at most once every `SLOW_GAP_NS`.
+priv const SLOW_NS: u64 = 100_000_000
+priv const SLOW_GAP_NS: u64 = 250_000_000
 /// A change in memory that is worth a line in the report.
 priv const MEMORY_NEWS: u64 = 0x400_0000
 /// How long after the first of them new pipelines are kept in a file, all that came until then at once. The apps end
@@ -80,7 +89,7 @@ const MOST_KINDS: u64 = 8
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048], spare: []
+        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, prev: PictureCounts {}, last_slow: 0, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048], spare: []
         waiting: [], shown: .None, compiled: Compiled {}, losses: 0, said: Set.new(), covers: false, colorless: false, capture: Capture { text: std.bytes.Bytes.new() }
     }
 }
@@ -633,19 +642,19 @@ priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, part: gfx.Area, upside_
     let picture = slice.texture
     let whole = part == ALL_OF_IT
     let (width, height) = if whole { (std.num.max(picture.width >> slice.level, 1), std.num.max(picture.height >> slice.level, 1)) } else { (part.width, part.height) }
-    let _ = change(r.g, { s => Shared { width, height, ..s } })
+    let before = change(r.g, { s => Shared { width, height, ..s } })
     // A program can first show pictures of its own, which the `Screen` draws with its own thread.
     if r.shown.is_none() && screen_of(r.g) is .Some(screen) { screen.hand_over() }
     let show: gfx.Command = if !whole { .PresentPart { from: slice, area: part, upside_down } } else if upside_down { .PresentUpsideDown(slice) } else { .Present(slice) }
     r.shown = .Some(show.clone())
     r.follow_window(false)
     commands.push(move show)
-    r.count_frame()
+    r.count_frame(before.waits, active_waits(before.blocked, before.blocked_since, host.monotonic()))
     r.follow_capture()
     r.losses = 0
 }
 
-priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
+priv fn Renderer.count_frame(mut r: Renderer, waits: ProgramWaits, active: ProgramWaits) needs { Drawing } {
     if r.gpu.is_empty() { return }
     let spent = r.gpu[0].times()
     let u = r.gpu[0].usage()
@@ -653,8 +662,23 @@ priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
         r.told = u.total()
         say(r.g, "graphics memory: images ${u.images >> 20} MB, buffers ${u.buffers >> 20}, copies of the program's memory ${u.copies >> 20}, ${u.pipelines} pipelines of ${r.variants.len()} programs")
     }
+    let h = host.at<host.Host>(r.g.host).read()
+    r.say_slow(host.clock_time(h.clock), spent, waits, active)
     r.say_work(spent)
-    host.count_picture(host.at<host.Host>(r.g.host).read(), spent.recording + spent.submission)
+    host.count_picture(h, spent.recording + spent.submission)
+}
+
+/// Says once why a picture took more than `SLOW_NS`, at most a few times a second.
+fn Renderer.say_slow(mut r: Renderer, now: u64, spent: gfx.Times, waits: ProgramWaits, active: ProgramWaits = ProgramWaits {}) needs { Drawing } {
+    let work = r.gpu[0].work()
+    let prev = r.prev
+    r.prev = PictureCounts { at: now, times: spent, work, waits }
+    if prev.at == 0 || now <= prev.at { return }
+    let gap = now - prev.at
+    if gap <= SLOW_NS || work.submissions < prev.work.submissions || spent.recording < prev.times.recording { return }
+    if r.last_slow != 0 && now < r.last_slow + SLOW_GAP_NS { return }
+    r.last_slow = now
+    say(r.g, slow_line(gap, gfx_since(spent, prev.times), work.since(prev.work), waits.since(prev.waits), active))
 }
 
 /// Says every few seconds what a picture costs this thread, and why.
@@ -713,6 +737,32 @@ fn left_out_line(counts: [(str, u64)], n: u64) -> str {
     "graphics: left out in $n pictures: ${std.text.join(["${c.1} x ${c.0}" for c in counts], "; ")}"
 }
 
+priv fn wait_parts(w: ProgramWaits) -> Vec<str> {
+    let parts: Vec<str> = []
+    if w.fence > 0 { parts.push("fence ${host.milliseconds(w.fence)} ms") }
+    if w.frames > 0 { parts.push("frames ${host.milliseconds(w.frames)} ms") }
+    if w.queue > 0 { parts.push("queue ${host.milliseconds(w.queue)} ms") }
+    if w.memory > 0 { parts.push("memory ${host.milliseconds(w.memory)} ms") }
+    if w.shaders > 0 { parts.push("shaders ${host.milliseconds(w.shaders)} ms") }
+    parts
+}
+
+/// One picture that took more than `SLOW_NS`, and where its time went.
+fn slow_line(gap: u64, t: gfx.Times, w: gfx.Work, waited: ProgramWaits, active: ProgramWaits = ProgramWaits {}) -> str {
+    let done = wait_parts(waited)
+    let still = wait_parts(active)
+    let program = if done.is_empty() && still.is_empty() {
+        "nothing"
+    } else if still.is_empty() {
+        std.text.join(done, ", ")
+    } else if done.is_empty() {
+        "still ${std.text.join(still, ", ")}"
+    } else {
+        "${std.text.join(done, ", ")} (still ${std.text.join(still, ", ")})"
+    }
+    "graphics: slow picture ${host.milliseconds(gap)} ms: recording ${host.milliseconds(t.recording)} (compiling ${w.pipelines} pipelines ${host.milliseconds(w.compiling)}, comparing ${host.milliseconds(w.comparing)}, uploads ${host.milliseconds(w.texturing)}), waiting ${host.milliseconds(t.waiting)}; program waited for $program"
+}
+
 /// The averages of `n` pictures.
 fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
     "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)} and nothing for ${host.tenths(w.covered * 10 / n)} covered targets, copying ${host.tenths(w.own_copies * 10 / n)} targets for draws that read them, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}"
@@ -763,6 +813,7 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
     r.variants.clear()
     // The next one counts from the start.
     r.compiled = Compiled {}
+    r.prev = PictureCounts {}
     r.draws = Chosen { program: r.draws.program }
     r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {

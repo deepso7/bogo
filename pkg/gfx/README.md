@@ -3,7 +3,7 @@
 Draws recorded graphics commands with Vulkan 1.1 or later. It knows nothing about the system the commands come from.
 
 ```blood
-provide { gfx.C, std.Unsafe } { provide { vk.Calls, gfx.Tiling.None } {
+provide { gfx.C, std.Unsafe } { provide { vk.Calls, gfx.WatchCalls, gfx.Tiling.None } {
     let g = gfx.Gpu.open(gfx.Options {})?
     g.add_memory(gfx.Memory { span, host })?          // guest memory, and where the host sees it
     let program = g.add_program(vertex, .Some(fragment))?

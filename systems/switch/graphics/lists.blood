@@ -69,11 +69,11 @@ struct Shared {
     left: u64
     /// Whether the render thread should end.
     quit: u32
-    /// How long the program's threads have waited for graphics, in nanoseconds.
+    /// How long the program's threads have waited for graphics, in thread-nanoseconds up to `wait_at`.
     waits: ProgramWaits
-    /// Threads currently blocked in each wait kind, and when the first of them started (monotonic ns).
+    /// Program threads currently blocked in each wait kind, and monotonic ns of the last integration.
     blocked: [u32; 5]
-    blocked_since: [u64; 5]
+    wait_at: u64
 }
 
 @repr(C) @derive(Copy, Eq, Show)
@@ -110,13 +110,16 @@ fn ProgramWaits.since(a: ProgramWaits, b: ProgramWaits) -> ProgramWaits {
     }
 }
 
-/// How long any thread is currently blocked in each wait kind at monotonic time `now`.
-fn active_waits(blocked: [u32; 5], since: [u64; 5], now: u64) -> ProgramWaits {
-    let out = ProgramWaits {}
-    for k in 0..5u32 {
-        if blocked[k] > 0 { out = out.with_more(k, std.u64.saturating_sub(now, since[k])) }
+/// Integrates all currently-blocked program threads up to monotonic time `now`.
+fn advance_waits(s: Shared, now: u64) -> Shared {
+    let dt = if s.wait_at == 0 { 0u64 } else { std.u64.saturating_sub(now, s.wait_at) }
+    let w = s.waits
+    if dt > 0 {
+        for k in 0..5u32 {
+            if s.blocked[k] > 0 { w = w.with_more(k, s.blocked[k].to_u64() * dt) }
+        }
     }
-    out
+    Shared { waits: w, wait_at: now, ..s }
 }
 
 priv const MAX_LISTS: u64 = 32
@@ -182,31 +185,38 @@ fn wait_until(g: Graphics, until: Option<u64>, done: Shared -> bool) -> bool nee
     true
 }
 
-/// Records that a thread started waiting in `what` at `start`. The caller holds `g.lock`.
-priv fn enter_wait(g: Graphics, what: u32, start: u64) needs { std.Unsafe } {
-    let s = host.at<Shared>(g.shared).read()
+/// Records that a program thread started waiting in `what` at monotonic time `now`. The caller holds `g.lock`.
+fn enter_wait(g: Graphics, what: u32, now: u64) needs { std.Unsafe } {
+    let s = advance_waits(host.at<Shared>(g.shared).read(), now)
     let blocked = s.blocked
-    let since = s.blocked_since
-    if blocked[what] == 0 { since[what] = start }
     blocked[what] += 1
-    host.at<Shared>(g.shared).write(Shared { blocked, blocked_since: since, ..s })
+    host.at<Shared>(g.shared).write(Shared { blocked, ..s })
 }
 
-/// Records that a thread stopped waiting in `what` after `waited` ns. The caller holds `g.lock`.
-priv fn leave_wait(g: Graphics, what: u32, waited: u64) needs { std.Unsafe } {
-    let s = host.at<Shared>(g.shared).read()
+/// Records that a program thread stopped waiting in `what` at monotonic time `now`. The caller holds `g.lock`.
+fn leave_wait(g: Graphics, what: u32, now: u64) needs { std.Unsafe } {
+    let s = advance_waits(host.at<Shared>(g.shared).read(), now)
     let blocked = s.blocked
     if blocked[what] > 0 { blocked[what] -= 1 }
-    host.at<Shared>(g.shared).write(Shared { waits: s.waits.with_more(what, waited), blocked, ..s })
+    host.at<Shared>(g.shared).write(Shared { blocked, ..s })
 }
 
-/// Like `wait_until`, and counts how long it waited in `Shared.waits` if it had to block at all.
+/// Samples the program's clock and cumulative wait totals together under `g.lock`.
+fn snapshot_waits(g: Graphics, clock: u64) -> (u64, ProgramWaits) needs { host.Native } {
+    let _ = host.C.mutex_lock(g.lock)
+    let s = advance_waits(host.at<Shared>(g.shared).read(), host.monotonic())
+    host.at<Shared>(g.shared).write(s)
+    let now = if clock == 0 { 0u64 } else { host.clock_time(clock) }
+    let _ = host.C.mutex_unlock(g.lock)
+    (now, s.waits)
+}
+
+/// Like `wait_until`, and counts thread time in `Shared.waits` if it had to block at all.
 fn wait_counted(g: Graphics, until: Option<u64>, what: u32, done: Shared -> bool) -> bool needs { host.C, std.Unsafe } {
     if done(host.at<Shared>(g.shared).read()) { return true }
-    let start = host.monotonic()
-    enter_wait(g, what, start)
+    enter_wait(g, what, host.monotonic())
     let out = wait_until(g, until, done)
-    leave_wait(g, what, std.u64.saturating_sub(host.monotonic(), start))
+    leave_wait(g, what, host.monotonic())
     out
 }
 
@@ -230,10 +240,9 @@ fn begin_list(g: Graphics) -> Option<u64> needs { host.C, std.Unsafe } {
             out = .Some(generation.to_u64() * MAX_LISTS + i)
         }
         if out.is_some() || !sent { break }
-        let start = host.monotonic()
-        enter_wait(g, WAIT_QUEUE, start)
+        enter_wait(g, WAIT_QUEUE, host.monotonic())
         let _ = host.C.cond_wait(g.progress, g.lock)
-        leave_wait(g, WAIT_QUEUE, std.u64.saturating_sub(host.monotonic(), start))
+        leave_wait(g, WAIT_QUEUE, host.monotonic())
     }
     let _ = host.C.mutex_unlock(g.lock)
     out

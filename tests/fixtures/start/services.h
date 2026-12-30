@@ -248,9 +248,11 @@ static int others(void) {
     ask_for_network();
     CHECK(is_on_hold() == 1 && is_on_hold() == 0 && is_available() == 0 && new_socket(2, 1, 0) == -1);
     // A thread that only asks must not keep a processor busy.
+    // The stretch of time in which it may ask often began with the questions above, so it ends first. Otherwise a
+    // busy machine can leave too little of it for the thread to sleep in.
+    call_sleep(110 * MILLISECOND, 0, 0, 0);
     u64 start = ticks();
     for (int i = 0; i < 100; i++) CHECK(is_available() == 0);
-    // The time in which it may ask often began with the questions above.
     CHECK((ticks() - start) / TICKS_PER_MILLISECOND >= 50);
     CHECK(register_module(module, module) != 0 && count_add_ons() == 0);
     CHECK(open_display(&display) == 0 && display && native_window(&window, display) == 0 && window && native_window(NOWHERE, 0) != 0);

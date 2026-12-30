@@ -296,6 +296,20 @@ def report():
     return shell(f"cat {FILES}/report.txt 2>/dev/null || true")
 
 
+def whole_report():
+    """The report, once nothing more comes. After a crash the threads' places follow the result, until the process ends."""
+    text = report()
+    for _ in range(20):
+        if " result: crashed" not in text:
+            break
+        ended = not shell(f"pidof {APP} || true").strip()
+        text = report()
+        if ended:
+            break
+        time.sleep(0.5)
+    return text
+
+
 def start(told_to):
     if why := reason_to_wait(told_to):
         print(f"not started: {why}")
@@ -306,10 +320,13 @@ def start(told_to):
     for _ in range(40):
         time.sleep(0.5)
         lines = report().splitlines()
+        ended = any(" result: " in l or " bogo: " in l for l in lines)
+        if ended:
+            lines = whole_report().splitlines()
         for line in lines[told:]:
             print(f"  {line}", flush=True)
         told = len(lines)
-        if any(" result: " in l or " bogo: " in l for l in lines):
+        if ended:
             break
     else:
         print("it runs. This was its first 20 seconds")
@@ -317,7 +334,7 @@ def start(told_to):
 
 
 def fetch_report(to):
-    text = report()
+    text = whole_report()
     if not text:
         stop("there is no report: the app hasn't run yet")
     with open(to, "w") as f:

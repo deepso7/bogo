@@ -295,6 +295,33 @@ test_crash_report() {
 
 crash_and_read() { expect "$1" crash "$2" 71 '*result: crashed: *' && wait_for_report "$1" "$3" || true; }
 
+# Fetching a report, and starting a game, with a device that needs a second to end a report after a crash.
+test_late_report() {
+    late=$WORK/late-report
+    rm -rf "$late" && mkdir -p "$late"
+    cat >"$late/adb" <<'ADB'
+#!/bin/sh
+here=$(dirname "$0")
+case $3 in
+pidof*) echo >>"$here/asked"; [ "$(wc -l <"$here/asked")" -ge 3 ] || echo 123 ;;
+cat*report.txt*)
+    echo "00:00:00.00 result: crashed: at main+0x10"
+    [ ! -f "$here/asked" ] || [ "$(wc -l <"$here/asked")" -lt 3 ] || echo "00:00:00.90 guest thread 1 runs" ;;
+*mWakefulness*) echo "mWakefulness=Awake" ;;
+esac
+ADB
+    chmod +x "$late/adb"
+    said=$(ADB=$late/adb ANDROID_SERIAL=none python3 "$root/apps/android/install.py" --report "$late/report.txt" 2>&1 && cat "$late/report.txt") || true
+    case $said in *"guest thread 1 runs"*) ;; *) fail "fetching a report that isn't whole yet" "$said" ;; esac
+    rm -f "$late/asked"
+    said=$(ADB=$late/adb ANDROID_SERIAL=none python3 -c 'import runpy, sys
+sys.argv = [sys.argv[1], "--report", sys.argv[2]]
+install = runpy.run_path(sys.argv[0])
+import os; os.remove(sys.argv[2].replace("report.txt", "asked"))
+install["start"](True)' "$root/apps/android/install.py" "$late/report.txt" 2>&1) || true
+    case $said in *"  00:00:00.90 guest thread 1 runs"*) ;; *) fail "starting a game that crashes" "$said" ;; esac
+}
+
 # The end of a report is written after the result that ends a run in the app.
 wait_for_report() {
     for _ in 1 2 3 4 5 6 7 8 9 10; do

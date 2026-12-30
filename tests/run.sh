@@ -77,6 +77,7 @@ test_place() {
     expect "$place" memory "$([ "$place" = shell ] && echo 0 || echo 1)" 0 'result: returned 0' || true
     test_endings "$place"
     [ "$place" = shell ] || test_report "$place"
+    [ "$place" != qemu ] || test_late_report
     expect "$place" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
     repeat "$place" threads "$rounds"
     repeat "$place" functions "$rounds"

@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
+fixtures="start threads memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -174,7 +174,9 @@ install_app() {
 # Running. Each `start_*`, some of which run.sh has, runs fixture $1 with number $2 and leaves its output
 # in $output and its exit status in $status. It starts with an empty save, unless keep_save is set. The
 # others in `save*` are those that `switch.sdk` keeps beside it.
+# With `faults` set, the fixture can break the host.
 keep_save=
+faults=
 empty_save='rm -rf save save.* && mkdir save'
 
 start_shell() {
@@ -183,7 +185,7 @@ start_shell() {
 }
 
 open_app() {
-    "$ADB" shell "am force-stop $app; cd $app_files; ${keep_save:-$empty_save}; rm -rf pack; cp -r packs/$1 pack; touch pack/from-tests; echo $2 >argument" </dev/null
+    "$ADB" shell "am force-stop $app; cd $app_files; ${keep_save:-$empty_save}; rm -rf pack; cp -r packs/$1 pack; touch pack/from-tests; echo $2 >argument; rm -f faults; ${faults:+touch faults}" </dev/null
     since=$("$ADB" shell "date +'%m-%d %H:%M:%S.%3N'" </dev/null)
     "$ADB" shell am start -n "$app/android.app.NativeActivity" >/dev/null </dev/null
 }
@@ -264,9 +266,6 @@ test_endings() {
 11|71|crash: invalid memory access (signal 11) at address 0x123450*in a host call from main+0x* (generated code: the call to bogo_host_call)*result: crashed: *
 12|71|crash: invalid memory access (signal 11) at address 0x0*guest thread 1*result: crashed: *
 13|13|result: returned 13
-14|71|crash: invalid memory access (signal 11) at address 0x30*in main+0x* (original code)*guest thread 0,*result: crashed: invalid memory access at main+0x*
-15|71|crash: invalid memory access (signal 11) at address 0x30*in main+0x* (original code)*guest thread 0,*result: crashed: invalid memory access at main+0x*
-16|71|crash: invalid memory access (signal 11) at address 0x30*in main+0x* (original code)*guest thread 0,*result: crashed: invalid memory access at main+0x*
 TABLE
 }
 
@@ -276,13 +275,18 @@ read_report() { if [ "$1" = qemu ]; then output=$(cat "$WORK/files/report.txt");
 # What the report of a crash says about the other threads: one runs, one waits for a lock, one gets no
 # signals, and one has a wrong frame pointer. The rest must be there even if finding that out crashes.
 test_crash_report() {
-    whole="crash: invalid memory access*result: crashed: *" at="  at main+0x* (original code)*  called by main+0x"
+    expect "$1" crash 0 1 '*nothing provides:*main needs bogo_host_spoil*' || true
+    faults=yes
+    whole="crash: invalid memory access (signal 11) at address 0x30*guest thread 0,*result: crashed: *" at="  at main+0x* (original code)*  called by main+0x"
     said="$whole*where the program's threads were at the crash:*guest thread 0 (bogo guest 0) crashed, see above*guest thread 1 (bogo guest 1) runs*$at*guest thread 2 (bogo guest 2) waits for the lock at 0x*, which thread 0 has*  in a host call from main+0x*guest thread 3 (bogo guest 3) didn't answer within 500 ms*guest thread 4 (bogo guest 4) runs*$at"
-    expect "$1" endings 14 71 '*result: crashed: *' && wait_for_report "$1" "$said" || true
+    crash_and_read "$1" 0 "$said"
     # The list of threads is lost, and then the function that says what they wait for.
-    expect "$1" endings 15 71 '*result: crashed: *' && wait_for_report "$1" "$whole*threads were at the crash isn't known" || true
-    expect "$1" endings 16 71 '*result: crashed: *' && wait_for_report "$1" "$whole" || true
+    crash_and_read "$1" 1 "$whole*threads were at the crash isn't known"
+    crash_and_read "$1" 2 "$whole"
+    faults=
 }
+
+crash_and_read() { expect "$1" crash "$2" 71 '*result: crashed: *' && wait_for_report "$1" "$3" || true; }
 
 # The end of a report is written after the result that ends a run in the app.
 wait_for_report() {

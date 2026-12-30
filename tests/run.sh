@@ -25,6 +25,7 @@ in_qemu() {
     # Only the app has pictures, input and sound, which scene3d doesn't use while it checks itself.
     lenient=
     case $1 in scene3d | vulkan | load) lenient=--lenient ;; esac
+    [ -z "$faults" ] || lenient=--faults # The two are never needed together.
     if [ -n "$VULKAN" ]; then
         export QEMU_SET_ENV="LD_LIBRARY_PATH=$VULKAN/usr/lib/aarch64-linux-gnu" VK_LOADER_LAYERS_DISABLE="~implicit~"
         export VK_DRIVER_FILES="$VULKAN/usr/share/vulkan/icd.d/lvp_icd.json" VK_LAYER_PATH="$VULKAN/usr/share/vulkan/explicit_layer.d" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation

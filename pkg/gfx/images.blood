@@ -20,6 +20,8 @@ struct Image {
     storage: bool
     /// Guest memory as it was when the image was last brought up to date.
     shadow: u64
+    /// The number of the look it's of, see `watch.blood`.
+    look: u64
     fresh: bool
     /// Whether its contents were given up because something else was drawn there.
     lost: bool
@@ -268,7 +270,7 @@ priv fn Gpu.add_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fa
     let count = t.layers.to_u64() * t.levels.to_u64()
     let image = Image {
         live: true, texture: t, places, span, handle, piece, format, seen_as, uses: [UNUSED for _ in 0..count], views: [], storage
-        shadow, fresh: true, lost: false, copied: false, checked: 0, used: 0, seen: 0
+        shadow, look: 0, fresh: true, lost: false, copied: false, checked: 0, used: 0, seen: 0
     }
     let k: u64 = 0
     while k < g.images.len() && g.images[k].live { k += 1 }
@@ -384,11 +386,6 @@ fn Gpu.storage_image(mut g: Gpu, t: Texture) -> u64 needs { Native, Tiling } fai
     g.image(t)?
 }
 
-/// Whether guest memory for one level still is what the image was made from.
-fn Gpu.is_same(g: Gpu, k: u64, at: u64, bytes: u64) -> bool needs { C } {
-    C.compare(g.host(g.images[k].span.at) + at, g.images[k].shadow + at, bytes) == 0
-}
-
 /// Copies levels the guest changed since the last time.
 fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling } fails { Error } {
     let fresh = g.images[k].fresh || g.images[k].lost && !replaced
@@ -405,20 +402,19 @@ fn Gpu.refresh_image(mut g: Gpu, k: u64, replaced: bool) needs { Native, Tiling 
     }
     g.images[k].fresh = false
     let host = g.host(t.at)
-    let (start, before) = (g.now(), g.work.texturing)
+    let (start, before, watched) = (g.now(), g.work.texturing, g.work.watching)
+    let look = g.look(host, g.images[k].span.bytes, if fresh { 0 } else { g.images[k].look })
     for layer in 0..t.layers {
         for level in 0..t.levels {
             let l = g.images[k].places.levels[level]
             let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
-            if !fresh {
-                g.work.compared += l.bytes
-                if g.is_same(k, at, l.bytes) { continue }
-            }
+            if !fresh && g.is_same(look, host, g.images[k].shadow, at, l.bytes) { continue }
             let _ = C.copy(g.images[k].shadow + at, host + at, l.bytes)
             if !replaced { g.upload(k, level, layer, g.images[k].shadow + at)? }
         }
     }
-    g.work.comparing += g.now() - start - (g.work.texturing - before)
+    g.images[k].look = look.number
+    g.work.comparing += g.now() - start - (g.work.texturing - before) - (g.work.watching - watched)
 }
 
 /// Where to record a copy that something recorded earlier in this submission mustn't see.
@@ -688,7 +684,13 @@ fn Gpu.land_level(mut g: Gpu, from: Fetched, k: u64, level: u32, layer: u32) nee
     let before = g.now()
     let l = g.images[k].places.levels[level]
     let at = layer.to_u64() * g.images[k].places.layer_bytes + l.offset
-    if !g.is_same(k, at, l.bytes) {
+    let place = g.host(g.images[k].span.at + at)
+    let look = g.look(place, l.bytes, g.images[k].look, false)
+    let compared = g.work.compared
+    let same = g.is_same(look, place, g.images[k].shadow + at, 0, l.bytes)
+    // This belongs to `returned`.
+    g.work.compared = compared
+    if !same {
         g.images[k].checked = 0
         g.moment += 1
         return
@@ -697,6 +699,7 @@ fn Gpu.land_level(mut g: Gpu, from: Fetched, k: u64, level: u32, layer: u32) nee
     tile(g.images[k].texture, l, from.rows(), mut bytes)
     let _ = C.copy_in(g.images[k].shadow + at, bytes)
     let start = g.images[k].span.at + at
+    g.will_write(g.host(start), bytes.len())
     let _ = C.copy_in(g.host(start), bytes)
     // Newer images here must not take this for something the guest wrote.
     let newer = g.ahead.clone()

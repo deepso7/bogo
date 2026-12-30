@@ -161,12 +161,12 @@ priv const HALF_AND_QUARTER: [u8; 4] = [0, 0x38, 0, 0x34]
 
 /// What clears the first layer, or seems to.
 @derive(Copy, Eq, Show)
-priv enum LayerClear { All, Twice, OnlyIfNot, IfNotThenAll, AllThenIfNot, Part, SmallerTarget, SmallFirst, ReadBetween, InPass, OtherLayer, BothLayers, OneByOne, PartOfOther }
+priv enum LayerClear { All, Twice, OnlyIfNot, IfNotThenAll, AllThenIfNot, Part, SmallerTarget, SmallFirst, ReadBetween, InPass, OtherLayer, BothLayers, OneByOne, PartOfOther, DrawnAgain }
 
 /// How many layers are moved: none that is cleared as a whole before anything needs it.
 priv fn LayerClear.moved(c: LayerClear) -> u64 {
     match c {
-        .BothLayers | .OneByOne => 0
+        .BothLayers | .OneByOne | .DrawnAgain => 0
         .All | .Twice | .IfNotThenAll | .AllThenIfNot | .SmallFirst | .OtherLayer | .PartOfOther => 1
         .OnlyIfNot | .Part | .SmallerTarget | .ReadBetween | .InPass => 2
     }
@@ -229,6 +229,12 @@ priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<
         .OtherLayer => { commands = [.SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, all] }
         .BothLayers => { commands = [.SetTargets { colors: [first, Slice { layer: 1, ..first }], depth: .None }, all, .ClearColor { target: 1, value }] }
         .OneByOne => { add(mut commands, [all.clone(), .SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, all]) }
+        // The first one has another pass before the other is cleared.
+        .DrawnAgain => {
+            add(mut commands, [all.clone(), .SetTargets { colors: [Slice { texture: small }], depth: .None }, .SetTargets { colors: [first], depth: .None }])
+            add(mut commands, setup(layers, p, 192)[1..].to_vec())
+            add(mut commands, [.SetScissor(Area { width: 32, height: 1 }), draw(0, 6), .SetScissor(Area { width: 32, height: 32 }), .SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, all])
+        }
         .PartOfOther => { add(mut commands, [all.clone(), .SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, .SetScissor(Area { width: 32, height: 31 }), all]) }
     }
     b.g.submit(commands)?
@@ -238,10 +244,13 @@ priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<
                 .OnlyIfNot | .OtherLayer => false
                 .Part => y < 31
                 .SmallerTarget => x < 16 && y < 16
+                .DrawnAgain => y > 0
                 _ => true
             }
+            // The draw is black.
+            if clear is .DrawnAgain && y == 0 { for k in 0..4u64 { want[x * 4 + k] = 0 } }
             if is_in { for k in 0..4u64 { want[(y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
-            if clear is .OtherLayer | .BothLayers | .OneByOne || clear is .PartOfOther && y < 31 { for k in 0..4u64 { want[LAYER + (y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
+            if clear is .OtherLayer | .BothLayers | .OneByOne | .DrawnAgain || clear is .PartOfOther && y < 31 { for k in 0..4u64 { want[LAYER + (y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
         }
     }
     if clear is .ReadBetween {
@@ -285,7 +294,7 @@ priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<
 test "clearing a layer needs nothing of what was there, and leaves the other as it was" {
     provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
         let wrong: Vec<str> = []
-        for clear in [LayerClear.All, .Twice, .OnlyIfNot, .IfNotThenAll, .AllThenIfNot, .Part, .SmallerTarget, .SmallFirst, .ReadBetween, .InPass, .OtherLayer, .BothLayers, .OneByOne, .PartOfOther] {
+        for clear in [LayerClear.All, .Twice, .OnlyIfNot, .IfNotThenAll, .AllThenIfNot, .Part, .SmallerTarget, .SmallFirst, .ReadBetween, .InPass, .OtherLayer, .BothLayers, .OneByOne, .PartOfOther, .DrawnAgain] {
             for next in [Next.Reads, .Copies, .UsesLevels, .DrawsLevel, .GuestWrites] {
                 // Without a clear nothing used the layers, and the levels are what is newest there.
                 if clear is .OnlyIfNot && next is .GuestWrites { continue }

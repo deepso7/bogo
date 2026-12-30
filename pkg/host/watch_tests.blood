@@ -53,6 +53,50 @@ test "a write to a clean page makes that page alone unclean, and partial pages n
     } }
 }
 
+test "more than 128 lent ranges in either order, with gaps and neighbours" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = begin(.On, -1, 600)?
+        defer finish(t)
+        for i in 0..300u64 { watch_add(t.h, t.at + (598 - 2 * i) * t.page, t.page) }
+        let first = t.arm(0, 600)
+        for i in 0..300u64 {
+            assert t.is_clean(i * 2, 1, first) && !t.is_clean(i * 2, 2, first)
+            watch_add(t.h, t.at + (2 * i + 1) * t.page, t.page)
+        }
+        let all = t.arm(0, 600)
+        assert t.is_clean(0, 600, all) && !t.is_clean(0, 600, first)
+        assert watch_figures(t.w).tally.unwatched == 0
+        watch_add(t.h, t.at + t.page, 2 * t.page)
+        assert watch_figures(t.w).tally.unwatched == 1 && t.is_clean(0, 600, all)
+        for i in [0u64, 128, 599] { t.write(i); assert !t.is_clean(i, 1, all) }
+        assert count_of(t.w.caught) == 3
+        watch_remove(t.h, t.at, 600 * t.page)
+        assert peek(current_table(t.w)) == 0
+    } }
+}
+
+test "a return across neighbours leaves both whole ends watchable" {
+    provide { C, Entry, std.Unsafe } { provide { Call } {
+        let t = begin(.Check, -1, 12)?
+        defer finish(t)
+        for i in [4u64, 8, 0] { watch_add(t.h, t.at + i * t.page, 4 * t.page) }
+        let all = t.arm(0, 12)
+        assert t.is_clean(0, 12, all)
+        watch_remove(t.h, t.at + 3 * t.page - 1, 6 * t.page + 2)
+        let rest = t.arm(0, 12)
+        assert t.is_clean(0, 2, rest) && t.is_clean(10, 2, rest) && !t.is_clean(0, 12, rest)
+        for p in 2..10u64 { t.write(p); assert !t.is_clean(p, 1, rest) }
+        assert count_of(t.w.caught) == 0
+        watch_add(t.h, t.at + 2 * t.page, 8 * t.page)
+        let again = t.arm(0, 12)
+        assert t.is_clean(0, 12, again) && !t.is_clean(0, 12, all)
+        watch_remove(t.h, t.at + 5 * t.page, t.page)
+        let split = t.arm(0, 12)
+        assert t.is_clean(0, 5, split) && !t.is_clean(5, 1, split) && t.is_clean(6, 6, split)
+        watch_remove(t.h, t.at, 12 * t.page)
+    } }
+}
+
 test "a look of one copy doesn't make memory clean for another copy" {
     provide { C, Entry, std.Unsafe } { provide { Call } {
         let t = begin(.On, -1, 2)?
@@ -106,7 +150,7 @@ test "a page that is written again and again is left alone for longer and longer
         defer finish(t)
         watch_add(t.h, t.at, 3 * t.page)
         let now = t.arm(0, 3)
-        let pages = watched(t.w, 0).pages
+        let pages = range_at(current_table(t.w), 0).pages
         for p in 0..2u64 {
             t.write(p)
             // As if all of this took no time, however busy the machine is.
@@ -150,7 +194,7 @@ test "the report tells what watching cost and saved for each picture" {
     let mb: u64 = 0x10_0000
     let tally = WatchTally { changes: 9, unwatched: 0, clean_looks: 80, clean_bytes: 1700 * mb, looks: 20, bytes: 40 * mb, armed: 1300, unwritten: 2560, missed: 0, ns: 5_000_000 }
     let line = watch_line(WatchFigures { tally, faults: 1255, handling: 2_000_000 }, NO_FIGURES, PageCounts { clean: 256 * 100, written: 128, hot: 256 }, 4096, 10, 400, false)
-    assert line == "write-watch, for each of 10 pictures: 125.5 faults (at most 400) with 0.2 ms in the handler, 130.0 pages armed, 0.5 ms for 10.0 looks. 170.0 MB clean, 4.0 MB not, of which 1.0 on pages nobody wrote. Now 100.0 MB clean, 0.5 written, 1.0 hot"
+    assert line == "write-watch, for each of 10 pictures: 125.5 faults (at most 400) with 0.2 ms in the handler, 130.0 pages armed, 0.5 ms for 10.0 looks. 170.0 MB clean, 4.0 MB not, of which 1.0 on pages nobody wrote. 0 ranges not watched. Now 100.0 MB clean, 0.5 written, 1.0 hot"
     assert watch_line(NO_FIGURES, NO_FIGURES, PageCounts { clean: 0, written: 0, hot: 0 }, 4096, 0, 0, true).starts_with("write-watch, without a picture: 0.0 faults")
     assert watch_line(WatchFigures { tally: WatchTally { missed: 3, ..tally }, faults: 0, handling: 0 }, NO_FIGURES, PageCounts { clean: 0, written: 0, hot: 0 }, 4096, 1, 0, true).ends_with(" 0.0 hot. 3 writes missed so far, in 1700.0 MB")
 }
@@ -296,7 +340,7 @@ test "at the limit of mappings one fault opens the whole range" {
         defer finish(t)
         watch_add(t.h, t.at, 3 * t.page)
         let look = t.arm(0, 3)
-        let r = watched(t.w, 0)
+        let r = range_at(current_table(t.w), 0)
         assert open_all(t.w, r.from, r.to, r.pages) && !t.is_clean(0, 1, look) && !t.is_clean(2, 1, look)
         t.write(2)
         assert count_of(t.w.caught) == 0 && t.arm(0, 3) == 0 && write_watcher(t.h).mode == 0

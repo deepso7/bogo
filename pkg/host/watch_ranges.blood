@@ -1,0 +1,99 @@
+/// The watched intervals in address order. A look can cross any number of neighbours, but not a gap.
+///
+/// The writer holds `w.lock`. It fills the spare table, publishes its address with one release store,
+/// then waits for a moment with no handlers before reusing the old table or freeing any page states.
+/// The handler counts itself and fences before loading that address, then reads just that snapshot.
+/// It never waits for a writer (which may be the interrupted thread). Both tables live as long as the
+/// watcher. The page states shared by two snapshots stay in place and are never copied.
+namespace host
+
+priv const MAX_WATCHED: u64 = 4096
+priv const TABLE_BYTES: u64 = 8 + MAX_WATCHED * WATCHED_BYTES
+const TABLE: u64 = 40
+
+fn range_tables() -> u64 needs { C } fails { Error } { allocate(2 * TABLE_BYTES)? }
+
+fn current_table(w: WriteWatch) -> u64 needs { C } {
+    let table = peek(w.words + TABLE)
+    std.sync.fence(.Acquire)
+    table
+}
+
+priv fn spare_table(w: WriteWatch, old: u64) -> u64 {
+    if old == w.ranges { w.ranges + TABLE_BYTES } else { w.ranges }
+}
+
+priv fn publish_table(w: WriteWatch, table: u64, count: u64) needs { C } {
+    poke(table, count)
+    put(w.words + TABLE, table)
+    while !nobody_handles(w, PATIENCE) {}
+}
+
+/// First interval ending after `address`, or the count. Also used by the signal handler.
+fn first_range(table: u64, address: u64) -> u64 needs { C } {
+    let (low, high) = (0u64, peek(table))
+    while low < high {
+        let mid = (low + high) / 2
+        let end = peek(table + 8 + mid * WATCHED_BYTES + 8)
+        if end <= address { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+fn range_at(table: u64, i: u64) -> Watched needs { std.Unsafe } { at<Watched>(table + 8).read_at(i) }
+
+/// Only for file reads, not from the handler.
+fn is_watched(w: WriteWatch, from: u64, to: u64) -> bool needs { Native } {
+    let _ = C.mutex_lock(w.lock)
+    let table = current_table(w)
+    let i = first_range(table, from)
+    let found = i < peek(table) && range_at(table, i).from < to
+    let _ = C.mutex_unlock(w.lock)
+    found
+}
+
+priv fn copy_ranges(to: u64, dest: u64, old: u64, start: u64, count: u64) needs { C } {
+    if count > 0 { let _ = C.copy(to + 8 + dest * WATCHED_BYTES, old + 8 + start * WATCHED_BYTES, count * WATCHED_BYTES) }
+}
+
+fn add_range(w: WriteWatch, from: u64, to: u64) -> bool needs { Native } {
+    let old = current_table(w)
+    let (count, i) = (peek(old), first_range(old, from))
+    if count == MAX_WATCHED || i < count && range_at(old, i).from < to { return false }
+    let pages_bytes = image.align_up((to - from) / w.page * PAGE_WORDS, w.page)
+    let pages = allocate(pages_bytes) catch { _ => return false }
+    let table = spare_table(w, old)
+    copy_ranges(table, 0, old, 0, i)
+    at<Watched>(table + 8).write_at(i, Watched { from, to, pages, pages_bytes })
+    copy_ranges(table, i + 1, old, i, count - i)
+    publish_table(w, table, count + 1)
+    true
+}
+
+/// Reopen before retiring the interval, including any pieces retained. Start those pieces unarmed:
+/// copying clean bits could lose a concurrent fault. Only the first and last intervals can have pieces.
+fn remove_ranges(w: WriteWatch, from: u64, to: u64) needs { Native } {
+    let old = current_table(w)
+    let (count, first) = (peek(old), first_range(old, from))
+    if first == count || range_at(old, first).from >= to { return }
+    let past = first
+    while past < count {
+        let r = range_at(old, past)
+        if r.from >= to { break }
+        let _ = C.mprotect(r.from, r.to - r.from, PROT_RW)
+        past += 1
+    }
+    tell_opened(w)
+    let table = spare_table(w, old)
+    copy_ranges(table, 0, old, 0, first)
+    copy_ranges(table, first, old, past, count - past)
+    publish_table(w, table, count - (past - first))
+    let (lo, hi) = (range_at(old, first).from, range_at(old, past - 1).to)
+    for i in first..past {
+        let r = range_at(old, i)
+        let _ = C.munmap(r.pages, r.pages_bytes)
+    }
+    let (left, right) = (align_down(from, w.page), image.align_up(to, w.page))
+    if lo < left { try_range(w, lo, left) }
+    if right < hi { try_range(w, right, hi) }
+}

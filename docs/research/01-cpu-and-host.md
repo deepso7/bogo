@@ -103,6 +103,21 @@ If the front area is too small, the rewriter runs itself again with a larger siz
 
 Neither run gave a warning. [I] The split form is not guaranteed to make progress: some cores may retry forever. A new rewriter should find windows by a linear scan, and fail closed when an x18 site lies in an unresolved exclusive sequence.
 
+**[V] Locks without order (December 2026).** Some programs take their own locks with `ldxr`, `cbnz`, `stxr`, `cbnz` and no barrier behind it. ARM lets a processor finish a load behind such a lock before the lock is held: a branch orders later stores, not later loads. Two threads can then take the same item of a queue. The Switch's Cortex-A57 is not known to do it. That newer cores do, and what it looks like, was found by the authors of Peanuts Native and of BOTWRecompAndroid (NOTICE) in Zelda: Breath of the Wild. Counted here, in three programs, with our own search:
+
+| Sequences without acquire | Zelda, SDK 0.12.14 | Hades, SDK 9.3.0 | Animal Crossing, SDK 20.5.4 |
+|---|---|---|---|
+| Locks (test for zero, then set) in the program's own code | 275 | 0 | 1 |
+| All kinds in the program's own code | 2,973 | 2 | 3,868 |
+| Locks in its SDK, all to claim a slot or a key once | 17 | 19 | 6 |
+| All kinds in its SDK | 144 | 157 | 234 |
+
+The unlocks all have a `dmb` in front, but one, which is a plain store. A search for the exact four instructions finds 252 of the 275, and one can't tell from the instructions whether a counter guards something. So bogo gives acquire to every load-exclusive that has a store. Left as they are:
+
+- `stxr` without release. What a thread wrote before it counts itself as done may be seen after the count. No lock here needs it, and the cost of `stlxr` hasn't been measured on a phone.
+- A lock that is freed by a plain store without a barrier, and flags that are read or written plainly, as in double-checked initialization. Nothing in the instructions tells these from ordinary data.
+- A `ldxr` that no `stxr` follows. It takes no lock, and may not be code.
+
 ### 1.6 Code versus data
 
 - [V] Function starts come from `eh_frame_hdr`, reached through MOD0 (`nso_code.py:13-52`; `patch_nso.py:791-815`).

@@ -327,6 +327,8 @@ test "memory is lent once, however many ranges share it, until the last one goes
         for (range, now) in [(pages(at, 1, 2), 0x2000u64), (pages(at, 2, 2), 0x3000), (pages(at, 0, 6), 0x6000), (pages(at, 0, 6), 0x6000)] {
             assert add_range(r.g, r.guest, range) && lent_now(r) == now
         }
+        assert known_spans(r.g).any({ s => s.at == at && s.bytes == 0x6000 })
+        assert span_at(r.system, at + 0x2000).1 == .Some(gfx.Span { at, bytes: 0x6000 })
         for (range, now) in [(pages(at, 0, 6), 0x6000u64), (pages(at, 1, 3), 0x6000), (pages(at, 0, 6), 0x3000), (pages(at, 0, 6), 0x3000), (pages(at, 2, 2), 0x2000), (pages(at, 1, 2), 0)] {
             remove_range(r.g, r.guest, range)
             assert lent_now(r) == now
@@ -1579,5 +1581,87 @@ test "a picture over 100 ms gets a line with its times and waits, at most a few 
         assert lines[1].contains("300.0 ms")
         assert lines[2].contains("submission 4.0, waiting 140.0")
         render.close_gpu()
+    } }
+}
+
+test "a refused command in a long list is dropped in place, and what follows still runs" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, textures.BlockLinear, std.sys.Host } {
+        let r = rig("")?
+        let render = renderer_of(r)
+        let at = r.memory + RESULT
+        let commands: Vec<gfx.Command> = [.Announce { at, value: 1, adds: true }]
+        for _ in 0..2000u32 { commands.push(.SetScissor(gfx.Area { width: SIDE, height: SIDE })) }
+        // Unmapped SetStorage fails `check`: commands before it aren't re-checked or cloned, and commands after still run.
+        commands.push(.SetStorage { stage: .Compute, slot: 1, span: gfx.Span { at: 0x1000, bytes: 1872 } })
+        commands.push(.Announce { at: at + 4, value: 1, adds: true })
+        // A SetTargets outside memory fails `check`, replaces with no targets, and drops draws until the next valid SetTargets.
+        let bad_target = gfx.Slice { texture: gfx.Texture { at: 0x2000, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }
+        commands.push(.SetTargets { colors: [bad_target], depth: .None })
+        commands.push(.ClearColor { target: 0, value: [0; 4] })
+        commands.push(.SetTargets { colors: [gfx.Slice { texture: gfx.Texture { at: r.memory, format: .Rgba8, width: SIDE, height: SIDE, layout: .Tiled(0) } }], depth: .None })
+        commands.push(.ClearColor { target: 0, value: [0; 4] })
+        commands.push(.Announce { at: at + 8, value: 1, adds: true })
+        commands.push(.Signal(1))
+        render.submit_whole(move commands)
+        let start = host.monotonic()
+        while (try render.gpu[0].is_done(1)) != .Ok(true) && host.monotonic() - start < 10_000_000_000 { rest() }
+        assert host.at<[u32; 3]>(at).read() == [1, 1, 1]
+        let left = left_out_line(render.left_out, 1)
+        assert left.contains("1 x SetStorage:") && left.contains("1 x SetTargets:") && left.contains("1 x ClearColor: there are no targets")
+        assert render.gpu[0].messages() == ""
+        render.close_gpu()
+    } }
+}
+
+priv fn merged_of(ranges: [Range]) -> Vec<gfx.Span> {
+    let all: Vec<gfx.Span> = [gfx.Span { at: r.at, bytes: r.bytes } for r in ranges]
+    all.sort_by_key({ p => p.at })
+    let out: Vec<gfx.Span> = []
+    for p in all {
+        if !out.is_empty() && p.at <= out[out.len() - 1].end() {
+            let last = out[out.len() - 1]
+            out[out.len() - 1] = gfx.Span { at: last.at, bytes: std.num.max(last.end(), p.end()) - last.at }
+        } else {
+            out.push(p)
+        }
+    }
+    out
+}
+
+test "in-place spans match the merged union of ranges across inserts, merges, splits and removals" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        assert start(r.g, r.system.address, host_copy(r.g))
+        let base: u64 = 0x40_0000_0000
+        let live: Vec<Range> = [Range { at: r.memory, bytes: MEMORY }]
+        let seed: u64 = 0x1234_5678
+        // 120 random adds and removes over a small 16-page window so merges, overlaps, duplicates and splits all happen.
+        for step in 0..120u64 {
+            if live.len() == 1 || (step < 80 && next_number(mut seed, 3) != 0) {
+                let page = next_number(mut seed, 14)
+                let len = next_number(mut seed, 4) + 1
+                let range = Range { at: base + page * 0x1000, bytes: len * 0x1000 }
+                assert add_range(r.g, r.guest, range)
+                live.push(range)
+            } else {
+                let pick = 1 + next_number(mut seed, live.len() - 1)
+                let range = live[pick]
+                let _ = try live.swap_remove(pick)
+                remove_range(r.g, r.guest, range)
+            }
+            let want = merged_of(live)
+            let got = known_spans(r.g)
+            assert got == want
+            for p in 0..18u64 {
+                let at = base + p * 0x1000 + 0x400
+                let found = span_at(r.system, at).1
+                let expected: Option<gfx.Span> = .None
+                for s in want { if at >= s.at && at < s.end() { expected = .Some(s) } }
+                assert found == expected
+            }
+        }
+        for k in 1..live.len() { remove_range(r.g, r.guest, live[k]) }
+        assert known_spans(r.g) == [gfx.Span { at: r.memory, bytes: MEMORY }] && span_at(r.system, base).1.is_none()
+        end(r.system)
     } }
 }

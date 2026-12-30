@@ -118,8 +118,8 @@ struct Follower {
     /// What the bound programs need.
     draw_needs: Vec<switch.graphics.Need>
     compute_needs: Vec<switch.graphics.Need>
-    /// Handles and addresses that were passed on for what shaders find by themselves.
-    passed: Map<(switch.graphics.NeedKind, u32, u32), u64>
+    /// Handles and spans that were passed on for what shaders find by themselves.
+    passed: Map<(switch.graphics.NeedKind, u32, u32), (u64, u64)>
     condition: u64
     /// Of the last dispatch.
     counts: [u32; 3]
@@ -127,6 +127,10 @@ struct Follower {
     announced: Vec<u64>
     /// Of the last list that was sent.
     fence: u64
+    /// Recently seen registered spans, and the `spans_version` they belong to.
+    recent: [gfx.Span; 8]
+    recent_next: u64
+    recent_version: u64
     /// Unique non-zero identity of this queue, and `to.used()` right after the initial `ShareOwnTargets`.
     owner: u64
     after_share: u64
@@ -147,6 +151,7 @@ fn Call.submit(c: Call) needs { Native } {
         c, graphics, to, s: host.at<State>(q.state).read(), lower_left: q.lower_left != 0
         changed: ALL, changed_buffers: 0xFFFF, changed_uniforms: EVERY_STAGE, changed_handles: EVERY_STAGE
         draw_needs: [], compute_needs: [], passed: Map.new(), condition: 0, counts: [0; 3], announced: [], fence: q.fence
+        recent: [gfx.Span { at: 0, bytes: 0 }; 8], recent_next: 0, recent_version: 0
         owner: q.state, after_share: 0
     }
     f.begin_list()
@@ -191,6 +196,36 @@ fn Follower.forget_handles(mut f: Follower) {
 
 /// Makes sure that `count` commands fit, or that many bytes.
 fn Follower.reserve(mut f: Follower, count: u64) needs { Native } { if f.to.room() < count * switch.graphics.MOST_RECORD { f.turn_over() } }
+
+/// The real memory behind a buffer, clamped to its registered pool if the program named more bytes
+/// than remain in it. Addresses outside every registered pool stay as they are, so `pkg/gfx` reports them.
+fn Follower.real_part(mut f: Follower, b: Constants) -> Constants needs { Native } {
+    let r = f.c.real_part(b)
+    if r.bytes == 0 { return r }
+    let ver = switch.graphics.spans_version(f.graphics, host.routines_of(host.host_of(f.c.guest).clock))
+    if ver != f.recent_version {
+        f.recent = [gfx.Span { at: 0, bytes: 0 }; 8]
+        f.recent_next = 0
+        f.recent_version = ver
+    } else {
+        for k in 0..8u64 {
+            let s = f.recent[k]
+            if r.at >= s.at && r.at < s.end() && r.bytes <= s.end() - r.at { return r }
+        }
+    }
+    let (now_ver, found) = switch.graphics.span_at(f.graphics, r.at)
+    if now_ver != f.recent_version {
+        f.recent = [gfx.Span { at: 0, bytes: 0 }; 8]
+        f.recent_next = 0
+        f.recent_version = now_ver
+    }
+    let .Some(s) = found else { return r }
+    if !f.recent.any({ p => p == s }) {
+        f.recent[f.recent_next & 7] = s
+        f.recent_next += 1
+    }
+    Constants { at: r.at, bytes: std.num.min(r.bytes, s.end() - r.at) }
+}
 
 /// Runs the records of one piece.
 priv fn Follower.follow(mut f: Follower, start: u64, words: u64) needs { Native } {

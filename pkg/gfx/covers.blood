@@ -473,8 +473,8 @@ fn Gpu.covered_targets(mut g: Gpu, program: u32, spans: [Span]) -> Vec<u64> need
     }
     if out.is_empty() { return out }
     let .Some(corners) = g.corners(program, few) else { return [] }
-    // One of several levels is given up before all is ready, and the uniforms could still be copied again.
-    if !g.read_copies.is_empty() { out.retain({ k => g.state.colors[k].texture.levels == 1 }) }
+    // One of several pieces is given up before all is ready, and the uniforms could still be copied again.
+    if !g.read_copies.is_empty() { out.retain({ k => g.state.colors[k].texture.levels * g.state.colors[k].texture.layers == 1 }) }
     if out.is_empty() { return out }
     let (width, height) = g.state.size()
     let raster = Raster { clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, ..g.state.raster }
@@ -488,7 +488,7 @@ fn Gpu.covered_targets(mut g: Gpu, program: u32, spans: [Span]) -> Vec<u64> need
 }
 
 /// Refuses a draw to targets that the GPU can't have, the depth included, before any of them changes.
-priv fn Gpu.check_all_targets(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+fn Gpu.check_all_targets(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     for k in 0..g.state.colors.len() { g.make_known(g.state.colors[k].texture)? }
     if g.state.depth is .Some(d) { g.make_known(d.texture)? }
     g.check_pass()?
@@ -523,9 +523,11 @@ priv fn Gpu.can_bind(mut g: Gpu, program: u32) -> bool needs { Native, Tiling } 
 }
 
 /// Whether another image has something newer in a texture's memory.
-priv fn Gpu.has_newer(g: Gpu, t: Texture) -> bool needs { Tiling } fails { Error } {
+fn Gpu.has_newer(g: Gpu, t: Texture) -> bool needs { Tiling } fails { Error } {
     let span = t.span()?
     let own = g.known.lookup(Texture { format: t.format.plain(), ..t })
+    // Pieces that a move left for later are as good as in the other image.
+    if g.owes(.Some(t)) { return true }
     let newer = false
     for n in g.ahead { newer = if own == .Some(n) { false } else { newer || g.images[n].span.overlaps(span) } }
     newer
@@ -535,7 +537,7 @@ priv fn Gpu.has_newer(g: Gpu, t: Texture) -> bool needs { Tiling } fails { Error
 priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Native, Tiling } fails { Error } {
     let target = g.state.colors[k]
     let t = target.texture
-    if t.layers != 1 || t.depth != 1 || t.samples != 1 || !g.state.covers(target) { return false }
+    if t.depth != 1 || t.samples != 1 || !g.state.covers(target) { return false }
     let b = if k < g.state.blends.len() { g.state.blends[k] } else { Blend {} }
     let parts = t.format.all_parts()
     if b.on || b.write_mask & parts != parts { return false }
@@ -781,8 +783,11 @@ priv fn Gpu.fill_piece(mut g: Gpu, k: u64, p: ImagePiece, first: u32) needs { Na
     let commands = g.commands()
     g.use_image(commands, k, p.range(), COPIED_TO)
     let value = g.d.scratch.put([first, 0, 0, 0])
+    let stored = g.images[k].format
     let range = g.d.scratch.put(vk.ImageSubresourceRange {
-        aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, base_mip_level: p.level, level_count: 1, base_array_layer: p.layer, layer_count: 1
+        aspect_mask: aspects(stored), base_mip_level: p.level, level_count: 1, base_array_layer: p.layer, layer_count: 1
     })
-    g.d.f.cmd_clear_color_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range)
+    if stored.is_depth() { g.d.f.cmd_clear_depth_stencil_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range) } else {
+        g.d.f.cmd_clear_color_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range)
+    }
 }

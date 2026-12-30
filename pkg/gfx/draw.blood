@@ -201,8 +201,13 @@ fn Gpu.clear_color(mut g: Gpu, asked: u32, value: [u32; 4]) needs { Native, Tili
         if target == asked { g.show_target(asked.to_u64())? }
     }
     if !g.state.drawing && g.state.covers(g.state.colors[target]) {
+        g.forget_small_clears(g.state.colors[target])
         g.state.clear_colors[target] = .Some(value)
         if g.covering is .Check { g.check_clear(target, value)? }
+        return
+    }
+    if g.can_wait(g.state.colors[target])? {
+        g.small_clears.push(SmallClear { target: g.state.colors[target], area: g.state.visible(), value })
         return
     }
     g.enter_pass()?
@@ -218,6 +223,7 @@ fn Gpu.clear_depth(mut g: Gpu, depth: Option<f32>, stencil: Option<u32>) needs {
         g.state.shared.clear()
     }
     if !g.state.drawing && g.state.covers(target) {
+        if depth.is_some() && !has_stencil { g.forget_small_clears(target) }
         if depth is .Some(d) { g.state.clear_depth = .Some(d) }
         if has_stencil && stencil is .Some(s) { g.state.clear_stencil = .Some(s) }
         return
@@ -226,8 +232,72 @@ fn Gpu.clear_depth(mut g: Gpu, depth: Option<f32>, stencil: Option<u32>) needs {
     if depth.is_some() { aspect |= vk.IMAGE_ASPECT_DEPTH_BIT }
     if has_stencil && stencil.is_some() { aspect |= vk.IMAGE_ASPECT_STENCIL_BIT }
     if aspect == 0 { return }
+    if !has_stencil && g.can_wait(target)? {
+        g.small_clears.push(SmallClear { target, area: g.state.visible(), value: [(depth ?? 0.0).to_bits(), 0, 0, 0] })
+        return
+    }
     g.enter_pass()?
     g.clear_now(vk.ClearAttachment { aspect_mask: aspect, clear_value: [(depth ?? 0.0).to_bits(), stencil ?? 0, 0, 0] })
+}
+
+/// A clear of part of a target. The first word of `value` is the depth if it has one.
+@derive(Copy)
+struct SmallClear { target: Slice, area: Area, value: [u32; 4] }
+
+/// Whether a clear of part of a target should wait. Programs clear one with a scissor that is left from another,
+/// and then all of it. Done at once, the first would need what is in the target's memory.
+priv fn Gpu.can_wait(mut g: Gpu, target: Slice) -> bool needs { Native, Tiling } fails { Error } {
+    // Those of all of a target come after these, so none may be there yet.
+    if g.covering is .Move || g.state.drawing || g.state.has_clears() || target.texture.samples != 1 { return false }
+    if g.small_clears.is_empty() && !g.has_newer(target.texture)? { return false }
+    // Otherwise it's refused now.
+    g.check_all_targets()?
+    true
+}
+
+/// Once all of a target is cleared, what small ones did to it doesn't matter.
+priv fn Gpu.forget_small_clears(mut g: Gpu, target: Slice) { g.small_clears = [c for c in g.small_clears if c.target != target] }
+
+/// Does the small clears that wait, and leaves everything set as it was.
+fn Gpu.do_small_clears(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if g.small_clears.is_empty() { return }
+    let clears = std.mem.take(mut g.small_clears)
+    let s = g.state
+    let (colors, depth, scissor, clashes, hidden, shared, colorless) = (s.colors.clone(), s.depth, s.scissor, s.clashes, s.hidden, s.shared.clone(), s.colorless)
+    let (clear_colors, clear_depth, clear_stencil) = (s.clear_colors, s.clear_depth, s.clear_stencil)
+    g.state.forget_clears()
+    g.state.shared.clear()
+    g.state.clashes = [0; 8]
+    g.state.hidden = 0
+    g.state.colorless = false
+    let result = try g.do_each(clears)
+    g.state.colors = colors
+    g.state.depth = depth
+    g.state.scissor = scissor
+    g.state.clashes = clashes
+    g.state.hidden = hidden
+    g.state.shared = shared
+    g.state.colorless = colorless
+    g.state.clear_colors = clear_colors
+    g.state.clear_depth = clear_depth
+    g.state.clear_stencil = clear_stencil
+    result?
+}
+
+priv fn Gpu.do_each(mut g: Gpu, clears: [SmallClear]) needs { Native, Tiling } fails { Error } {
+    for k in 0..clears.len() {
+        let c = clears[k]
+        let is_depth = c.target.texture.format.is_depth()
+        if k == 0 || clears[k - 1].target != c.target {
+            g.end_pass()
+            g.state.colors = if is_depth { [] } else { [c.target] }
+            g.state.depth = if is_depth { .Some(c.target) } else { .None }
+        }
+        g.state.scissor = c.area
+        g.enter_pass()?
+        g.clear_now(vk.ClearAttachment { aspect_mask: if is_depth { vk.IMAGE_ASPECT_DEPTH_BIT } else { vk.IMAGE_ASPECT_COLOR_BIT }, color_attachment: 0, clear_value: c.value })
+    }
+    g.end_pass()
 }
 
 priv fn Gpu.clear_now(mut g: Gpu, what: vk.ClearAttachment) needs { Native } {
@@ -261,13 +331,14 @@ priv const NO_IMAGE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 /// Opens a render pass for the current targets, with the clears that wait for it.
 fn Gpu.enter_pass(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.state.drawing { return }
+    g.do_small_clears()?
     let colors = if g.state.colorless { [] } else { g.state.colors.clone() }
     if colors.len() == 0 && g.state.depth is .None { fail bad("there is no target to draw to") }
     g.check_pass()?
     // Finding the images can end the submission, so all of them come before anything is recorded.
     let images: Vec<u64> = []
     for k in 0..colors.len() { images.push(if g.state.hides(k) { NO_IMAGE } else { g.image(colors[k].texture, g.state.clear_colors[k].is_some(), .Some(colors[k].piece()))? }) }
-    if g.state.depth is .Some(d) { images.push(g.image(d.texture, g.state.clears_depth(d))?) }
+    if g.state.depth is .Some(d) { images.push(g.image(d.texture, g.state.clears_depth(d), .Some(d.piece()))?) }
 
     let commands = g.commands()
     let key = PassKey { colors: [], depth: .None, samples: g.state.samples() }
@@ -614,22 +685,22 @@ priv fn Gpu.bring_up_to_date(mut g: Gpu, program: u32, stages: [Stage], new: [St
                 if g.state.hides(k) { continue }
                 let (t, piece) = (g.state.colors[k].texture, g.state.colors[k].piece())
                 if g.covered.contains(k) {
-                    if t.levels == 1 {
+                    if t.levels * t.layers == 1 {
                         g.make_known(t)?
                         continue
                     }
-                    // The other levels come now, and from then on this one has nothing until it's cleared.
+                    // The other levels and layers come now or are left for later, and from then on this one has nothing until it's cleared.
                     g.state.clear_colors[k] = .Some([0; 4])
                     cleared.push(k)
                 }
                 let _ = g.image(t, g.state.clear_colors[k].is_some(), .Some(piece))?
             }
-            if g.state.depth is .Some(d) { let _ = g.image(d.texture, g.state.clears_depth(d))? }
+            if g.state.depth is .Some(d) { let _ = g.image(d.texture, g.state.clears_depth(d), .Some(d.piece()))? }
         }
         for k in cleared { if !g.covered.contains(k) { g.covered.push(k) } }
         if g.moment == before { return }
     }
-    // Those with other levels are to be cleared by now, and nothing else is given up.
+    // Those with other pieces are to be cleared by now, and nothing else is given up.
     g.covered = cleared
 }
 

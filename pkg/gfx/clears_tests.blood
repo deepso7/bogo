@@ -161,15 +161,20 @@ priv const HALF_AND_QUARTER: [u8; 4] = [0, 0x38, 0, 0x34]
 
 /// What clears the first layer, or seems to.
 @derive(Copy, Eq, Show)
-priv enum LayerClear { All, Twice, OnlyIfNot, IfNotThenAll, AllThenIfNot, Part, SmallerTarget, InPass, OtherLayer, BothLayers }
+priv enum LayerClear { All, Twice, OnlyIfNot, IfNotThenAll, AllThenIfNot, Part, SmallerTarget, SmallFirst, ReadBetween, InPass, OtherLayer, BothLayers, OneByOne, PartOfOther }
 
-/// Whether nothing of the first layer is moved. The other layer always is, but for one of these that is the other
-/// way round.
-priv fn LayerClear.is_left(c: LayerClear) -> bool { c is .All | .Twice | .IfNotThenAll | .AllThenIfNot | .OtherLayer | .BothLayers }
+/// How many layers are moved: none that is cleared as a whole before anything needs it.
+priv fn LayerClear.moved(c: LayerClear) -> u64 {
+    match c {
+        .BothLayers | .OneByOne => 0
+        .All | .Twice | .IfNotThenAll | .AllThenIfNot | .SmallFirst | .OtherLayer | .PartOfOther => 1
+        .OnlyIfNot | .Part | .SmallerTarget | .ReadBetween | .InPass => 2
+    }
+}
 
 /// What uses the memory next.
 @derive(Copy, Eq, Show)
-priv enum Next { Reads, Copies, UsesLevels, DrawsLevel }
+priv enum Next { Reads, Copies, UsesLevels, DrawsLevel, GuestWrites }
 
 /// Both layers after a clear and what comes next, what they must be, how much was moved for the clear, and what
 /// `Covering.Check` found.
@@ -189,6 +194,9 @@ priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<
     for level in 0..3u32 { for x in b.g.read(Slice { texture: levels, level })? { want.push(x) } }
     assert b.read(CLEARED, LAYER * 2) == guest
     for k in want.len()..LAYER * 2 { want.push(guest[k]) }
+    let old = want[..LAYER].to_vec()
+    let p = b.g.add_program(plain_vertex(), .Some(color_fragment()))?
+    b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0; 4]))
     let before = b.g.work().moved
     let value = color(0.5, 0.25, 0.0, 0.0)
     let all: Command = .ClearColor { target: 0, value }
@@ -205,9 +213,23 @@ priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<
         .Part => { add(mut commands, [.SetScissor(Area { width: 32, height: 31 }), all]) }
         // The clear only reaches as far as all targets do.
         .SmallerTarget => { commands = [.SetTargets { colors: [first, Slice { texture: small }], depth: .None }, all] }
-        .InPass => { add(mut commands, [.SetScissor(Area { width: 1, height: 1 }), other, .SetScissor(Area { width: 32, height: 32 }), all]) }
+        // As when the scissor is one that was left from another target.
+        .SmallFirst => { add(mut commands, [.SetScissor(Area { width: 1, height: 1 }), other, .SetTargets { colors: [Slice { texture: small }], depth: .None }, .SetTargets { colors: [first], depth: .None }, .SetScissor(Area { width: 32, height: 32 }), all]) }
+        .ReadBetween => {
+            add(mut commands, [
+                .SetScissor(Area { width: 1, height: 1 }), other, .CopyFromTexture { from: first, area: Area { width: 32, height: 32 }, to: Pixels { at: RESULT + 0x5000, stride: 128 } }
+                .SetScissor(Area { width: 32, height: 32 }), all
+            ])
+        }
+        .InPass => {
+            // Something was drawn to the target before, so the pass is open.
+            add(mut commands, setup(layers, p, 192)[2..].to_vec())
+            add(mut commands, [.SetScissor(Area { width: 32, height: 32 }), draw(0, 6), .SetScissor(Area { width: 1, height: 1 }), other, .SetScissor(Area { width: 32, height: 32 }), all])
+        }
         .OtherLayer => { commands = [.SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, all] }
         .BothLayers => { commands = [.SetTargets { colors: [first, Slice { layer: 1, ..first }], depth: .None }, all, .ClearColor { target: 1, value }] }
+        .OneByOne => { add(mut commands, [all.clone(), .SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, all]) }
+        .PartOfOther => { add(mut commands, [all.clone(), .SetTargets { colors: [Slice { layer: 1, ..first }], depth: .None }, .SetScissor(Area { width: 32, height: 31 }), all]) }
     }
     b.g.submit(commands)?
     for y in 0..32u64 {
@@ -219,15 +241,25 @@ priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<
                 _ => true
             }
             if is_in { for k in 0..4u64 { want[(y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
-            if clear is .OtherLayer | .BothLayers { for k in 0..4u64 { want[LAYER + (y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
+            if clear is .OtherLayer | .BothLayers | .OneByOne || clear is .PartOfOther && y < 31 { for k in 0..4u64 { want[LAYER + (y * 32 + x) * 4 + k] = HALF_AND_QUARTER[k] } }
         }
+    }
+    if clear is .ReadBetween {
+        b.g.wait_all()?
+        // All but the one pixel is what was there before.
+        assert b.read(RESULT + 0x5004, LAYER - 4) == old[4..]
+    }
+    if next is .GuestWrites {
+        // It's newer than what the move brings, which hasn't happened yet for some of these. All of the layer is read again.
+        b.write(CLEARED + LAYER + 512, [77u8; 512])
+        for k in 0..LAYER { want[LAYER + k] = if k / 512 == 1 { 77 } else { guest[LAYER + k] } }
     }
     // Every clear happens now, and what it needs is there.
     let _ = b.g.read(Slice { layer: 1, ..first })?
     let moved = b.g.work().moved - before
     let got: Vec<u8> = []
     match next {
-        .Reads => {}
+        .Reads | .GuestWrites => {}
         .Copies => {
             b.g.submit([.CopyBuffer { from: Span { at: CLEARED, bytes: LAYER * 2 }, to: RESULT }, .Signal(1)])?
             b.g.wait(1)?
@@ -253,14 +285,16 @@ priv fn after_layer_clear(clear: LayerClear, next: Next, how: Covering) -> (Vec<
 test "clearing a layer needs nothing of what was there, and leaves the other as it was" {
     provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
         let wrong: Vec<str> = []
-        for clear in [LayerClear.All, .Twice, .OnlyIfNot, .IfNotThenAll, .AllThenIfNot, .Part, .SmallerTarget, .InPass, .OtherLayer, .BothLayers] {
-            for next in [Next.Reads, .Copies, .UsesLevels, .DrawsLevel] {
+        for clear in [LayerClear.All, .Twice, .OnlyIfNot, .IfNotThenAll, .AllThenIfNot, .Part, .SmallerTarget, .SmallFirst, .ReadBetween, .InPass, .OtherLayer, .BothLayers, .OneByOne, .PartOfOther] {
+            for next in [Next.Reads, .Copies, .UsesLevels, .DrawsLevel, .GuestWrites] {
+                // Without a clear nothing used the layers, and the levels are what is newest there.
+                if clear is .OnlyIfNot && next is .GuestWrites { continue }
                 for how in [Covering.Skip, .Check] {
                     let (got, want, moved, said) = after_layer_clear(clear, next, how)?
                     if got != want { wrong.push("$clear, $next, $how: other pixels") }
                     if !said.is_empty() { wrong.push("$clear, $next: $said") }
                     // Checking moves everything as well.
-                    let most = if clear.is_left() { LAYER } else { LAYER * 2 }
+                    let most = clear.moved() * LAYER
                     if how is .Skip && moved != most { wrong.push("$clear, $next: moved $moved bytes, not $most") }
                 }
             }

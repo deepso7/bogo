@@ -15,8 +15,9 @@ priv struct Spot { n: u64, level: u32 = 0, layer: u32 = 0 }
 @derive(Copy, Show)
 priv enum Step {
     Clear { to: Spot, area: Area, value: u32 }
-    /// All of `common_depth`, next to a target. Only this uses it, as most bytes aren't a depth.
-    ClearDepth { to: Spot, value: u32 }
+    /// All of `common_depth`, one layer after the other, next to a target. Only this uses it, as most bytes aren't
+    /// a depth. With `twice`, part of each layer is cleared first.
+    ClearDepth { to: Spot, value: u32, twice: bool }
     Paint { to: Spot, area: Area, value: u32 }
     /// Draws all of `common_depth` next to a target that it leaves alone, and perhaps the target after that.
     Deepen { to: Spot, value: u32, paints: bool }
@@ -91,7 +92,7 @@ priv fn common_textures() -> Vec<Texture> {
 /// take the memory from the other.
 priv fn common_samples() -> Texture { Texture { at: COMMON + 0x2800, format: .Rgba8, width: 16, height: 16, samples: 4, layout: .Tiled(0) } }
 
-priv fn common_depth() -> Texture { Texture { height: 16, ..target(COMMON + 0x200, .D32Float) } }
+priv fn common_depth() -> Texture { Texture { height: 16, layers: 2, layout: .Tiled(0), ..target(COMMON + 0x200, .D32Float) } }
 
 priv fn Spot.slice(s: Spot) -> Slice { Slice { texture: common_textures()[s.n], level: s.level, layer: s.layer } }
 
@@ -223,9 +224,9 @@ priv fn Model.run(mut m: Model, s: Step) needs { Tiling } fails { Error } {
     let old = Model { bytes: m.bytes.clone(), samples: m.samples.clone() }
     match s {
         .Clear { to, area, value } | .Paint { to, area, value } => { m.fill(to, area, value)? }
-        .ClearDepth { value, .. } => { for k in 0..512u64 { m.put_word(0x200 + k * 4, depth_value(value).to_bits()) } }
+        .ClearDepth { value, .. } => { for k in 0..1024u64 { m.put_word(0x200 + k * 4, depth_value(value).to_bits()) } }
         .Deepen { to, value, paints } => {
-            m.run(.ClearDepth { to, value })?
+            m.run(.ClearDepth { to, value, twice: false })?
             if paints { m.fill(to, Area { width: 32, height: 16 }, value)? }
         }
         .Sample { to, area, from } => {
@@ -331,19 +332,27 @@ priv fn Programs.commands(p: Programs, s: Step) -> Vec<Command> needs { Tiling }
             out.push(.ClearColor { target: 0, value: color(c[0], c[1], c[2], c[3]) })
             out
         }
-        .ClearDepth { to, value } => [
-            .SetTargets { colors: [to.slice()], depth: .Some(Slice { texture: common_depth() }) }, .SetScissor(Area { width: 32, height: 16 })
-            .ClearDepth { depth: .Some(depth_value(value)), stencil: .None }
-        ]
+        .ClearDepth { to, value, twice } => {
+            let out: Vec<Command> = []
+            for layer in 0..2u32 {
+                let depth = Slice { texture: common_depth(), layer }
+                if twice { add(mut out, [.SetTargets { colors: [], depth: .Some(depth) }, .SetScissor(Area { width: 8, height: 8 }), .ClearDepth { depth: .Some(0.75), stencil: .None }]) }
+                add(mut out, [
+                    .SetTargets { colors: [to.slice()], depth: .Some(depth) }, .SetScissor(Area { width: 32, height: 16 }), .ClearDepth { depth: .Some(depth_value(value)), stencil: .None }
+                ])
+            }
+            out
+        }
         .Deepen { to, value, paints } => {
             let c = unpacked(value)
             let out = set_draw(to, Area { width: 32, height: 16 }, p.flat, VERTICES)
             add(mut out, [
-                .SetTargets { colors: [to.slice()], depth: .Some(Slice { texture: common_depth() }) }
                 .SetViewport(Viewport { width: 32.0, height: 16.0, near: depth_value(value), far: depth_value(value) })
                 .SetConstants { stage: .Fragment, slot: 3, bytes: floats([0.0, 0.0, 0.0, 0.0, c[0], c[1], c[2], c[3]]) }
-                .SetBlend { targets: [Blend { write_mask: 0 }], constant: [0.0; 4] }, .SetDepth(Depth { on: true, write: true, compare: .Always }), draw(0, 6), .SetBlend { targets: [], constant: [0.0; 4] }
+                .SetBlend { targets: [Blend { write_mask: 0 }], constant: [0.0; 4] }, .SetDepth(Depth { on: true, write: true, compare: .Always })
             ])
+            for layer in 0..2u32 { add(mut out, [.SetTargets { colors: [to.slice()], depth: .Some(Slice { texture: common_depth(), layer }) }, draw(0, 6)]) }
+            out.push(.SetBlend { targets: [], constant: [0.0; 4] })
             if paints { out.push(draw(0, 6)) }
             out.push(.SetDepth(Depth {}))
             out
@@ -605,7 +614,7 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
             0 | 1 | 2 => .Some(.Clear { to: bound, area, value })
             3 => {
                 let apart = !common_textures()[one.n].span()?.overlaps(common_depth().span()?)
-                if apart && one.size().0 >= 32 && one.size().1 >= 16 { .Some(if d.roll(2) == 0 { .ClearDepth { to: one, value } } else { .Deepen { to: one, value, paints: d.roll(2) == 0 } }) } else { .None }
+                if apart && one.size().0 >= 32 && one.size().1 >= 16 { .Some(if d.roll(2) == 0 { .ClearDepth { to: one, value: value / 2, twice: d.roll(2) == 0 } } else { .Deepen { to: one, value, paints: d.roll(2) == 0 } }) } else { .None }
             }
             4 | 5 => .Some(.Paint { to: bound, area, value })
             6 | 7 | 8 => {

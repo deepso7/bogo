@@ -110,7 +110,7 @@ fn Device.stored(mut d: Device, f: Format) -> Format needs { Native } fails { Er
 }
 
 /// The image for a texture, with the contents it should have now. With `replaced`, the contents are
-/// about to be overwritten and don't matter. With a `piece` as well, that is only so for this one.
+/// about to be overwritten and don't matter. With a `piece`, only this one is used, and `replaced` is only about it.
 fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false, piece: Option<ImagePiece> = .None) -> u64 needs { Native, Tiling } fails { Error } {
     if t.at == NOT_GUEST { return g.stand_in_image(t)? }
     let texture = Texture { format: t.format.plain(), ..t }
@@ -124,12 +124,12 @@ fn Gpu.image(mut g: Gpu, t: Texture, replaced: bool = false, piece: Option<Image
     // would be lost when it's read from guest memory afterwards.
     let (colors, depth, stencil) = (g.state.clear_colors, g.state.clear_depth, g.state.clear_stencil)
     g.state.forget_clears()
-    let result = try g.update_image(k, texture, all, but)
+    let result = try g.update_image(k, texture, all, but, piece)
     g.state.clear_colors = colors
     g.state.clear_depth = depth
     g.state.clear_stencil = stencil
     result?
-    if !all && but is .None { g.images[k].seen = g.moment }
+    if !all && but is .None && !g.owes(.Some(texture)) { g.images[k].seen = g.moment }
     k
 }
 
@@ -162,8 +162,9 @@ fn Gpu.make_known(mut g: Gpu, t: Texture) needs { Native, Tiling } fails { Error
     if g.known.lookup(texture) is .None { let _ = g.add_image(texture)? }
 }
 
-priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool, but: Option<ImagePiece>) needs { Native, Tiling } fails { Error } {
+priv fn Gpu.update_image(mut g: Gpu, k: u64, texture: Texture, replaced: bool, but: Option<ImagePiece>, piece: Option<ImagePiece>) needs { Native, Tiling } fails { Error } {
     let span = g.images[k].span
+    if but is .Some(p) && g.owes(.Some(texture)) { g.write_off(p) } else if !(piece is .Some(p) && g.has_paid_for(k, p)) { g.pay_for(span)? }
     if g.is_apart(span) {
         g.refresh_image(k, replaced)?
         return
@@ -288,7 +289,7 @@ priv const OLD_SAMPLES: u64 = 600
 priv fn Gpu.drop_old_images(mut g: Gpu, span: Span) needs { Native } {
     let moment = g.moment
     for k in 0..g.images.len() {
-        if !g.images[k].live || !g.images[k].span.overlaps(span) || g.ahead.contains(k) || g.images[k].seen == moment { continue }
+        if !g.images[k].live || !g.images[k].span.overlaps(span) || g.ahead.contains(k) || g.images[k].seen == moment || g.is_owed_by(k) { continue }
         let age = if g.images[k].texture.samples > 1 { OLD_SAMPLES } else { OLD }
         if g.images[k].used + age < g.submission { g.retire_image(k) }
     }
@@ -299,6 +300,7 @@ fn Gpu.retire_image(mut g: Gpu, k: u64) needs { Native } {
         g.drop_frames(v.1)
         g.retire(.View(v.1))
     }
+    if g.owed is .Some(o) && (o.image == k || o.from.contains(k)) { g.owed = .None }
     g.retire(.Image { handle: g.images[k].handle, piece: g.images[k].piece })
     let _ = g.known.remove(g.images[k].texture)
     g.moment += 1
@@ -425,6 +427,8 @@ fn Gpu.upload_commands(mut g: Gpu, used: u64) -> u64 needs { Native, Tiling } fa
 }
 
 priv fn Gpu.upload(mut g: Gpu, k: u64, level: u32, layer: u32, from: u64) needs { Native, Tiling } fails { Error } {
+    // What the guest wrote is newer than what a move left for later.
+    if g.owed is .Some(o) && o.image == k { g.pay()? }
     g.forget_own_copies_in(g.images[k].span)
     let commands = g.upload_commands(g.images[k].used)?
     let t = g.images[k].texture

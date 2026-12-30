@@ -2,6 +2,11 @@
 /// where the GPU drew to others takes over their bytes on the GPU: all of them are put into a buffer in
 /// the order of guest memory, from the oldest to the newest, and then taken out as the new one has them.
 /// Of a large image that shares only a corner of its memory, only the rows that reach into it are copied.
+///
+/// Programs often draw to one layer after another and clear each before. So when one piece of an image is about to
+/// be overwritten, the move of the others waits: `Gpu.owed`. A piece that is overwritten as a whole before anything
+/// looks at it is never moved. Whatever else happens to the memory of the image, or of those it takes over, comes
+/// after the move.
 namespace gfx
 
 /// What the shader in `gen/moves.comp` reads.
@@ -17,6 +22,10 @@ priv const MOST_MOVED: u64 = 0x800_0000
 /// Copies start at multiples of a texel, which can be 12 bytes, and of 16.
 priv const COPY_STEP: u64 = 48
 
+/// The pieces of `image` that still have to come from the images `from`, which keep their contents until then.
+/// `from` goes from the oldest to the newest, and `span` is around all of them.
+struct Owed { image: u64, pieces: Vec<ImagePiece>, from: Vec<u64>, span: Span }
+
 /// Brings image `k` up to date with images that are newer than it. If that needs guest memory, it does
 /// nothing and says no. The piece `but` is about to be overwritten, so it's left as it is.
 fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<ImagePiece>) -> bool needs { Native, Tiling } fails { Error } {
@@ -29,7 +38,7 @@ fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<ImagePiece>) -> bool needs { Na
     let covered = false
     let older = from.clone()
     if but is .Some(p) {
-        span = g.images[k].without(p)
+        span = g.images[k].without([p])
         from = [n for n in older if g.images[n].span.overlaps(span)]
     }
     for n in from {
@@ -40,18 +49,24 @@ fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<ImagePiece>) -> bool needs { Na
 
     // A new one gets guest memory once even if nothing of it will be left, for the bytes between rows.
     g.refresh_image(k, covered && !g.images[k].fresh)?
-    if !from.is_empty() {
-        g.leave_pass()?
-        g.mark(g.commands(), "between passes")
-        g.gather(k, from, span, but)?
-    }
-    if g.timer.on && !from.is_empty() { g.mark(g.commands(), "move to ${g.images[k].texture.short()} from ${std.text.join([g.images[n].texture.short() for n in from], ", ")}") }
-    if but is .Some(p) && g.covering is .Check { g.check_left_out(k, p, older)? }
     // A target is likely drawn to again, and what else the same draw needs must stay as it is. So the contents
     // stay where they are and this is a copy, only good for now. Unless something is only here, it must be read
     // again after that. Nothing gets old by it, which is why `moment` is still the same.
     let stays = false
     for n in older { stays = stays || g.needed.contains(n) || g.state.is_target(g.images[n].texture) }
+    if but is .Some(p) && !from.is_empty() && !stays && g.covering is .Skip {
+        g.pay()?
+        g.owe(k, p, older)
+        return true
+    }
+    if !from.is_empty() {
+        g.leave_pass()?
+        g.mark(g.commands(), "between passes")
+        let left: Vec<ImagePiece> = []
+        if but is .Some(p) { left.push(p) }
+        g.gather(k, from, span, left)?
+    }
+    if but is .Some(p) && g.covering is .Check { g.check_left_out(k, p, older)? }
     if stays {
         for n in older { g.images[n].copied = true }
         if !g.ahead.contains(k) { g.images[k].lost = true }
@@ -64,6 +79,69 @@ fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<ImagePiece>) -> bool needs { Na
     true
 }
 
+/// Whether it is one of these.
+priv fn ImagePiece.is_in(p: ImagePiece, all: [ImagePiece]) -> bool { all.any({ q => q == p }) }
+
+/// Leaves the move to all of image `k` but the piece `p` for later. Everything else is as after the move.
+priv fn Gpu.owe(mut g: Gpu, k: u64, p: ImagePiece, from: [u64]) {
+    let t = g.images[k].texture
+    let pieces: Vec<ImagePiece> = []
+    for layer in 0..t.layers { for level in 0..t.levels { if p != (ImagePiece { level, layer }) { pieces.push(ImagePiece { level, layer }) } } }
+    let (start, end) = (g.images[k].span.at, g.images[k].span.end())
+    for n in from {
+        start = std.num.min(start, g.images[n].span.at)
+        end = std.num.max(end, g.images[n].span.end())
+    }
+    g.owed = .Some(Owed { image: k, pieces, from: from.to_vec(), span: Span { at: start, bytes: end - start } })
+    g.ahead = [n for n in g.ahead if n != k]
+    g.ahead.push(k)
+    g.moment += 1
+}
+
+/// Whether this texture is the image that waits for a move.
+fn Gpu.owes(g: Gpu, t: Option<Texture>) -> bool {
+    t is .Some(own) && g.owed is .Some(o) && g.images[o.image].texture == Texture { format: own.format.plain(), ..own }
+}
+
+/// Whether `k` is the image that waits for a move, but not for this piece.
+fn Gpu.has_paid_for(g: Gpu, k: u64, p: ImagePiece) -> bool { g.owed is .Some(o) && o.image == k && !p.is_in(o.pieces) }
+
+/// Whether a move that waits needs image `n`.
+fn Gpu.is_owed_by(g: Gpu, n: u64) -> bool { g.owed is .Some(o) && (o.image == n || o.from.contains(n)) }
+
+/// A piece of the image that waits for a move is about to be overwritten, so it doesn't need it any more.
+fn Gpu.write_off(mut g: Gpu, p: ImagePiece) {
+    let .Some(o) = std.mem.take(mut g.owed) else { return }
+    o.pieces = [q for q in o.pieces if q != p]
+    if o.pieces.is_empty() { g.give_up(o.image, o.from) } else { g.owed = .Some(o) }
+}
+
+/// Does the move that waits before something happens to the memory `span`, if that matters to it.
+fn Gpu.pay_for(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Error } { if g.owed is .Some(o) && o.span.overlaps(span) { g.pay()? } }
+
+/// Does the move that waits.
+fn Gpu.pay(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if g.owed is .None { return }
+    // A clear that this does can be of one of the pieces.
+    g.leave_pass()?
+    let .Some(o) = std.mem.take(mut g.owed) else { return }
+    let t = g.images[o.image].texture
+    let done: Vec<ImagePiece> = []
+    for layer in 0..t.layers { for level in 0..t.levels { if !o.pieces.contains(ImagePiece { level, layer }) { done.push(ImagePiece { level, layer }) } } }
+    let span = g.images[o.image].without(done)
+    let from = [n for n in o.from if g.images[n].span.overlaps(span)]
+    if !from.is_empty() {
+        g.mark(g.commands(), "between passes")
+        let result = try g.gather(o.image, from, span, done)
+        if result is .Err(e) {
+            // The image counts as the newest, so nobody else would find what it still lacks.
+            g.owed = .Some(o)
+            fail e.clone()
+        }
+    }
+    g.give_up(o.image, o.from)
+}
+
 /// How large the buffer for a move must be.
 priv fn Gpu.room_for(g: Gpu, k: u64, from: [u64], span: Span) -> u64 {
     let packed = std.num.max(up_to(span.bytes, 4), g.images[k].packed_bytes())
@@ -71,13 +149,14 @@ priv fn Gpu.room_for(g: Gpu, k: u64, from: [u64], span: Span) -> u64 {
     up_to(span.bytes, COPY_STEP) + packed
 }
 
-/// Puts what the images `from` have in `span` over what image `k` has there, apart from its piece `but`.
-priv fn Gpu.gather(mut g: Gpu, k: u64, from: [u64], span: Span, but: Option<ImagePiece>) needs { Native, Tiling } fails { Error } {
+/// Puts what the images `from` have in `span` over what image `k` has there, apart from its pieces `but`.
+priv fn Gpu.gather(mut g: Gpu, k: u64, from: [u64], span: Span, but: [ImagePiece]) needs { Native, Tiling } fails { Error } {
     let mirror = g.mirror(g.room_for(k, from, span))?
     g.between_moves()
     let _ = g.move_image(mirror, span, k, false, but)?
-    for n in from { g.work.gathered += g.move_image(mirror, span, n, false)? }
+    for n in from { g.work.gathered += g.move_image(mirror, span, n, false, [])? }
     let _ = g.move_image(mirror, span, k, true, but)?
+    if g.timer.on { g.mark(g.commands(), "move to ${g.images[k].texture.short()} from ${std.text.join([g.images[n].texture.short() for n in from], ", ")}") }
 }
 
 /// For `check_left_out`: all of a move. Says no if it can't be done on the GPU.
@@ -85,16 +164,16 @@ fn Gpu.gather_all(mut g: Gpu, k: u64, from: [u64]) -> bool needs { Native, Tilin
     for n in from { if !g.can_move(n) || !g.has_guests(n) { return false } }
     let span = g.images[k].span
     if g.room_for(k, from, span) > MOST_MOVED { return false }
-    g.gather(k, from, span, .None)?
+    g.gather(k, from, span, [])?
     true
 }
 
-/// Where all of an image but one piece is.
-priv fn Image.without(i: Image, p: ImagePiece) -> Span {
+/// Where all of an image but some pieces is.
+priv fn Image.without(i: Image, but: [ImagePiece]) -> Span {
     let (from, to) = (i.span.bytes, 0u64)
     for layer in 0..i.texture.layers {
         for level in 0..i.texture.levels {
-            if p == (ImagePiece { level, layer }) { continue }
+            if (ImagePiece { level, layer }).is_in(but) { continue }
             let l = i.places.levels[level]
             let at = layer.to_u64() * i.places.layer_bytes + l.offset
             from = std.num.min(from, at)
@@ -227,8 +306,8 @@ priv fn Steps.rows_in(s: Steps, l: Level, start: u64, span: Span) -> (u32, u32) 
 }
 
 /// Puts an image into the buffer, of which the first part is the guest memory `span`, or takes it out.
-/// Answers how many bytes of it went. The piece `but` doesn't.
-priv fn Gpu.move_image(mut g: Gpu, mirror: u64, span: Span, k: u64, out: bool, but: Option<ImagePiece> = .None) -> u64 needs { Native, Tiling } fails { Error } {
+/// Answers how many bytes of it went. The pieces `but` don't.
+priv fn Gpu.move_image(mut g: Gpu, mirror: u64, span: Span, k: u64, out: bool, but: [ImagePiece]) -> u64 needs { Native, Tiling } fails { Error } {
     let commands = g.commands()
     let t = g.images[k].texture
     let whole = Range { layer: 0, layers: t.layers, level: 0, levels: t.levels }
@@ -239,7 +318,7 @@ priv fn Gpu.move_image(mut g: Gpu, mirror: u64, span: Span, k: u64, out: bool, b
     let texel = t.format.storage()
     for layer in 0..t.layers {
         for level in 0..t.levels {
-            if but == .Some(ImagePiece { level, layer }) { continue }
+            if (ImagePiece { level, layer }).is_in(but) { continue }
             let l = g.images[k].places.levels[level]
             let step = g.images[k].row_step(l)
             let s = steps(t, l) ?? { fail bad("a layout the GPU doesn't know") }

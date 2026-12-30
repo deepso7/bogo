@@ -62,6 +62,10 @@ pub struct Gpu {
     skipped: Vec<(u64, str)>
     /// Whether `Covering.Check` saw a move leave out a piece that is about to be replaced.
     left_piece: bool
+    /// Clears of part of a target that wait, as one of all of it often comes right after. In order.
+    small_clears: Vec<SmallClear>
+    /// See `moves.blood`: pieces of an image that a move left for later.
+    owed: Option<Owed>
     /// Textures that didn't fit their shader, since somebody asked.
     stand_ins: Vec<str>
     noted: Vec<(Stage, TextureSlot, Misfit, Format)>
@@ -297,7 +301,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, small_clears: [], owed: .None, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -508,6 +512,16 @@ priv fn Command.keeps_own_copies(c: Command) -> bool {
     }
 }
 
+/// Whether a command neither draws nor looks at memory, so that a clear before it can still wait.
+priv fn Command.leaves_targets(c: Command) -> bool {
+    match c {
+        .SetTargets { .. } | .SetViewport(_) | .SetScissor(_) | .SetProgram(_) | .SetComputeProgram(_) | .SetVertexLayout { .. } | .SetVertexBuffer { .. } | .SetIndexBuffer { .. }
+        | .SetUniform { .. } | .SetConstants { .. } | .SetStorage { .. } | .SetTexture { .. } | .SetTexels { .. } | .SetImage { .. } | .SetImageTexels { .. }
+        | .SetRaster(_) | .SetDepth(_) | .SetBlend { .. } | .ShareOwnTargets(_) | .Barrier | .ClearColor { .. } | .ClearDepth { .. } => true
+        _ => false
+    }
+}
+
 fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.d.scratch.clear()
     // If the last one was refused, nothing was written.
@@ -517,6 +531,7 @@ fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.few = .None
     g.covered.clear()
     g.no_copy = ""
+    if !c.leaves_targets() { g.do_small_clears()? }
     let clears = c is .ClearColor { .. } | .ClearDepth { .. }
     if clears || c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { if !g.is_on(clears)? { return } }
     if c is .Update { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .PresentPart { .. } | .Dispatch(_) | .DispatchIndirect { .. } { g.do_clears()? }
@@ -534,11 +549,11 @@ fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
         .ClearColor { target, value } => { g.clear_color(target, value)? }
         .ClearDepth { depth, stencil } => { g.clear_depth(depth, stencil)? }
         .Draw { shape, first, count, instances, .. } => {
-            if shape is .Triangles && count == 3 && instances == 1 { g.few = .Some(Few { first, base: 0, indexed: false, restart: false, shape }) }
+            if shape is .Triangles && (count == 3 || count == 6) && instances == 1 { g.few = .Some(Few { first, count, base: 0, indexed: false, restart: false, shape }) }
             g.draw(c)?
         }
         .DrawIndexed { shape, first, count, base, instances, restart, .. } => {
-            if shape is .Triangles && count == 3 && instances == 1 { g.few = .Some(Few { first, base, indexed: true, restart, shape }) }
+            if shape is .Triangles && (count == 3 || count == 6) && instances == 1 { g.few = .Some(Few { first, count, base, indexed: true, restart, shape }) }
             g.draw(c)?
         }
         .DrawIndirect { shape, at, draws, stride } => {
@@ -725,6 +740,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 
 /// Sends what is recorded. With `shown`, it waits for the window's image and signals that semaphore.
 fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } {
+    g.do_small_clears()?
     g.leave_pass()?
     let k = g.slot()
     if g.slots[k].uploading { g.upload_barrier(g.slots[k].uploads, false) }
@@ -885,6 +901,7 @@ fn Gpu.finish_landings(mut g: Gpu, span: Span, written: bool) needs { Native, Ti
 }
 
 fn Gpu.settle_images(mut g: Gpu, span: Span, own: Option<Texture>, replaced: bool = false) needs { Native, Tiling } fails { Error } {
+    if own is .None || !g.owes(own) { g.pay_for(span)? }
     if replaced {
         // What is only partly under the new contents is older than them, and may never be needed.
         if own is .Some(t) && g.known.lookup(t) is .Some(k) { g.give_up(k, g.ahead.clone()) }

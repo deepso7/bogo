@@ -1,13 +1,13 @@
 /// Proves that a draw paints every pixel of a target, so that what was there before doesn't matter. Such a draw
 /// is the same as one after a clear of the whole target, and a clear needs nothing moved (see `moves.blood`).
-/// The proof is for what post-processing does: one triangle over everything, with a vertex shader that hardly
+/// The proof is for what post-processing does: one triangle over everything or two that make a box, with a vertex shader that hardly
 /// changes its place. That shader runs here, on what the GPU has in its buffers. Whatever isn't understood, or
 /// isn't exact enough, is no proof.
 namespace gfx
 
-/// A draw of three vertices.
+/// A draw of one triangle, or of two.
 @derive(Copy)
-struct Few { first: u32, base: i32, indexed: bool, restart: bool, shape: Shape }
+struct Few { first: u32, count: u32, base: i32, indexed: bool, restart: bool, shape: Shape }
 
 /// What is known of a word in a shader.
 @derive(Copy)
@@ -403,8 +403,12 @@ fn only_colors(words: [u32]) -> bool {
     true
 }
 
-/// Whether a triangle covers the middle of every pixel of a target, which the viewport must hold.
-fn triangle_covers(corners: [Corner; 3], v: Viewport, r: Raster, width: u32, height: u32) -> bool {
+/// Whether a triangle covers the middle of every pixel of a target, which the viewport must hold, or two that
+/// have an edge in common. `numbers` says which corners are the same vertex.
+///
+/// For two, Vulkan has exactly one of them paint what lies on an edge with the same ends in both (Polygons, Basic
+/// Polygon Rasterization), so there is no gap. What is inside of the four other edges is in one of them.
+fn triangles_cover(corners: [Corner], numbers: [u64], v: Viewport, r: Raster, width: u32, height: u32) -> bool {
     let (left, top) = (v.x.to_f64(), v.y.to_f64())
     let (right, bottom) = (left + v.width.to_f64(), top + v.height.to_f64())
     let (w, h) = (width.to_f64(), height.to_f64())
@@ -412,8 +416,9 @@ fn triangle_covers(corners: [Corner; 3], v: Viewport, r: Raster, width: u32, hei
     if !(left <= 0.0 && right >= w && std.num.min(top, bottom) <= 0.0 && std.num.max(top, bottom) >= h) { return false }
     let most = 16384.0
     if !(left >= -most && right <= most && top >= -most && top <= most && bottom >= -most && bottom <= most) { return false }
-    let at: [(f64, f64); 3] = [(0.0, 0.0); 3]
-    for k in 0..3u64 {
+    let count = corners.len()
+    let at: [(f64, f64); 6] = [(0.0, 0.0); 6]
+    for k in 0..count {
         let c = corners[k]
         let low = c.w.0 - c.w.1
         if !(low > 0.001) { return false }
@@ -426,20 +431,41 @@ fn triangle_covers(corners: [Corner; 3], v: Viewport, r: Raster, width: u32, hei
         if !(off_x * size_of(right - left) * 0.5 <= MOST_OFF && off_y * size_of(bottom - top) * 0.5 <= MOST_OFF) { return false }
         at[k] = (left + (x + 1.0) * 0.5 * (right - left), top + (y + 1.0) * 0.5 * (bottom - top))
     }
-    // Positive if it goes clockwise on the screen, where y is down.
-    let area = (at[1].0 - at[0].0) * (at[2].1 - at[0].1) - (at[2].0 - at[0].0) * (at[1].1 - at[0].1)
-    if !(size_of(area) >= 1.0) { return false }
-    let front = area > 0.0 == r.front_clockwise
-    let seen = match r.cull {
-        .None => true
-        .Back => front
-        .Front => !front
-        .Both => false
+    // Each edge goes from a corner to the next one of its triangle.
+    let next: [u64; 6] = [1, 2, 0, 4, 5, 3]
+    let common = [false; 6]
+    if count == 6 {
+        let pairs = 0u64
+        for a in 0..3u64 {
+            for b in 3..6u64 {
+                // Triangles on both sides of an edge that go the same way around have it in opposite directions.
+                if numbers[a] != numbers[next[b]] || numbers[next[a]] != numbers[b] { continue }
+                pairs += 1
+                common[a] = true
+                common[b] = true
+            }
+        }
+        if pairs != 1 { return false }
     }
-    if !seen { return false }
-    let sign = if area > 0.0 { 1.0 } else { -1.0 }
-    for k in 0..3u64 {
-        let (a, b) = (at[k], at[(k + 1) % 3])
+    let sign = 0.0f64
+    for t in 0..count / 3 {
+        let (p, q, s) = (at[t * 3], at[t * 3 + 1], at[t * 3 + 2])
+        // Positive if it goes clockwise on the screen, where y is down.
+        let area = (q.0 - p.0) * (s.1 - p.1) - (s.0 - p.0) * (q.1 - p.1)
+        if !(size_of(area) >= 1.0) { return false }
+        let front = area > 0.0 == r.front_clockwise
+        let seen = match r.cull {
+            .None => true
+            .Back => front
+            .Front => !front
+            .Both => false
+        }
+        if !seen || area * sign < 0.0 { return false }
+        sign = if area > 0.0 { 1.0 } else { -1.0 }
+    }
+    for k in 0..count {
+        if common[k] { continue }
+        let (a, b) = (at[k], at[next[k]])
         let (x, y) = (b.0 - a.0, b.1 - a.1)
         let long = std.num.max(size_of(x), size_of(y))
         let middles: [(f64, f64)] = [(0.5, 0.5), (w - 0.5, 0.5), (0.5, h - 0.5), (w - 0.5, h - 0.5)]
@@ -472,37 +498,57 @@ fn Gpu.covered_targets(mut g: Gpu, program: u32, spans: [Span]) -> Vec<u64> need
         if !g.state.hides(k) && g.programs[program].always[k] && g.state.clear_colors[k].is_none() && g.can_replace(k, spans)? { out.push(k) }
     }
     if out.is_empty() { return out }
-    let .Some(corners) = g.corners(program, few) else { return [] }
-    // One of several levels is given up before all is ready, and the uniforms could still be copied again.
-    if !g.read_copies.is_empty() { out.retain({ k => g.state.colors[k].texture.levels == 1 }) }
+    let .Some((corners, numbers)) = g.corners(program, few) else { return [] }
+    // One of several pieces is given up before all is ready, and the uniforms could still be copied again.
+    if !g.read_copies.is_empty() { out.retain({ k => g.state.colors[k].texture.levels * g.state.colors[k].texture.layers == 1 }) }
     if out.is_empty() { return out }
     let (width, height) = g.state.size()
     let raster = Raster { clamp_depth: g.state.raster.clamp_depth && g.d.can.clamp_depth, ..g.state.raster }
-    if !triangle_covers(corners, g.state.viewport, raster, width, height) { return [] }
+    if !triangles_cover(corners, numbers, g.state.viewport, raster, width, height) { return [] }
     // If the draw is refused after all, it must be before anything is lost. After this, only a GPU that has run
     // out of something can refuse it.
-    if g.reads_a_target(spans)? || !g.can_bind(program)? { return [] }
+    if g.reads_a_target(program, spans)? || !g.can_bind(program)? { return [] }
     g.check_all_targets()?
     let _ = g.pipeline(g.pipeline_key(program, few.shape, few.restart))?
     out
 }
 
 /// Refuses a draw to targets that the GPU can't have, the depth included, before any of them changes.
-priv fn Gpu.check_all_targets(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+fn Gpu.check_all_targets(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     for k in 0..g.state.colors.len() { g.make_known(g.state.colors[k].texture)? }
     if g.state.depth is .Some(d) { g.make_known(d.texture)? }
     g.check_pass()?
 }
 
-/// Whether something the draw uses is in the memory of any of its targets, which may be refused.
-priv fn Gpu.reads_a_target(g: Gpu, spans: [Span]) -> bool needs { Tiling } fails { Error } {
+/// Whether something the draw uses is in the memory of any of its targets, which may be refused. A depth that it
+/// doesn't change can be a texture as well.
+priv fn Gpu.reads_a_target(g: Gpu, program: u32, spans: [Span]) -> bool needs { Tiling } fails { Error } {
     let targets = g.state.colors.clone()
-    if g.state.depth is .Some(d) { targets.push(d) }
+    if g.state.depth is .Some(d) && !g.only_looks_at(program, d, spans)? { targets.push(d) }
     for t in targets {
         let span = t.texture.span()?
         for s in spans { if s.overlaps(span) { return true } }
     }
     false
+}
+
+/// Whether all that the draw uses of the depth target's memory is that same depth, as a texture.
+priv fn Gpu.only_looks_at(g: Gpu, program: u32, d: Slice, spans: [Span]) -> bool needs { Tiling } fails { Error } {
+    if g.state.writes_depth() { return false }
+    let span = d.texture.span()?
+    let looks = 0u64
+    let stages: [Stage; 2] = [.Vertex, .Fragment]
+    for stage in stages {
+        for n in 0..g.programs[program].shaders[stage.set_index()].shader.textures.len() {
+            let slot = g.programs[program].shaders[stage.set_index()].shader.textures[n]
+            if slot.shape is .Buffer { continue }
+            let t = g.bound_texture(stage, slot)?.view_.texture
+            if !d.texture.is_plain(Texture { format: t.format.plain(), ..t }) { continue }
+            if !g.bound_range(stage, slot)?.has(d) { return false }
+            looks += 1
+        }
+    }
+    [s for s in spans if s.overlaps(span)].len() == looks
 }
 
 /// Refuses a draw whose slots don't fit its shaders, as `find_slots` does. Says no if it can't tell yet.
@@ -523,9 +569,11 @@ priv fn Gpu.can_bind(mut g: Gpu, program: u32) -> bool needs { Native, Tiling } 
 }
 
 /// Whether another image has something newer in a texture's memory.
-priv fn Gpu.has_newer(g: Gpu, t: Texture) -> bool needs { Tiling } fails { Error } {
+fn Gpu.has_newer(g: Gpu, t: Texture) -> bool needs { Tiling } fails { Error } {
     let span = t.span()?
     let own = g.known.lookup(Texture { format: t.format.plain(), ..t })
+    // Pieces that a move left for later are as good as in the other image.
+    if g.owes(.Some(t)) { return true }
     let newer = false
     for n in g.ahead { newer = if own == .Some(n) { false } else { newer || g.images[n].span.overlaps(span) } }
     newer
@@ -535,7 +583,7 @@ priv fn Gpu.has_newer(g: Gpu, t: Texture) -> bool needs { Tiling } fails { Error
 priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Native, Tiling } fails { Error } {
     let target = g.state.colors[k]
     let t = target.texture
-    if t.layers != 1 || t.depth != 1 || t.samples != 1 || !g.state.covers(target) { return false }
+    if t.depth != 1 || t.samples != 1 || !g.state.covers(target) { return false }
     let b = if k < g.state.blends.len() { g.state.blends[k] } else { Blend {} }
     let parts = t.format.all_parts()
     if b.on || b.write_mask & parts != parts { return false }
@@ -551,14 +599,14 @@ priv fn Gpu.can_replace(mut g: Gpu, k: u64, spans: [Span]) -> bool needs { Nativ
     true
 }
 
-/// Where the draw's three vertices go.
-priv fn Gpu.corners(mut g: Gpu, program: u32, few: Few) -> Option<[Corner; 3]> needs { Native } {
+/// Where the draw's vertices go, and their numbers.
+priv fn Gpu.corners(mut g: Gpu, program: u32, few: Few) -> Option<(Vec<Corner>, Vec<u64>)> needs { Native } {
     g.read_copies.clear()
     if g.programs[program].follow.is_empty() { return .None }
     let uniforms = g.known_uniforms(program)
-    let nowhere = (0.0f64, 0.0f64)
-    let out = [Corner { x: nowhere, y: nowhere, z: nowhere, w: nowhere }; 3]
-    for n in 0..3u32 {
+    let out: Vec<Corner> = []
+    let numbers: Vec<u64> = []
+    for n in 0..few.count {
         let .Some(vertex) = g.vertex_number(few, n) else { return .None }
         let inputs: Vec<(u32, [Known; 4])> = []
         for a in g.state.attributes { inputs.push((a.location, g.attribute(a, vertex))) }
@@ -567,9 +615,10 @@ priv fn Gpu.corners(mut g: Gpu, program: u32, few: Few) -> Option<[Corner; 3]> n
         let .Some(y) = p[1].float() else { return .None }
         let .Some(z) = p[2].float() else { return .None }
         let .Some(w) = p[3].float() else { return .None }
-        out[n.to_u64()] = Corner { x, y, z, w }
+        out.push(Corner { x, y, z, w })
+        numbers.push(vertex)
     }
-    .Some(out)
+    .Some((out, numbers))
 }
 
 /// What the uniforms are that the position depends on, if that is sure. The GPU never reads the guest's memory for
@@ -781,8 +830,11 @@ priv fn Gpu.fill_piece(mut g: Gpu, k: u64, p: ImagePiece, first: u32) needs { Na
     let commands = g.commands()
     g.use_image(commands, k, p.range(), COPIED_TO)
     let value = g.d.scratch.put([first, 0, 0, 0])
+    let stored = g.images[k].format
     let range = g.d.scratch.put(vk.ImageSubresourceRange {
-        aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, base_mip_level: p.level, level_count: 1, base_array_layer: p.layer, layer_count: 1
+        aspect_mask: aspects(stored), base_mip_level: p.level, level_count: 1, base_array_layer: p.layer, layer_count: 1
     })
-    g.d.f.cmd_clear_color_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range)
+    if stored.is_depth() { g.d.f.cmd_clear_depth_stencil_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range) } else {
+        g.d.f.cmd_clear_color_image(commands, g.images[k].handle, COPIED_TO.layout, value, 1, range)
+    }
 }

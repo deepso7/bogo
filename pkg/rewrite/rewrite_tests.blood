@@ -852,3 +852,49 @@ test "the entry points of the enter routine are where the constants say" {
         assert code.len() == rewrite.ENTER_LEAVE + 12
     }
 }
+
+test "a load-exclusive orders what follows it, as programs for the Switch rely on" {
+    // A lock: ldxr w10, [x8]; cbnz w10, .-4; stxr w10, w9, [x8]; cbnz w10, .-12; ldr w11, [x1]; ret
+    let lock: [u32; 6] = [0x885F_7D0A, 0x35FF_FFEA, 0x880A_7D09, 0x35FF_FFAA, 0xB940_002B, RET]
+    let m = module(lock)
+    let r = rewrite.rewrite(m, options(.Android))?
+    rewrite.verify(m, r, options(r.target))?
+    // ldaxr, in the same place, and nothing else.
+    assert r.sites.is_empty() && words_of(r.bytes, 0, 6) == [0x885F_FD0A, 0x35FF_FFEA, 0x880A_7D09, 0x35FF_FFAA, 0xB940_002B, RET]
+    // Left as it was, it is noticed, and so is any other change to it.
+    put(mut r.bytes, 0, lock[0])
+    assert damage(m, r) == "a load-exclusive doesn't order what follows it"
+    put(mut r.bytes, 0, 0x885F_FD2A)
+    assert damage(m, r) == "a word outside the site list changed"
+
+    // Pairs, bytes, and those that are ordered already: ldxp x5, x6, [x0]; stxp w7, x5, x6, [x0]; ldxrb w5, [x0]; stxrb w6, w5, [x0]
+    let m = module([0xC87F_1805, 0xC827_1805, 0x085F_7C05, 0x0806_7C05, 0xC85F_FC05, STXR_W6_X5_X0, RET])
+    let r = rewrite.rewrite(m, options(.Android))?
+    rewrite.verify(m, r, options(r.target))?
+    assert words_of(r.bytes, 0, 6) == [0xC87F_9805, 0xC827_1805, 0x085F_FC05, 0x0806_7C05, 0xC85F_FC05, STXR_W6_X5_X0]
+
+    // Compare and swap, where one way out has no store, on 32 and 16 bits:
+    // ldxr w9, [x8]; cmp w9, w1; b.ne 2f; stxr w10, w2, [x8]; cbnz w10, .-16; ret; 2: clrex; ret
+    let cas: [u32; 8] = [0x885F_7D09, 0x6B01_013F, 0x5400_0081, 0x880A_7D02, 0x35FF_FF8A, RET, 0xD503_3F5F, RET]
+    for size in [0u32, 0xC000_0000] {
+        let words = [cas[n] ^ (if n == 0 || n == 3 { size } else { 0 }) for n in 0..8u64]
+        let m = module(words)
+        let r = rewrite.rewrite(m, options(.Android))?
+        rewrite.verify(m, r, options(r.target))?
+        words[0] |= 0x8000
+        assert r.sites.is_empty() && words_of(r.bytes, 0, 8) == words
+    }
+
+    // Without a store it isn't a lock, and may not even be code.
+    let m = module([LDXR_X5_X0, RET])
+    assert rewrite.rewrite(m, options(.Android))?.bytes == m.bytes
+}
+
+test "the copy of a sequence is ordered too" {
+    // ldxr x18, [x0]; add x18, x18, #1; stxr w2, x18, [x0]; ret
+    let m = module([0xC85F_7C12, ADD_X18, 0xC802_7C12, RET])
+    let r = rewrite.rewrite(m, options(.Android))?
+    rewrite.verify(m, r, options(r.target))?
+    let loads = [w for w in words_of(r.code, 0, r.code.len() / 4) if a64.decode(w).op == .LoadExclusive]
+    assert loads == [a64.rename(LDAXR_X18_X0, 18, 16)]
+}

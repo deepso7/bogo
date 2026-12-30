@@ -37,7 +37,7 @@ priv fn target_of(at: u64, delta: i64) -> u64 fails { Unsound } {
     to.to_u64()
 }
 
-/// The words that differ are exactly the listed sites, and each is a `b` to its stub.
+/// The words that differ are exactly the listed sites, each a `b` to its stub, and load-exclusives that got an order.
 priv fn check_changes(m: image.Module, r: image.Rewritten, code: [image.Span]) fails { Unsound } {
     let next: u64 = 0
     let at: u64 = 0
@@ -49,6 +49,7 @@ priv fn check_changes(m: image.Module, r: image.Rewritten, code: [image.Span]) f
         }
         for word_start in [at, at + 4] {
             if equal_word(m.bytes, r.bytes, word_start) { continue }
+            if word_start + 4 <= m.bytes.len() && is_code(code, word_start) && word_at(r.bytes, word_start) == ordered(word_at(m.bytes, word_start)) { continue }
             if next == r.sites.len() || r.sites[next].at != word_start { fail Unsound { at: word_start, what: "a word outside the site list changed" } }
             next += 1
         }
@@ -272,7 +273,8 @@ priv fn same_effect(r: image.Rewritten, was: u32, old: u64, now: u32, new: u64, 
             let into_slot = (now & 0xFFFF_FC00) == a64.str_x(0, 0, image.BLOCK_TPIDR) && h.regs[a64.field(now, 5)] == BLOCK
             return if into_slot && h.regs[d] == (if from == 31 { ZERO } else { from.to_u8() }) { 4 } else { 0 }
         }
-        _ => return if renamed_only(was, now, mut h) { 4 } else { 0 }
+        // `check_window` says which load-exclusives must be ordered.
+        _ => return if renamed_only(ordered(was), ordered(now), mut h) { 4 } else { 0 }
     }
     if size == 0 || (a64.field(was, 0) != 18 && a64.field(was, 0) != d) { return 0 }
     h.wrote(a64.field(was, 0), d)
@@ -389,7 +391,7 @@ priv fn check_imports(m: image.Module, r: image.Rewritten, gate: u64) fails { Un
     if next != r.imports.len() { fail Unsound { at: 0, what: "an import has no symbol" } }
 }
 
-/// No generated code between a load-exclusive and a store-exclusive touches memory.
+/// No generated code between a load-exclusive and a store-exclusive touches memory, and the load has acquire.
 priv fn check_windows(r: image.Rewritten, code: [image.Span]) fails { Unsound } {
     for s in code {
         let at = s.from
@@ -432,6 +434,7 @@ priv fn check_window(r: image.Rewritten, load: u64) fails { Unsound } {
         }
         i += 1
     }
+    if !ends.is_empty() && ordered(new_word(r, load)?) != new_word(r, load)? { fail Unsound { at: load, what: "a load-exclusive doesn't order what follows it" } }
     // Back from each store: everything found this way lies inside a sequence.
     let j: u64 = 0
     while j < ends.len() {

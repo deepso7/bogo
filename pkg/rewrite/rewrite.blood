@@ -1,5 +1,6 @@
 /// Static rewriting of one module: every instruction Android can't run as it stands becomes a
-/// branch to a stub in generated code. Nothing in the module moves.
+/// branch to a stub in generated code, and load-exclusives get an order (see exclusive.blood). Nothing in
+/// the module moves.
 namespace rewrite
 
 @derive(Copy, Eq, Show)
@@ -111,12 +112,13 @@ priv fn attempt(m: image.Module, options: Options) -> (image.Rewritten, Vec<Refu
     let text = Text { code: code.clone(), branches: Branches { first: [], from: [] } }
     if !scan.store_exclusives.is_empty() || !scan.jumps.is_empty() { text.branches = index_branches(m.bytes, code, m.text.to) }
     let copies: Vec<Window> = []
+    let loads: Vec<u64> = []
     let plans = Plans { plans: Map.new(), refused: [], targets: [], tables: [] }
     if !scan.store_exclusives.is_empty() || !scan.jumps.is_empty() {
         let flow = find_flow(m, move text)
         loop {
             let unproven: Vec<Refusal> = []
-            copies = exclusive_copies(m, flow, scan, mut unproven)?
+            copies = exclusive_copies(m, flow, scan, mut loads, mut unproven)?
             plans = plan_jumps(m, flow, scan.jumps)
             solve_around(m, flow, copies, mut plans)
             // Only now is every table known. If one leads to filler, what was proven without it is void.
@@ -163,8 +165,12 @@ priv fn attempt(m: image.Module, options: Options) -> (image.Rewritten, Vec<Refu
     let changed: Vec<u64> = [s.at for s in sites]
     note_loaded_words(mut refused, changed, scan.literals)
     note_loaded_words(mut refused, changed, plans.tables)
+    loads.sort_u64()
+    note_loaded_words(mut refused, loads, scan.literals)
+    note_loaded_words(mut refused, loads, plans.tables)
 
     let bytes = std.bytes.Bytes.from_vec(m.bytes.clone())
+    for at in loads { bytes.put_u32_le(at, ordered(word_at(m.bytes, at))) }
     for s in sites {
         o.site = s.at
         let w = branch(o, s.at, s.stub) catch { e => {

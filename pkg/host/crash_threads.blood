@@ -191,21 +191,22 @@ priv fn copy_frame(room: u64, frame: u64, pipe: [i32; 2]) -> bool needs { C } {
 }
 
 /// Adds what is known to the report. Each thread's lines are written at once, because this may not get
-/// to its end.
+/// to its end. What they wait for comes last: the system has to be asked for it.
 priv fn tell_threads(h: Host, answers: u64) needs { Native } {
     write_report(h.report, "where the program's threads were at the crash:")
-    let waits = waits_of_threads(h, answers)
     for i in 0..MAX_THREADS {
         let a = at<Answer>(answers + i * ANSWER_SIZE).read()
-        if a.id != 0 { write_report(h.report, thread_lines(h, i, a, thread_name(a.id), waits[i])) }
+        if a.id != 0 { write_report(h.report, thread_lines(h, i, a, thread_name(a.id))) }
     }
+    write_report(h.report, waits_of_threads(h, answers))
 }
 
-priv fn thread_lines(h: Host, i: u64, a: Answer, name: str, wait: str) -> str needs { C, std.Unsafe } {
-    let who = "guest thread $i ($name)"
+priv fn thread_lines(h: Host, i: u64, a: Answer, name: str) -> str needs { C, std.Unsafe } {
+    // It has no name any more if it has ended since.
+    let who = if name.is_empty() { "guest thread $i" } else { "guest thread $i ($name)" }
     if a.state == CRASHED { return "$who crashed, see above" }
-    if a.state == SILENT { return "$who didn't answer within $ANSWER_MS ms${if wait.is_empty() { "" } else { ", and $wait" }}" }
-    let out = "$who ${if a.state == IN_PROGRAM { "runs" } else if wait.is_empty() { "is in the host" } else { wait }}\n"
+    if a.state == SILENT { return "$who didn't answer within $ANSWER_MS ms" }
+    let out = "$who ${if a.state == IN_PROGRAM { "runs" } else { "is in the host" }}\n"
     if a.state == IN_PROGRAM { out.push("  at ${describe(h, a.pc)}${after_function(h, a.pc)}\n") } else {
         out.push("  at ${describe(h, a.pc)}\n")
         if a.place != 0 { out.push("  in a host call from ${describe(h, a.place)}${after_function(h, a.place)}\n") }
@@ -220,19 +221,19 @@ priv fn thread_lines(h: Host, i: u64, a: Answer, name: str, wait: str) -> str ne
     out
 }
 
-/// What each thread waits for in the system. The threads have gone on since, but one that waits mostly
-/// still does. Nothing if somebody keeps the lock, such as the thread that crashed.
-priv fn waits_of_threads(h: Host, answers: u64) -> Vec<str> needs { Native } {
-    let out: Vec<str> = []
-    let locked = h.system.waiting != 0 && lock_within(h.lock, ANSWER_MS)
-    let text = if locked { allocate(WAIT_TEXT) ?? 0 } else { 0 }
+/// What the threads wait for in the system. They have gone on since, but one that waits mostly still does.
+priv fn waits_of_threads(h: Host, answers: u64) -> str needs { Native } {
+    let text = allocate(WAIT_TEXT) ?? 0
+    // Somebody may keep the lock, such as the thread that crashed.
+    if text == 0 || h.system.waiting == 0 || !lock_within(h.lock, ANSWER_MS) { return "what they waited for isn't known" }
+    let out: str = "what they waited for just after it:\n"
     for i in 0..MAX_THREADS {
         let a = at<Answer>(answers + i * ANSWER_SIZE).read()
-        if text == 0 || a.id == 0 || a.state != IN_HOST && a.state != SILENT { out.push("") } else {
-            out.push(std.text.from_utf8_lossy(read_bytes(text, std.num.min(Call.call(h.system.waiting, h.system.data, i, text), WAIT_TEXT))))
-        }
+        if a.id == 0 || a.state != IN_HOST && a.state != SILENT { continue }
+        let size = Call.call(h.system.waiting, h.system.data, i, text)
+        if size > 0 { out.push("  guest thread $i ${std.text.from_utf8_lossy(read_bytes(text, std.num.min(size, WAIT_TEXT)))}\n") }
     }
-    if locked { let _ = C.mutex_unlock(h.lock) } else { write_report(h.report, "what they waited for isn't known: the system's lock is taken") }
+    let _ = C.mutex_unlock(h.lock)
     out
 }
 

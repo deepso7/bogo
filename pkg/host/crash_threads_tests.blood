@@ -21,28 +21,29 @@ test "a stack is read as far as it goes, and never crashes the reader" {
         let answers = new_answers()?
         let room = frame_room(answers)
         let pipe = test_pipe()
+        let block = h.slots
         // Twelve frame records, each 32 bytes above the one before. The last leads out of the module.
         let stack = allocate(image.HOST_PAGE)?
         for i in 0..12u64 {
             at<u64>(stack + i * 32).write(stack + i * 32 + 32)
             at<u64>(stack + i * 32).write_at(1, if i == 11 { 0x10 } else { 0x10_0101 + i })
         }
-        let new = Answer { id: 1, unused: 0, frame: stack, back: 0x10_0100, pc: 0x10_0050, state: SILENT, place: 0, count: 0, callers: [0; 8] }
+        let new = Answer { id: 1, unused: 0, frame: stack, back: 0x10_0100, pc: 0x10_0050, sp: 0, state: SILENT, place: 0, count: 0, callers: [0; 8] }
         at<Answer>(answers).write(new)
-        read_stack(h, answers, 0, room, pipe)
+        read_stack(h, answers, block, room, pipe)
         let a = at<Answer>(answers).read()
         assert a.state == IN_PROGRAM && a.place == 0x10_0050 && a.count == 12
         assert [c - 0x10_0100 for c in a.callers] == [0, 1, 2, 3, 4, 5, 10, 11]
         // No memory there, not aligned, and none at all.
         for frame in [0x1230u64, stack + 4, 0, std.u64.MAX - 7] {
             at<Answer>(answers).write(Answer { frame, ..new })
-            read_stack(h, answers, 0, room, pipe)
+            read_stack(h, answers, block, room, pipe)
             assert at<Answer>(answers).read().count == 1
         }
         // A record that leads to itself.
         at<u64>(stack).write(stack)
         at<Answer>(answers).write(new)
-        read_stack(h, answers, 0, room, pipe)
+        read_stack(h, answers, block, room, pipe)
         assert at<Answer>(answers).read().count == 1
         // In the host, the registers of the call to it count.
         let context = allocate(image.HOST_PAGE)?
@@ -50,10 +51,23 @@ test "a stack is read as far as it goes, and never crashes the reader" {
         x.pc = 0x10_0200
         x.x[30] = 0x10_0300
         at<image.Context>(context).write(x)
-        at<Answer>(answers).write(Answer { pc: 0x10, ..new })
-        read_stack(h, answers, context, room, pipe)
+        at<Guest>(block + SLOT_GUEST).write(Guest { host: 0, block, index: 0, depth: 0, leaving: 0, context, is_first: 0, stack_top: 0 })
+        let host_sp = at<u64>(block + image.BLOCK_HOST_SP.to_u64())
+        host_sp.write(context + rewrite.GATE_FRAME.to_u64())
+        let in_host = Answer { pc: 0x10, sp: context - 0x40, ..new }
+        at<Answer>(answers).write(in_host)
+        read_stack(h, answers, block, room, pipe)
         let a = at<Answer>(answers).read()
         assert a.state == IN_HOST && a.pc == 0x10 && a.place == 0x10_0200 && a.count == 1 && a.callers[0] == 0x10_0300
+        // Only while that call goes on: not when its part of the stack is free, nor in or after a call from
+        // the host to the program, nor when the thread ends.
+        for (sp, now) in [(context + 0x10, host_sp.read()), (context - 0x40, context - 0x400), (context - 0x40, context + 0x1000), (context - 0x40, 0)] {
+            host_sp.write(now)
+            at<Answer>(answers).write(Answer { sp, ..in_host })
+            read_stack(h, answers, block, room, pipe)
+            let a = at<Answer>(answers).read()
+            assert a.state == IN_HOST && a.place == 0 && a.count == 0
+        }
     } }
 }
 
@@ -61,7 +75,7 @@ test "a thread that is asked answers for itself alone" {
     provide { std.Unsafe, C, Entry } { provide { Call } {
         let answers = new_answers()?
         let state = allocate(image.HOST_PAGE)?
-        for (word, value) in [(STATE_X0 + 29, 7u64), (STATE_X0 + 30, 8), (STATE_PC, 9)] { at<u64>(state).write_at(word, value) }
+        for (word, value) in [(STATE_X0 + 29, 7u64), (STATE_X0 + 30, 8), (STATE_PC, 9), (STATE_SP, 10)] { at<u64>(state).write_at(word, value) }
         for i in 0..2u64 { for s in [GIVEN, GO_ON] { let _ = C.sem_init(answers + i * ANSWER_SIZE + s, 0, 0) } }
         at<i32>(answers).write(C.gettid() + 1)
         let _ = Call.call4(Entry.on_question().raw(), ASK.to_u64(), 0, state, answers)
@@ -71,7 +85,7 @@ test "a thread that is asked answers for itself alone" {
         stop_asking(answers)
         let _ = Call.call4(Entry.on_question().raw(), ASK.to_u64(), 0, state, answers)
         let a = at<Answer>(answers + ANSWER_SIZE).read()
-        assert C.sem_trywait(answers + ANSWER_SIZE + GIVEN) == 0 && (a.frame, a.back, a.pc) == (7, 8, 9)
+        assert C.sem_trywait(answers + ANSWER_SIZE + GIVEN) == 0 && (a.frame, a.back, a.pc, a.sp) == (7, 8, 9, 10)
         // If nobody lets it, it goes on by itself.
         let before = monotonic()
         let _ = Call.call4(Entry.on_question().raw(), ASK.to_u64(), 0, state, answers)
@@ -82,7 +96,7 @@ test "a thread that is asked answers for itself alone" {
 test "a thread's lines say where it is, and what isn't known" {
     provide { std.Unsafe, C, Entry } { provide { Call } {
         let h = host_with_module()?
-        let a = Answer { id: 1, unused: 0, frame: 0, back: 0, pc: 0x10_0050, state: IN_PROGRAM, place: 0x10_0050, count: 1, callers: [0x10_0104; 8] }
+        let a = Answer { id: 1, unused: 0, frame: 0, back: 0, pc: 0x10_0050, sp: 0, state: IN_PROGRAM, place: 0x10_0050, count: 1, callers: [0x10_0104; 8] }
         assert thread_lines(h, 3, a, "bogo guest 3", "") == "guest thread 3 (bogo guest 3) runs\n  at main+0x50 (original code)\n  called by main+0x100 (original code)\n"
         assert thread_lines(h, 3, Answer { count: 11, ..a }, "x", "").contains("  and 3 more, up to\n  called by")
         let waits = thread_lines(h, 3, Answer { state: IN_HOST, pc: 0x10, ..a }, "x", "waits for the lock")

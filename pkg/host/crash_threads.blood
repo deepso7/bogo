@@ -28,10 +28,11 @@ priv struct Answer {
     /// Linux's number of the thread, or 0 if there is none.
     id: i32
     unused: u32
-    // The thread that is asked writes these three.
+    // The thread that is asked writes these four.
     frame: u64
     back: u64
     pc: u64
+    sp: u64
     // The rest is for the thread that asks.
     state: u64
     /// Where the program is: `pc`, or if that is in the host, where it called it.
@@ -83,7 +84,7 @@ priv fn on_question(signal: i32, _info: u64, state: MachineState, answers: u64) 
         let id: [i32; 1] = [0]
         let _ = C.copy_id(mut id, a, 4)
         if id[0] != me { continue }
-        let _ = C.copy_words(a + 8, [state.words[STATE_X0 + 29], state.words[STATE_X0 + 30], state.words[STATE_PC]], 24)
+        let _ = C.copy_words(a + 8, [state.words[STATE_X0 + 29], state.words[STATE_X0 + 30], state.words[STATE_PC], state.words[STATE_SP]], 32)
         let _ = C.sem_post(a + GIVEN)
         for _ in 0..STAND_STILL_MS {
             if C.sem_trywait(a + GO_ON) == 0 { return }
@@ -102,7 +103,7 @@ priv fn ask_threads(h: Host, answers: u64, me: i32, bionic: bool, entry: u64) ->
         for semaphore in 0..2u64 { let _ = C.sem_init(a + GIVEN + semaphore * (GO_ON - GIVEN), 0, 0) }
         // Without the lock: a number that is out of date gets no answer.
         let id = at<LinuxThread>(h.threads).read_at(i).id
-        at<Answer>(a).write(Answer { id, unused: 0, frame: 0, back: 0, pc: 0, state: if id == me { CRASHED } else { SILENT }, place: 0, count: 0, callers: [0; 8] })
+        at<Answer>(a).write(Answer { id, unused: 0, frame: 0, back: 0, pc: 0, sp: 0, state: if id == me { CRASHED } else { SILENT }, place: 0, count: 0, callers: [0; 8] })
     }
     for i in 0..MAX_THREADS {
         let a = answers + i * ANSWER_SIZE
@@ -119,7 +120,7 @@ priv fn ask_threads(h: Host, answers: u64, me: i32, bionic: bool, entry: u64) ->
             let _ = C.nanosleep([0, 100_000], 0)
             given = C.sem_trywait(a + GIVEN) == 0
         }
-        if given { read_stack(h, a, at<Guest>(h.slots + i * SLOT_SIZE + SLOT_GUEST).read().context, frame_room(answers), pipe) }
+        if given { read_stack(h, a, h.slots + i * SLOT_SIZE, frame_room(answers), pipe) }
     }
     true
 }
@@ -129,20 +130,20 @@ priv fn stop_asking(answers: u64) needs { C, std.Unsafe } {
     for i in 0..MAX_THREADS { if at<i32>(answers + i * ANSWER_SIZE).read() != 0 { let _ = C.sem_post(answers + i * ANSWER_SIZE + GO_ON) } }
 }
 
-/// Notes where the thread of the answer at `a` is and what called it. `context` is where its registers
-/// were saved when it last called the host.
-priv fn read_stack(h: Host, a: u64, context: u64, room: u64, pipe: [i32; 2]) needs { Native } {
+/// Notes where the thread of the answer at `a` is and what called it. `block` is its
+/// thread block.
+priv fn read_stack(h: Host, a: u64, block: u64, room: u64, pipe: [i32; 2]) needs { Native } {
     let n = at<Answer>(a).read()
     n.state = if module_at(h, n.pc) is .None { IN_HOST } else { IN_PROGRAM }
     n.place = n.pc
     if n.state == IN_HOST {
         n.place = 0
-        if context != 0 {
+        if registers_of_call(block, n.sp) is .Some(context) {
             let x = at<u64>(context)
             n.place = x.read_at((image.CTX_PC / 8).to_u64())
             n.frame = x.read_at(29)
             n.back = x.read_at(30)
-        }
+        } else { n.back = 0 }
     }
     let (frame, back) = (n.frame, n.back)
     n.count = 0
@@ -160,6 +161,15 @@ priv fn read_stack(h: Host, a: u64, context: u64, room: u64, pipe: [i32; 2]) nee
         frame = next
     }
     at<Answer>(a).write(n)
+}
+
+/// Where a thread that is in the host saved its registers as it called it, if that call isn't over. The
+/// host's stack begins at the context then, and the gate puts the context of a call at only one place.
+/// After it, or between two, `Guest.context` still leads to an earlier one.
+priv fn registers_of_call(block: u64, sp: u64) -> Option<u64> needs { std.Unsafe } {
+    let context = at<Guest>(block + SLOT_GUEST).read().context
+    let host_sp = at<u64>(block + image.BLOCK_HOST_SP.to_u64()).read()
+    if context != 0 && context + rewrite.GATE_FRAME.to_u64() == host_sp && sp <= context { .Some(context) } else { .None }
 }
 
 /// Copies the frame record at `frame` through a pipe: Linux answers with an error where a load would

@@ -2,6 +2,7 @@
 // what the host should say about each.
 #define MEMORY_FUNCTIONS
 #include "calls.h"
+#include "locks.h"
 
 static u8 stack[4096] __attribute__((aligned(16)));
 
@@ -27,7 +28,57 @@ static u64 calls_itself(u64 value) { return bogo_host_call(calls_itself, value +
 
 static void crashes(void *argument) { *(volatile u32 *)argument = 1; }
 
-HIDDEN int fixture_entry(void) {
+// Threads for the report of a crash to find, each at something else.
+static u8 stacks[4][4096] __attribute__((aligned(16)));
+static volatile u32 ready;
+static u32 taken;
+
+static NOINLINE u64 loops(volatile u64 *value) {
+    add_to((u32 *)&ready, 1);
+    while (*value) __asm__ volatile("" : : : "memory");
+    return 1;
+}
+
+static void runs(void *argument) {
+    (void)argument;
+    volatile u64 here = 1;
+    here = loops(&here) + 1;
+}
+
+static void waits_for_lock(void *argument) {
+    add_to((u32 *)&ready, 1);
+    lock(&taken, *(u32 *)argument);
+}
+
+static void answers_nobody(void *argument) {
+    bogo_host_spoil(0);
+    runs(argument);
+}
+
+// Its frame record is nowhere.
+static void has_no_frames(void *argument) {
+    (void)argument;
+    add_to((u32 *)&ready, 1);
+    __asm__ volatile("mov x29, #0x1230\n adr x30, 1f\n 1: b 1b\n" : : : "x30", "memory");
+}
+
+static int crashes_among_threads(u64 spoiled, u32 self) {
+    void (*const entries[])(void *) = {runs, waits_for_lock, answers_nobody, has_no_frames};
+    static u32 handles[4];
+    taken = self;
+    for (u32 i = 0; i < 4; i++) {
+        if (call_create_thread(&handles[i], entries[i], &handles[i], stacks[i] + sizeof stacks[i], 44, 1)) return 0;
+        if (call_start_thread(handles[i], 0, 0, 0)) return 0;
+    }
+    while (ready < 4) call_sleep(MILLISECOND, 0, 0, 0);
+    call_sleep(100 * MILLISECOND, 0, 0, 0);
+    if (spoiled) bogo_host_spoil(spoiled);
+    crashes((void *)0x30);
+    return 0;
+}
+
+HIDDEN int fixture_entry(u64 zero, u32 self) {
+    (void)zero;
     u64 r[6] = {0};
     volatile u64 value = 1;
     switch (bogo_host_argument()) {
@@ -52,6 +103,7 @@ HIDDEN int fixture_entry(void) {
         break;
     // A notification for a debugger isn't an end.
     case 13: call_break(0x80000003, 0, 0, 0); return 13;
+    case 14: case 15: case 16: crashes_among_threads(bogo_host_argument() - 14, self); break;
     }
     return 99;
 }

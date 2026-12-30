@@ -264,11 +264,35 @@ test_endings() {
 11|71|crash: invalid memory access (signal 11) at address 0x123450*in a host call from main+0x* (generated code: the call to bogo_host_call)*result: crashed: *
 12|71|crash: invalid memory access (signal 11) at address 0x0*guest thread 1*result: crashed: *
 13|13|result: returned 13
+14|71|crash: invalid memory access (signal 11) at address 0x30*in main+0x* (original code)*guest thread 0,*result: crashed: invalid memory access at main+0x*
+15|71|crash: invalid memory access (signal 11) at address 0x30*in main+0x* (original code)*guest thread 0,*result: crashed: invalid memory access at main+0x*
+16|71|crash: invalid memory access (signal 11) at address 0x30*in main+0x* (original code)*guest thread 0,*result: crashed: invalid memory access at main+0x*
 TABLE
 }
 
 # Leaves in $output what the last run in qemu or the app left in its report.
 read_report() { if [ "$1" = qemu ]; then output=$(cat "$WORK/files/report.txt"); else output=$(on_device "cat $app_files/report.txt"); fi; }
+
+# What the report of a crash says about the other threads: one runs, one waits for a lock, one gets no
+# signals, and one has a wrong frame pointer. The rest must be there even if finding that out crashes.
+test_crash_report() {
+    whole="crash: invalid memory access*result: crashed: *" at="  at main+0x* (original code)*  called by main+0x"
+    said="$whole*where the program's threads were at the crash:*guest thread 0 (bogo guest 0) crashed, see above*guest thread 1 (bogo guest 1) runs*$at*guest thread 2 (bogo guest 2) waits for the lock at 0x*, which thread 0 has*  in a host call from main+0x*guest thread 3 (bogo guest 3) didn't answer within 500 ms*guest thread 4 (bogo guest 4) runs*$at"
+    expect "$1" endings 14 71 '*result: crashed: *' && wait_for_report "$1" "$said" || true
+    # The list of threads is lost, and then the function that says what they wait for.
+    expect "$1" endings 15 71 '*result: crashed: *' && wait_for_report "$1" "$whole*threads were at the crash isn't known" || true
+    expect "$1" endings 16 71 '*result: crashed: *' && wait_for_report "$1" "$whole" || true
+}
+
+# The end of a report is written after the result that ends a run in the app.
+wait_for_report() {
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        read_report "$1"
+        case $output in *$2*) return ;; esac
+        sleep 0.5
+    done
+    fail "$1 report: a crash among threads" "$output"
+}
 
 # What the report of a run must say, and that nothing the program printed is in it.
 test_report() {
@@ -285,6 +309,7 @@ test_report() {
     expect "$1" endings 11 71 '*result: crashed: *' || return 0
     read_report "$1"
     case $output in *"last calls of guest thread 0:"*"  bogo_host_call"*"crash: invalid memory access"*"which returns to main+0x"*"result: crashed: "*) ;; *) fail "$1 report: a crash" "$output" ;; esac
+    test_crash_report "$1"
     [ "$failures" != "$before" ] || echo "$1: the reports are complete"
 }
 

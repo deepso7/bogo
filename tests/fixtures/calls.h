@@ -190,6 +190,7 @@ u64 bogo_host_call(u64 (*callback)(u64), u64 value);
 u64 bogo_host_argument(void);
 u64 bogo_host_print(const char *text, u64 size);
 u64 bogo_host_time(void);
+u64 bogo_host_spoil(u64 what);
 s64 bogo_file_open(const char *name, u64 size, u64 writable);
 s64 bogo_file_size(s64 file);
 s64 bogo_file_read(s64 file, u64 offset, void *to, u64 size);

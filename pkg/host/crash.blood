@@ -30,7 +30,21 @@ priv struct Crash {
     address: u64
     /// x0 to x30, sp and pc.
     registers: [u64; 33]
+    /// How far the report is; see below.
+    stage: u64
+    /// What the other threads answer, and the address of their signal handler; see crash_threads.blood.
+    answers: u64
+    on_question: u64
+    bionic: u64
 }
+
+// Each stage may crash too, and must not cost the report what the one before it or after it says.
+priv const NOT_STARTED: u64 = 0
+/// Asking the other threads. After a crash the report goes on without them.
+priv const ASKING: u64 = 1
+priv const TELLING: u64 = 2
+/// All that matters is written. After a crash or a few seconds the process just ends.
+priv const ADDING: u64 = 3
 
 priv const SA_SIGINFO_ONSTACK: u64 = 0x0800_0004
 priv const CRASH_STACK: u64 = 0x4_0000
@@ -44,6 +58,12 @@ priv const SIGNALS: [(i32, str); 7] = [
 priv fn on_signal(signal: i32, info: SignalInfo, mut state: MachineState, mut crash: Crash) needs { C } {
     if C.mutex_trylock(crash.lock) != 0 {
         if crash.thread == C.gettid() {
+            if crash.stage == ASKING {
+                crash.stage = TELLING
+                return_to_report(mut state, crash)
+                return
+            }
+            if crash.stage == ADDING { C.exit_now(EXIT_CRASHED) }
             let _ = C.write(1, b"result: crashed again while reporting a crash\n")
             C.exit_now(EXIT_CRASHED)
         }
@@ -53,6 +73,11 @@ priv fn on_signal(signal: i32, info: SignalInfo, mut state: MachineState, mut cr
     crash.signal = signal
     crash.address = info.address
     for i in 0..33u64 { crash.registers[i] = state.words[STATE_X0 + i] }
+    return_to_report(mut state, crash)
+}
+
+@inline
+priv fn return_to_report(mut state: MachineState, crash: Crash) {
     state.words[STATE_X0] = crash.at
     state.words[STATE_SP] = crash.stack_top
     state.words[STATE_PC] = crash.report
@@ -62,25 +87,27 @@ priv fn install_crash_handler(host_at: u64, bionic: bool) needs { C, Entry, std.
     let page = allocate(image.HOST_PAGE)?
     let lock = page + image.HOST_PAGE / 2
     let _ = C.mutex_init(lock, 0)
+    let answers = new_answers()?
     at<Crash>(page).write(Crash {
         at: page, host: host_at, lock, stack_top: allocate(CRASH_STACK)? + CRASH_STACK, report: Entry.report_crash().raw(),
-        thread: 0, signal: 0, address: 0, registers: [0; 33],
+        thread: 0, signal: 0, address: 0, registers: [0; 33], stage: NOT_STARTED
+        answers, on_question: install_signal_entry(Entry.on_question().raw(), answers)?, bionic: if bionic { 1 } else { 0 }
     })
     let entry = install_signal_entry(Entry.on_signal().raw(), page)?
     for (signal, _) in SIGNALS {
-        if C.sigaction(signal, signal_action(bionic, entry), 0) != 0 { fail bad("can't handle signal $signal") }
+        if C.sigaction(signal, signal_action(bionic, entry, 0), 0) != 0 { fail bad("can't handle signal $signal") }
     }
 }
 
 /// `struct sigaction`. Blood's own has glibc's layout, which is wrong on Android.
-priv fn signal_action(bionic: bool, handler: u64) -> [u64; 19] {
+priv fn signal_action(bionic: bool, handler: u64, flags: u64) -> [u64; 19] {
     let a: [u64; 19] = [0; 19]
     if bionic {
-        a[0] = SA_SIGINFO_ONSTACK
+        a[0] = SA_SIGINFO_ONSTACK | flags
         a[1] = handler
     } else {
         a[0] = handler
-        a[17] = SA_SIGINFO_ONSTACK
+        a[17] = SA_SIGINFO_ONSTACK | flags
     }
     a
 }
@@ -92,8 +119,26 @@ priv fn report_crash(crash: u64) {
         let _ = C.alarm(5)
         let c = at<Crash>(crash).read()
         let h = at<Host>(c.host).read()
-        end_run(h, EXIT_CRASHED, crash_text(h, c))
+        if h.report >= 0 && c.stage == NOT_STARTED {
+            begin_stage(crash, ASKING)
+            ask_threads(h, c.answers, c.thread, c.bionic != 0, c.on_question)
+        }
+        stop_asking(c.answers)
+        begin_stage(crash, TELLING)
+        let _ = C.alarm(5)
+        tell_end(h, crash_text(h, c))
+        if h.report >= 0 {
+            begin_stage(crash, ADDING)
+            let _ = C.sigaction(TOO_LATE, signal_action(c.bionic != 0, c.on_question, 0), 0)
+            let _ = C.alarm(3)
+            tell_threads(h, c.answers)
+        }
+        C.exit_now(EXIT_CRASHED)
     } }
+}
+
+priv fn begin_stage(crash: u64, stage: u64) needs { std.Unsafe } {
+    at<Crash>(crash).write(Crash { stage, ..at<Crash>(crash).read() })
 }
 
 priv fn crash_text(h: Host, c: Crash) -> str needs { Native } {

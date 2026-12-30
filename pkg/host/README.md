@@ -70,6 +70,7 @@ In an app, `picture_done` tells Android how long the program's busiest thread wo
 - files and folders that the program asked for and that aren't there, by name
 - every five seconds: the frames' times, memory, and how many pipelines were made in how long
 - when there has been no picture for ten seconds, and when the run ends: the last calls of each thread
+- when the program crashes, behind the result: where each of its threads was
 
 Lines are written at once, with the time in UTC, so a killed run leaves a report too. Nothing the program prints goes in, nor anything that is in its files. Registers do, in a crash. It stops growing at 4 MB.
 
@@ -78,3 +79,10 @@ Remembering a call costs a few loads and stores in the thread's own memory; call
 ## How a run that stops explains itself
 
 A stop and a crash list the calls that led there, each with the nearest exported name.
+
+After a crash the report also says for each thread where it was, up to eight of the calls that led there (the closest six and the last two, which tell what the thread is for), and what it waited for in the system. The name is the one bogo gives the thread, because the program's own names are its text.
+
+- The thread that crashed asks all others at once with a signal, `SIGURG`. They stand still while it reads their stacks, which are copied by Linux, so that a wrong pointer is an error and not a crash. Until they go on it neither locks nor allocates, because any of them may hold any lock.
+- A thread that doesn't answer within 500 ms is named as such. One that waited is asked about after it went on, so what it waits for may have changed.
+- The rest of the report never depends on this. If asking crashes, the report starts again without the other threads, and every wait there has a limit. The threads' lines come after the result, and what goes wrong with them only ends the process, with the same status.
+- Without a report nobody is asked. Nothing is done for this before a crash but to reserve memory for the answers and the handler.

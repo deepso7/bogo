@@ -17,10 +17,13 @@ static NOINLINE u64 loops(volatile u64 *value) {
     return 1;
 }
 
+// Has a frame record, unlike the function above.
+static NOINLINE u64 calls_loops(volatile u64 *value) { return loops(value) + *value; }
+
 static void runs(void *argument) {
     (void)argument;
     volatile u64 here = 1;
-    here = loops(&here) + 1;
+    here = calls_loops(&here) + 1;
 }
 
 static void waits_for_lock(void *argument) {

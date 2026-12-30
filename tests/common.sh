@@ -277,8 +277,8 @@ read_report() { if [ "$1" = qemu ]; then output=$(cat "$WORK/files/report.txt");
 test_crash_report() {
     expect "$1" crash 0 1 '*nothing provides:*main needs bogo_host_spoil*' || true
     faults=yes
-    whole="crash: invalid memory access (signal 11) at address 0x30*guest thread 0,*result: crashed: *" at="  at main+0x* (original code)*called by main+0x"
-    said="$whole*where the program's threads were at the crash:*guest thread 0 (bogo guest 0) crashed, see above*guest thread 1 (bogo guest 1) runs*$at*guest thread 2 (bogo guest 2) is in the host*  in a host call from main+0x*guest thread 3 (bogo guest 3) didn't answer within 500 ms*guest thread 4 (bogo guest 4) runs*$at"
+    whole="crash: invalid memory access (signal 11) at address 0x30*guest thread 0,*result: crashed: *" at="  at main+0x* (original code)*perhaps called by main+0x"
+    said="$whole*where the program's threads were at the crash:*guest thread 0 (bogo guest 0) crashed, see above*guest thread 1 (bogo guest 1) runs*$at*  called by main+0x*guest thread 2 (bogo guest 2) is in the host*  in a host call from main+0x*guest thread 3 (bogo guest 3) didn't answer within 500 ms*guest thread 4 (bogo guest 4) runs*$at"
     waits="*what they waited for just after it:*  guest thread 2 waits for the lock at 0x*, which thread 0 has"
     crash_and_read "$1" 0 "$said$waits"
     # The list of threads is cut off, and then the function that says what they wait for.

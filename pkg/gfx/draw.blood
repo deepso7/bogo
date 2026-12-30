@@ -370,7 +370,10 @@ priv fn Gpu.used_spans(mut g: Gpu, program: u32, stages: [Stage], reads: [Access
             let slot = g.programs[program].shaders[s].shader.uniforms[n].slot
             if !g.state.has_constants(stage, slot) { spans.push(g.bound_uniform(stage, slot)?) }
         }
-        for n in 0..g.programs[program].shaders[s].shader.storage.len() { spans.push(g.bound_storage(stage, g.programs[program].shaders[s].shader.storage[n].slot)?) }
+        for n in 0..g.programs[program].shaders[s].shader.storage.len() {
+            let span = g.bound_storage(stage, g.programs[program].shaders[s].shader.storage[n].slot)?
+            if span.bytes > 0 { spans.push(span) }
+        }
         for n in 0..g.programs[program].shaders[s].shader.images.len() {
             let i = g.programs[program].shaders[s].shader.images[n]
             spans.push(if i.shape is .Buffer { g.bound_texels(stage, i.slot, true)?.span } else { g.bound_image(stage, i.slot)?.texture.span()? })
@@ -423,6 +426,7 @@ struct Found { storage: Vec<Stored>, texels: Vec<TexelsFound>, images: Vec<Image
 
 @derive(Copy)
 priv struct Stored { buffer: u64, span: Span, slot: StorageSlot }
+priv const NO_BUFFER: u64 = 0xFFFF_FFFF_FFFF_FFFF
 @derive(Copy)
 priv struct TexelsFound { buffer: u64, span: Span, format: Format, binding: u32, image: bool, written: bool }
 @derive(Copy)
@@ -647,7 +651,8 @@ priv fn Gpu.refresh_slots(mut g: Gpu, program: u32, stage: Stage) needs { Native
     let s = stage.set_index()
     for n in 0..g.programs[program].shaders[s].shader.storage.len() {
         let slot = g.programs[program].shaders[s].shader.storage[n].slot
-        let _ = g.buffer(g.bound_storage(stage, slot)?)?
+        let span = g.bound_storage(stage, slot)?
+        if span.bytes > 0 { let _ = g.buffer(span)? }
     }
     for n in 0..g.programs[program].shaders[s].shader.images.len() {
         let i = g.programs[program].shaders[s].shader.images[n]
@@ -794,6 +799,12 @@ priv fn Gpu.find_slots(mut g: Gpu, program: u32, stage: Stage) -> Found needs { 
     for n in 0..g.programs[program].shaders[s].shader.storage.len() {
         let slot = g.programs[program].shaders[s].shader.storage[n]
         let span = g.bound_storage(stage, slot.slot)?
+        if span.bytes == 0 {
+            if slot.written { fail bad("no storage buffer is bound to slot ${slot.slot} of the $stage shader") }
+            let _ = g.zeros()?
+            out.storage.push(Stored { buffer: NO_BUFFER, span, slot })
+            continue
+        }
         if span.bytes > g.d.limits.max_storage_buffer_range { fail bad("a storage buffer of ${span.bytes} bytes") }
         out.storage.push(Stored { buffer: g.buffer(span)?, span, slot })
     }
@@ -884,6 +895,7 @@ priv fn Gpu.put_resources_in_order(mut g: Gpu, found: [Found], reads: [Access]) 
     let all: Vec<Access> = reads.to_vec()
     for f in found {
         for s in f.storage {
+            if s.span.bytes == 0 { continue }
             all.push(if s.slot.written { Access { span: s.span, ..SHADER_WRITES } } else { Access { span: s.span, ..SHADER_READS } })
             if s.slot.written { g.written_spans.push(s.span) }
         }
@@ -1176,9 +1188,12 @@ priv fn Gpu.bind_set(mut g: Gpu, commands: u64, program: u32, stage: Stage, foun
         for v in [place.buffer, fixed] { key.push(v) }
     }
     for b in found.storage {
-        let (buffer, at) = g.place_of(b.buffer, b.span)
-        writes.push(g.d.buffer_write(b.slot.binding, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, buffer, at, b.span.bytes))
-        for v in [buffer, at, b.span.bytes] { key.push(v) }
+        let (buffer, at, bytes) = if b.buffer == NO_BUFFER { (g.zeros()?, 0u64, 4096u64) } else {
+            let (h, o) = g.place_of(b.buffer, b.span)
+            (h, o, b.span.bytes)
+        }
+        writes.push(g.d.buffer_write(b.slot.binding, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, buffer, at, bytes))
+        for v in [buffer, at, bytes] { key.push(v) }
     }
     for t in found.texels {
         let view_ = g.texel_view(t.buffer, t.span, t.format)?

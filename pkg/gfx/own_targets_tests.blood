@@ -177,6 +177,52 @@ test "only a draw that reads its own target pays for a copy" {
     } }
 }
 
+test "after a barrier, draws share a copy of their target until something else may have changed it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(plain_vertex(), .Some(adding_fragment()))?
+        b.write(VERTICES, picture_box())
+        for k in 0..4u64 { b.write(UNIFORMS + k * 256, floats([0.0, 0.0, 0.0, 0.0, 0.2 * (k + 1).to_f32(), 0.0, 0.0, 0.0])) }
+        let (own, other) = (Slice { texture: target() }, Slice { texture: target(PICTURE) })
+        let plain: [Part; 4] = [.R, .G, .B, .A]
+        let commands = setup(target(), p, 192)
+        add(mut commands, [.ClearColor { target: 0, value: BLACK }, looks_at(own, 7, plain)])
+        b.g.submit(commands)?
+        let clear: Command = .ClearColor { target: 0, value: BLACK }
+        let lists: Vec<(Vec<Command>, u8, u64, u64)> = []
+        // Without a barrier each draw adds to what the last one left.
+        lists.push(([clear.clone(), adds(0), draw(0, 6), adds(1), draw(0, 6)], 153, 2, 2))
+        // Between two barriers they add to the same, and the last one stays.
+        lists.push(([clear.clone(), .Barrier, adds(0), draw(0, 6), adds(1), draw(0, 6), draw(0, 6)], 102, 1, 1))
+        lists.push(([clear.clone(), .Barrier, adds(0), draw(0, 6), adds(1), draw(0, 6), .Barrier, draw(0, 6), .Barrier, .Barrier], 204, 2, 2))
+        // The one before the first barrier has a copy of its own.
+        lists.push(([clear.clone(), adds(0), draw(0, 6), .Barrier, draw(0, 6), adds(1), draw(0, 6)], 153, 2, 2))
+        // A clear, a change of targets or a copy needs none.
+        lists.push(([.Barrier, adds(0), draw(0, 6), clear.clone(), adds(0), draw(0, 6)], 51, 2, 2))
+        lists.push(([
+            clear.clone(), .Barrier, adds(0), draw(0, 6), .SetTargets { colors: [other], depth: .None }, .SetTargets { colors: [own], depth: .None }, adds(1), draw(0, 6)
+        ], 153, 2, 2))
+        // The copy is still good after a draw that reads something else, with another state, and drawn again unchanged.
+        lists.push(([
+            clear.clone(), .Barrier, adds(0), draw(0, 6), looks_at(other, 7, plain), adds(3), draw(0, 6), looks_at(own, 7, plain), .SetRaster(Raster { cull: .None }), adds(1), draw(0, 6), draw(0, 6)
+        ], 102, 1, 2))
+        // Barriers end with their list.
+        lists.push(([clear.clone(), adds(0), draw(0, 6), draw(0, 6)], 102, 2, 2))
+        for k in 0..lists.len() {
+            let before = b.g.work()
+            b.g.submit(lists[k].0) catch { Error { problem, .. } => { assert problem == "$k" } }
+            let w = b.g.work().since(before)
+            let got = pixel(b.g.read(own)?, 5, 5)[0]
+            // A clear of the whole target waits for the pass, so it may have one of its own when a copy needs it.
+            let said = "$k: $got, ${w.own_copies} copies"
+            assert said == "$k: ${lists[k].1}, ${lists[k].2} copies"
+            assert w.passes <= lists[k].3 + 1
+        }
+        assert b.g.take_loops().is_empty()
+        b.close()?
+    } }
+}
+
 test "without a copy a draw is left out even if another slot sees more levels of its target" {
     provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
         for refused in [false, true] {

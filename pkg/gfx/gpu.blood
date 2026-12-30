@@ -71,6 +71,8 @@ pub struct Gpu {
     loops: Vec<Loop>
     /// The colour targets that the draw being recorded reads, and the image each was copied to.
     own_copies: Vec<(u64, u64)>
+    /// Whether the list has had a barrier, so that they are good for more than one draw.
+    has_barriers: bool
     /// All images for such copies, and why the last one couldn't be made.
     copies: Vec<u64>
     no_copy: str
@@ -285,7 +287,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], has_barriers: false, copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -449,6 +451,8 @@ pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fail
 priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
     g.skipped.clear()
     check(commands, g.spans)?
+    g.forget_own_copies()
+    g.has_barriers = false
     g.round += 1
     g.moment += 1
     g.begin()?
@@ -481,6 +485,17 @@ fn Gpu.say_what_is_lost(mut g: Gpu) {
 /// Which draws the last list went on without, by their place in it, and why.
 pub fn Gpu.take_skipped(mut g: Gpu) -> Vec<(u64, str)> { std.mem.take(mut g.skipped) }
 
+/// Whether draws on both sides of a command may see the same copy of their targets.
+priv fn Command.keeps_own_copies(c: Command) -> bool {
+    match c {
+        .SetViewport(_) | .SetScissor(_) | .SetProgram(_) | .SetComputeProgram(_) | .SetVertexLayout { .. } | .SetVertexBuffer { .. } | .SetIndexBuffer { .. }
+        | .SetUniform { .. } | .SetConstants { .. } | .SetStorage { .. } | .SetTexture { .. } | .SetTexels { .. } | .SetImage { .. } | .SetImageTexels { .. }
+        | .SetRaster(_) | .SetDepth(_) | .SetBlend { .. } | .SetCondition(_) | .StartCounting | .StopCounting
+        | .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => true
+        _ => false
+    }
+}
+
 fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.d.scratch.clear()
     // If the last one was refused, nothing was written.
@@ -489,7 +504,7 @@ fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
     g.written_spans.clear()
     g.few = .None
     g.covered.clear()
-    g.own_copies.clear()
+    if !g.has_barriers || !c.keeps_own_copies() { g.forget_own_copies() }
     g.no_copy = ""
     let clears = c is .ClearColor { .. } | .ClearDepth { .. }
     if clears || c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } { if !g.is_on(clears)? { return } }
@@ -536,6 +551,7 @@ fn Gpu.run(mut g: Gpu, c: Command) needs { Native, Tiling } fails { Error } {
         .StopCounting => { g.stop_counting() }
         .WriteCount { at } => { g.write_count(at)? }
         .SetCondition(condition) => { g.state.condition = condition }
+        .Barrier => { g.has_barriers = true }
         .Announce { at, value, adds } => {
             let span = Span { at, bytes: 4 }
             g.clear_before(span)?

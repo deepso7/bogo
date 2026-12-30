@@ -47,7 +47,7 @@ VULKAN=${VULKAN:-}
 WORK=${WORK:-$HOME/tmp/bogo-test}
 KEY=${KEY:-$HOME/.local/share/bogo/key.jks}
 
-fixtures="start threads memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
+fixtures="start threads jobs memory functions endings crash missing bench scene graphics scene3d nvn vulkan load audio renderer movie movie_older"
 device=/data/local/tmp/bogo
 app=dev.bogo.app
 app_files=/sdcard/Android/data/$app/files
@@ -374,6 +374,68 @@ test_start_politely() {
 
 install_again() { output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$@" 2>&1); }
 
+# An old, wrong-target, cut-off or damaged pack, and internal or extra options, are refused before adb is ever called.
+test_install_check() {
+    game=$WORK/install-check
+    rm -rf "$game" && mkdir -p "$game/exefs" "$game/romfs"
+    cp "$WORK/modules/start/"* "$game/exefs"
+    cp -r "$root/tests/fixtures/rom/." "$game/romfs"
+    "$WORK/bogo" pack "$game/exefs" "$game/romfs" -o "$game/out" >/dev/null
+    printf '#!/bin/sh\necho "$*" >>"%s/adb-called"\nexit 99\n' "$game" >"$game/no-adb"
+    chmod +x "$game/no-adb"
+    # Version 2 module (with matching SHA-256 in pack.json): refused by install.sh and by install.py --make-way (without BOGO).
+    cp -r "$game/out" "$game/old"
+    python3 -c 'import hashlib,json,sys; d=sys.argv[1]; m=d+"/modules/00-main.bmod"; b=bytearray(open(m,"rb").read()); b[4]=2; open(m,"wb").write(b); j=json.load(open(d+"/pack.json")); j["modules"][0]["sha256"]=hashlib.sha256(b).hexdigest(); json.dump(j,open(d+"/pack.json","w"))' "$game/old/pack"
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/old" 2>&1) && fail "install.sh accepted an older pack" "$output" || true
+    case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "install.sh with an older pack" "$output" ;; esac
+    output=$(ADB=$game/no-adb BOGO= python3 "$root/apps/android/install.py" --make-way "$game/old" 2>&1) && fail "install.py --make-way accepted an older pack" "$output" || true
+    case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "install.py --make-way with an older pack" "$output" ;; esac
+    # With a matching BOGO (e.g. an older APK and its own bogo), that bogo judges the version, while target is still checked.
+    printf '#!/bin/sh\necho "$*" >>"%s/old-bogo-used"\nexit 0\n' "$game" >"$game/old-bogo"
+    chmod +x "$game/old-bogo"
+    output=$(ADB=$game/no-adb BOGO=$game/old-bogo python3 "$root/apps/android/install.py" --check "$game/old" 2>&1) || fail "install.py with matching BOGO refused its own pack" "$output"
+    [ -e "$game/old-bogo-used" ] || fail "install.py did not run BOGO verify" "$output"
+    # Cut-off v3 modules (inside the 160-byte header and behind it), checked without BOGO.
+    for size in 100 200; do
+        cp -r "$game/out" "$game/cut-$size"
+        truncate -s "$size" "$game/cut-$size/pack/modules/00-main.bmod"
+        output=$(ADB=$game/no-adb BOGO= python3 "$root/apps/android/install.py" --check "$game/cut-$size" 2>&1) && fail "install.py accepted a module cut off at $size bytes" "$output" || true
+        case $output in *"cut off"*) ;; *) fail "install.py with a module cut off at $size bytes" "$output" ;; esac
+    done
+    # Module path leaving the pack, and missing rom folder with --incomplete.
+    cp -r "$game/out" "$game/escape"
+    sed -i 's|modules/00-main.bmod|../rom/hello.txt|' "$game/escape/pack/pack.json"
+    output=$(ADB=$game/no-adb BOGO= python3 "$root/apps/android/install.py" --check "$game/escape" 2>&1) && fail "install.py accepted a module outside the pack" "$output" || true
+    case $output in *"leaves the pack"*) ;; *) fail "install.py with a module outside the pack" "$output" ;; esac
+    cp -r "$game/out" "$game/norom" && rm -rf "$game/norom/rom"
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/norom" --incomplete 2>&1) && fail "install.sh accepted a missing rom folder" "$output" || true
+    case $output in *"needs the folders pack and rom"*) ;; *) fail "install.sh with a missing rom folder" "$output" ;; esac
+    # Internal options passed by a user must not skip make_way or reach adb.
+    for opt in --check --make-way; do
+        output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/out" "$opt" 2>&1) && fail "install.sh accepted $opt" "$output" || true
+        case $output in *"unknown option $opt"*) ;; *) fail "install.sh with $opt" "$output" ;; esac
+    done
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device --report out.txt --start 2>&1) && fail "install.sh accepted --report with --start" "$output" || true
+    case $output in *"--report takes at most one file name"*) ;; *) fail "install.sh --report with --start" "$output" ;; esac
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device --report --start 2>&1) && fail "install.sh accepted --report --start" "$output" || true
+    case $output in *"--report takes at most one file name"*) ;; *) fail "install.sh --report --start" "$output" ;; esac
+    # Wrong target (linux-test), also when BOGO would accept it.
+    cp -r "$game/out" "$game/linux"
+    sed -i 's/"android"/"linux-test"/' "$game/linux/pack/pack.json"
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/linux" 2>&1) && fail "install.sh accepted a linux-test pack" "$output" || true
+    case $output in *"not android"*) ;; *) fail "install.sh with a linux-test pack" "$output" ;; esac
+    output=$(ADB=$game/no-adb BOGO=$game/old-bogo python3 "$root/apps/android/install.py" --check "$game/linux" 2>&1) && fail "install.py with BOGO accepted a linux-test pack" "$output" || true
+    case $output in *"not android"*) ;; *) fail "install.py with BOGO and linux-test pack" "$output" ;; esac
+    # Valid v3 header, damaged body: caught by bogo verify before touching the device.
+    cp -r "$game/out" "$game/damaged"
+    python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)' "$game/damaged/pack/modules/00-main.bmod"
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/damaged" 2>&1) && fail "install.sh accepted a damaged pack" "$output" || true
+    case $output in *"SHA-256"*) ;; *) fail "install.sh with a damaged pack" "$output" ;; esac
+    [ ! -e "$game/adb-called" ] || fail "install.sh called adb on a refused invocation" "$(cat "$game/adb-called")"
+    rm -rf "$game"
+    echo "qemu: the installer refuses old, wrong-target, cut-off and damaged packs and bad options without calling adb"
+}
+
 # From two folders to a game that runs in the app, after a copy that was cut off.
 test_install() {
     game=$WORK/game
@@ -388,6 +450,24 @@ test_install() {
     install_again "$game/out" || { fail "installing a game" "$output"; return; }
     case $output in *"going on after 1 MB"*"result: returned 0"*) ;; *) fail "installing a game" "$output" ;; esac
     test_start_politely "$game/out"
+    # An older or cut-off pack with a ready APK (no BOGO) is refused before anything on the device is touched.
+    cp -r "$game/out" "$game/old"
+    python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[4]=2; open(p,"wb").write(b)' "$game/old/pack/modules/00-main.bmod"
+    install_again "$game/old" && fail "installing an older pack with a ready APK" "$output" || true
+    case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "installing an older pack with a ready APK" "$output" ;; esac
+    for size in 100 200; do
+        cp -r "$game/out" "$game/cut-$size"
+        truncate -s "$size" "$game/cut-$size/pack/modules/00-main.bmod"
+        install_again "$game/cut-$size" && fail "installing a module cut off at $size bytes with a ready APK" "$output" || true
+        case $output in *"cut off"*) ;; *) fail "installing a module cut off at $size bytes with a ready APK" "$output" ;; esac
+    done
+    # With a matching BOGO, that bogo's verify decides the version instead of this checkout.
+    printf '#!/bin/sh\necho "$*" >>"%s/old-bogo-used"\nexit 0\n' "$game" >"$game/old-bogo"
+    printf '#!/bin/sh\necho "$*" >>"%s/adb-called"\nexit 99\n' "$game" >"$game/no-adb"
+    chmod +x "$game/old-bogo" "$game/no-adb"
+    output=$(APK=$WORK/bogo.apk BOGO=$game/old-bogo ADB=$game/no-adb "$root/apps/android/install.sh" no-device "$game/old" 2>&1) || true
+    [ -e "$game/old-bogo-used" ] && [ -e "$game/adb-called" ] || fail "installing with ready APK and matching BOGO refused its own pack" "$output"
+    on_device "[ -f $app_files/pack/pack.json ]" || fail "installing an older pack removed the installed pack" ""
     on_device "touch $app_files/pack/from-tests"
     there=$(on_device "cd $app_files/rom && find . -type f -exec sha256sum {} +" | LC_ALL=C sort)
     here=$(cd "$game/out/rom" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)

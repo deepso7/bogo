@@ -4,6 +4,10 @@
 /// Sequences are found backwards from each store-exclusive, over every direct branch in the text.
 /// Alignment `nop`s that never run are left out. If all paths back reach a load-exclusive, the words on
 /// them are the whole sequence, and no direct branch elsewhere lands inside it.
+///
+/// Each load-exclusive of a sequence also becomes one with acquire. Locks in programs for the Switch often
+/// lack it: what they guard may then be read before the lock is held. Its processor lets that pass, others
+/// have more freedom. The stronger instruction is right wherever the weaker one is.
 namespace rewrite
 
 /// Longest sequence followed, in words. The architecture promises progress only within 32.
@@ -23,10 +27,16 @@ priv struct Window {
 /// Sources of the direct branches in the text, grouped by the 4 KB page of their target.
 priv struct Branches { first: Vec<u32>, from: Vec<u32> }
 
+/// The word, with acquire if it is a load-exclusive.
+@inline
+priv fn ordered(w: u32) -> u32 { if a64.decode(w).op == .LoadExclusive { w | 0x8000 } else { w } }
+
 priv struct Text { code: Vec<image.Span>, branches: Branches }
 
-/// The sequences that must be copied, and those that filler was left out of, in order.
-priv fn exclusive_copies(m: image.Module, f: Flow, scan: Scan, mut refused: Vec<Refusal>) -> Vec<Window> fails { Fault } {
+/// The sequences that must be copied, and those that filler was left out of, in order. `loads` gets the
+/// load-exclusives of all sequences that lack acquire.
+priv fn exclusive_copies(m: image.Module, f: Flow, scan: Scan, mut loads: Vec<u64>, mut refused: Vec<Refusal>) -> Vec<Window> fails { Fault } {
+    loads.clear()
     if scan.store_exclusives.is_empty() { return [] }
     let windows: Vec<Window> = []
     let owner: Map<u64, u64> = Map.new()
@@ -34,6 +44,7 @@ priv fn exclusive_copies(m: image.Module, f: Flow, scan: Scan, mut refused: Vec<
 
     let out: Vec<Window> = []
     for w in windows {
+        for n in w.nodes { if ordered(word_at(m.bytes, n)) != word_at(m.bytes, n) { loads.push(n) } }
         let copied = w.nodes.any({ n => kind_of(a64.decode(word_at(m.bytes, n))) is .Some(_) })
         if w.nodes.is_empty() || !(copied || w.filler) { continue }
         if copied { try { check_movable(m.bytes, w)? } catch { e => note(mut refused, e)? } }
@@ -269,7 +280,7 @@ priv fn copy_window(mut o: Out, bytes: [u8], w: Window, trap: u64, mut sites: Ve
         let n = w.nodes[k]
         o.site = n
         copied.push(here(o))
-        let falls = copy_word(mut o, word_at(bytes, n), n, held, mut pending)?
+        let falls = copy_word(mut o, ordered(word_at(bytes, n)), n, held, mut pending)?
         if falls && (k + 1 == w.nodes.len() || w.nodes[k + 1] != n + 4) {
             pending.push(Pending { at: here(o), to: n + 4 })
             jump(mut o, here(o))?

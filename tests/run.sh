@@ -78,8 +78,10 @@ test_place() {
     test_endings "$place"
     [ "$place" = shell ] || test_report "$place"
     [ "$place" != qemu ] || test_late_report
+    [ "$place" != qemu ] || test_install_check
     expect "$place" missing 0 1 '*nothing provides:*main needs bogo_nobody_provides*' || true
     repeat "$place" threads "$rounds"
+    expect "$place" jobs 0 0 '*jobs taken more than once: 0*result: returned 0' || true
     repeat "$place" functions "$rounds"
     # Programs in the adb shell have no picture, input or sound.
     if [ "$place" = shell ]; then expect shell graphics 0 0 '*result: returned 0' && test_nvn shell; else test_graphics "$place" && test_vulkan "$place"; fi

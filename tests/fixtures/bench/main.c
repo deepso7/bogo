@@ -41,10 +41,14 @@ HIDDEN int fixture_entry(void) {
     u64 r[6] = {0};
     s32 priority;
     volatile u64 value;
+    u32 count = 0, seen, failed;
     MEASURE("function call inside the program: ", value = plain(i, 1));
     MEASURE("import call (bogo_host_add): ", value = bogo_host_add(i, 1));
     MEASURE("svc without the kernel lock (GetSystemTick): ", SVC(0x1e, r));
     MEASURE("svc with the kernel lock (GetThreadPriority): ", call_get_priority(&priority, CURRENT_THREAD));
+    // Packs made by older bogos still have the load without acquire: what that costs shows between the two.
+    MEASURE("atomic count (ldxr, stxr): ", __asm__ volatile("1: ldxr %w0, [%2]\n add %w0, %w0, #1\n stxr %w1, %w0, [%2]\n cbnz %w1, 1b" : "=&r"(seen), "=&r"(failed) : "r"(&count) : "memory"));
+    MEASURE("atomic count with release (ldaxr, stlxr): ", add_to(&count, 1));
     MEASURE("counter read: ", __asm__ volatile("mrs %0, cntvct_el0" : "=r"(value)));
     MEASURE("thread pointer read: ", __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(value)));
     return 0;

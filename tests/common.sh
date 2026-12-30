@@ -295,8 +295,28 @@ test_crash_report() {
 
 crash_and_read() { expect "$1" crash "$2" 71 '*result: crashed: *' && wait_for_report "$1" "$3" || true; }
 
+# Without the test hooks, asking for the watcher under translation must leave it off.
+test_translated_watch() (
+    settings=$app_files/settings.json
+    on_device "test ! -e $settings.before-watch && { test ! -e $settings || mv $settings $settings.before-watch; }" || exit 1
+    trap 'on_device "if test -e $settings.before-watch; then mv $settings.before-watch $settings; else rm -f $settings; fi" || exit 1' EXIT
+    on_device "echo '{\"write_watch\":\"on\"}' >$settings" || exit 1
+    faults=
+    expect app program 0 0 '*write-watch: off,*result: returned 0' || exit 1
+    echo "app: write_watch=on under translation: watcher off, program returned 0"
+)
+
 # Watching for writes. A crash meanwhile must be reported as ever, also one that could have been a late fault.
 test_watch() {
+    if [ "$1" = app ]; then
+        case $(on_device 'getprop ro.product.cpu.abi') in
+        x86*)
+            echo "app: skipping watch under Android translation: native memcpy faults may not reach the arm64 handler"
+            test_translated_watch || fail "app: write_watch=on under translation" "expected the watcher off and a normal return"
+            return
+            ;;
+        esac
+    fi
     faults=yes
     expect "$1" watch 0 0 '*watch: ok*result: returned 0' && wait_for_report "$1" '*write-watch (check): * looks were clean, 0 missed (*' || true
     expect "$1" watch 1 71 '*crash: invalid memory access (signal 11)*guest thread 0*result: crashed: *' || true

@@ -71,7 +71,7 @@ priv struct WriteWatch {
     max_maps: u64
     /// Address of the words below.
     words: u64
-    /// Address of `MAX_WATCHED` times `Watched`.
+    /// Two tables of watched ranges, see `watch_ranges.blood`.
     ranges: u64
     /// Address of `RETRY_SLOTS` times `RETRY_BYTES`, by thread: thread, pc, address and `OPENED` of the last
     /// fault that came too late, and at `HANDLING` the nanoseconds in the handler.
@@ -99,7 +99,7 @@ priv const COUNT_AT: u64 = 32
 
 /// Lent whole pages `[from, to)`. `pages` is the address of `PAGE_WORDS` for each.
 @repr(C) @derive(Copy)
-priv struct Watched { active: u64, from: u64, to: u64, pages: u64, pages_bytes: u64 }
+struct Watched { from: u64, to: u64, pages: u64, pages_bytes: u64 }
 
 @repr(C) @derive(Copy)
 priv struct WatchTally {
@@ -122,8 +122,7 @@ priv struct WatchTally {
     ns: u64
 }
 
-priv const MAX_WATCHED: u64 = 128
-priv const WATCHED_BYTES: u64 = 40
+const WATCHED_BYTES: u64 = 32
 priv const RETRY_SLOTS: u64 = 256
 priv const RETRY_BYTES: u64 = 64
 priv const HANDLING: u64 = 32
@@ -159,21 +158,22 @@ priv const SEGV_SIGNAL: i32 = 11
 /// The memory is there, but not for writing.
 priv const SEGV_ACCERR: i32 = 2
 
-/// `for_tests` is for our own programs, which avoid what Android's translator can't do.
+/// `for_tests` lets fixtures switch the watcher on themselves. Don't run those under Android translation.
 priv fn new_write_watch(host_at: u64, mode: WatchMode, for_tests: bool) -> u64 needs { Native } fails { Error } {
     if mode == .Off && !for_tests { return 0 }
     if !for_tests && is_translated_android() {
-        say(at<Host>(host_at).read(), "write-watch: off, because Android translation could not be ruled out and exclusive stores can crash the translator")
+        say(at<Host>(host_at).read(), "write-watch: off, because Android translation could not be ruled out and faults in exclusive stores or native memcpy can crash the translator")
         return 0
     }
     let out = allocate(image.HOST_PAGE)?
     let w = WriteWatch {
         host: host_at, lock: out + 512, page: C.page_size().to_u64(), max_maps: read_max_maps(), words: out + 1024
-        ranges: allocate(image.align_up(MAX_WATCHED * WATCHED_BYTES, image.HOST_PAGE))?, retries: allocate(RETRY_SLOTS * RETRY_BYTES)?
+        ranges: range_tables()?, retries: allocate(RETRY_SLOTS * RETRY_BYTES)?
         running: out + 640, caught: out + 768, tally: out + 1152
     }
     let _ = C.mutex_init(w.lock, 0)
     for counter in [w.running, w.caught] { let _ = C.sem_init(counter, 0, 0) }
+    put(w.words + TABLE, w.ranges)
     at<WriteWatch>(out).write(w)
     put(w.words + MODE, mode_number(mode))
     out
@@ -207,7 +207,8 @@ priv fn count_of(semaphore: u64) -> u64 needs { C } {
     std.num.max(v[0], 0).to_u64()
 }
 
-/// On Android only a complete map without a translator is safe for exclusive stores.
+/// Require a complete map without an Android translator. Exclusive stores can crash it, and a
+/// fault in its native memcpy need not reach the translated program's signal handler.
 pub fn is_translated_android() -> bool needs { C } {
     if !is_bionic() { return false }
     loop {
@@ -278,25 +279,13 @@ pub fn write_watcher(h: Host) -> WriteWatcher needs { Native, Entry } {
 
 priv fn set_watch_mode(w: WriteWatch, mode: u64) needs { C } { put(w.words + MODE, mode) }
 
-// Ranges. All of this but `is_watched` holds the lock.
-
-priv fn watched(w: WriteWatch, i: u64) -> Watched needs { std.Unsafe } { at<Watched>(w.ranges).read_at(i) }
-
-@inline
-priv fn Watched.meets(r: Watched, from: u64, to: u64) -> bool { r.active != 0 && r.from < to && from < r.to }
+// Ranges. See watch_ranges.blood for publication and lifetime.
 
 /// The whole pages of `r` that `[from, to)` touches, by number.
 priv fn Watched.pages_in(r: Watched, page: u64, from: u64, to: u64) -> (u64, u64) {
     let first = align_down(std.num.max(from, r.from), page)
     let end = image.align_up(std.num.min(to, r.to), page)
     ((first - r.from) / page, (end - r.from) / page)
-}
-
-/// Whether any page of `[from, to)` may be read-only. Without the lock.
-priv fn is_watched(w: WriteWatch, from: u64, to: u64) -> bool needs { Native } {
-    for i in 0..MAX_WATCHED { if watched(w, i).meets(from, to) { return true } }
-    std.sync.fence(.Acquire)
-    false
 }
 
 /// Watches the whole pages in `[address, address + bytes)`, which the program can write to. They start
@@ -308,43 +297,23 @@ priv fn watch_add(h: Host, address: u64, bytes: u64) needs { Native } {
     let to = align_down(address + bytes, w.page)
     if from >= to { return }
     let _ = C.mutex_lock(w.lock)
+    try_range(w, from, to)
+    let _ = C.mutex_unlock(w.lock)
+}
+
+fn try_range(w: WriteWatch, from: u64, to: u64) needs { Native } {
     if !add_range(w, from, to) {
         let t = at<WatchTally>(w.tally).read()
         at<WatchTally>(w.tally).write(WatchTally { unwatched: t.unwatched + 1, ..t })
     }
-    let _ = C.mutex_unlock(w.lock)
 }
 
-priv fn add_range(w: WriteWatch, from: u64, to: u64) -> bool needs { Native } {
-    let free = MAX_WATCHED
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if r.meets(from, to) { return false }
-        if r.active == 0 && free == MAX_WATCHED { free = i }
-    }
-    if free == MAX_WATCHED { return false }
-    let pages_bytes = image.align_up((to - from) / w.page * PAGE_WORDS, image.HOST_PAGE)
-    let pages = allocate(pages_bytes) catch { _ => return false }
-    at<Watched>(w.ranges).write_at(free, Watched { active: 0, from, to, pages, pages_bytes })
-    put(w.ranges + free * WATCHED_BYTES, 1)
-    true
-}
-
-/// Stops watching every range that `[address, address + bytes)` touches. After it their pages are
-/// writable and no handler will change them. Call it before the memory gets another use.
+/// Stops watching the pages touched by a return, before the memory gets another use.
 pub fn watch_remove(h: Host, address: u64, bytes: u64) needs { Native } {
     let w = watch_of(h)
-    if w.words == 0 || !is_watched(w, address, address + bytes) { return }
+    if w.words == 0 || bytes == 0 { return }
     let _ = C.mutex_lock(w.lock)
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if !r.meets(address, address + bytes) { continue }
-        let _ = C.mprotect(r.from, r.to - r.from, PROT_RW)
-        tell_opened(w)
-        put(w.ranges + i * WATCHED_BYTES, 0)
-        while !nobody_handles(w, PATIENCE) {}
-        let _ = C.munmap(r.pages, r.pages_bytes)
-    }
+    remove_ranges(w, address, address + bytes)
     let _ = C.mutex_unlock(w.lock)
 }
 
@@ -366,15 +335,16 @@ priv fn tell_opened(w: WriteWatch) needs { C } { put(w.words + OPENED, peek(w.wo
 
 /// Makes all pages writable for good.
 priv fn switch_off(w: WriteWatch, reason: str) needs { Native } {
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if r.active != 0 { let _ = C.mprotect(r.from, r.to - r.from, PROT_RW) }
+    let table = current_table(w)
+    for i in 0..peek(table) {
+        let r = range_at(table, i)
+        let _ = C.mprotect(r.from, r.to - r.from, PROT_RW)
     }
     tell_opened(w)
     std.sync.fence(.SeqCst)
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if r.active != 0 { for p in 0..(r.to - r.from) / w.page { poke(r.pages + p * PAGE_WORDS, PAGE_OPEN) } }
+    for i in 0..peek(table) {
+        let r = range_at(table, i)
+        for p in 0..(r.to - r.from) / w.page { poke(r.pages + p * PAGE_WORDS, PAGE_OPEN) }
     }
     set_watch_mode(w, 0)
     say(at<Host>(w.host).read(), "write-watch: switched off ($reason)")
@@ -383,12 +353,13 @@ priv fn switch_off(w: WriteWatch, reason: str) needs { Native } {
 /// Opens the pages of `[address, address + bytes)` before the host writes there.
 priv fn prepare_write(w: WriteWatch, address: u64, bytes: u64) needs { Native } {
     let end = address + bytes
-    if w.words == 0 || !is_watched(w, address, end) { return }
+    if w.words == 0 || bytes == 0 { return }
     let began = monotonic()
     let _ = C.mutex_lock(w.lock)
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if !r.meets(address, end) { continue }
+    let table = current_table(w)
+    for i in first_range(table, address)..peek(table) {
+        let r = range_at(table, i)
+        if r.from >= end { break }
         let (first, past) = r.pages_in(w.page, address, end)
         let closed = false
         for p in first..past { if peek(r.pages + p * PAGE_WORDS) & PAGE_KIND != PAGE_OPEN { closed = true } }
@@ -432,15 +403,18 @@ priv fn is_clean(w: WriteWatch, address: u64, bytes: u64, since: u64) -> bool ne
 }
 
 priv fn all_clean(w: WriteWatch, from: u64, to: u64, since: u64) -> bool needs { Native } {
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if r.active == 0 || from < r.from || to > r.to { continue }
-        let (first, past) = r.pages_in(w.page, from, to)
+    let table = current_table(w)
+    let at = from
+    for i in first_range(table, from)..peek(table) {
+        let r = range_at(table, i)
+        if r.from > at { return false }
+        let (first, past) = r.pages_in(w.page, at, to)
         for p in first..past {
             let place = r.pages + p * PAGE_WORDS
             if peek(place) & PAGE_KIND != PAGE_CLEAN || peek(place + 8) > since { return false }
         }
-        return true
+        if r.to >= to { return true }
+        at = r.to
     }
     false
 }
@@ -478,10 +452,11 @@ priv fn arm(w: WriteWatch, address: u64, bytes: u64) -> u64 needs { Native } {
     let now = std.num.max(monotonic(), peek(w.words + LOOK) + 1)
     poke(w.words + LOOK, now)
     if peek(w.words + MODE) != 0 && peek(w.words + FULL) != 0 { switch_off(w, "too many memory mappings") }
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if peek(w.words + MODE) == 0 { break }
-        if r.meets(address, address + bytes) { arm_range(w, r, address, address + bytes, now) }
+    let table = current_table(w)
+    for i in first_range(table, address)..peek(table) {
+        let r = range_at(table, i)
+        if r.from >= address + bytes || peek(w.words + MODE) == 0 { break }
+        arm_range(w, r, address, address + bytes, now)
     }
     let on = peek(w.words + MODE) != 0
     let t = at<WatchTally>(w.tally).read()
@@ -634,9 +609,9 @@ priv struct PageCounts { clean: u64, written: u64, hot: u64 }
 priv fn count_pages(w: WriteWatch) -> PageCounts needs { Native } {
     let c = PageCounts { clean: 0, written: 0, hot: 0 }
     let _ = C.mutex_lock(w.lock)
-    for i in 0..MAX_WATCHED {
-        let r = watched(w, i)
-        if r.active == 0 { continue }
+    let table = current_table(w)
+    for i in 0..peek(table) {
+        let r = range_at(table, i)
         for p in 0..(r.to - r.from) / w.page {
             let state = peek(r.pages + p * PAGE_WORDS)
             if state & PAGE_KIND == PAGE_CLEAN { c.clean += 1 } else if state & HOT != 0 { c.hot += 1 } else { c.written += 1 }
@@ -656,7 +631,7 @@ priv fn watch_line(now: WatchFigures, before: WatchFigures, c: PageCounts, page:
     let time: str = if pictures == 0 { "without a picture" } else { "for each of $pictures pictures" }
     // Said each time, since a game that is closed or killed gets no line at its end.
     let so_far = if check { ". ${t.missed} writes missed so far, in ${megabytes(t.clean_bytes)} MB" } else { "" }
-    "write-watch, $time: ${tenths((now.faults - before.faults) * 10 / n)} faults (at most $most) with ${milliseconds(handling / n)} ms in the handler, ${tenths((t.armed - b.armed) * 10 / n)} pages armed, ${milliseconds(looking / n)} ms for ${tenths((t.clean_looks + t.looks - b.clean_looks - b.looks) * 10 / n)} looks. ${megabytes((t.clean_bytes - b.clean_bytes) / n)} MB clean, ${megabytes((t.bytes - b.bytes) / n)} MB not, of which ${megabytes((t.unwritten - b.unwritten) * page / n)} on pages nobody wrote. Now ${megabytes(c.clean * page)} MB clean, ${megabytes(c.written * page)} written, ${megabytes(c.hot * page)} hot$so_far"
+    "write-watch, $time: ${tenths((now.faults - before.faults) * 10 / n)} faults (at most $most) with ${milliseconds(handling / n)} ms in the handler, ${tenths((t.armed - b.armed) * 10 / n)} pages armed, ${milliseconds(looking / n)} ms for ${tenths((t.clean_looks + t.looks - b.clean_looks - b.looks) * 10 / n)} looks. ${megabytes((t.clean_bytes - b.clean_bytes) / n)} MB clean, ${megabytes((t.bytes - b.bytes) / n)} MB not, of which ${megabytes((t.unwritten - b.unwritten) * page / n)} on pages nobody wrote. ${t.unwatched} ranges not watched. Now ${megabytes(c.clean * page)} MB clean, ${megabytes(c.written * page)} written, ${megabytes(c.hot * page)} hot$so_far"
 }
 
 priv fn megabytes(bytes: u64) -> str { tenths(bytes * 10 / 0x10_0000) }
@@ -695,14 +670,12 @@ priv fn watch_on_fault(w: WriteWatch, signal: i32, info: SignalInfo, pc: u64) ->
 }
 
 priv fn catch_write(w: WriteWatch, address: u64) -> bool needs { C } {
-    for i in 0..MAX_WATCHED {
-        let place = w.ranges + i * WATCHED_BYTES
-        if peek(place) == 0 { continue }
-        std.sync.fence(.Acquire)
-        let r: [u64; 4] = [0; 4]
-        let _ = C.copy_out_words(mut r, place, 32)
-        let (from, to, pages) = (r[1], r[2], r[3])
-        if address < from || address >= to { continue }
+    let table = current_table(w)
+    let i = first_range(table, address)
+    if i < peek(table) {
+        let place = table + 8 + i * WATCHED_BYTES
+        let (from, to, pages) = (peek(place), peek(place + 8), peek(place + 16))
+        if address < from { return false }
         let p = (address - from) / w.page
         let state = peek(pages + p * PAGE_WORDS)
         if state & PAGE_KIND == PAGE_OPEN { return false }

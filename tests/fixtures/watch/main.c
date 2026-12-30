@@ -133,7 +133,13 @@ static int comes_and_goes(void) {
     store(&stop, 0);
     CHECK(start(0, writes_on) && start(1, writes_on) && start(2, reads));
     for (u32 round = 0; round < 1000; round++) {
-        bogo_host_watch(ADD, (u64)memory, ALL * page, 0);
+        // Insert before a live interval, then cut a hole while both writers can fault.
+        bogo_host_watch(ADD, (u64)memory + 8 * page, (ALL - 8) * page, 0);
+        bogo_host_watch(ARM, (u64)memory + 8 * page, (ALL - 8) * page, 0);
+        bogo_host_watch(ADD, (u64)memory, 8 * page, 0);
+        bogo_host_watch(ARM, (u64)memory, ALL * page, 0);
+        bogo_host_watch(REMOVE, (u64)memory + 3 * page, 2 * page, 0);
+        bogo_host_watch(ADD, (u64)memory + 3 * page, 2 * page, 0);
         bogo_host_watch(ARM, (u64)memory, ALL * page, 0);
         if (round % 3 == 0) bogo_host_watch(PREPARE, (u64)memory, ALL * page, 0);
         if (round % 5 == 0) call_sleep(MILLISECOND / 10, 0, 0, 0);

@@ -353,7 +353,7 @@ fn add_range(g: Graphics, guest: u64, r: Range) -> bool needs { host.Native } {
             host.at<Shared>(g.shared).write(Shared { range_count: s.range_count + 1, ..s })
             // One job however many parts are new: the renderer may hear of the others again.
             if !lent.is_empty() {
-                rebuild_spans(g)
+                insert_span(g, gfx.Span { at: r.at, bytes: r.bytes })
                 let _ = add_job(g, NEW_MEMORY, NO_PICTURE, false, r)
             }
             if concerns_quiet(g, r) { let _ = add_job(g, CHANGED_MEMORY, NO_PICTURE, false, r) }
@@ -390,6 +390,7 @@ fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
         host.at<Shared>(g.shared).write(Shared { range_count: s.range_count - 1, ..s })
         let parts = uncovered(g, rest)
         if !parts.is_empty() {
+            remove_span(g, gfx.Span { at: parts[0].at, bytes: parts[0].bytes })
             last = add_job(g, OLD_MEMORY, NO_PICTURE, false, parts[0])
             gone.push(parts[0])
         }
@@ -402,7 +403,6 @@ fn remove_range(g: Graphics, guest: u64, r: Range) needs { host.Native } {
         ranges.write_at(count - 1, rest)
         host.at<Shared>(g.shared).write(Shared { range_count: s.range_count, ..host.at<Shared>(g.shared).read() })
     }
-    if !gone.is_empty() { rebuild_spans(g) }
     let _ = wait_until(g, .None, { s => s.done >= last })
     for p in gone { host.give_back(guest, p.at, p.bytes) }
     let after = host.at<Shared>(g.shared).read()
@@ -461,29 +461,91 @@ fn quiet_parts(g: Graphics, r: Range) -> Vec<Range> needs { host.C, std.Unsafe }
     out
 }
 
-/// Keeps `g.spans` sorted and merged, for fast lookups. The caller holds `g.lock`.
-priv fn rebuild_spans(g: Graphics) needs { std.Unsafe } {
+/// Merges `add` into the sorted, disjoint `g.spans` table in place. The caller holds `g.lock`.
+priv fn insert_span(g: Graphics, add: gfx.Span) needs { host.C, std.Unsafe } {
+    if add.bytes == 0 { return }
     let s = host.at<Shared>(g.shared).read()
-    let all: Vec<gfx.Span> = []
-    for i in 0..s.range_count.to_u64() {
-        let r = host.at<Range>(g.ranges).read_at(i)
-        all.push(gfx.Span { at: r.at, bytes: r.bytes })
-    }
-    all.sort_by_key({ p => p.at })
+    let count = s.span_count.to_u64()
     let out = host.at<gfx.Span>(g.spans)
-    let count: u64 = 0
-    for p in all {
-        if count > 0 {
-            let last = out.read_at(count - 1)
-            if p.at <= last.end() {
-                out.write_at(count - 1, gfx.Span { at: last.at, bytes: std.num.max(last.end(), p.end()) - last.at })
-                continue
-            }
-        }
-        out.write_at(count, p)
-        count += 1
+    let (low, high): (u64, u64) = (0, count)
+    while low < high {
+        let mid = (low + high) / 2
+        if out.read_at(mid).end() < add.at { low = mid + 1 } else { high = mid }
     }
-    host.at<Shared>(g.shared).write(Shared { span_count: count.to_u32(), ..s })
+    let first = low
+    let (start, end) = (add.at, add.end())
+    let last = first
+    while last < count {
+        let cur = out.read_at(last)
+        if cur.at > end { break }
+        if cur.at < start { start = cur.at }
+        if cur.end() > end { end = cur.end() }
+        last += 1
+    }
+    let stride = std.mem.size_of<gfx.Span>()
+    let tail = count - last
+    if tail > 0 && last != first + 1 {
+        let _ = host.C.copy(g.spans + (first + 1) * stride, g.spans + last * stride, tail * stride)
+    }
+    out.write_at(first, gfx.Span { at: start, bytes: end - start })
+    let next = count + 1 - (last - first)
+    host.at<Shared>(g.shared).write(Shared { span_count: next.to_u32(), ..s })
+}
+
+/// Subtracts the uncovered range `drop` from `g.spans` in place. The caller holds `g.lock`.
+priv fn remove_span(g: Graphics, drop: gfx.Span) needs { host.C, std.Unsafe } {
+    if drop.bytes == 0 { return }
+    let s = host.at<Shared>(g.shared).read()
+    let count = s.span_count.to_u64()
+    let out = host.at<gfx.Span>(g.spans)
+    let (low, high): (u64, u64) = (0, count)
+    while low < high {
+        let mid = (low + high) / 2
+        if out.read_at(mid).at <= drop.at { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return }
+    let i = low - 1
+    let cur = out.read_at(i)
+    if drop.at >= cur.end() { return }
+    let cut_end = std.num.min(drop.end(), cur.end())
+    let stride = std.mem.size_of<gfx.Span>()
+    let left_keep = drop.at > cur.at
+    let right_keep = cut_end < cur.end()
+    if left_keep && right_keep {
+        let tail = count - (i + 1)
+        if tail > 0 { let _ = host.C.copy(g.spans + (i + 2) * stride, g.spans + (i + 1) * stride, tail * stride) }
+        out.write_at(i, gfx.Span { at: cur.at, bytes: drop.at - cur.at })
+        out.write_at(i + 1, gfx.Span { at: cut_end, bytes: cur.end() - cut_end })
+        host.at<Shared>(g.shared).write(Shared { span_count: (count + 1).to_u32(), ..s })
+    } else if left_keep {
+        out.write_at(i, gfx.Span { at: cur.at, bytes: drop.at - cur.at })
+    } else if right_keep {
+        out.write_at(i, gfx.Span { at: cut_end, bytes: cur.end() - cut_end })
+    } else {
+        let tail = count - (i + 1)
+        if tail > 0 { let _ = host.C.copy(g.spans + i * stride, g.spans + (i + 1) * stride, tail * stride) }
+        host.at<Shared>(g.shared).write(Shared { span_count: (count - 1).to_u32(), ..s })
+    }
+}
+
+/// The contiguous registered span holding `at`, if any.
+fn find_span(g: Graphics, at: u64) -> Option<gfx.Span> needs { host.C, std.Unsafe } {
+    let _ = host.C.mutex_lock(g.lock)
+    let count = host.at<Shared>(g.shared).read().span_count.to_u64()
+    let spans = host.at<gfx.Span>(g.spans)
+    let (low, high): (u64, u64) = (0, count)
+    while low < high {
+        let mid = (low + high) / 2
+        if spans.read_at(mid).at <= at { low = mid + 1 } else { high = mid }
+    }
+    let out: Option<gfx.Span> = if low == 0 {
+        .None
+    } else {
+        let found = spans.read_at(low - 1)
+        if at < found.end() { .Some(found) } else { .None }
+    }
+    let _ = host.C.mutex_unlock(g.lock)
+    out
 }
 
 /// Registered memory spans, sorted and merged.

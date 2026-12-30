@@ -125,10 +125,9 @@ struct Follower {
     announced: Vec<u64>
     /// Of the last list that was sent.
     fence: u64
-    /// Cached sorted registered memory spans, and the last span that matched.
-    spans: Vec<gfx.Span>
-    spans_loaded: bool
-    last_span: gfx.Span
+    /// Recently seen registered spans, to avoid locking on repeated bindings in the same pools.
+    recent: [gfx.Span; 8]
+    recent_next: u64
 }
 
 /// What another program has other needs for: its own constants, and as much as it reads of the driver's.
@@ -146,7 +145,7 @@ fn Call.submit(c: Call) needs { Native } {
         c, graphics, to, s: host.at<State>(q.state).read(), lower_left: q.lower_left != 0
         changed: ALL, changed_buffers: 0xFFFF, changed_uniforms: EVERY_STAGE, changed_handles: EVERY_STAGE
         draw_needs: [], compute_needs: [], passed: Map.new(), condition: 0, counts: [0; 3], announced: [], fence: q.fence
-        spans: [], spans_loaded: false, last_span: gfx.Span { at: 0, bytes: 0 }
+        recent: [gfx.Span { at: 0, bytes: 0 }; 8], recent_next: 0
     }
     f.learn_needs()
     for k in 0..c.int(1).to_u64() {
@@ -186,30 +185,16 @@ fn Follower.reserve(mut f: Follower, count: u64) needs { Native } { if f.to.room
 fn Follower.real_part(mut f: Follower, b: Constants) -> Constants needs { Native } {
     let r = f.c.real_part(b)
     if r.bytes == 0 { return r }
-    if r.at >= f.last_span.at && r.at < f.last_span.end() && r.bytes <= f.last_span.end() - r.at { return r }
-    if !f.spans_loaded {
-        f.spans = switch.graphics.known_memory(f.graphics)
-        f.spans_loaded = true
+    for k in 0..8u64 {
+        let s = f.recent[k]
+        if r.at >= s.at && r.at < s.end() && r.bytes <= s.end() - r.at { return r }
     }
-    let found = span_holding(f.spans, r.at)
-    if found.is_none() {
-        f.spans = switch.graphics.known_memory(f.graphics)
-        found = span_holding(f.spans, r.at)
+    let .Some(s) = switch.graphics.span_at(f.graphics, r.at) else { return r }
+    if !f.recent.any({ p => p == s }) {
+        f.recent[f.recent_next & 7] = s
+        f.recent_next += 1
     }
-    let .Some(s) = found else { return r }
-    f.last_span = s
     Constants { at: r.at, bytes: std.num.min(r.bytes, s.end() - r.at) }
-}
-
-priv fn span_holding(spans: [gfx.Span], at: u64) -> Option<gfx.Span> {
-    let (low, high): (u64, u64) = (0, spans.len())
-    while low < high {
-        let mid = (low + high) / 2
-        if spans[mid].at <= at { low = mid + 1 } else { high = mid }
-    }
-    if low == 0 { return .None }
-    let s = spans[low - 1]
-    if at < s.end() { .Some(s) } else { .None }
 }
 
 /// Runs the records of one piece.

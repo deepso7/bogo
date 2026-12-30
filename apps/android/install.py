@@ -233,7 +233,7 @@ def install(game, incomplete, told_to):
     shell(f"cd {FILES} && echo {title} >installing && rm -rf pack && mkdir -p save")
     copy(f"{game}/rom", f"{FILES}/rom")
     copy(f"{game}/pack", f"{FILES}/pack.partial")
-    shell(f"cd {FILES} && mv pack.partial pack && rm -f installing argument")
+    shell(f"cd {FILES} && mv pack.partial pack && rm -f installing argument faults")
     if incomplete:
         allow_incomplete()
     print("installed")

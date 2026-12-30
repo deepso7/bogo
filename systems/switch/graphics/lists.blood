@@ -58,6 +58,12 @@ struct Shared {
     /// The last fence given out, and the last one the GPU has reached.
     fence: u64
     done: u64
+    /// The last one whose results are in memory, which can be ahead of `done`, and the last one that a wait for
+    /// results ended with. See `Wanted`.
+    ready: u64
+    told: u64
+    /// A `gfx.Early`, as a number.
+    early: u32
     /// The fences of the last two frames.
     frames: [u64; 2]
     /// Whether the window opened or changed, and whether the app is waiting to close it.
@@ -367,18 +373,41 @@ fn send_picture(g: Graphics, picture: gfx.Slice, upside_down: bool = false, part
     fence
 }
 
+/// What somebody who waits for a fence needs. The GPU may still draw when the results are there, if
+/// `Options.early` allows that.
+@derive(Copy, Eq, Show)
+pub enum Wanted {
+    /// That the GPU is done with everything.
+    End
+    /// What shaders wrote to buffers, in memory.
+    Results
+    /// The same, but only if an earlier wait already said so. For those who only look: what they were told once
+    /// must stay true.
+    Told
+}
+
 /// Whether the GPU reached a fence before the machine's clock showed `until`. `.None` for a fence
 /// that nobody was given.
-fn wait_fence(g: Graphics, fence: u64, until: Option<u64>) -> Option<bool> needs { host.C, std.Unsafe } {
+fn wait_fence(g: Graphics, fence: u64, until: Option<u64>, wanted: Wanted = .End) -> Option<bool> needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(g.lock)
     let known = fence <= host.at<Shared>(g.shared).read().fence
-    let done = known && wait_counted(g, until, WAIT_FENCE, { s => s.done >= fence })
+    let done = known && wait_counted(g, until, WAIT_FENCE, { s => s.done >= fence || wanted == .Results && s.ready >= fence || wanted == .Told && s.told >= fence })
+    if done && wanted == .Results {
+        let s = host.at<Shared>(g.shared).read()
+        host.at<Shared>(g.shared).write(Shared { told: std.num.max(s.told, fence), ..s })
+    }
     let _ = host.C.mutex_unlock(g.lock)
     if known { .Some(done) } else { .None }
 }
 
 fn reached(g: Graphics, fence: u64) needs { host.C, std.Unsafe } {
     let _ = change(g, { s => Shared { done: std.num.max(s.done, fence), ..s } })
+    let _ = host.C.cond_broadcast(g.progress)
+}
+
+/// The same for a fence whose results are in memory.
+fn results_are_there(g: Graphics, fence: u64) needs { host.C, std.Unsafe } {
+    let _ = change(g, { s => Shared { ready: std.num.max(s.ready, fence), ..s } })
     let _ = host.C.cond_broadcast(g.progress)
 }
 

@@ -31,8 +31,8 @@ priv struct Scene { r: Rig, queue: u64, target: u64, depth: u64, flat: u64 }
 
 priv const D24S8: u64 = 0x35
 
-priv fn scene(cache: str = "") -> Scene needs { Rigged } fails { host.Error } {
-    let r = rig(cache)?
+priv fn scene(cache: str = "", early: gfx.Early = .Off) -> Scene needs { Rigged } fails { host.Error } {
+    let r = rig(cache, early)?
     let queue = r.make_queue()
     let (target, depth) = (r.make_texture(20, TARGET_AT, TINY, RGBA8), r.make_texture(21, DEPTH_AT, TINY, D24S8))
     r.run("nvnTexturePoolInitialize", [r.object(13), r.pool, TABLES, 300])
@@ -1540,6 +1540,53 @@ test "a dispatch of no groups needs no buffers and leaves the next one alone" {
         assert host.at<[u32; 3]>(out).read() == [1, 2, 3] && host.at<u32>(out + 32).read() == 0xC0FFEE
         assert host.at<u32>(out + 0x200 + 32).read() == 0xC0FFEE && s.is_quiet()
         switch.graphics.end(s.r.c.graphics())
+    } }
+}
+
+test "syncs of two queues have their results early, and the program writes over them at once" {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+        for early in [gfx.Early.Off, .On, .Check] {
+            let s = scene("", early)?
+            let (r, b, out) = (s.r, s.r.buffer, s.r.memory + NUMBERS_AT + 0x400)
+            let queues = [s.queue, r.make_queue(19)]
+            let numbers = r.compute_program(24, 2, NUMBERS, 0xC0FFEE)
+            let lists: Vec<u64> = []
+            for q in 0..2u64 {
+                lists.push(r.record() {
+                    s.start()
+                    r.run("nvnCommandBufferBindProgram", [b, numbers, 0x20])
+                    for k in 0..2u64 { r.run("nvnCommandBufferBindUniformBuffer", [b, 5, k, r.memory + UNIFORMS + 0x400, 64]) }
+                    r.run("nvnCommandBufferBindStorageBuffer", [b, 5, 1, out + q * 0x200, 0x200])
+                    r.run("nvnCommandBufferDispatchCompute", [b, q + 1, 1, 1])
+                    r.run("nvnCommandBufferBarrier", [b, 0xFF])
+                    for _ in 0..40u32 { s.box(EVERYWHERE, if q == 0 { RED } else { GREEN }) }
+                })
+            }
+            for turn in 0..12u32 {
+                for q in 0..2u64 {
+                    let sync = r.object(16) + q * 0x80
+                    r.put<u64>(LISTS, [lists[q]])
+                    r.run("nvnQueueSubmitCommands", [queues[q], 1, r.memory + LISTS])
+                    r.run("nvnQueueFenceSync", [queues[q], sync, 0, 0])
+                    r.run("nvnQueueFlush", [queues[q]])
+                }
+                // The second first: it was sent last, so the first has its results too.
+                for q in [1u64, 0] {
+                    let (sync, at) = (r.object(16) + q * 0x80, out + q * 0x200)
+                    let said = r.call("nvnSyncWait", [sync, 1_000_000_000])
+                    assert (said == DONE || said == ALREADY_DONE) && r.call("nvnSyncWait", [sync, 0]) == ALREADY_DONE
+                    let got = [host.at<u32>(at).read_at(k) for k in [0u64, 1, 3, 8]]
+                    assert got == [q.to_u32() + 1, q.to_u32() + 2, q.to_u32() + 4, 0xC0FFEE]
+                    for k in 0..16u64 { host.at<u32>(at).write_at(k, 7 + turn) }
+                }
+                if turn % 4 == 3 {
+                    for q in 0..2u64 { r.run("nvnQueueFinish", [queues[q]]) }
+                    for q in 0..2u64 { for k in 0..16u64 { assert host.at<u32>(out + q * 0x200).read_at(k) == 7 + turn } }
+                }
+            }
+            assert s.is_quiet()
+            switch.graphics.end(s.r.c.graphics())
+        }
     } }
 }
 

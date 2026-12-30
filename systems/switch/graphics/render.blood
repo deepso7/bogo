@@ -55,6 +55,10 @@ struct Renderer {
     spare: Vec<gfx.Command>
     /// Fences the GPU hasn't reached, oldest first.
     waiting: Vec<u64>
+    /// The last of them whose results are there already, when that was, and for how long they were ahead of the GPU.
+    ready: u64 = 0
+    ready_at: u64 = 0
+    ahead: u64 = 0
     /// The last picture, for a window that opens while the program shows nothing new.
     shown: Option<gfx.Command>
     compiled: Compiled
@@ -144,7 +148,7 @@ priv fn Renderer.cache_path(r: Renderer) -> str needs { std.Unsafe } {
 
 fn Renderer.open(mut r: Renderer) needs { Drawing } {
     let path = r.cache_path()
-    let options = gfx.Options { validate: r.g.validate != 0, pipeline_cache: if path.is_empty() { [] } else { gfx.load_pipeline_cache(path) }, watcher: watcher_of(r.g) }
+    let options = gfx.Options { validate: r.g.validate != 0, pipeline_cache: if path.is_empty() { [] } else { gfx.load_pipeline_cache(path) }, watcher: watcher_of(r.g), early: early_of(shared_of(r.g)) }
     try {
         let gpu = gfx.Gpu.open(options)?
         say(r.g, "graphics: ${gpu.name()}")
@@ -453,7 +457,28 @@ fn Renderer.pass_fences(mut r: Renderer) needs { Drawing } {
         last = fence
         let _ = try r.waiting.remove(0)
     }
-    if last != 0 { reached(r.g, last) }
+    if last != 0 {
+        if r.ready != 0 && last >= r.ready {
+            r.ahead += host.monotonic() - r.ready_at
+            r.ready = 0
+        }
+        reached(r.g, last)
+    }
+    r.pass_results()
+}
+
+/// Says which fences have their results, though the GPU isn't done with them.
+priv fn Renderer.pass_results(mut r: Renderer) needs { Drawing } {
+    if r.gpu.is_empty() || early_of(shared_of(r.g)) is .Off { return }
+    let last: u64 = 0
+    for fence in r.waiting {
+        if !r.gpu[0].has_results(fence) { break }
+        last = fence
+    }
+    if last <= r.ready { return }
+    if r.ready == 0 { r.ready_at = host.monotonic() }
+    r.ready = last
+    results_are_there(r.g, last)
 }
 
 // Programs
@@ -741,6 +766,8 @@ priv fn Renderer.say_work(mut r: Renderer, spent: gfx.Times) needs { Drawing } {
     let done = work.since(last.work)
     say(r.g, work_line(n, gfx_since(spent, last.times), done))
     if watcher_of(r.g).mode == gfx.WATCH_CHECKED { say(r.g, "graphics watch: ${done.missed} bytes had changed in memory that was called clean, ${work.missed} since the start") }
+    if done.early > 0 { say(r.g, early_line(n, done, r.ahead)) }
+    r.ahead = 0
     r.say_timings()
 }
 
@@ -817,6 +844,11 @@ fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
     "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)} and nothing for ${host.tenths(w.covered * 10 / n)} covered targets, copying ${host.tenths(w.own_copies * 10 / n)} targets for draws that read them, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}$compute"
 }
 
+/// What early results brought. The last two numbers are only looked for with `gfx.Early.Check`.
+fn early_line(n: u64, w: gfx.Work, ahead: u64) -> str {
+    "graphics early: a picture has ${host.tenths(w.early * 10 / n)} lists with results sent before their end, ${w.guessed_wrong} in all wrote more after that. Results were there ${host.milliseconds(ahead / n)} ms before the GPU was done. ${w.too_early} of ${w.rechecked} bytes changed after they were sent"
+}
+
 /// How many pipelines the GPU had made when they were last kept, and when the first one after that was seen, or 0.
 @derive(Copy)
 struct Compiled { kept: u64 = 0, since: u64 = 0 }
@@ -863,6 +895,7 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
         old.close()
     }
     r.waiting.retain({ _f => false })
+    r.ready = 0
     r.variants.clear()
     // The next one counts from the start.
     r.compiled = Compiled {}

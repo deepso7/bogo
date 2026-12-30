@@ -22,6 +22,8 @@ pub struct Options {
     pub screen: Option<gfx.Screen> = .None
     /// Checks every Vulkan call, if the validation layer is installed.
     pub validate: bool = false
+    /// Whether `Wanted.Results` is there before the GPU is done.
+    pub early: gfx.Early = .Off
 }
 
 /// The graphics of one program, by the address of their records.
@@ -47,8 +49,19 @@ pub fn new_graphics(o: Options) -> System needs { host.C, std.Unsafe } fails { h
         crew: page + 0xA00, help: conditions + host.CONDITION_SIZE * 2
     })
     host.at<Crew>(page + 0xA00).write(new_crew())
-    System { address: page }
+    let s = System { address: page }
+    set_early(s, o.early)
+    s
 }
+
+/// Changes `Options.early`, for an app that learns of it later. It counts from when the program first draws.
+pub fn set_early(s: System, early: gfx.Early) needs { host.C, std.Unsafe } {
+    let _ = change(graphics_at(s.address), { now => Shared { early: early_number(early), ..now } })
+}
+
+priv fn early_number(e: gfx.Early) -> u32 { match e { .Off => 0, .On => 1, .Check => 2 } }
+
+fn early_of(s: Shared) -> gfx.Early { if s.early == 1 { .On } else if s.early == 2 { .Check } else { .Off } }
 
 /// What the program can call. tests/fixtures/gfx.h declares these for C.
 pub fn functions(s: System) -> Vec<host.Function> needs { Entry } {
@@ -311,10 +324,10 @@ pub fn end(s: System) needs { host.C, std.Unsafe } { end_drawing(graphics_at(s.a
 
 /// Whether the GPU got to a fence within `ns` of the time that `clock` shows. `.None` for one that
 /// nobody was given.
-pub fn wait_for(s: System, clock: u64, fence: u64, ns: u64) -> Option<bool> needs { host.Native } {
+pub fn wait_for(s: System, clock: u64, fence: u64, ns: u64, wanted: Wanted = .End) -> Option<bool> needs { host.Native } {
     let until = std.u64.saturating_add(host.clock_time(clock), ns)
     loop {
-        let done = wait_fence(graphics_at(s.address), fence, .Some(host.machine_time(clock, until)))
+        let done = wait_fence(graphics_at(s.address), fence, .Some(host.machine_time(clock, until)), wanted)
         // The program's clock may have stood still in between.
         if done != .Some(false) || host.clock_time(clock) >= until { return done }
         host.wait_while_paused(clock)

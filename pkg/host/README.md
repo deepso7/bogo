@@ -83,6 +83,8 @@ A stop and a crash list the calls that led there, each with the nearest exported
 After a crash the report also says for each thread where it was, up to eight of the calls that led there (the closest six and the last two, which tell what the thread is for), and what it waited for in the system. The name is the one bogo gives the thread, because the program's own names are its text.
 
 - The thread that crashed asks all others at once with a signal, `SIGURG`. They stand still while it reads their stacks, which are copied by Linux, so that a wrong pointer is an error and not a crash. Until they go on it neither locks nor allocates, because any of them may hold any lock.
-- A thread that doesn't answer within 500 ms is named as such. One that waited is asked about after it went on, so what it waits for may have changed.
-- The rest of the report never depends on this. If asking crashes, the report starts again without the other threads, and every wait there has a limit. The threads' lines come after the result, and what goes wrong with them only ends the process, with the same status.
-- Without a report nobody is asked. Nothing is done for this before a crash but to reserve memory for the answers and the handler.
+- What isn't certain is left out or says so. `perhaps called by` is x30, which may also be where a function returned that this one had called. A stack that took longer to read than the thread stood still isn't shown, nor the last call to the host once it is over. A thread that doesn't answer within 500 ms is named as such.
+- What the threads wait for comes last, because the system is asked for it after they went on, so it may have changed. A thread that has ended since is left out.
+- The rest of the report never depends on this. If asking crashes, the report starts again and says nothing about them, and every wait there has a limit. The threads' lines come after the result, and what goes wrong with them only ends the process, with the same status.
+- Without a report nobody is asked. With one, a start reserves memory for the answers and the handler, and goes on without if it can't.
+- From the crash on, the program can't end the run in another way: a thread that tries to waits for the end of the process (`give_way`).

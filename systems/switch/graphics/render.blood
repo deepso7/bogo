@@ -32,6 +32,10 @@ struct Renderer {
     /// Pictures since work was last said, and what had been done by then.
     pictures: u64
     last: Counts
+    /// Counts at the last picture, how long this thread waited for shaders, and when a slow picture was last reported.
+    prev: PictureCounts
+    shader_wait: u64
+    last_slow: u64
     /// Commands that were left out since the last line about work, by what was wrong.
     left_out: Vec<(str, u64)> = []
     /// For drawing, and for compute shaders.
@@ -65,8 +69,14 @@ struct Renderer {
 @derive(Copy)
 priv struct Counts { at: u64 = 0, times: gfx.Times = gfx.Times {}, work: gfx.Work = gfx.Work {} }
 
+@derive(Copy)
+priv struct PictureCounts { at: u64 = 0, times: gfx.Times = gfx.Times {}, work: gfx.Work = gfx.Work {}, shader_wait: u64 = 0, waits: ProgramWaits = ProgramWaits {} }
+
 /// How often there is a line about work.
 priv const WORK_NS: u64 = 5_000_000_000
+/// A picture longer than this gets a line of its own, at most once every `SLOW_GAP_NS`.
+priv const SLOW_NS: u64 = 100_000_000
+priv const SLOW_GAP_NS: u64 = 250_000_000
 /// A change in memory that is worth a line in the report.
 priv const MEMORY_NEWS: u64 = 0x400_0000
 /// How long after the first of them new pipelines are kept in a file, all that came until then at once. The apps end
@@ -80,7 +90,7 @@ const MOST_KINDS: u64 = 8
 
 fn Renderer.new(g: Graphics) -> Renderer {
     Renderer {
-        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048], spare: []
+        g, gpu: [], variants: Map.new(), plain: Map.new(), told: 0, pictures: 0, last: Counts {}, prev: PictureCounts {}, shader_wait: 0, last_slow: 0, draws: Chosen {}, dispatches: Chosen {}, facts: [], state: [], newest: [], places: [0; 2048], spare: []
         waiting: [], shown: .None, compiled: Compiled {}, losses: 0, said: Set.new(), covers: false, colorless: false, capture: Capture { text: std.bytes.Bytes.new() }
     }
 }
@@ -142,7 +152,16 @@ fn Renderer.open(mut r: Renderer) needs { Drawing } {
             try { if !gpu.time_parts()? { r.warn("this GPU doesn't tell the time") } } catch { gfx.Error { problem, .. } => { r.warn(problem) } }
         }
         r.gpu.push(move gpu)
+        r.seed_picture()
     } catch { gfx.Error { problem, .. } => { r.warn(problem) } }
+}
+
+/// Sets the baseline for the next picture's slow-picture report, so the first picture is measured too.
+priv fn Renderer.seed_picture(mut r: Renderer) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    let h = host.at<host.Host>(r.g.host).read()
+    let (now, waits) = snapshot_waits(r.g, h.clock)
+    r.prev = PictureCounts { at: now, times: r.gpu[0].times(), work: r.gpu[0].work(), shader_wait: r.shader_wait, waits }
 }
 
 // Jobs
@@ -159,7 +178,8 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
         return
     }
     let commands = std.mem.take(mut r.spare)
-    if j.list == NO_LIST { r.show(j.picture, j.part, j.upside_down != 0, mut commands) } else {
+    let showing = j.list == NO_LIST
+    if showing { r.show(j.picture, j.part, j.upside_down != 0, mut commands) } else {
         let g = r.g
         each_command(g, j.list) { move c => r.take(move c, mut commands) }
         r.keep_state(commands)
@@ -168,6 +188,7 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
     commands.push(.Signal(j.fence))
     r.waiting.push(j.fence)
     r.submit_in_place(mut commands)
+    if showing { r.count_frame() }
     commands.clear()
     r.spare = commands
     r.say_covers()
@@ -483,7 +504,7 @@ priv fn Renderer.bind(mut r: Renderer, c: Chosen) -> Chosen needs { Drawing } {
 /// The facts that matter to a program. All of them if it can't be translated without any.
 priv fn Renderer.facts_for(mut r: Renderer, program: u32) -> Vec<Fact> needs { Drawing } {
     if !r.plain.contains(program) {
-        let known: Option<(Ready, bool)> = if prepared_program(r.g, program) is .Some(p) {
+        let known: Option<(Ready, bool)> = if prepared_program_waited(r.g, program, mut r.shader_wait) is .Some(p) {
             let packed: Vec<u8> = if p.usable != 0 { translation_of(r.g, p, []) ?? { [] } } else { [] }
             if unpack(packed) is .Some(ready) { .Some((ready.without_words(), p.compute != 0)) } else { .None }
         } else { .None }
@@ -494,7 +515,7 @@ priv fn Renderer.facts_for(mut r: Renderer, program: u32) -> Vec<Fact> needs { D
 }
 
 priv fn Renderer.make(mut r: Renderer, v: Variant) -> Option<u32> needs { Drawing } {
-    let .Some(p) = prepared_program(r.g, v.program) else {
+    let .Some(p) = prepared_program_waited(r.g, v.program, mut r.shader_wait) else {
         r.warn("there is no program ${v.program}")
         return .None
     }
@@ -664,11 +685,11 @@ priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, part: gfx.Area, upside_
     r.shown = .Some(show.clone())
     r.follow_window(false)
     commands.push(move show)
-    r.count_frame()
     r.follow_capture()
     r.losses = 0
 }
 
+/// Runs right after a picture's `Present` submission so counters, waits and clock are read at one point.
 priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
     if r.gpu.is_empty() { return }
     let spent = r.gpu[0].times()
@@ -677,8 +698,23 @@ priv fn Renderer.count_frame(mut r: Renderer) needs { Drawing } {
         r.told = u.total()
         say(r.g, "graphics memory: images ${u.images >> 20} MB, buffers ${u.buffers >> 20}, copies of the program's memory ${u.copies >> 20}, ${u.pipelines} pipelines of ${r.variants.len()} programs")
     }
+    let h = host.at<host.Host>(r.g.host).read()
+    let (now, waits) = snapshot_waits(r.g, h.clock)
+    r.say_slow(now, spent, r.gpu[0].work(), r.shader_wait, waits)
     r.say_work(spent)
-    host.count_picture(host.at<host.Host>(r.g.host).read(), spent.recording + spent.submission)
+    host.count_picture(h, spent.recording + spent.submission)
+}
+
+/// Says once why a picture took more than `SLOW_NS`, at most a few times a second.
+fn Renderer.say_slow(mut r: Renderer, now: u64, spent: gfx.Times, work: gfx.Work, shader_wait: u64, waits: ProgramWaits) needs { Drawing } {
+    let prev = r.prev
+    r.prev = PictureCounts { at: now, times: spent, work, shader_wait, waits }
+    if prev.at == 0 || now <= prev.at { return }
+    let gap = now - prev.at
+    if gap <= SLOW_NS || work.submissions < prev.work.submissions || spent.recording < prev.times.recording { return }
+    if r.last_slow != 0 && now < r.last_slow + SLOW_GAP_NS { return }
+    r.last_slow = now
+    say(r.g, slow_line(gap, gfx_since(spent, prev.times), work.since(prev.work), std.u64.saturating_sub(shader_wait, prev.shader_wait), waits.since(prev.waits)))
 }
 
 /// Says every few seconds what a picture costs this thread, and why.
@@ -737,9 +773,35 @@ fn left_out_line(counts: [(str, u64)], n: u64) -> str {
     "graphics: left out in $n pictures: ${std.text.join(["${c.1} x ${c.0}" for c in counts], "; ")}"
 }
 
+priv fn wait_parts(w: ProgramWaits) -> Vec<str> {
+    let parts: Vec<str> = []
+    if w.fence > 0 { parts.push("fence ${host.milliseconds(w.fence)} ms") }
+    if w.frames > 0 { parts.push("frames ${host.milliseconds(w.frames)} ms") }
+    if w.queue > 0 { parts.push("queue ${host.milliseconds(w.queue)} ms") }
+    if w.memory > 0 { parts.push("memory ${host.milliseconds(w.memory)} ms") }
+    if w.shaders > 0 { parts.push("shaders ${host.milliseconds(w.shaders)} ms") }
+    parts
+}
+
+priv fn compute_part(pipelines: str, ns: u64, any: bool) -> str {
+    if any { ", compute $pipelines pipelines ${host.milliseconds(ns)}" } else { "" }
+}
+
+/// One picture that took more than `SLOW_NS`, split into this thread's parts and the program's thread time waiting.
+fn slow_line(gap: u64, t: gfx.Times, w: gfx.Work, shaders: u64, waited: ProgramWaits) -> str {
+    let compute = compute_part("${w.compute_pipelines}", w.compute_compiling, w.compute_pipelines > 0 || w.compute_compiling > 0)
+    let accounted = t.recording + w.compute_compiling + t.submission + t.waiting + shaders
+    let other = std.u64.saturating_sub(gap, accounted)
+    let rest = if other >= 10_000_000 { ", other ${host.milliseconds(other)}" } else { "" }
+    let done = wait_parts(waited)
+    let program = if done.is_empty() { "program waited: nothing" } else { "program waited (thread time): ${std.text.join(done, ", ")}" }
+    "graphics: slow picture ${host.milliseconds(gap)} ms: recording ${host.milliseconds(t.recording)} (compiling ${w.pipelines} pipelines ${host.milliseconds(w.compiling)}, comparing ${host.milliseconds(w.comparing)}, uploads ${host.milliseconds(w.texturing)})$compute, submission ${host.milliseconds(t.submission)}, waiting ${host.milliseconds(t.waiting)}, shaders ${host.milliseconds(shaders)}$rest; $program"
+}
+
 /// The averages of `n` pictures.
 fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
-    "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)} and nothing for ${host.tenths(w.covered * 10 / n)} covered targets, copying ${host.tenths(w.own_copies * 10 / n)} targets for draws that read them, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}"
+    let compute = compute_part(host.tenths(w.compute_pipelines * 10 / n), w.compute_compiling / n, w.compute_pipelines > 0 || w.compute_compiling > 0)
+    "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)} and nothing for ${host.tenths(w.covered * 10 / n)} covered targets, copying ${host.tenths(w.own_copies * 10 / n)} targets for draws that read them, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}$compute"
 }
 
 /// How many pipelines the GPU had made when they were last kept, and when the first one after that was seen, or 0.
@@ -760,7 +822,9 @@ fn Compiled.due(c: Compiled) -> Option<u64> { if c.since == 0 { .None } else { .
 
 /// After each job and not only after pictures: a program can draw what it needs and then load for long without one.
 priv fn Renderer.keep_pipelines(mut r: Renderer) needs { Drawing } {
-    if r.gpu.is_empty() || !r.compiled.wants_keeping(r.gpu[0].work().pipelines, host.monotonic()) { return }
+    if r.gpu.is_empty() { return }
+    let w = r.gpu[0].work()
+    if !r.compiled.wants_keeping(w.pipelines + w.compute_pipelines, host.monotonic()) { return }
     let path = r.cache_path()
     if !path.is_empty() { let _ = try r.gpu[0].save_pipeline_cache(path) }
 }
@@ -787,6 +851,7 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
     r.variants.clear()
     // The next one counts from the start.
     r.compiled = Compiled {}
+    r.prev = PictureCounts {}
     r.draws = Chosen { program: r.draws.program }
     r.dispatches = Chosen { program: r.dispatches.program }
     if r.losses > MAX_LOSSES { say(r.g, "warning: graphics: giving up on the GPU") } else {
@@ -798,6 +863,7 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
         // Nothing has used it yet, so there is nothing to wait for or to fail.
         if gone.bytes > 0 && !r.gpu.is_empty() { let _ = try r.gpu[0].remove_memory(gfx.Span { at: gone.at, bytes: gone.bytes }) }
         r.submit([s.1.clone() for s in r.state])
+        r.seed_picture()
     }
     if last != 0 { reached(r.g, last) }
 }

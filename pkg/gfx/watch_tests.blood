@@ -11,7 +11,7 @@ priv const NUMBERS: u64 = 64
 /// Smaller than any real one, so that there are whole pages in small textures.
 priv const PAGE: u64 = 64
 
-priv shareable extern service FakeWatch {
+shareable extern service FakeWatch {
     @c_symbol("bogo_gfx_fake_is_clean") fn is_clean() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
     @c_symbol("bogo_gfx_fake_arm") fn arm() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("bogo_gfx_fake_prepare_write") fn prepare_write() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
@@ -69,7 +69,7 @@ priv fn fake_missed(data: u64, _at: u64, _bytes: u64, _offset: u64) -> u64 {
 }
 
 /// A bench whose guest memory is watched from the first whole page to the last.
-fn Bench.watched(mode: u32) -> Bench needs { Native } fails { Error } {
+fn Bench.watched(mode: u32) -> Bench needs { Native, FakeWatch } fails { Error } {
     let b = Bench.open()?
     let from = up_to(b.host, PAGE)
     let pages = (b.host + MEMORY - from) / PAGE
@@ -77,12 +77,11 @@ fn Bench.watched(mode: u32) -> Bench needs { Native } fails { Error } {
     store(data + FROM, from)
     store(data + PAGE_COUNT, pages)
     b.watch = data
-    b.g.watcher = provide { FakeWatch } {
+    b.g.watcher =
         Watcher {
             data, mode, page_bytes: PAGE, is_clean: FakeWatch.is_clean().raw(), arm: FakeWatch.arm().raw(), prepare_write: FakeWatch.prepare_write().raw()
             note_verified: FakeWatch.verified().raw(), note_missed: FakeWatch.missed().raw()
         }.if_whole()
-    }
     b
 }
 
@@ -109,14 +108,15 @@ test "a watcher counts only if all of it is there" {
 }
 
 test "memory that nobody wrote isn't compared again, and a write anywhere in it is seen" {
-    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+    provide { C, FakeWatch, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
         for mode in [NOT_WATCHED, WATCHED, WATCH_CHECKED] {
             let b = Bench.watched(mode)?
             let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
             b.write(VERTICES, picture_box())
             let picture = target(PICTURE)
             let bytes = picture.span()?.bytes
-            b.write(PICTURE, [255u8 for _ in 0..bytes])
+            let initial: Vec<u8> = [255u8 for _ in 0..bytes]
+            b.write(PICTURE, initial)
             let list = setup(target(), p, 192)
             add(mut list, [looks_at_picture(picture), draw(0, 6)])
             for _ in 0..3u32 { b.g.submit(list)? }
@@ -142,7 +142,7 @@ test "memory that nobody wrote isn't compared again, and a write anywhere in it 
 }
 
 test "two copies of the same memory both see a write, although the first look arms its page again" {
-    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+    provide { C, FakeWatch, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
         for mode in [WATCHED, WATCH_CHECKED] {
             let b = Bench.watched(mode)?
             let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
@@ -150,7 +150,8 @@ test "two copies of the same memory both see a write, although the first look ar
             // The same bytes in two formats, so there are two images.
             let (one, two) = (target(PICTURE), target(PICTURE, .Bgra8))
             for value in [10u8, 20, 30] {
-                b.write(PICTURE, [value for _ in 0..one.span()?.bytes])
+                let initial: Vec<u8> = [value for _ in 0..one.span()?.bytes]
+                b.write(PICTURE, initial)
                 for t in [one, two] {
                     let list = setup(target(), p, 192)
                     add(mut list, [looks_at_picture(t), draw(0, 6)])
@@ -165,11 +166,12 @@ test "two copies of the same memory both see a write, although the first look ar
 }
 
 test "in mode check a write that the watcher slept through is found and said" {
-    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+    provide { C, FakeWatch, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
         let b = Bench.watched(WATCH_CHECKED)?
         let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
         b.write(VERTICES, picture_box())
-        b.write(PICTURE, [9u8 for _ in 0..4096u32])
+        let initial: Vec<u8> = [9u8 for _ in 0..4096u32]
+        b.write(PICTURE, initial)
         let list = setup(target(), p, 192)
         add(mut list, [looks_at_picture(target(PICTURE)), draw(0, 6)])
         for _ in 0..2u32 { b.g.submit(list)? }

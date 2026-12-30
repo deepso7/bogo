@@ -190,3 +190,29 @@ test "a program starts without the means to ask its threads" {
         assert without == Questions { answers: 0, handler: 0 }
     }
 }
+
+/// A `System.waiting` for which every thread waits.
+@c_fn("bogo_test_waiting")
+priv fn always_waits(_data: u64, _thread: u64, text: u64) -> u64 {
+    provide { C } { let _ = C.copy_in(text, b"waits") }
+    5
+}
+
+shareable extern service Waiting { @c_symbol("bogo_test_waiting") fn entry() -> std.ffi.CFn<fn(u64, u64, u64) -> u64> }
+
+test "what a thread waits for is only asked while it is the same one" {
+    provide { std.Unsafe, C, Entry, Waiting } { provide { Call } {
+        let h = at<Host>(new_host(Options { functions: [] })?).read()
+        h.system = System { waiting: Waiting.entry().raw(), ..NO_SYSTEM }
+        let answers = new_answers()?
+        // Number 2 has ended and another thread has its place, 3 ran, and 4 didn't answer.
+        for (i, id, state) in [(1u64, 11i32, IN_HOST), (2, 12, IN_HOST), (3, 13, IN_PROGRAM), (4, 14, SILENT)] {
+            at<Answer>(answers + i * ANSWER_SIZE).write(Answer { id, unused: 0, frame: 0, back: 0, pc: 0, sp: 0, state, place: 0, count: 0, callers: [0; 8] })
+            at<LinuxThread>(h.threads).write_at(i, LinuxThread { id: if i == 2 { 99 } else { id }, nice: 0 })
+        }
+        assert waits_of_threads(h, answers) == "what they waited for just after it:\n  guest thread 1 waits\n  guest thread 4 waits\n"
+        // Somebody has the lock.
+        let _ = C.mutex_lock(h.lock)
+        assert waits_of_threads(h, answers) == "what they waited for isn't known"
+    } }
+}

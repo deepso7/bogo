@@ -11,6 +11,7 @@ struct Buffer {
     piece: Piece
     /// The same as in `Image`.
     shadow: u64
+    look: u64
     fresh: bool
     checked: u64
     used: u64
@@ -136,7 +137,7 @@ priv fn Gpu.find_buffer(mut g: Gpu, span: Span) -> u64 needs { Native, Tiling } 
             fail e
         }
     }
-    let b = Buffer { live: true, span: whole, handle, piece, shadow, fresh: true, checked: 0, used: 0, seen: 0, written: [], texels: [] }
+    let b = Buffer { live: true, span: whole, handle, piece, shadow, look: 0, fresh: true, checked: 0, used: 0, seen: 0, written: [], texels: [] }
     let free: u64 = 0
     while free < g.buffers.len() && g.buffers[free].live { free += 1 }
     if free == g.buffers.len() { g.buffers.push(move b) } else { g.buffers[free] = move b }
@@ -170,10 +171,10 @@ priv fn Gpu.refresh_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { 
         return
     }
     let before = g.now()
-    let changes = g.changes(k)
-    g.work.comparing += g.now() - before
-    if !g.buffers[k].fresh { g.work.compared += g.buffers[k].span.bytes }
     let start = g.buffers[k].span.at
+    let look = g.look(g.host(start), g.buffers[k].span.bytes, if g.buffers[k].fresh { 0 } else { g.buffers[k].look })
+    let changes = g.changes(k, look)
+    g.work.comparing += g.now() - before
     // What shaders wrote there must land first, or it would later seem newer than these changes.
     let moment = g.moment
     for c in changes { g.finish_landings(Span { at: start + c.at, bytes: c.bytes }, true)? }
@@ -184,7 +185,12 @@ priv fn Gpu.refresh_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { 
     }
     g.buffers[k].checked = g.round
     g.buffers[k].fresh = false
-    if changes.len() == 0 { return }
+    if changes.len() == 0 {
+        g.buffers[k].look = look.number
+        return
+    }
+    // If something fails from here on, the next look compares everything.
+    g.buffers[k].look = 0
     let host = g.host(start)
     let commands = g.upload_commands(g.buffers[k].used)?
     let slot = g.slot()
@@ -203,24 +209,31 @@ priv fn Gpu.refresh_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { 
         if !apart { g.put_in_order([Access { span: Span { at: start + c.at, bytes: c.bytes }, ..COPY_WRITES }])? }
     }
     for p in parts { g.d.f.cmd_copy_buffer(commands, p.0, g.buffers[k].handle, 1, g.d.scratch.put(p.1)) }
+    g.buffers[k].look = look.number
 }
 
 /// The parts of a buffer that the guest changed.
-priv fn Gpu.changes(g: Gpu, k: u64) -> Vec<Chunk> needs { C, std.Unsafe } {
-    let b = g.buffers[k]
-    let host = g.host(b.span.at)
+priv fn Gpu.changes(mut g: Gpu, k: u64, look: Look) -> Vec<Chunk> needs { C, std.Unsafe } {
+    let (span, shadow) = (g.buffers[k].span, g.buffers[k].shadow)
+    let host = g.host(span.at)
     let out: Vec<Chunk> = []
-    if b.fresh { return [Chunk { at: 0, bytes: b.span.bytes }] }
-    let at: u64 = 0
-    while at < b.span.bytes {
-        let n = std.num.min(CHANGE_STEP, b.span.bytes - at)
-        if C.compare(host + at, b.shadow + at, n) != 0 {
-            if g.is_written(k, Span { at: b.span.at + at, bytes: n }) {
-                // Shaders and the guest may have written next to each other.
-                for here in at..at + n { if load<u8>(host + here) != load<u8>(b.shadow + here) { add_chunk(mut out, Chunk { at: here, bytes: 1 }) } }
-            } else { add_chunk(mut out, Chunk { at, bytes: n }) }
+    if g.buffers[k].fresh { return [Chunk { at: 0, bytes: span.bytes }] }
+    for p in look.parts {
+        if p.clean && g.watcher.mode == WATCHED { continue }
+        g.work.compared += p.bytes
+        let (at, end) = (p.at, p.at + p.bytes)
+        while at < end {
+            let n = std.num.min(CHANGE_STEP, end - at)
+            let same = C.compare(host + at, shadow + at, n) == 0
+            if p.clean { g.note_clean(same, host + at, shadow + at, n) }
+            if !same {
+                if g.is_written(k, Span { at: span.at + at, bytes: n }) {
+                    // Shaders and the guest may have written next to each other.
+                    for here in at..at + n { if load<u8>(host + here) != load<u8>(shadow + here) { add_chunk(mut out, Chunk { at: here, bytes: 1 }) } }
+                } else { add_chunk(mut out, Chunk { at, bytes: n }) }
+            }
+            at += n
         }
-        at += n
     }
     out
 }
@@ -288,6 +301,7 @@ fn Gpu.land_written(mut g: Gpu, from: u64, span: Span, k: u64) needs { Native } 
     while at < span.bytes {
         let n = std.num.min(CHANGE_STEP, span.bytes - at)
         if C.compare(from + at, shadow + at, n) != 0 {
+            g.will_write(host + at, n)
             for i in at..at + n {
                 let new: u8 = load(from + i)
                 if new != load<u8>(shadow + i) { store(host + i, new) }

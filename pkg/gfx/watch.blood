@@ -1,0 +1,110 @@
+/// Leaves out comparing guest memory that nobody wrote since a copy was made of it, if the host can tell.
+///
+/// The host's watcher makes pages read-only and hears of the first write to each. Every image and buffer keeps the
+/// number of its last look, as several of them can be in the same page: that a page is clean only helps a copy that was
+/// made after the page was armed, and not another one that hasn't seen what was written before.
+namespace gfx
+
+/// The host's watcher, as C functions. All zeros if there is none, and then everything is compared.
+@repr(C) @derive(Copy)
+pub struct Watcher {
+    /// The first argument of each function.
+    pub data: u64 = 0
+    pub mode: u32 = NOT_WATCHED
+    pub unused: u32 = 0
+    /// How large a page is. Only whole pages are asked about.
+    pub page_bytes: u64 = 0
+    /// `(data, at, bytes, since) -> u64`: 1 if nobody wrote these pages since the look with the number `since`.
+    pub is_clean: u64 = 0
+    /// `(data, at, bytes) -> u64`: hears of writes to these pages from now on, except to those that are written all the
+    /// time. Answers the number of this look, which is never lower than one before, or 0 if it can't watch.
+    pub arm: u64 = 0
+    /// `(data, at, bytes)`: we are about to write there.
+    pub prepare_write: u64 = 0
+    /// `(data, bytes)`: this much was said to be clean, and is.
+    pub note_verified: u64 = 0
+    /// `(data, at, bytes, offset)`: this was said to be clean, but the byte at `offset` changed.
+    pub note_missed: u64 = 0
+}
+
+/// Everything is compared.
+pub const NOT_WATCHED: u32 = 0
+/// What is clean isn't compared.
+pub const WATCHED: u32 = 1
+/// Everything is compared, and the watcher hears whether it was right.
+pub const WATCH_CHECKED: u32 = 2
+
+/// How much is asked about at once: less finds more that is clean around what isn't.
+priv const WATCH_STEP: u64 = 0x4_0000
+
+/// Part of what a look is at, by its place in there.
+@derive(Copy, Eq, Show)
+struct Looked { at: u64, bytes: u64, clean: bool }
+
+/// Its number is for the next look, once the copy has everything this one finds.
+struct Look { number: u64, parts: Vec<Looked> }
+
+priv fn add_looked(mut v: Vec<Looked>, l: Looked) {
+    let last = v.len()
+    if l.bytes == 0 { return }
+    if last > 0 && v[last - 1].clean == l.clean { v[last - 1].bytes += l.bytes } else { v.push(l) }
+}
+
+/// Looks at guest memory where the host sees it, for a copy whose last look was `since`, or 0 if it has nothing yet.
+/// Whoever wants to use the number must do this before reading, so that no write goes between the two.
+fn Gpu.look(g: Gpu, host: u64, bytes: u64, since: u64, arms: bool = true) -> Look needs { C } {
+    let w = g.watcher
+    if w.mode == NOT_WATCHED { return Look { number: 0, parts: [Looked { at: 0, bytes, clean: false }] } }
+    let (from, end) = (up_to(host, w.page_bytes), (host + bytes) / w.page_bytes * w.page_bytes)
+    if from >= end { return Look { number: since, parts: [Looked { at: 0, bytes, clean: false }] } }
+    let out = Look { number: since, parts: [] }
+    add_looked(mut out.parts, Looked { at: 0, bytes: from - host, clean: false })
+    let at = from
+    while at < end {
+        let n = std.num.min((at / WATCH_STEP + 1) * WATCH_STEP, end) - at
+        let clean = since != 0 && C.is_clean(w.is_clean, w.data, at, n, since) != 0
+        if !clean && arms { out.number = std.num.max(out.number, C.arm(w.arm, w.data, at, n)) }
+        add_looked(mut out.parts, Looked { at: at - host, bytes: n, clean })
+        at += n
+    }
+    add_looked(mut out.parts, Looked { at: end - host, bytes: host + bytes - end, clean: false })
+    out
+}
+
+/// Whether a copy still has what is at `host`, in `bytes` bytes from `at` on. The look was at all of it.
+fn Gpu.is_same(mut g: Gpu, l: Look, host: u64, copy: u64, at: u64, bytes: u64) -> bool needs { C, std.Unsafe } {
+    let out = true
+    for p in l.parts {
+        let (from, to) = (std.num.max(at, p.at), std.num.min(at + bytes, p.at + p.bytes))
+        if from >= to || p.clean && g.watcher.mode == WATCHED { continue }
+        g.work.compared += to - from
+        let same = C.compare(host + from, copy + from, to - from) == 0
+        if p.clean { g.note_clean(same, host + from, copy + from, to - from) }
+        out = out && same
+        if !out && g.watcher.mode != WATCH_CHECKED { return false }
+    }
+    out
+}
+
+/// Tells the watcher whether it was right.
+fn Gpu.note_clean(g: Gpu, same: bool, host: u64, copy: u64, bytes: u64) needs { C, std.Unsafe } {
+    let w = g.watcher
+    if same {
+        C.note_verified(w.note_verified, w.data, bytes)
+        return
+    }
+    let n: u64 = 0
+    while n + 1 < bytes && load<u8>(host + n) == load<u8>(copy + n) { n += 1 }
+    C.note_missed(w.note_missed, w.data, host, bytes, n)
+}
+
+/// Before anything here writes guest memory.
+fn Gpu.will_write(g: Gpu, host: u64, bytes: u64) needs { C } {
+    if g.watcher.mode != NOT_WATCHED && bytes > 0 { C.prepare_write(g.watcher.prepare_write, g.watcher.data, host, bytes) }
+}
+
+/// The watcher, if it can be used.
+fn Watcher.if_whole(w: Watcher) -> Watcher {
+    let whole = w.is_clean != 0 && w.arm != 0 && w.prepare_write != 0 && w.note_verified != 0 && w.note_missed != 0
+    if whole && w.page_bytes > 0 && WATCH_STEP % w.page_bytes == 0 && (w.mode == WATCHED || w.mode == WATCH_CHECKED) { w } else { Watcher {} }
+}

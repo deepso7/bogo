@@ -1,0 +1,182 @@
+/// A watcher without a processor behind it: `Bench.write` tells it what the guest writes.
+namespace gfx
+
+// What it knows, from its first byte on. Then the number of each page, or 0 for one that was written.
+priv const FROM: u64 = 0
+priv const PAGES: u64 = 8
+priv const NUMBER: u64 = 16
+priv const VERIFIED: u64 = 24
+priv const MISSED: u64 = 32
+priv const NUMBERS: u64 = 64
+/// Smaller than any real one, so that there are whole pages in small textures.
+priv const PAGE: u64 = 64
+
+priv shareable extern service FakeWatch {
+    @c_symbol("bogo_gfx_fake_is_clean") fn is_clean() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("bogo_gfx_fake_arm") fn arm() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_gfx_fake_prepare_write") fn prepare_write() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bogo_gfx_fake_verified") fn verified() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("bogo_gfx_fake_missed") fn missed() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+}
+
+/// Where the numbers are of the watched pages that a range touches.
+priv fn numbers_of(data: u64, at: u64, bytes: u64) -> Vec<u64> needs { std.Unsafe } {
+    let (from, pages): (u64, u64) = (load(data + FROM), load(data + PAGES))
+    if at + bytes <= from { return [] }
+    let first = std.u64.saturating_sub(at, from) / PAGE
+    let end = std.num.min((at + bytes - from + PAGE - 1) / PAGE, pages)
+    [data + NUMBERS + p * 8 for p in first..end]
+}
+
+@c_fn("bogo_gfx_fake_is_clean")
+priv fn fake_is_clean(data: u64, at: u64, bytes: u64, since: u64) -> u64 {
+    provide { std.Unsafe } {
+        let places = numbers_of(data, at, bytes)
+        for p in places {
+            let n: u64 = load(p)
+            if n == 0 || n > since { return 0 }
+        }
+        if places.len() * PAGE < bytes { 0 } else { 1 }
+    }
+}
+
+@c_fn("bogo_gfx_fake_arm")
+priv fn fake_arm(data: u64, at: u64, bytes: u64) -> u64 {
+    provide { std.Unsafe } {
+        let number = load<u64>(data + NUMBER) + 1
+        store(data + NUMBER, number)
+        for p in numbers_of(data, at, bytes) { if load<u64>(p) == 0 { store(p, number) } }
+        number
+    }
+}
+
+@c_fn("bogo_gfx_fake_prepare_write")
+priv fn fake_prepare_write(data: u64, at: u64, bytes: u64) -> u64 {
+    provide { std.Unsafe } { for p in numbers_of(data, at, bytes) { store(p, 0u64) } }
+    0
+}
+
+@c_fn("bogo_gfx_fake_verified")
+priv fn fake_verified(data: u64, bytes: u64) -> u64 {
+    provide { std.Unsafe } { store(data + VERIFIED, load<u64>(data + VERIFIED) + bytes) }
+    0
+}
+
+@c_fn("bogo_gfx_fake_missed")
+priv fn fake_missed(data: u64, _at: u64, _bytes: u64, _offset: u64) -> u64 {
+    provide { std.Unsafe } { store(data + MISSED, load<u64>(data + MISSED) + 1) }
+    0
+}
+
+/// A bench whose guest memory is watched from the first whole page to the last.
+fn Bench.watched(mode: u32) -> Bench needs { Native } fails { Error } {
+    let b = Bench.open()?
+    let from = up_to(b.host, PAGE)
+    let pages = (b.host + MEMORY - from) / PAGE
+    let data = zeroed(NUMBERS + pages * 8)?
+    store(data + FROM, from)
+    store(data + PAGES, pages)
+    b.watch = data
+    b.g.watcher = provide { FakeWatch } {
+        Watcher {
+            data, mode, page_bytes: PAGE, is_clean: FakeWatch.is_clean().raw(), arm: FakeWatch.arm().raw(), prepare_write: FakeWatch.prepare_write().raw()
+            note_verified: FakeWatch.verified().raw(), note_missed: FakeWatch.missed().raw()
+        }.if_whole()
+    }
+    b
+}
+
+/// The guest writes there.
+fn Bench.dirty(b: Bench, host: u64, bytes: u64) needs { std.Unsafe } { if b.watch != 0 { for p in numbers_of(b.watch, host, bytes) { store(p, 0u64) } } }
+
+/// How often something changed that was said to be clean, and how many bytes were rightly said to be.
+fn Bench.watch_said(b: Bench) -> (u64, u64) needs { std.Unsafe } { if b.watch == 0 { (0, 0) } else { (load(b.watch + MISSED), load(b.watch + VERIFIED)) } }
+
+priv fn looks_at_picture(t: Texture) -> Command {
+    .SetTexture {
+        stage: .Fragment, slot: 7, view_: View { texture: t }
+        sampler: Sampler { shrink: .Nearest, grow: .Nearest, mix: .Nearest, wrap_x: .Edge, wrap_y: .Edge }
+    }
+}
+
+test "a watcher counts only if all of it is there" {
+    let whole_one = Watcher { mode: WATCHED, page_bytes: 4096, is_clean: 1, arm: 1, prepare_write: 1, note_verified: 1, note_missed: 1 }
+    assert whole_one.if_whole().mode == WATCHED && Watcher { page_bytes: 16384, ..whole_one }.if_whole().mode == WATCHED
+    for w in [
+        Watcher {}, Watcher { mode: 3, ..whole_one }, Watcher { page_bytes: 0, ..whole_one }, Watcher { page_bytes: 5000, ..whole_one }, Watcher { is_clean: 0, ..whole_one }
+        Watcher { arm: 0, ..whole_one }, Watcher { prepare_write: 0, ..whole_one }, Watcher { note_verified: 0, ..whole_one }, Watcher { note_missed: 0, ..whole_one }
+    ] { assert w.if_whole().mode == NOT_WATCHED }
+}
+
+test "memory that nobody wrote isn't compared again, and a write anywhere in it is seen" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        for mode in [NOT_WATCHED, WATCHED, WATCH_CHECKED] {
+            let b = Bench.watched(mode)?
+            let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, picture_box())
+            let picture = target(PICTURE)
+            let bytes = picture.span()?.bytes
+            b.write(PICTURE, [255u8 for _ in 0..bytes])
+            let list = setup(target(), p, 192)
+            add(mut list, [looks_at_picture(picture), draw(0, 6)])
+            for _ in 0..3u32 { b.g.submit(list)? }
+            let before = b.g.work()
+            b.g.submit(list)?
+            let compared = b.g.work().since(before).compared
+            // Only the vertices' and the picture's first and last bytes are in no whole page of their own.
+            assert if mode == WATCHED { compared <= 4 * PAGE } else { compared >= bytes }
+            for at in [0u64, PAGE - 1, PAGE, bytes / 2 + 3, bytes - PAGE, bytes - 1] {
+                b.write(PICTURE + at, [0u8])
+                b.g.submit(list)?
+                let seen = b.g.read(Slice { texture: target() })?
+                assert seen[at] == 0
+                b.write(PICTURE + at, [255u8])
+                b.g.submit(list)?
+                assert b.g.read(Slice { texture: target() })?[at] == 255
+            }
+            let (missed, verified) = b.watch_said()
+            assert missed == 0 && (verified > 0) == (mode == WATCH_CHECKED)
+            b.close()?
+        }
+    } }
+}
+
+test "two copies of the same memory both see a write, although the first look arms its page again" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        for mode in [WATCHED, WATCH_CHECKED] {
+            let b = Bench.watched(mode)?
+            let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, picture_box())
+            // The same bytes in two formats, so there are two images.
+            let (one, two) = (target(PICTURE), target(PICTURE, .Bgra8))
+            for value in [10u8, 20, 30] {
+                b.write(PICTURE, [value for _ in 0..one.span()?.bytes])
+                for t in [one, two] {
+                    let list = setup(target(), p, 192)
+                    add(mut list, [looks_at_picture(t), draw(0, 6)])
+                    b.g.submit(list)?
+                    assert pixel(b.g.read(Slice { texture: target() })?, 3, 3) == [value, value, value, value]
+                }
+            }
+            assert b.watch_said().0 == 0
+            b.close()?
+        }
+    } }
+}
+
+test "in mode check a write that the watcher slept through is found and said" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Stacked } {
+        let b = Bench.watched(WATCH_CHECKED)?
+        let p = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+        b.write(VERTICES, picture_box())
+        b.write(PICTURE, [9u8 for _ in 0..4096u32])
+        let list = setup(target(), p, 192)
+        add(mut list, [looks_at_picture(target(PICTURE)), draw(0, 6)])
+        for _ in 0..2u32 { b.g.submit(list)? }
+        assert b.watch_said().0 == 0
+        let _ = C.copy_in(b.host + (PICTURE - BASE) + 1000, [77u8])
+        b.g.submit(list)?
+        assert b.watch_said().0 == 1 && b.g.read(Slice { texture: target() })?[1000] == 77
+        b.close()?
+    } }
+}

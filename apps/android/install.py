@@ -1,5 +1,5 @@
 """Copies a game to the installed app, keeps other programs aside, starts it, and fetches reports. install.sh
-starts this, with ADB and ANDROID_SERIAL set: first with --check, then with --make-way before it replaces the app."""
+starts this, with ADB and ANDROID_SERIAL set, passing --check, --make-way, --install or --report first."""
 import hashlib, json, os, re, struct, subprocess, sys, tarfile, time
 
 ADB, APP = os.environ.get("ADB", "adb"), os.environ.get("APP") or "dev.bogo.app"
@@ -414,19 +414,26 @@ def fetch_report(to):
 
 
 try:
-    if sys.argv[1] == "--report":
-        fetch_report(sys.argv[2] if len(sys.argv) > 2 else "report.txt")
-    else:
-        options = [o for o in sys.argv[2:] if o not in ("--make-way", "--check")]
+    mode = sys.argv[1]
+    if mode == "--report":
+        if len(sys.argv) > 3 or (len(sys.argv) == 3 and sys.argv[2].startswith("-")):
+            stop("--report takes at most one file name, and no other options")
+        fetch_report(sys.argv[2] if len(sys.argv) == 3 else "report.txt")
+    elif mode in ("--check", "--make-way", "--install"):
+        if len(sys.argv) < 3:
+            stop(f"{mode} needs a game folder")
+        options = sys.argv[3:]
         if unknown := set(options) - {"--incomplete", "--start"}:
             stop(f"unknown option {' '.join(sorted(unknown))}")
-        game = sys.argv[1].rstrip("/")
+        game = sys.argv[2].rstrip("/")
         check_pack(game)
-        if "--check" in sys.argv:
+        if mode == "--check":
             sys.exit(0)
         make_way("--start" in options)
-        if "--make-way" not in sys.argv:
+        if mode == "--install":
             install(game, "--incomplete" in options, "--start" in options)
             start("--start" in options)
+    else:
+        stop(f"unknown mode {mode}")
 except OSError as e:
     stop(e)

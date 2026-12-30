@@ -374,32 +374,44 @@ test_start_politely() {
 
 install_again() { output=$(APK=$WORK/bogo.apk "$root/apps/android/install.sh" "$ANDROID_SERIAL" "$@" 2>&1); }
 
-# An old, wrong-target or damaged pack is refused by the installer before it touches any device.
+# An old, wrong-target or damaged pack, and internal or extra options, are refused before adb is ever called.
 test_install_check() {
     game=$WORK/install-check
     rm -rf "$game" && mkdir -p "$game/exefs" "$game/romfs"
     cp "$WORK/modules/start/"* "$game/exefs"
     cp -r "$root/tests/fixtures/rom/." "$game/romfs"
     "$WORK/bogo" pack "$game/exefs" "$game/romfs" -o "$game/out" >/dev/null
+    printf '#!/bin/sh\necho "$*" >>"%s/adb-called"\nexit 99\n' "$game" >"$game/no-adb"
+    chmod +x "$game/no-adb"
     # Version 2 module header: refused by install.sh (without a device) and by install.py --make-way.
     cp -r "$game/out" "$game/old"
     python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[4]=2; open(p,"wb").write(b)' "$game/old/pack/modules/00-main.bmod"
-    output=$(WORK=$WORK "$root/apps/android/install.sh" no-device "$game/old" 2>&1) && fail "install.sh accepted an older pack" "$output" || true
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/old" 2>&1) && fail "install.sh accepted an older pack" "$output" || true
     case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "install.sh with an older pack" "$output" ;; esac
-    output=$(ADB=/bin/false python3 "$root/apps/android/install.py" "$game/old" --make-way 2>&1) && fail "install.py --make-way accepted an older pack" "$output" || true
+    output=$(ADB=$game/no-adb python3 "$root/apps/android/install.py" --make-way "$game/old" 2>&1) && fail "install.py --make-way accepted an older pack" "$output" || true
     case $output in *"older bogo"*"version 2, not 3"*"bogo pack"*) ;; *) fail "install.py --make-way with an older pack" "$output" ;; esac
+    # Internal options passed by a user must not skip make_way or reach adb.
+    for opt in --check --make-way; do
+        output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/out" "$opt" 2>&1) && fail "install.sh accepted $opt" "$output" || true
+        case $output in *"unknown option $opt"*) ;; *) fail "install.sh with $opt" "$output" ;; esac
+    done
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device --report out.txt --start 2>&1) && fail "install.sh accepted --report with --start" "$output" || true
+    case $output in *"--report takes at most one file name"*) ;; *) fail "install.sh --report with --start" "$output" ;; esac
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device --report --start 2>&1) && fail "install.sh accepted --report --start" "$output" || true
+    case $output in *"--report takes at most one file name"*) ;; *) fail "install.sh --report --start" "$output" ;; esac
     # Wrong target (linux-test).
     cp -r "$game/out" "$game/linux"
     sed -i 's/"android"/"linux-test"/' "$game/linux/pack/pack.json"
-    output=$(WORK=$WORK "$root/apps/android/install.sh" no-device "$game/linux" 2>&1) && fail "install.sh accepted a linux-test pack" "$output" || true
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/linux" 2>&1) && fail "install.sh accepted a linux-test pack" "$output" || true
     case $output in *"not android"*) ;; *) fail "install.sh with a linux-test pack" "$output" ;; esac
     # Valid v3 header, damaged body: caught by bogo verify before touching the device.
     cp -r "$game/out" "$game/damaged"
     python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)' "$game/damaged/pack/modules/00-main.bmod"
-    output=$(WORK=$WORK "$root/apps/android/install.sh" no-device "$game/damaged" 2>&1) && fail "install.sh accepted a damaged pack" "$output" || true
+    output=$(ADB=$game/no-adb WORK=$WORK "$root/apps/android/install.sh" no-device "$game/damaged" 2>&1) && fail "install.sh accepted a damaged pack" "$output" || true
     case $output in *"SHA-256"*) ;; *) fail "install.sh with a damaged pack" "$output" ;; esac
+    [ ! -e "$game/adb-called" ] || fail "install.sh called adb on a refused invocation" "$(cat "$game/adb-called")"
     rm -rf "$game"
-    echo "qemu: the installer refuses old, wrong-target and damaged packs before touching a device"
+    echo "qemu: the installer refuses old, wrong-target and damaged packs and bad options without calling adb"
 }
 
 # From two folders to a game that runs in the app, after a copy that was cut off.

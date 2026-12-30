@@ -167,7 +167,7 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
     }
     commands.push(.Signal(j.fence))
     r.waiting.push(j.fence)
-    r.submit(commands)
+    r.submit_in_place(mut commands)
     commands.clear()
     r.spare = commands
     r.say_covers()
@@ -197,46 +197,61 @@ fn Renderer.program_of(r: Renderer, bound: u32) -> str {
     "unknown"
 }
 
-fn Renderer.submit(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
-    if r.is_captured(commands) { r.submit_captured(commands) } else { r.submit_whole(commands) }
+fn Renderer.submit(mut r: Renderer, move commands: Vec<gfx.Command>) needs { Drawing } {
+    r.submit_in_place(mut commands)
+}
+
+priv fn Renderer.submit_in_place(mut r: Renderer, mut commands: Vec<gfx.Command>) needs { Drawing } {
+    if r.is_captured(commands) { r.submit_captured(commands) } else { r.submit_whole_in_place(mut commands) }
 }
 
 /// Runs what it can of a list. A command that fails is left out and said, and the others still run.
-fn Renderer.submit_whole(mut r: Renderer, commands: Vec<gfx.Command>) needs { Drawing } {
-    if r.gpu.is_empty() { return }
-    if r.lacks_targets(commands) {
-        r.submit_what_works(r.with_targets(commands), .None)
-        return
-    }
-    // Copying a long list takes time, and nearly every one runs as it is.
-    if r.attempt(commands) is .Some(e) { r.submit_what_works([c.clone() for c in commands], .Some(e)) }
+fn Renderer.submit_whole(mut r: Renderer, move commands: Vec<gfx.Command>) needs { Drawing } {
+    r.submit_whole_in_place(mut commands)
 }
 
-/// Runs a list without what fails in it. `failed` is what went wrong if it has been tried already.
-priv fn Renderer.submit_what_works(mut r: Renderer, move rest: Vec<gfx.Command>, move failed: Option<gfx.Error>) needs { Drawing } {
-    let failures: u64 = 0
+priv fn Renderer.submit_whole_in_place(mut r: Renderer, mut commands: Vec<gfx.Command>) needs { Drawing } {
+    if r.gpu.is_empty() { return }
+    if r.lacks_targets(commands, 0) { r.drop_targetless(mut commands, 0) }
+    if r.attempt(commands) is .Some(e) { r.submit_what_works(mut commands, e) }
+}
+
+/// Runs a list without what fails in it, compacting in place so a refused command doesn't copy the list.
+priv fn Renderer.submit_what_works(mut r: Renderer, mut commands: Vec<gfx.Command>, move first: gfx.Error) needs { Drawing } {
+    let failed: Option<gfx.Error> = .Some(first)
+    let (start, failures): (u64, u64) = (0, 0)
     while failures < MAX_FAILURES {
         let known = std.mem.take(mut failed)
-        let .Some(e) = (if known.is_some() { known } else { r.attempt(rest) }) else { return }
+        let .Some(e) = (if known.is_some() { known } else { r.attempt(commands[start..]) }) else { return }
         // Nor is it sure that its programs were bound, so the next draw and dispatch bind theirs again.
         r.draws = Chosen { program: r.draws.program }
         r.dispatches = Chosen { program: r.dispatches.program }
-        // A list that doesn't pass the check hasn't run at all. Any other ran up to the failure.
-        if (try gfx.check(rest, r.gpu[0].known_memory())).is_err() {
-            rest = r.sound(rest)
-            continue
-        }
-        let .Some(k) = e.command else {
+        let .Some(rel) = e.command else {
             r.warn(e.problem)
             break
         }
-        r.leave_out(rest[k], e.problem)
-        let next: Vec<gfx.Command> = if rest[k] is .SetTargets { .. } { [no_targets()] } else { [] }
-        for c in rest[k + 1..] { next.push(c.clone()) }
-        rest = r.with_targets(next)
+        let k = start + rel
+        // A command that fails `check` stopped the list before anything ran; `start..k` already passed it.
+        let memory = r.gpu[0].known_memory()
+        if (try gfx.check(commands[k..k + 1], memory)).is_err() {
+            let lost_targets = r.drop_unsound(mut commands, k, memory)
+            if lost_targets && r.lacks_targets(commands, start) { r.drop_targetless(mut commands, start) }
+            continue
+        }
+        // Otherwise `start..k` already ran on the GPU, so only what follows `k` remains.
+        let lost_targets = commands[k] is .SetTargets { .. }
+        r.leave_out(commands[k], e.problem)
+        start = k + 1
+        if lost_targets {
+            let losses = r.losses
+            if r.attempt([no_targets()]) is .Some(err) { r.warn(err.problem) }
+            // A recovery already reopened the GPU with `r.state` and reached this job's fence.
+            if r.losses != losses || r.gpu.is_empty() { return }
+            if r.lacks_targets(commands, start) { r.drop_targetless(mut commands, start) }
+        }
         failures += 1
     }
-    r.give_up(rest)
+    r.give_up(commands[start..])
 }
 
 /// Runs commands and gives what went wrong, unless that was the end of the GPU. Then there is a new one, with the
@@ -253,22 +268,29 @@ priv fn Renderer.attempt(mut r: Renderer, commands: [gfx.Command]) -> Option<gfx
     failed
 }
 
-/// The commands that pass the check. Without its targets, what follows would draw over the ones from before.
-priv fn Renderer.sound(mut r: Renderer, commands: [gfx.Command]) -> Vec<gfx.Command> needs { Drawing } {
-    let memory = r.gpu[0].known_memory()
-    let out: Vec<gfx.Command> = []
-    for k in 0..commands.len() {
+/// Leaves out commands from `from` on that don't pass `check`, moving the rest down in place.
+/// Without its targets, what follows would draw over the ones from before.
+priv fn Renderer.drop_unsound(mut r: Renderer, mut commands: Vec<gfx.Command>, from: u64, memory: [gfx.Span]) -> bool needs { Drawing } {
+    let write = from
+    let lost_targets = false
+    for read in from..commands.len() {
         try {
-            gfx.check(commands[k..k + 1], memory)?
-            out.push(commands[k].clone())
+            gfx.check(commands[read..read + 1], memory)?
+            if write != read { commands[write] = std.mem.replace(mut commands[read], .StartCounting) }
+            write += 1
         } catch {
             gfx.Error { problem, .. } => {
-                r.leave_out(commands[k], problem)
-                if commands[k] is .SetTargets { .. } { out.push(no_targets()) }
+                r.leave_out(commands[read], problem)
+                if commands[read] is .SetTargets { .. } {
+                    commands[write] = no_targets()
+                    write += 1
+                    lost_targets = true
+                }
             }
         }
     }
-    r.with_targets(out)
+    commands.truncate(write)
+    lost_targets
 }
 
 /// Drops what is left of a list, apart from the signal at its end, which tells that the list is done. The state is
@@ -317,10 +339,10 @@ priv fn Renderer.miss_program(mut r: Renderer, c: gfx.Command, program: Option<u
     count_in(mut r.left_out, "${name_of(c)}: $problem", 1)
 }
 
-/// Whether there is a draw or clear without targets.
-priv fn Renderer.lacks_targets(r: Renderer, commands: [gfx.Command]) -> bool {
+/// Whether there is a draw or clear without targets from `from` on.
+priv fn Renderer.lacks_targets(r: Renderer, commands: [gfx.Command], from: u64) -> bool {
     let some = r.gpu[0].has_targets()
-    for c in commands {
+    for c in commands[from..] {
         match c {
             .SetTargets { colors, depth } => { some = !colors.is_empty() || depth.is_some() }
             .ClearColor { .. } | .ClearDepth { .. } | .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => { if !some { return true } }
@@ -330,25 +352,26 @@ priv fn Renderer.lacks_targets(r: Renderer, commands: [gfx.Command]) -> bool {
     false
 }
 
-/// The commands without the draws and clears that have no targets. Programs may set none: a console then runs the
+/// Drops draws and clears without targets from `from` on, in place. Programs may set none: a console then runs the
 /// shaders and writes no pixels. Here, what else those shaders would write is lost too.
-priv fn Renderer.with_targets(mut r: Renderer, commands: [gfx.Command]) -> Vec<gfx.Command> needs { Drawing } {
-    let out: Vec<gfx.Command> = []
+priv fn Renderer.drop_targetless(mut r: Renderer, mut commands: Vec<gfx.Command>, from: u64) needs { Drawing } {
     let some = r.gpu[0].has_targets()
-    for c in commands {
-        match c {
+    let write = from
+    for read in from..commands.len() {
+        match commands[read] {
             .SetTargets { colors, depth } => { some = !colors.is_empty() || depth.is_some() }
             .ClearColor { .. } | .ClearDepth { .. } | .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => {
                 if !some {
-                    r.leave_out(c, "there are no targets")
+                    r.leave_out(commands[read], "there are no targets")
                     continue
                 }
             }
             _ => {}
         }
-        out.push(c.clone())
+        if write != read { commands[write] = std.mem.replace(mut commands[read], .StartCounting) }
+        write += 1
     }
-    out
+    commands.truncate(write)
 }
 
 /// Which command it is, without what is in it.

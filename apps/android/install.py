@@ -1,10 +1,13 @@
 """Copies a game to the installed app, keeps other programs aside, starts it, and fetches reports. install.sh
-starts this, with ADB and ANDROID_SERIAL set: first with --make-way, before it replaces the app."""
-import hashlib, json, os, re, subprocess, sys, tarfile, time
+starts this, with ADB and ANDROID_SERIAL set, passing --check, --make-way, --install or --report first."""
+import hashlib, json, os, re, struct, subprocess, sys, tarfile, time
 
-ADB, APP = os.environ["ADB"], os.environ.get("APP") or "dev.bogo.app"
+ADB, APP = os.environ.get("ADB", "adb"), os.environ.get("APP") or "dev.bogo.app"
 ACTIVITY = f"{APP}/android.app.NativeActivity"
 FILES = f"/sdcard/Android/data/{APP}/files"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BMOD_MAGIC = 0x444F4D42
+BMOD_HEADER = 0xA0
 # Larger files are copied on their own, and go on where they stopped.
 LARGE = 32 << 20
 TRIES = 5
@@ -28,6 +31,92 @@ def shell(command, data=None):
     if done.returncode:
         raise OSError((done.stderr or done.stdout).decode(errors="replace").strip() or f"adb ended with {done.returncode}")
     return done.stdout.decode(errors="replace")
+
+
+# Pack check (runs locally before anything on the device is touched)
+
+def read_pack_const(rel_path, name):
+    path = os.path.join(ROOT, rel_path)
+    try:
+        text = open(path).read()
+    except OSError as e:
+        stop(f"can't read {path}: {e}")
+    m = re.search(rf"\bconst\s+{name}\s*:\s*u32\s*=\s*(\d+)\b", text)
+    if not m:
+        stop(f"can't find {name} in {path}")
+    return int(m.group(1))
+
+
+def other_version(what, found, ours):
+    if found < ours:
+        return f"this pack was made by an older bogo ({what} has version {found}, not {ours}): run `bogo pack` again"
+    return f"this pack was made by a newer bogo ({what} has version {found}, not {ours}): update bogo"
+
+
+def check_pack(game, bogo="", announce=False):
+    """Checks the local pack before touching the device. When `bogo` is given, that binary judges format,
+    version and hashes; otherwise pack.json and every module's 160-byte header are checked against this repo."""
+    pack_dir = os.path.join(game, "pack")
+    manifest_path = os.path.join(pack_dir, "pack.json")
+    if not (os.path.isfile(manifest_path) and os.path.isdir(os.path.join(game, "rom"))):
+        stop(f"{game} isn't what 'bogo pack EXEFS ROMFS -o {game}' writes: it needs the folders pack and rom")
+    try:
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        stop(f"{manifest_path} isn't valid")
+    if not isinstance(manifest, dict):
+        stop(f"{manifest_path} isn't valid")
+    target = manifest.get("target")
+    if target != "android":
+        stop(f"{manifest_path}: this pack is for '{target}', not android: run `bogo pack` again")
+    if not (isinstance(manifest.get("details"), dict) and manifest["details"].get("title_id")):
+        stop(f"{pack_dir} doesn't say which program it is")
+    modules = manifest.get("modules")
+    if not isinstance(modules, list) or not modules:
+        stop(f"{manifest_path}: the pack has no modules")
+    pack_real = os.path.realpath(pack_dir)
+    paths = []
+    for entry in modules:
+        rel = entry.get("file") if isinstance(entry, dict) else None
+        if not isinstance(rel, str) or not rel or os.path.isabs(rel):
+            stop(f"{manifest_path} isn't valid")
+        path = os.path.join(pack_dir, rel)
+        if os.path.commonpath([pack_real, os.path.realpath(path)]) != pack_real or os.path.realpath(path) == pack_real:
+            stop(f"{manifest_path}: '{rel}' leaves the pack")
+        paths.append(path)
+    if bogo:
+        done = subprocess.run([bogo, "verify", pack_dir], capture_output=True, text=True)
+        if done.returncode:
+            stop((done.stderr or done.stdout).strip() or f"{bogo} verify failed")
+        return
+    if announce:
+        print("note: APK was given without BOGO, so only pack.json and the module headers were checked against this repo's pack version", file=sys.stderr)
+    expected_format = read_pack_const("pkg/pack/manifest.blood", "FORMAT")
+    expected_version = read_pack_const("pkg/pack/pack.blood", "VERSION")
+    fmt = manifest.get("format")
+    if not isinstance(fmt, int):
+        stop(f"{manifest_path} isn't valid")
+    if fmt != expected_format:
+        stop(f"{manifest_path}: {other_version('pack.json', fmt, expected_format)}")
+    for path in paths:
+        if not os.path.isfile(path):
+            stop(f"{path} is missing: run `bogo pack` again")
+        with open(path, "rb") as f:
+            head = f.read(BMOD_HEADER)
+        if len(head) < BMOD_HEADER:
+            stop(f"{path} is cut off: run `bogo pack` again")
+        magic, version, target_byte = struct.unpack_from("<IIB", head, 0)
+        file_size, = struct.unpack_from("<Q", head, 0x10)
+        if magic != BMOD_MAGIC:
+            stop(f"{path} isn't a bogo module")
+        if version != expected_version:
+            stop(f"{path}: {other_version('a module', version, expected_version)}")
+        if target_byte != 0:
+            stop(f"{path}: this module isn't for android: run `bogo pack` again")
+        actual = os.path.getsize(path)
+        if file_size != actual:
+            stop(f"{path} is cut off or damaged ({actual} bytes, header says {file_size}): run `bogo pack` again")
 
 
 # Copying
@@ -343,15 +432,27 @@ def fetch_report(to):
 
 
 try:
-    if sys.argv[1] == "--report":
-        fetch_report(sys.argv[2] if len(sys.argv) > 2 else "report.txt")
-    else:
-        options = [o for o in sys.argv[2:] if o != "--make-way"]
+    mode = sys.argv[1]
+    if mode == "--report":
+        if len(sys.argv) > 3 or (len(sys.argv) == 3 and sys.argv[2].startswith("-")):
+            stop("--report takes at most one file name, and no other options")
+        fetch_report(sys.argv[2] if len(sys.argv) == 3 else "report.txt")
+    elif mode in ("--check", "--make-way", "--install"):
+        if len(sys.argv) < 3:
+            stop(f"{mode} needs a game folder")
+        options = sys.argv[3:]
         if unknown := set(options) - {"--incomplete", "--start"}:
             stop(f"unknown option {' '.join(sorted(unknown))}")
+        game = sys.argv[2].rstrip("/")
+        bogo = os.environ.get("BOGO", "")
+        check_pack(game, bogo, announce=(mode == "--check"))
+        if mode == "--check":
+            sys.exit(0)
         make_way("--start" in options)
-        if "--make-way" not in sys.argv:
-            install(sys.argv[1].rstrip("/"), "--incomplete" in options, "--start" in options)
+        if mode == "--install":
+            install(game, "--incomplete" in options, "--start" in options)
             start("--start" in options)
+    else:
+        stop(f"unknown mode {mode}")
 except OSError as e:
     stop(e)

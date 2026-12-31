@@ -31,8 +31,9 @@ priv struct Scene { r: Rig, queue: u64, target: u64, depth: u64, flat: u64 }
 
 priv const D24S8: u64 = 0x35
 
-priv fn scene(cache: str = "", early: gfx.Early = .Off, report: i32 = -1) -> Scene needs { Rigged } fails { host.Error } {
-    let r = rig(cache, early, report)?
+priv fn scene(cache: str = "", early: gfx.Early = .Off) -> Scene needs { Rigged } fails { host.Error } { rig(cache, early)?.scene() }
+
+priv fn Rig.scene(r: Rig) -> Scene needs { Native } {
     let queue = r.make_queue()
     let (target, depth) = (r.make_texture(20, TARGET_AT, TINY, RGBA8), r.make_texture(21, DEPTH_AT, TINY, D24S8))
     r.run("nvnTexturePoolInitialize", [r.object(13), r.pool, TABLES, 300])
@@ -1573,7 +1574,7 @@ test "syncs of two queues have their results early, and the program writes over 
                 // The second first: it was sent last, so the first has its results too.
                 for q in [1u64, 0] {
                     let (sync, at) = (r.object(16) + q * 0x80, out + q * 0x200)
-                    let said = r.call("nvnSyncWait", [sync, 1_000_000_000])
+                    let said = r.call("nvnSyncWait", [sync, 20_000_000_000])
                     assert (said == DONE || said == ALREADY_DONE) && r.call("nvnSyncWait", [sync, 0]) == ALREADY_DONE
                     let got = [host.at<u32>(at).read_at(k) for k in [0u64, 1, 3, 8]]
                     assert got == [q.to_u32() + 1, q.to_u32() + 2, q.to_u32() + 4, 0xC0FFEE]
@@ -1592,32 +1593,31 @@ test "syncs of two queues have their results early, and the program writes over 
 
 // While the GPU still draws. Each case is one that `switch.graphics.Wanted` names.
 
-priv const VAST: u64 = 2048
-/// Enough that the GPU is busy for much longer than a test takes to look at a few things.
-priv const LONG: u64 = 200
-
-/// A scene with early results, whose lists first write numbers and then draw for long.
+/// A scene whose lists first write numbers and then draw. The GPU is held back between the two, or before both without
+/// early results.
 @derive(Copy)
-priv struct Busy { s: Scene, vast: u64, vast_at: u64, numbers: u64, out: u64, sync: u64 }
+priv struct Busy { s: Scene, early: bool, holder: switch.graphics.Holder, other: u64, other_at: u64, numbers: u64, out: u64, sync: u64 }
 
-priv fn busy_scene(early: gfx.Early, report: i32 = -1) -> Busy needs { Rigged } fails { host.Error } {
-    let s = scene("", early, report)?
+bundle Held = { Rigged, gfx.Trouble, switch.graphics.HoldingEntry }
+
+priv const OTHER_BYTES: u64 = 0x1_0000
+
+priv fn busy_scene(early: gfx.Early, report: i32 = -1) -> Busy needs { Held } fails { host.Error } {
+    let holder = switch.graphics.new_holder()?
+    let s = rig_with("", early, report, { system, h => holder.start_drawing(system, h) })?.scene()
     let r = s.r
-    let (builder, pool, vast_at) = (r.object(3), r.object(40), image.align_up(host.allocate(VAST * VAST * 4 + 0x1_0000)?, 0x1_0000))
+    let (builder, pool, other_at) = (r.object(3), r.object(40), image.align_up(host.allocate(OTHER_BYTES * 2)?, OTHER_BYTES))
     r.run("nvnMemoryPoolBuilderSetDefaults", [builder])
-    r.run("nvnMemoryPoolBuilderSetStorage", [builder, vast_at, VAST * VAST * 4])
+    r.run("nvnMemoryPoolBuilderSetStorage", [builder, other_at, OTHER_BYTES])
     r.run("nvnMemoryPoolBuilderSetFlags", [builder, 0x22])
     assert r.call("nvnMemoryPoolInitialize", [pool, builder]) == 1
-    let vast = Rig { pool, ..r }.make_texture(41, 0, VAST, RGBA8)
-    r.put<f32>(NUMBERS_AT + 0x100, BLUE)
-    Busy { s, vast, vast_at, numbers: r.compute_program(24, 2, NUMBERS, 0xC0FFEE), out: r.memory + NUMBERS_AT + 0x400, sync: r.object(42) }
+    let other = Rig { pool, ..r }.make_texture(41, 0, SIDE, RGBA8)
+    Busy { s, early: early != .Off, holder, other, other_at, numbers: r.compute_program(24, 2, NUMBERS, 0xC0FFEE), out: r.memory + NUMBERS_AT + 0x400, sync: r.object(42) }
 }
 
-/// Sends a list that writes numbers, draws for long, and then does `last` on the small target. Then waits for its sync:
-/// the numbers must be there. Answers whether the GPU was still busy.
-priv fn Busy.send(b: Busy, last: () -> () from { last }, queue: u64 = 0, condition: u64 = 0) -> bool needs { Native } {
+/// Sends a list that writes numbers, draws, and then does `last` on the small target.
+priv fn Busy.start(b: Busy, last: () -> (), queue: u64, condition: u64 = 0) needs { Native } {
     let (s, r) = (b.s, b.s.r)
-    let (on, state) = (if queue == 0 { s.queue } else { queue }, r.object(43))
     let list = r.record() {
         s.start()
         r.run("nvnCommandBufferBindProgram", [r.buffer, b.numbers, 0x20])
@@ -1625,31 +1625,58 @@ priv fn Busy.send(b: Busy, last: () -> () from { last }, queue: u64 = 0, conditi
         r.run("nvnCommandBufferBindStorageBuffer", [r.buffer, 5, 1, b.out, 0x200])
         r.run("nvnCommandBufferDispatchCompute", [r.buffer, 1, 1, 1])
         r.run("nvnCommandBufferBarrier", [r.buffer, 0xFF])
-        s.set_target(b.vast, 0, 0)
-        r.run("nvnCommandBufferSetViewport", [r.buffer, 0, 0, VAST, VAST])
-        r.run("nvnCommandBufferSetScissor", [r.buffer, 0, 0, VAST, VAST])
-        s.box(EVERYWHERE, RED)
-        // Mixed with what is there, or a driver would only do the last one.
-        for mixes in [1u64, 0] {
-            r.run("nvnBlendStateSetDefaults", [state])
-            r.run("nvnBlendStateSetBlendFunc", [state, 5, 6, 5, 6])
-            r.run("nvnCommandBufferBindBlendState", [r.buffer, state])
-            r.run("nvnColorStateSetDefaults", [state])
-            r.run("nvnColorStateSetBlendEnable", [state, 0, mixes])
-            r.run("nvnCommandBufferBindColorState", [r.buffer, state])
-            if mixes == 1 { r.run("nvnCommandBufferDrawArraysInstanced", [r.buffer, 5, 0, 4, 0, LONG]) }
-        }
+        s.set_target(b.other, 0, 0)
+        r.run("nvnCommandBufferSetScissor", [r.buffer, 0, 0, SIDE, SIDE])
+        s.clear(RED)
         s.start()
         last()
     }
     host.at<[u32; 16]>(b.out).write([0; 16])
     r.put<u64>(LISTS, [list])
-    r.run("nvnQueueSubmitCommands", [on, 1, r.memory + LISTS])
-    r.run("nvnQueueFenceSync", [on, b.sync, condition, 0])
-    r.run("nvnQueueFlush", [on])
-    let said = r.call("nvnSyncWait", [b.sync, 20_000_000_000])
-    assert (said == DONE || said == ALREADY_DONE) && b.has_numbers()
-    b.is_busy()
+    r.run("nvnQueueSubmitCommands", [queue, 1, r.memory + LISTS])
+    r.run("nvnQueueFenceSync", [queue, b.sync, condition, 0])
+    r.run("nvnQueueFlush", [queue])
+}
+
+/// The same with the GPU held, and waits for the list's sync. If that may come early, the numbers are there and the GPU
+/// is still held afterwards. Otherwise the sync must not come before the GPU is let go. Without `cut` the list writes
+/// last what only comes at its end.
+priv fn Busy.send(b: Busy, last: () -> () from { last }, condition: u64 = 0, may: bool = true, cut: bool = true) needs { Held } {
+    b.holder.release()
+    b.s.r.run("nvnQueueFinish", [b.s.queue])
+    b.holder.hold(if b.early && cut { 1 } else { 0 })
+    b.start({ => last() }, b.s.queue, condition)
+    if b.early && may { assert b.gets_results() && b.is_busy() } else {
+        assert b.stays_busy()
+        b.holder.release()
+        assert b.gets_results() && !b.is_busy()
+    }
+    assert b.has_numbers()
+}
+
+/// Whether its sync doesn't come while the GPU is held.
+priv fn Busy.stays_busy(b: Busy) -> bool needs { Held } {
+    b.holder.wait_until_held()
+    !b.gets_results(50_000_000) && b.is_busy()
+}
+
+/// Whether its sync comes within `ns`.
+priv fn Busy.gets_results(b: Busy, ns: u64 = 20_000_000_000) -> bool needs { Native } {
+    let said = b.s.r.call("nvnSyncWait", [b.sync, ns])
+    said == DONE || said == ALREADY_DONE
+}
+
+/// Whether `call` waits for the GPU, if that is still held. Without early results it no longer is.
+priv fn Busy.waits(b: Busy, call: () -> ()) -> bool needs { Held } {
+    if b.early { return b.holder.waits({ => call() }) }
+    call()
+    true
+}
+
+/// Lets go of the GPU and waits for a queue.
+priv fn Busy.finish(b: Busy, queue: u64) needs { Held } {
+    b.holder.release()
+    b.s.r.run("nvnQueueFinish", [queue])
 }
 
 priv fn Busy.has_numbers(b: Busy) -> bool needs { std.Unsafe } { [host.at<u32>(b.out).read_at(k) for k in [0u64, 1, 3, 8]] == [1, 2, 4, 0xC0FFEE] }
@@ -1660,7 +1687,8 @@ priv fn Busy.is_busy(b: Busy) -> bool needs { host.Native } {
 }
 
 /// Whether every pixel of a small texture is what it should be, once the GPU is done.
-priv fn Busy.shows(b: Busy, texture: u64, want: (u64, u64) -> u32) -> bool needs { Native } {
+priv fn Busy.shows(b: Busy, texture: u64, want: (u64, u64) -> u32) -> bool needs { Held } {
+    b.holder.release()
     b.s.go() { b.s.read_back(texture, 0, WHOLE, 0) }
     b.s.wrong(want) == 0
 }
@@ -1669,16 +1697,16 @@ test "a sync's condition decides whether it may come early, and is said" {
     assert condition_line(0, 0) == "the program uses syncs with condition 0 (all commands of the GPU done) and flags 0"
     assert condition_line(1, 2) == "the program uses syncs with condition 1 (the GPU's work before pixels done) and flags 2"
     assert condition_line(7, 0) == "the program uses syncs with condition 7 (unknown) and flags 0"
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, switch.graphics.HoldingEntry, TestSystem } { provide { host.Call, gfx.Trouble } {
         for early in [gfx.Early.Off, .On, .Check] {
             let b = busy_scene(early)?
             let r = b.s.r
             for (condition, may) in [(0u64, true), (1, true), (2, false)] {
-                assert "$early $condition: ${b.send({ => {} }, 0, condition)}" == "$early $condition: ${may && early != .Off}"
+                b.send({ => {} }, condition, may)
                 // Who only looks hears the same.
                 assert r.call("nvnSyncWait", [b.sync, 0]) == ALREADY_DONE
                 assert !r.c.is_new(NOTE_SYNC, condition)
-                r.run("nvnQueueFinish", [b.s.queue])
+                b.finish(b.s.queue)
                 assert !b.is_busy()
             }
             // One in a list has its condition too.
@@ -1690,13 +1718,14 @@ test "a sync's condition decides whether it may come early, and is said" {
 }
 
 test "a report ends with everything that early results did, also without a picture" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem, std.sys.Host } { provide { host.Call } {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, switch.graphics.HoldingEntry, TestSystem, std.sys.Host } { provide { host.Call, gfx.Trouble } {
         for early in [gfx.Early.Off, .On, .Check] {
             let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bogo-early-${host.monotonic()}.txt"
             let b = busy_scene(early, host.open_report(path))?
             // The check of this list still waits for the GPU when the app leaves.
-            assert b.send() { } == (early != .Off)
-            assert switch.graphics.say_rest(b.s.r.c.graphics())
+            b.send() { }
+            let said = false
+            assert b.waits() { said = switch.graphics.say_rest(b.s.r.c.graphics()) } && said
             let text = std.sys.Fs.read_text(path) ?? ""
             let _ = try std.sys.Fs.remove(path)
             assert text.contains("nvn: the program uses syncs with condition 0 (all commands of the GPU done) and flags 0\n")
@@ -1712,18 +1741,18 @@ test "a report ends with everything that early results did, also without a pictu
 }
 
 test "after an early sync a program can change everything that its list used" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, switch.graphics.HoldingEntry, TestSystem } { provide { host.Call, gfx.Trouble } {
         for early in [gfx.Early.Off, .On, .Check] {
             let b = busy_scene(early)?
-            let (s, r, is_early) = (b.s, b.s.r, early != .Off)
+            let (s, r) = (b.s, b.s.r)
             let color = r.texture(30, TEXTURES, RGBA8) { _ => {} }
             r.fill(color, 0, WHOLE, spot)
             let handle = s.use_texture(color, 0) { _ => {} }
             let plane = r.program(25, 3, PLANE)
-            assert b.send() {
+            b.send() {
                 r.run("nvnCommandBufferBindTexture", [r.buffer, 1, 0, handle])
                 s.draw(plane, EVERYWHERE, 0.0, BLACK)
-            } == is_early
+            }
             // Its texels, the number it's registered as, its uniforms, its programs and what it wrote.
             r.fill(color, 0, WHOLE) { _, _, _ => 0xFF11_2233 }
             r.run("nvnTexturePoolRegisterTexture", [r.object(13), 257, s.target, 0])
@@ -1733,8 +1762,8 @@ test "after an early sync a program can change everything that its list used" {
             host.at<[u32; 16]>(b.out).write([7; 16])
             // The render target is no more in memory than without early results.
             let there = r.word(TARGET_AT)
-            assert "$early: ${b.is_busy()}, $there" == "$early: $is_early, 0"
-            r.run("nvnQueueFinish", [s.queue])
+            assert "$early: ${b.is_busy()}, $there" == "$early: ${b.early}, 0"
+            b.finish(s.queue)
             assert r.word(TARGET_AT) == 0
             assert b.shows(s.target, spot_in_plane) && host.at<[u32; 16]>(b.out).read() == [7; 16] && b.s.is_quiet()
             switch.graphics.end(r.c.graphics())
@@ -1743,27 +1772,22 @@ test "after an early sync a program can change everything that its list used" {
 }
 
 test "after an early sync a program can use a target's memory for something else, and give memory back" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
-        let vast: Vec<u32> = []
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, switch.graphics.HoldingEntry, TestSystem } { provide { host.Call, gfx.Trouble } {
         for early in [gfx.Early.Off, .On, .Check] {
             let b = busy_scene(early)?
-            let (s, r, is_early) = (b.s, b.s.r, early != .Off)
-            assert b.send() { s.box(EVERYWHERE, BLUE) } == is_early
+            let (s, r) = (b.s, b.s.r)
+            b.send() { s.box(EVERYWHERE, BLUE) }
             let other = r.texture(30, TARGET_AT, RGBA8) { _ => {} }
             r.fill(other, 0, WHOLE, spot)
-            assert b.is_busy() == is_early
+            assert b.is_busy() == b.early
             assert b.shows(other) { x, y => spot(x, y, 0) }
             // A pool only goes once the GPU is done, and what was drawn is in its memory then.
-            assert b.send() { } == is_early
-            r.run("nvnMemoryPoolFinalize", [r.object(40)])
-            assert !b.is_busy()
-            let seen = [host.at<u32>(b.vast_at).read_at(k * 4099) for k in 0..1000u64]
-            assert seen[0] != 0 && seen.all({ w => w == seen[0] })
-            if vast.is_empty() { vast = seen.clone() }
-            assert seen == vast
-            for k in 0..VAST * VAST { host.at<u32>(b.vast_at).write_at(k, 9) }
-            r.run("nvnQueueFinish", [s.queue])
-            for k in 0..VAST * VAST { assert host.at<u32>(b.vast_at).read_at(k) == 9 }
+            b.send() { }
+            assert b.waits() { r.run("nvnMemoryPoolFinalize", [r.object(40)]) } && !b.is_busy()
+            for k in 0..SIDE * SIDE { assert host.at<u32>(b.other_at).read_at(k) == bytes_of(RED) }
+            for k in 0..SIDE * SIDE { host.at<u32>(b.other_at).write_at(k, 9) }
+            b.finish(s.queue)
+            for k in 0..SIDE * SIDE { assert host.at<u32>(b.other_at).read_at(k) == 9 }
             assert b.s.is_quiet()
             switch.graphics.end(r.c.graphics())
         }
@@ -1771,10 +1795,10 @@ test "after an early sync a program can use a target's memory for something else
 }
 
 test "after an early sync a program can put other pages in a virtual pool" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, switch.graphics.HoldingEntry, TestSystem } { provide { host.Call, gfx.Trouble } {
         for early in [gfx.Early.Off, .On, .Check] {
             let b = busy_scene(early)?
-            let (s, r, is_early) = (b.s, b.s.r, early != .Off)
+            let (s, r) = (b.s, b.s.r)
             let (builder, pool, physical) = (r.object(3), r.object(45), r.object(46))
             let memory = image.align_up(host.allocate(0x3_0000)?, 0x1_0000)
             for (p, at, bytes, flags) in [(physical, memory, 0x2_0000u64, 0x189u64), (pool, 0, 0x1_0000, 0x221)] {
@@ -1787,13 +1811,15 @@ test "after an early sync a program can put other pages in a virtual pool" {
             for (from, color) in [(0u64, RED), (0x1_0000, GREEN)] {
                 r.put<Mapping>(LISTS + 0x100, [Mapping { pool: physical, from, to: 0x4000, bytes: 0x4000, storage_class: 0 }])
                 assert r.map_pages(pool, 1) == 1
-                assert b.send() {
+                // The second time, the GPU still has to draw to the pages from before.
+                if from != 0 { assert b.is_busy() == b.early }
+                b.send() {
                     s.set_target(target, 0, 0)
                     r.run("nvnCommandBufferSetScissor", [r.buffer, 0, 0, SIDE, SIDE])
                     s.clear(color)
-                } == is_early
+                }
             }
-            r.run("nvnMemoryPoolFinalize", [physical])
+            assert b.waits() { r.run("nvnMemoryPoolFinalize", [physical]) }
             for (from, color) in [(0u64, RED), (0x1_0000, GREEN)] { for k in 0..SIDE * SIDE { assert host.at<u32>(memory + from).read_at(k) == bytes_of(color) } }
             assert s.is_quiet()
             switch.graphics.end(r.c.graphics())
@@ -1802,37 +1828,42 @@ test "after an early sync a program can put other pages in a virtual pool" {
 }
 
 test "copies and windows wait for the end of the GPU's work, times don't, and queues follow each other" {
-    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, TestSystem } { provide { host.Call } {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, switch.graphics.HoldingEntry, TestSystem } { provide { host.Call, gfx.Trouble } {
         for early in [gfx.Early.Off, .On, .Check] {
             let b = busy_scene(early)?
-            let (s, r, is_early, at) = (b.s, b.s.r, early != .Off, b.s.r.memory + NUMBERS_AT)
+            let (s, r, at) = (b.s, b.s.r, b.s.r.memory + NUMBERS_AT)
             // A copy of what was drawn last is there when the wait ends.
-            assert !b.send() {
+            b.send({ =>
                 s.box(EVERYWHERE, BLUE)
                 s.read_back(s.target, 0, WHOLE, 0)
-            }
+            }, 0, false, false)
             assert s.wrong() { _, _ => bytes_of(BLUE) } == 0
-            assert b.send() { r.run("nvnCommandBufferReportCounter", [r.buffer, 0, at]) } == is_early
+            b.send() { r.run("nvnCommandBufferReportCounter", [r.buffer, 0, at]) }
+            b.holder.release()
             let time = r.call("nvnDeviceGetTimestampInNanoseconds", [r.device, at])
             assert time > 0 && time <= r.call("nvnDeviceGetCurrentTimestampInNanoseconds", [r.device])
             // The second queue's results are only there after the first's.
-            let first = Busy { sync: r.object(48), ..b }
-            let second = r.make_queue(49)
-            assert first.send() { } == is_early && b.send({ => {} }, second) == is_early
-            r.run("nvnQueueFinish", [second])
-            assert !first.is_busy() && !b.is_busy()
+            b.send() { }
+            let (second, queue) = (Busy { sync: r.object(48), out: b.out + 0x200, ..b }, r.make_queue(49))
+            second.start({ => {} }, queue)
+            if b.early { assert second.stays_busy() && b.is_busy() && !second.has_numbers() }
+            b.holder.release()
+            assert second.gets_results() && second.has_numbers()
+            r.run("nvnQueueFinish", [queue])
+            assert !b.is_busy() && !second.is_busy()
             // The sync of a window's texture.
             let (builder, window) = (r.object(50), r.object(51))
             r.put<u64>(LISTS, [s.target])
             r.run("nvnWindowBuilderSetDefaults", [builder])
             r.run("nvnWindowBuilderSetTextures", [builder, 1, r.memory + LISTS])
             r.run("nvnWindowInitialize", [window, builder])
-            assert b.send() { } == is_early
+            b.send() { }
             r.run("nvnQueuePresentTexture", [s.queue, window, 0])
             r.run("nvnWindowAcquireTexture", [window, r.object(52), r.memory + LISTS])
             let shown = Busy { sync: r.object(52), ..b }
-            let said = r.call("nvnSyncWait", [shown.sync, 20_000_000_000])
-            assert (said == DONE || said == ALREADY_DONE) && !shown.is_busy() && s.is_quiet()
+            if b.early { assert shown.stays_busy() && b.is_busy() }
+            b.holder.release()
+            assert shown.gets_results() && !shown.is_busy() && s.is_quiet()
             switch.graphics.end(r.c.graphics())
         }
     } }

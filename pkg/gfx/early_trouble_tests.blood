@@ -17,6 +17,12 @@ priv const HOLD: u64 = 72
 priv const HOLDER: u64 = 80
 /// What a failure answers.
 priv const ANSWER: u64 = 88
+/// What holds the GPU, and the functions for it.
+priv const EVENT: u64 = 96
+priv const POOL: u64 = 104
+priv const DEVICE: u64 = 112
+priv const SET_EVENT: u64 = 120
+priv const RESET_EVENT: u64 = 128
 
 pub shareable extern service Trouble {
     @c_symbol("bogo_gfx_fails_buffer") fn create_buffer() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
@@ -88,23 +94,22 @@ priv fn fails_submit(queue: u64, count: u32, info: u64, fence: u64) -> i32 {
 }
 
 /// `at` is where our functions look.
-priv struct TroubleBench { e: EarlyBench, at: u64, pool: u64, event: u64 }
+priv struct TroubleBench { e: EarlyBench, at: u64 }
 
 /// Larger than what one submission has room for from the start, so that a copy of it needs a buffer of its own.
 priv const LARGE: u64 = 0x50_0000
 
 priv fn TroubleBench.open(early: Early) -> TroubleBench needs { Troubled } fails { Error } {
     let e = EarlyBench.open(early)?
-    // Only a wait or an early copy ends a submission before its list ends.
-    e.b.g.patience = std.u64.MAX / 2
-    let t = TroubleBench { e, at: C.calloc(16, 8), pool: 0, event: 0 }
+    e.b.g.be_patient()
+    let t = TroubleBench { e, at: 0 }
     // Makes the buffers of the lists. The next submissions are in other slots, where only copies need new ones.
     let _ = t.go(t.lots(100))?
     t.e.b.g.wait_all()?
     t.e.b.g.work = Work {}
     t.e.b.write(COPY, words([0u32; 4]))
     t.e.b.write(LARGE_RESULT, words([0u32; 4]))
-    t.e.b.g.replace_functions(t.at)
+    t.at = t.e.b.g.make_holdable()?
     t
 }
 
@@ -127,7 +132,8 @@ priv fn Gpu.replace_functions(mut g: Gpu, at: u64) needs { C, std.Unsafe, Troubl
 pub fn Gpu.refuse(mut g: Gpu, what: str, after: u64, times: u64, patient: bool) needs { C, std.Unsafe, Trouble } {
     let at = C.calloc(16, 8)
     g.replace_functions(at)
-    g.patience = if patient { std.u64.MAX / 2 } else { 0 }
+    g.patience = 0
+    if patient { g.be_patient() }
     store(at + match what { "end" => END_COMMANDS, "begin" => BEGIN_COMMANDS, _ => SUBMIT } + 8, after + 1 | times << 32)
 }
 
@@ -179,13 +185,7 @@ priv fn Gpu.has_signal(g: Gpu, number: u64) -> bool { g.signal_of(number).1 != 0
 
 priv fn TroubleBench.close(move t: TroubleBench) needs { Troubled } fails { Error } {
     t.e.b.g.d.f.queue_submit_at = load(t.at + SUBMIT)
-    if t.event != 0 {
-        t.release()
-        t.e.b.g.wait_all()?
-        Trouble.destroy_event(t.function("vkDestroyEvent"), t.e.b.g.d.at, t.event, 0)
-        t.e.b.g.d.f.destroy_command_pool(t.e.b.g.d.at, t.pool, 0)
-    }
-    t.e.b.g.wait_all()?
+    t.e.b.g.end_holding(t.at)?
     let said = t.e.b.g.close_and_listen()
     let others = [l.clone() for l in said.split("\n") if !l.is_empty() && !is_about_holding(l)]
     assert others.is_empty()
@@ -197,42 +197,63 @@ priv fn TroubleBench.close(move t: TroubleBench) needs { Troubled } fails { Erro
 /// what is meant. The other way, a timeline semaphore, is a feature that only these tests would need.
 priv fn is_about_holding(line: str) -> bool { line.contains("vkSetEvent") || line.starts_with("(Warning - This VUID has now been reported") }
 
-priv fn TroubleBench.function(mut t: TroubleBench, name: str) -> u64 needs { Native } { t.e.b.g.d.f.get_device_proc_addr(t.e.b.g.d.at, t.e.b.g.d.scratch.text(name)) }
-
-/// The GPU stops before what the submission after `after` others does, until `release`.
-priv fn TroubleBench.hold(mut t: TroubleBench, after: u64) needs { Troubled } fails { Error } {
-    let (f, device) = (t.e.b.g.d.f.clone(), t.e.b.g.d.at)
-    if t.event != 0 {
-        Trouble.destroy_event(t.function("vkDestroyEvent"), device, t.event, 0)
-        f.destroy_command_pool(device, t.pool, 0)
-    }
+/// Puts our functions in place of the driver's, and makes what `hold` needs. Answers where they look.
+pub fn Gpu.make_holdable(mut g: Gpu) -> u64 needs { Troubled } fails { Error } {
+    let (at, device) = (C.calloc(24, 8), g.d.at)
+    g.replace_functions(at)
     let out = C.calloc(16, 8)
     // VkEventCreateInfo
     store(out + 64, 10u32)
-    ok(Trouble.create_event(t.function("vkCreateEvent"), device, out + 64, 0, out), "making an event")?
-    t.event = load(out)
-    store(out + 64, vk.CommandPoolCreateInfo { queue_family_index: t.e.b.g.d.family })
-    ok(f.create_command_pool(device, out + 64, 0, out), "making a pool")?
-    t.pool = load(out)
-    store(out + 64, vk.CommandBufferAllocateInfo { command_pool: t.pool, command_buffer_count: 1 })
-    ok(f.allocate_command_buffers(device, out + 64, out), "making commands")?
+    ok(Trouble.create_event(g.function("vkCreateEvent"), device, out + 64, 0, out), "making an event")?
+    store(at + EVENT, load<u64>(out))
+    store(out + 64, vk.CommandPoolCreateInfo { queue_family_index: g.d.family })
+    ok(g.d.f.create_command_pool(device, out + 64, 0, out), "making a pool")?
+    store(at + POOL, load<u64>(out))
+    store(out + 64, vk.CommandBufferAllocateInfo { command_pool: load(at + POOL), command_buffer_count: 1 })
+    ok(g.d.f.allocate_command_buffers(device, out + 64, out), "making commands")?
     let commands: u64 = load(out)
-    store(out + 64, vk.CommandBufferBeginInfo { flags: 1 })
-    ok(vk.Calls.begin_command_buffer(load(t.at + BEGIN_COMMANDS), commands, out + 64), "recording")?
-    store(out, t.event)
-    Trouble.cmd_wait_events(t.function("vkCmdWaitEvents"), commands, 1, out, vk.PIPELINE_STAGE_HOST_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 0)
-    ok(vk.Calls.end_command_buffer(load(t.at + END_COMMANDS), commands), "recording")?
+    store(out + 64, vk.CommandBufferBeginInfo { flags: 0 })
+    ok(g.d.f.begin_command_buffer(commands, out + 64), "recording")?
+    Trouble.cmd_wait_events(g.function("vkCmdWaitEvents"), commands, 1, at + EVENT, vk.PIPELINE_STAGE_HOST_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 0)
+    ok(g.d.f.end_command_buffer(commands), "recording")?
     C.free(out)
-    store(t.at + HOLDER, commands)
-    store(t.at + HOLD, after + 1)
+    for (to, value) in [(HOLDER, commands), (DEVICE, device), (SET_EVENT, g.function("vkSetEvent")), (RESET_EVENT, g.function("vkResetEvent"))] { store(at + to, value) }
+    at
 }
 
-priv fn TroubleBench.release(mut t: TroubleBench) needs { Troubled } { let _ = Trouble.set_event(t.function("vkSetEvent"), t.e.b.g.d.at, t.event) }
+/// Lets go of the GPU, waits for it and gives back what `make_holdable` made.
+pub fn Gpu.end_holding(mut g: Gpu, at: u64) needs { Troubled } fails { Error } {
+    release(at)
+    g.wait_all()?
+    Trouble.destroy_event(g.function("vkDestroyEvent"), g.d.at, load(at + EVENT), 0)
+    g.d.f.destroy_command_pool(g.d.at, load(at + POOL), 0)
+}
 
-/// Looks at the GPU until a signal has its results or a second has gone by.
+/// Only a wait or an early copy ends a submission before its list ends.
+pub fn Gpu.be_patient(mut g: Gpu) { g.patience = std.u64.MAX / 2 }
+
+priv fn Gpu.function(mut g: Gpu, name: str) -> u64 needs { Native } { g.d.f.get_device_proc_addr(g.d.at, g.d.scratch.text(name)) }
+
+/// The GPU stops before what the submission after `after` others does, until `release`. It must be done with the last
+/// one that was held. Any thread can call these.
+pub fn hold(at: u64, after: u64) needs { std.Unsafe, Trouble } {
+    let _ = Trouble.set_event(load(at + RESET_EVENT), load(at + DEVICE), load(at + EVENT))
+    store(at + HOLD, after + 1)
+}
+
+/// Whether a submission was held since `hold`.
+pub fn has_held(at: u64) -> bool needs { std.Unsafe } { load<u64>(at + HOLD) == 0 }
+
+pub fn release(at: u64) needs { std.Unsafe, Trouble } { let _ = Trouble.set_event(load(at + SET_EVENT), load(at + DEVICE), load(at + EVENT)) }
+
+priv fn TroubleBench.hold(t: TroubleBench, after: u64) needs { std.Unsafe, Trouble } { hold(t.at, after) }
+
+priv fn TroubleBench.release(t: TroubleBench) needs { std.Unsafe, Trouble } { release(t.at) }
+
+/// Looks at the GPU until a signal has its results, but not for ever.
 priv fn TroubleBench.gets_results(mut t: TroubleBench, signal: u64) -> bool needs { Native, Tiling } fails { Error } {
     let start = t.e.b.g.now()
-    while t.e.b.g.now() - start < 1_000_000_000 {
+    while t.e.b.g.now() - start < 20_000_000_000 {
         assert !t.e.b.g.is_done(signal)?
         if t.e.b.g.has_results(signal) { return true }
         let _ = C.usleep(1000)
@@ -409,7 +430,7 @@ test "while the GPU still draws, a program can write over everything it uses" {
             let t = TroubleBench.open(how)?
             let same = t.uses_everything()?
             // The early copy's submission goes through, the rest of the list doesn't.
-            t.hold(1)?
+            t.hold(1)
             assert t.go(joined([t.e.sum(SOURCE, COPY), same, [.Signal(1)]]))?.is_empty()
             assert t.gets_results(1)? && t.e.b.read(COPY, 16) == words([13, 23, 33, 43])
             assert [t.e.b.read(at, 4096) for at in [TARGET, OTHER_TARGET, THIRD_TARGET]] == targets
@@ -449,12 +470,12 @@ test "what the GPU still has to answer keeps a signal waiting" {
                     if apart {
                         // The answer is on its way from a list before the one that is held.
                         t.e.b.g.submit(joined([commands.clone(), [.Signal(n + 1000)]]))?
-                        t.hold(0)?
+                        t.hold(0)
                         t.e.b.g.submit(joined([t.e.picture(), [.Signal(n)]]))?
                         assert "$n: ${t.gets_results(n)?}, ${t.e.b.read(at, want.len()) == want}" == "$n: true, true"
                     } else {
                         // It's in the submission that is held.
-                        t.hold(0)?
+                        t.hold(0)
                         t.e.b.g.submit(joined([t.e.picture(), commands.clone(), [.Signal(n)]]))?
                         for _ in 0..20u32 {
                             assert !t.e.b.g.is_done(n)? && !t.e.b.g.has_results(n)
@@ -468,7 +489,7 @@ test "what the GPU still has to answer keeps a signal waiting" {
                 }
             }
             // While samples are counted, nothing is there before the end.
-            t.hold(0)?
+            t.hold(0)
             t.e.b.g.submit(joined([[.StartCounting], t.e.sum(SOURCE, COPY), t.e.picture(), [.Signal(99)]]))?
             assert !t.e.b.g.is_done(99)? && !t.e.b.g.has_results(99) && t.e.b.g.work().early == 0
             t.release()

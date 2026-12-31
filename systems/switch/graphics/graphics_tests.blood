@@ -1106,15 +1106,16 @@ priv fn comes_back(mut r: Renderer, fence: u64) -> bool needs { Drawing } {
     false
 }
 
-test "a driver that refuses something around an early copy stops no program, and the next picture is right" {
+test "a driver that refuses something stops no program, and the next picture is right" {
     provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, gfx.WatchCalls, gfx.Trouble, textures.BlockLinear, std.sys.Host } {
         let wrong: Vec<str> = []
-        for early in [gfx.Early.On, .Check] {
+        for early in [gfx.Early.Off, .On, .Check] {
             // What is refused, how often, and whether only an early copy interrupts recording. The lists upload corners
-            // for the box, draw it, write numbers, and draw it again.
+            // for the box, draw it, write numbers, and draw it again. Without early copies some are refused in the picture after
+            // that, and then the one behind it must be right.
             for (what, after, times, patient) in [
                 ("end", 0u64, 1u64, true), ("end", 1, 1, true), ("submit", 0, 1, true), ("submit", 0, 2, true), ("begin", 2, 1, true), ("begin", 3, 1, true)
-                ("submit", 1, 1, true), ("end", 2, 1, true), ("submit", 0, 1, false), ("begin", 2, 1, false)
+                ("submit", 1, 1, true), ("end", 2, 1, true), ("submit", 0, 1, false), ("begin", 2, 1, false), ("begin", 0, 1, true), ("begin", 1, 1, true)
             ] {
                 let r = rig("")?
                 set_early(r.system, early)
@@ -1140,15 +1141,20 @@ test "a driver that refuses something around an early copy stops no program, and
                 let back = comes_back(mut render, fence)
                 let kept = host.at<[u32; 4]>(numbers + 0x200).read() == [13, 23, 33, 43]
                 // The program goes on with the same corners.
-                put_box(r, RIGHT_HALF_BLUE)
-                let next = begin_list(r.g) ?? 0
-                assert paint(r, next)
-                let last = send_list(r.g, next) ?? 0
-                run_next(mut render)
-                let done = comes_back(mut render, last)
-                if done { render.gpu[0].wait_all()? }
-                let good = back && kept && done && shows(r, BLUE) && render.losses == 1 && render.gpu[0].messages() == ""
-                if !good { wrong.push("$early $what $after x$times $patient: back $back, results before it $kept, next done $done, right ${shows(r, BLUE)}, ${render.losses} losses") }
+                let (done, right) = (true, false)
+                for color in [BLUE, RED] {
+                    put_box(r, if color == BLUE { RIGHT_HALF_BLUE } else { RIGHT_HALF_RED })
+                    let next = begin_list(r.g) ?? 0
+                    assert paint(r, next)
+                    let (last, losses) = (send_list(r.g, next) ?? 0, render.losses)
+                    run_next(mut render)
+                    done = done && comes_back(mut render, last)
+                    if done { render.gpu[0].wait_all()? }
+                    right = shows(r, color)
+                    if render.losses == losses { break }
+                }
+                let good = back && kept && done && right && render.losses == 1 && render.gpu[0].messages() == ""
+                if !good { wrong.push("$early $what $after x$times $patient: back $back, results before it $kept, next done $done, right $right, ${render.losses} losses") }
                 render.close_gpu()
             }
         }

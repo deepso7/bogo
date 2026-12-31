@@ -257,20 +257,44 @@ test "without memory for an early copy its results come at the signal" {
             assert t.e.b.read(LARGE_RESULT, 16) == words([23, 33, 43, 53]) && t.e.b.g.work().too_early == 0
             t.close()?
         }
-        // Without early results, only the signal copies them.
-        let t = TroubleBench.open(.Off)?
-        t.fail(CREATE_BUFFER)
-        let list = t.lots(1)
-        assert t.go(list)? == [list.len() - 1] && t.e.b.g.work().early_failed == 0
-        t.close()?
+    } }
+}
+
+test "without memory at a signal its results come in parts, or the GPU ends" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None, Trouble } {
+        for how in [Early.Off, .On, .Check] {
+            // No large buffers, and then none at all, apart from the one that the list needs before it.
+            for (least, after) in [(LARGE, 0u64), (0, 1)] {
+                let t = TroubleBench.open(how)?
+                t.fail(CREATE_BUFFER, after, 1000)
+                store(t.at + LEAST_BYTES, least)
+                let refused = t.go(t.lots(1))?
+                assert "$how $least: ${refused.len()}, ${t.e.b.g.is_lost()}, ${t.e.b.g.has_signal(1)}" == "$how $least: 0, false, true"
+                t.e.b.g.wait(1)?
+                assert t.has_all() && t.e.b.g.work().too_early == 0
+                t.close()?
+            }
+            // No submission has any.
+            let t = TroubleBench.open(how)?
+            let list = t.lots(1)
+            t.e.b.g.submit(list[..list.len() - 1])?
+            t.e.b.g.wait_all()?
+            for k in 0..t.e.b.g.slots.len() { for s in std.mem.take(mut t.e.b.g.slots[k].stream) { t.e.b.g.retire(.Buffer { handle: s.buffer, piece: s.piece }) } }
+            t.fail(CREATE_BUFFER, 0, 1000)
+            store(t.at + LEAST_BYTES, 0u64)
+            let sent = try t.e.b.g.submit([.Signal(1)])
+            assert sent is .Err(_) && t.e.b.g.is_lost() && !t.has_all()
+            t.close()?
+        }
     } }
 }
 
 test "a driver that refuses a submission ends the GPU, and what was sent before is there" {
     provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None, Trouble } {
-        for how in [Early.On, .Check] {
+        for how in [Early.Off, .On, .Check] {
             // The first two calls end or begin the uploads, the others the commands. The last is for the end of the list.
-            for (what, after) in [(END_COMMANDS, 0u64), (END_COMMANDS, 1), (SUBMIT, 0), (BEGIN_COMMANDS, 2), (BEGIN_COMMANDS, 3), (SUBMIT, 1)] {
+            let all: Vec<(u64, u64)> = if how is .Off { [(END_COMMANDS, 0), (END_COMMANDS, 1), (SUBMIT, 0), (BEGIN_COMMANDS, 0), (BEGIN_COMMANDS, 1)] } else { [(END_COMMANDS, 0), (END_COMMANDS, 1), (SUBMIT, 0), (BEGIN_COMMANDS, 2), (BEGIN_COMMANDS, 3), (SUBMIT, 1)] }
+            for (what, after) in all {
                 let t = TroubleBench.open(how)?
                 // Done by now, but nobody has looked.
                 t.e.b.g.submit(joined([t.e.sum(SOURCE, RESULT + 0x100), t.e.picture(), [.Signal(1)]]))?
@@ -278,7 +302,7 @@ test "a driver that refuses a submission ends the GPU, and what was sent before 
                 assert !t.go(t.lots(2))?.is_empty() && t.e.b.g.is_lost()
                 assert t.e.b.read(RESULT + 0x100, 16) == words([13, 23, 33, 43])
                 // The early copy was sent, if that went well.
-                let was_sent = what == BEGIN_COMMANDS || what == SUBMIT && after == 1
+                let was_sent = how != .Off && (what == BEGIN_COMMANDS || what == SUBMIT && after == 1)
                 assert "$what $after: ${t.has_all()}" == "$what $after: $was_sent"
                 assert (try t.e.b.g.submit([.Signal(3)])) is .Err(_) && !t.e.b.g.has_results(2)
                 t.close()?

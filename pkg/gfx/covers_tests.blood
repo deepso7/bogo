@@ -37,15 +37,18 @@ priv enum Twist {
     // knows. The bits of the first are those of a small whole number.
     UniformDenormal, UniformInfinite, UniformNotANumber, UniformShort, UniformRow
     PastFar, CornerPastFar, LessW, SumOff, FarSumOff, ProductOff, WOff, Unmarked, UnmarkedZero, Fused, Divided, Denormal, DenormalInput, Infinite, NotANumber
+    // The whole position through GLSL's `fma`, without the mark: a zero added to 1, so it ends on the far plane, then
+    // one added to the next float, a product that isn't zero, and a triangle that is moved.
+    FusedZero, FusedPast, FusedOff, FusedMoves
 }
 
 /// Whether the move is skipped.
 priv fn Twist.is_covered(t: Twist) -> bool {
     t is .None | .Indexed | .WideIndices | .Base | .Doubled | .UpsideDown | .CullsBack | .OtherBuffer | .Counted | .NoAlpha | .GuestVertices | .LaterVertices | .WritesOne | .TwoTargets | .AddsToOther | .FirstLevel | .SecondLevel | .SecondLayer | .Box | .LooksAtDepth
-    | .OnFar | .OnNear | .BelowZero | .Difference | .UniformStill | .UniformConstant | .UniformCopied | .UniformComputed | .UniformLater
+    | .OnFar | .OnNear | .BelowZero | .Difference | .UniformStill | .UniformConstant | .UniformCopied | .UniformComputed | .UniformLater | .FusedZero
 }
 
-priv const ALL_TWISTS: [Twist; 92] = [
+priv const ALL_TWISTS: [Twist; 96] = [
     .Box, .LooksAtDepth, .BoxApart, .BoxTurned, .BoxHalf, .BoxDented
     .None, .Indexed, .WideIndices, .Base, .Doubled, .UpsideDown, .CullsBack, .OtherBuffer, .Counted, .NoAlpha, .GuestVertices, .LaterVertices
     .Shifted, .Slanted, .Small, .Culled, .TooNear, .TooFar, .Behind, .Blended, .Masked, .Scissored, .SmallViewport, .DepthTested, .StencilTested
@@ -54,6 +57,7 @@ priv const ALL_TWISTS: [Twist; 92] = [
     .OnFar, .OnNear, .BelowZero, .Difference, .PastFar, .CornerPastFar, .LessW, .SumOff, .FarSumOff, .ProductOff, .WOff, .Unmarked, .UnmarkedZero, .Fused, .Divided, .Denormal, .DenormalInput, .Infinite, .NotANumber
     .UniformStill, .UniformConstant, .UniformCopied, .UniformComputed, .UniformLater, .UniformMoves, .UniformCopiedMoves, .UniformComputedMoves, .UniformLaterMoves, .UniformPast
     .UniformDenormal, .UniformInfinite, .UniformNotANumber, .UniformShort, .UniformRow
+    .FusedZero, .FusedPast, .FusedOff, .FusedMoves
 ]
 
 priv const INDICES: u64 = VERTICES + 0x1000
@@ -180,6 +184,29 @@ priv fn calculating_vertex(t: Twist, by: [u32; 3]) -> Shader {
     out
 }
 
+/// Multiplies the position with a number and adds another, all with `fma`.
+priv fn fusing_vertex(t: Twist) -> Shader {
+    let w = Writer.new(0)
+    let (place, more) = (w.read(0), w.read(1))
+    let (of, zero, one) = (w.vec4(), w.m.f32(0.0), w.m.f32(1.0))
+    let by = w.m.f32(if t is .FusedOff { 0.00000003 } else { 0.3 })
+    let far = w.m.f32(std.f32.from_bits(if t is .FusedPast { 0x3F80_0001 } else { 0x3F80_0000 }))
+    let move_ = w.m.f32(if t is .FusedMoves { 0.25 } else { 0.0 })
+    let times = w.m.composite(of, [one, one, by, zero])
+    let plus = w.m.composite(of, [move_, zero, far, one])
+    let from = place
+    if t is .FusedOff {
+        // The depth is 1 here, and the sum just past the far plane before it's rounded.
+        let depth = w.m.composite(of, [zero, zero, one, zero])
+        from = w.m.op(.FAdd, of, [place, depth])
+        w.m.decorate(from, .NoContraction)
+    }
+    let result = w.m.math(.Fma, of, [from, times, plus])
+    w.position(result)
+    w.write(0, more)
+    w.finish(.Vertex)
+}
+
 /// The words of a shader that subtracts where it added. Our own shaders add what they negated.
 priv fn with_subtraction(words: [u32]) -> Vec<u32> {
     let out = words.to_vec()
@@ -270,6 +297,7 @@ priv fn after_twist(t: Twist, how: Covering) -> (Vec<u8>, Vec<u8>, u64) needs { 
         .LooksAtDepth => looking_vertex()
         .Uniform => moving_vertex()
         .Branches => branching_vertex()
+        .FusedZero | .FusedPast | .FusedOff | .FusedMoves => fusing_vertex(t)
         _ => if t.sums() is .Some(by) { calculating_vertex(t, by) } else if t.added().is_some() { adding_vertex(t is .UniformRow) } else { plain_vertex() }
     }
     let fragment = match t {
@@ -574,6 +602,67 @@ test "a calculated zero is known as a number, not by its bits" {
         let z = position_from(calculating_vertex(t, t.sums() ?? [0; 3]).words, [(0, [one, one, one, one])], [])[2]
         assert "$t ${z is .Exact(_)} ${z.float() == .Some((0.0, 0.0))}" == "$t false true"
     }
+}
+
+test "a product and a sum in one are never more exact than a GPU has to be" {
+    let third = Known.Exact(0x3EAA_AAAB)
+    let one = Known.Exact(0x3F80_0000)
+    let zeros: [Known; 3] = [.Exact(0), .Exact(0x8000_0000), .Near { value: 0.0, off: 0.0 }]
+    for z in zeros {
+        for (a, b) in [(z, third), (third, z)] { assert fused(a, b, one).float() == .Some((1.0, 0.0)) }
+        // Zero times something that isn't known, and with something that is off added.
+        assert fused(z, .Nothing, one) is .Nothing && fused(z, one, .Nothing) is .Nothing
+        let (_, off) = fused(z, one, .Near { value: 0.5, off: 0.001 }).float() ?? (0.0, 0.0)
+        assert off >= 0.001
+        // -0 and 0 give 0, so the bits aren't those of what was added.
+        assert !(fused(z, one, .Exact(0x8000_0000)) is .Exact(_))
+        // A float so small that it may become 0 isn't exact.
+        let (_, small) = fused(z, one, .Exact(3)).float() ?? (0.0, 0.0)
+        assert small > 0.0
+    }
+    // Almost zero isn't zero, and a product that fits a float still isn't exact.
+    for (a, b) in [(Known.Exact(3), one), (.Near { value: 0.0, off: 0.001 }, one), (one, one)] {
+        let (_, off) = fused(a, b, one).float() ?? (0.0, 0.0)
+        assert off > 0.0
+    }
+    // Rounded once or twice, it's in the range.
+    let seed: u32 = 12345
+    let wrong = 0u64
+    for _ in 0..20000 {
+        let v: [u32; 3] = [0; 3]
+        for k in 0..3u64 {
+            seed = seed ^ seed << 13
+            seed = seed ^ seed >> 17
+            seed = seed ^ seed << 5
+            // From about a millionth to a million, of either sign.
+            v[k] = seed & 0x807F_FFFF | (107 + (seed >> 23 & 255) % 40) << 23
+        }
+        let (a, b, c) = (std.f32.from_bits(v[0]), std.f32.from_bits(v[1]), std.f32.from_bits(v[2]))
+        let (value, off) = fused(.Exact(v[0]), .Exact(v[1]), .Exact(v[2])).float() ?? (0.0, -1.0)
+        let once = (a.to_f64() * b.to_f64() + c.to_f64()).to_f32().to_f64()
+        let twice = (a * b + c).to_f64()
+        for got in [once, twice] { if !(got >= value - off && got <= value + off) { wrong += 1 } }
+    }
+    assert wrong == 0
+}
+
+test "only fma of GLSL's own instructions is followed" {
+    let place: [Known; 4] = [.Exact(0), .Exact(0), .Exact(0), .Exact(0x3F80_0000)]
+    let words = fusing_vertex(.FusedZero).words
+    assert position_from(words, [(0, place)], [])[2].float() == .Some((1.0, 0.0))
+    let (k, found) = (5u64, 0u64)
+    while k < words.len() {
+        let code = words[k] & 0xFFFF
+        // Another name of the set, and another instruction of it.
+        if code == 11 || code == 12 {
+            found += 1
+            let other = words.clone()
+            if code == 11 { other[k + 3] += 1 } else { other[k + 4] = 46 }
+            assert "$code ${position_from(other, [(0, place)], [])[2] is .Nothing}" == "$code true"
+        }
+        k += (words[k] >> 16).to_u64()
+    }
+    assert found == 2
 }
 
 test "a float that a GPU may take for 0 isn't exact, even if the result fits" {

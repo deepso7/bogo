@@ -101,6 +101,15 @@ fn product(a: Known, b: Known, kept: bool) -> Known {
     rounded(x.0 * y.0, size_of(x.0) * y.1 + size_of(y.0) * x.1 + x.1 * y.1, kept)
 }
 
+/// `a * b + c` as GLSL's `fma`, which has the precision of the product and then the sum (Precision of GLSL.std.450
+/// Instructions). A GPU may round the product or not, so the result is hardly ever exact. Only adding an exact zero
+/// gives `c`, in any order and with or without `NoContraction`: a depth of 0 is often calculated that way.
+fn fused(a: Known, b: Known, c: Known) -> Known {
+    let by = product(a, b, true)
+    if by is .Near { value, off: _ } && value == 0.0 { return sum(c, by, 1.0, true) }
+    sum(product(a, b, false), c, 1.0, false)
+}
+
 priv fn negative(a: Known) -> Known {
     match a {
         .Nothing => .Nothing
@@ -248,6 +257,9 @@ fn uniform_reads(words: [u32]) -> Vec<UniformRead> {
 /// Instead of the type of a vector's part, which has no id where it's needed.
 priv const ONE_WORD: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
+/// "GLSL.std.450"
+priv const GLSL: [u32; 4] = [0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0]
+
 /// What a vertex shader without branches gives as the position. `inputs` are its attributes by location, and
 /// `uniforms` what some of its loads give, by their ids.
 fn position_from(words: [u32], inputs: [(u32, [Known; 4])], uniforms: [(u32, [Known; 4])]) -> [Known; 4] {
@@ -264,6 +276,8 @@ fn position_from(words: [u32], inputs: [(u32, [Known; 4])], uniforms: [(u32, [Kn
     let locations: Vec<(u64, u32)> = []
     let builtins: Vec<(u64, u32)> = []
     let position: Option<u64> = .None
+    // The instructions of GLSL.
+    let glsl: Option<u32> = .None
     let inside = false
     let at: u64 = 5
     while at < words.len() {
@@ -273,7 +287,12 @@ fn position_from(words: [u32], inputs: [(u32, [Known; 4])], uniforms: [(u32, [Kn
         let code = w[0] & 0xFFFF
         // Types have their id first, and what makes something has it after its type.
         let (of, id) = (if n > 1 { w[1].to_u64() } else { 0 }, if n > 2 { w[2].to_u64() } else { 0 })
+        if code == 12 && n == 8 && glsl == .Some(w[3]) && w[4] == 50 {
+            for k in 0..4u64 { known[id][k] = fused(known[w[5].to_u64()][k], known[w[6].to_u64()][k], known[w[7].to_u64()][k]) }
+            continue
+        }
         match code {
+            11 => { if w[2..] == GLSL { glsl = .Some(w[1]) } }
             71 => {
                 if w[2] == 30 { locations.push((of, w[3])) }
                 if w[2] == 11 { builtins.push((of, w[3])) }

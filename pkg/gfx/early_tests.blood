@@ -1,0 +1,189 @@
+/// Signals whose results come before the GPU is done.
+///
+/// How far the GPU really is differs each time, so these tests look at what `finish` did: a submission counts as
+/// running until then.
+namespace gfx
+
+priv struct EarlyBench { b: Bench, sums: u32, paint: u32, count: u32 }
+
+priv fn EarlyBench.open(early: Early) -> EarlyBench needs { Native } fails { Error } {
+    let b = Bench.open(Options { early })?
+    b.write(SOURCE, words([10, 20, 30, 40]))
+    b.write(UNIFORMS, words([3, 0, 0, 0]))
+    b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+    let (sums, paint) = (b.g.add_compute(adding_compute())?, b.g.add_program(plain_vertex(), .Some(color_fragment()))?)
+    let count = b.g.add_program(plain_vertex(), .Some(counting_fragment()))?
+    EarlyBench { b, sums, paint, count }
+}
+
+/// Adds 3 to four numbers at `from`.
+priv fn EarlyBench.sum(e: EarlyBench, from: u64, to: u64) -> Vec<Command> {
+    let out: Vec<Command> = [.SetComputeProgram(e.sums)]
+    for c in [
+        Command.SetStorage { stage: .Compute, slot: 0, span: Span { at: from, bytes: 16 } }, .SetStorage { stage: .Compute, slot: 1, span: Span { at: to, bytes: 16 } }
+        .SetUniform { stage: .Compute, slot: 2, span: Span { at: UNIFORMS, bytes: 16 } }, .Dispatch([4, 1, 1])
+    ] { out.push(c.clone()) }
+    out
+}
+
+priv fn EarlyBench.picture(e: EarlyBench) -> Vec<Command> {
+    let out = setup(target(), e.paint, 192)
+    add(mut out, [draw(0, 6), .SetTargets { colors: [Slice { texture: target(OTHER_TARGET) }], depth: .None }, draw(0, 6)])
+    out
+}
+
+/// What a signal waits for, and the submission it is in.
+fn Gpu.signal_of(g: Gpu, number: u64) -> (u64, u64) {
+    for s in g.slots { for x in s.signals { if x.number == number { return (x.needs, s.submission) } } }
+    (0, 0)
+}
+
+priv fn joined(lists: [Vec<Command>]) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for l in lists { add(mut out, l) }
+    out
+}
+
+test "a signal has its results before what is drawn after the last write" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for how in [Early.On, .Check] {
+            let e = EarlyBench.open(how)?
+            // Two writers with a picture between them: only the last one is worth a submission.
+            e.b.g.submit(joined([e.sum(SOURCE, COPY), e.picture(), e.sum(COPY, RESULT), e.picture(), [.Signal(1)]]))?
+            let (needs, last) = e.b.g.signal_of(1)
+            assert needs != 0 && needs < last && last == e.b.g.submission && e.b.g.work().early == 1
+            assert !e.b.g.has_results(1)
+            e.b.g.finish(needs)?
+            assert e.b.g.has_results(1)
+            assert e.b.read(COPY, 16) == words([13, 23, 33, 43]) && e.b.read(RESULT, 16) == words([16, 26, 36, 46])
+            // The program goes on with its memory at once. Nothing lands on that later, and the next list sees it.
+            e.b.write(COPY, words([100, 200, 300, 400]))
+            e.b.write(RESULT, words([1, 2, 3, 4]))
+            e.b.g.wait(1)?
+            assert e.b.read(COPY, 16) == words([100, 200, 300, 400]) && e.b.read(RESULT, 16) == words([1, 2, 3, 4])
+            e.b.g.submit(joined([e.sum(COPY, RESULT), e.picture(), [.Signal(2)]]))?
+            e.b.g.finish(e.b.g.signal_of(2).0)?
+            assert e.b.g.has_results(2) && e.b.read(RESULT, 16) == words([103, 203, 303, 403])
+            e.b.g.wait_all()?
+            let w = e.b.g.work()
+            assert w.early == 2 && w.guessed_wrong == 0 && w.too_early == 0 && w.rechecked == (if how is .Check { 48 } else { 0 })
+            assert pixel(e.b.g.read(Slice { texture: target(OTHER_TARGET) })?, 9, 9) == [0, 255, 0, 255]
+            e.b.close()?
+        }
+    } }
+}
+
+test "a wrong guess about the last write makes a signal late, not early" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for how in [Early.On, .Check] {
+            let e = EarlyBench.open(how)?
+            // As `run_all` does it, but after the first of two writers.
+            e.b.g.round += 1
+            e.b.g.begin()?
+            e.b.g.sent_early = false
+            for c in e.sum(SOURCE, COPY) { e.b.g.run(c)? }
+            e.b.g.return_early()?
+            let guessed = e.b.g.submission - 1
+            for c in joined([e.picture(), e.sum(COPY, COPY), e.sum(COPY, RESULT), e.picture(), [.Signal(1)]]) { e.b.g.run(c)? }
+            e.b.g.end()?
+            let (needs, last) = e.b.g.signal_of(1)
+            assert guessed < last && needs == last && e.b.g.work().guessed_wrong == 1
+            e.b.g.finish(guessed)?
+            assert !e.b.g.has_results(1) && e.b.read(COPY, 16) == words([13, 23, 33, 43])
+            e.b.g.finish(needs)?
+            assert e.b.g.has_results(1) && e.b.read(COPY, 16) == words([16, 26, 36, 46]) && e.b.read(RESULT, 16) == words([19, 29, 39, 49])
+            assert e.b.g.work().too_early == 0
+            e.b.close()?
+        }
+    } }
+}
+
+test "a check finds a write that nobody told of" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let e = EarlyBench.open(.Check)?
+        e.b.g.round += 1
+        e.b.g.begin()?
+        for c in e.sum(SOURCE, COPY) { e.b.g.run(c)? }
+        e.b.g.return_early()?
+        let (from, to) = (Span { at: SOURCE, bytes: 8 }, Span { at: COPY, bytes: 8 })
+        e.b.g.put_in_order([Access { span: from, ..COPY_READS }, Access { span: to, ..COPY_WRITES }])?
+        let ((source, start), (handle, at)) = (e.b.g.place_of(e.b.g.ready_buffer(from)?, from), e.b.g.place_of(e.b.g.ready_buffer(to)?, to))
+        e.b.g.d.f.cmd_copy_buffer(e.b.g.commands(), source, handle, 1, e.b.g.d.scratch.put(vk.BufferCopy { src_offset: start, dst_offset: at, size: 8 }))
+        e.b.g.run(.Signal(1))?
+        e.b.g.end()?
+        e.b.g.wait_all()?
+        assert e.b.g.work().rechecked == 16 && e.b.g.work().too_early == 2
+        e.b.close()?
+    } }
+}
+
+test "signals wait for the end if that is when the last results come" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let e = EarlyBench.open(.On)?
+        let counted = setup(target(), e.count, 192)
+        add(mut counted, [.SetStorage { stage: .Fragment, slot: 9, span: Span { at: RESULT + 0x100, bytes: 4 } }, draw(0, 6)])
+        let rows = Command.CopyFromTexture { from: Slice { texture: target() }, area: whole(), to: Pixels { at: PICTURE, stride: 128 } }
+        let lists: Vec<Vec<Command>> = [
+            // The last writer is a draw, a copy of a picture, a copy of a buffer, a number, or a dispatch at the very end.
+            joined([e.sum(SOURCE, COPY), counted]), joined([e.sum(SOURCE, COPY), e.picture(), [rows.clone()]])
+            joined([e.sum(SOURCE, COPY), e.picture(), [.CopyBuffer { from: Span { at: COPY, bytes: 16 }, to: RESULT }]])
+            joined([e.sum(SOURCE, COPY), e.picture(), [.Announce { at: RESULT, value: 7, adds: false }]]), joined([e.picture(), e.sum(SOURCE, COPY)])
+        ]
+        let n: u64 = 0
+        for l in lists {
+            n += 1
+            e.b.g.submit(joined([l.clone(), [.Signal(n)]]))?
+            let (needs, last) = e.b.g.signal_of(n)
+            assert "$n: ${needs == last}" == "$n: true"
+            e.b.g.wait(n)?
+        }
+        assert e.b.g.work().early == 0
+        // Samples are counted in every pass, up to the end.
+        e.b.g.submit(joined([[.StartCounting], e.sum(SOURCE, COPY), e.picture(), [.Signal(10)]]))?
+        assert e.b.g.signal_of(10).0 == e.b.g.submission
+        e.b.g.submit([.StopCounting, .WriteCount { at: RESULT }, .Signal(11)])?
+        e.b.g.wait(11)?
+        assert e.b.read(RESULT, 4) == words([2048]) && e.b.g.work().early == 0
+        // A list that writes nothing needs nothing, but must have been sent.
+        e.b.g.submit(joined([e.picture(), [.Signal(12)]]))?
+        assert e.b.g.signal_of(12).0 == 0 && e.b.g.has_results(12)
+        // One that follows results on their way needs those.
+        e.b.g.submit(joined([e.sum(SOURCE, COPY), e.picture()]))?
+        e.b.g.submit(e.sum(SOURCE, RESULT))?
+        e.b.g.submit(joined([e.picture(), [.Signal(13)]]))?
+        assert !e.b.g.has_results(13)
+        e.b.g.finish(e.b.g.signal_of(13).0)?
+        assert e.b.g.has_results(13) && e.b.read(RESULT, 16) == words([13, 23, 33, 43])
+        e.b.close()?
+    } }
+}
+
+test "a refused command after the last write changes nothing about its results" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let e = EarlyBench.open(.On)?
+        let commands = joined([e.sum(SOURCE, COPY), e.picture(), [.SetProgram(99), draw(0, 6)], e.picture(), [.Signal(1)]])
+        let sent = try e.b.g.submit(commands)
+        let refused = if sent is .Err(x) { x.command ?? 0 } else { 0 }
+        assert commands[refused] is .Draw { .. } && e.b.g.work().early == 1
+        // As the renderer goes on.
+        e.b.g.submit(commands[refused + 1..])?
+        let (needs, last) = e.b.g.signal_of(1)
+        assert needs != 0 && needs < last && !e.b.g.has_results(1)
+        e.b.g.finish(needs)?
+        assert e.b.g.has_results(1) && e.b.read(COPY, 16) == words([13, 23, 33, 43])
+        e.b.close()?
+    } }
+}
+
+test "without early signals, one waits for the end and there are as many slots as before" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let e = EarlyBench.open(.Off)?
+        e.b.g.submit(joined([e.sum(SOURCE, COPY), e.picture(), [.Signal(1)]]))?
+        let (needs, last) = e.b.g.signal_of(1)
+        assert needs == last && !e.b.g.has_results(1) && e.b.g.work().early == 0 && e.b.g.slots.len() == 8
+        e.b.g.wait(1)?
+        assert e.b.g.has_results(1) && e.b.read(COPY, 16) == words([13, 23, 33, 43])
+        e.b.close()?
+    } }
+    assert parse_early("check") == .Some(.Check) && parse_early("On") is .None && Early.On.slots() == 12
+}

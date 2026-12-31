@@ -1,0 +1,166 @@
+/// Signals whose results are in guest memory before the GPU is done.
+///
+/// A program that waits for a signal wants what shaders wrote to buffers. Many write them long before a list ends,
+/// and only draw after that. So the copy to guest memory goes right behind the last write, in a submission that ends
+/// there, and `has_results` answers for it. What is left of the list reads only our own copies.
+///
+/// Which write is the last is a guess from the commands. It only says when to copy. What a signal waits for is
+/// found when the signal is recorded, after everything else was copied too: the last submission that really has
+/// something for guest memory. So a wrong guess costs time, and never makes a signal early.
+namespace gfx
+
+@derive(Copy, Eq, Show)
+pub enum Early {
+    Off
+    On
+    /// Copies everything once more at the signal, and counts the bytes that changed after the first copy: writes
+    /// that nobody told us of. Slow.
+    Check
+}
+
+/// "off", "on" or "check".
+pub fn parse_early(text: str) -> Option<Early> {
+    match text {
+        "off" => .Some(.Off)
+        "on" => .Some(.On)
+        "check" => .Some(.Check)
+        _ => .None
+    }
+}
+
+/// How many submissions may be under way. A picture takes 8 to 10 in large scenes, and with early signals the next
+/// one starts while the GPU still has the last few of them.
+priv const SLOTS: u64 = 8
+priv const EARLY_SLOTS: u64 = 12
+
+fn Early.slots(e: Early) -> u64 { if e is .Off { SLOTS } else { EARLY_SLOTS } }
+
+/// A signal, and the submission that has the last of what it promises, or 0.
+@derive(Copy)
+struct Signal { number: u64, needs: u64 }
+
+/// Part of a buffer as an early copy found it, good until the slot of `submission` is used again.
+@derive(Copy)
+struct EarlyCopy { buffer: u64, handle: u64, span: Span, from: u64, submission: u64 }
+
+/// Whether guest memory has what a signal promises, though the GPU may still draw. Only true once all commands up
+/// to the signal were sent. Like `is_done`, this also holds for a signal that never was, so ask that first: it also
+/// does what is left to do.
+pub fn Gpu.has_results(g: Gpu, signal: u64) -> bool {
+    if g.d.lost { return false }
+    for s in g.slots {
+        for x in s.signals {
+            if x.number != signal { continue }
+            if !s.running || g.is_running(x.needs) { return false }
+        }
+    }
+    true
+}
+
+priv fn Gpu.is_running(g: Gpu, submission: u64) -> bool {
+    let s = submission % g.slots.len()
+    submission != 0 && g.slots[s].running && g.slots[s].submission == submission
+}
+
+/// What a signal recorded now must wait for. Everything that shaders wrote was copied before.
+priv fn Gpu.last_landing(g: Gpu) -> u64 {
+    // The numbers aren't complete before the GPU has finished what is counted.
+    if g.early is .Off || g.state.counting || g.writers.len() > 0 { return g.submission }
+    let last: u64 = 0
+    for k in 0..g.slots.len() {
+        if !g.slots[k].running && k != g.slot() { continue }
+        for l in g.slots[k].landings { if !(l.what is .Again { .. }) { last = std.num.max(last, g.slots[k].submission) } }
+    }
+    last
+}
+
+fn Gpu.signal(mut g: Gpu, number: u64) needs { Native, Tiling } fails { Error } {
+    let all_early = g.sent_early && g.writers.len() == 0
+    if g.sent_early && !all_early { g.work.guessed_wrong += 1 }
+    g.return_buffers()?
+    if g.early is .Check && all_early { g.copy_again()? }
+    let k = g.slot()
+    g.slots[k].signals.push(Signal { number, needs: g.last_landing() })
+}
+
+/// The last command of a list that writes guest memory, if it's a dispatch and something is drawn or copied after
+/// it. Between dispatches there is no pass that a new submission would interrupt. Nothing for a list that isn't
+/// waited for, or while samples are counted.
+fn Gpu.last_write(g: Gpu, commands: [Command]) -> Option<u64> {
+    if g.early is .Off || commands.len() == 0 || !(commands[commands.len() - 1] is .Signal(_)) { return .None }
+    let (draws, dispatches, counting) = (g.state.program, g.state.compute, g.state.counting)
+    let last: Option<u64> = .None
+    let more = false
+    for k in 0..commands.len() {
+        match commands[k] {
+            .SetProgram(p) => { draws = .Some(p) }
+            .SetComputeProgram(p) => { dispatches = .Some(p) }
+            .Dispatch(_) | .DispatchIndirect { .. } => {
+                if g.writes_buffers(dispatches) {
+                    last = .Some(k)
+                    more = false
+                } else { more = true }
+            }
+            .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } => {
+                if g.writes_buffers(draws) { last = .None }
+                more = true
+            }
+            .CopyBuffer { .. } | .CopyFromTexture { .. } | .WriteCount { .. } | .Announce { .. } => { last = .None }
+            .StartCounting => { counting = true }
+            .StopCounting => { counting = false }
+            .ClearColor { .. } | .ClearDepth { .. } | .CopyToTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .PresentPart { .. } => { more = true }
+            _ => {}
+        }
+    }
+    if more && !counting { last } else { .None }
+}
+
+priv fn Gpu.writes_buffers(g: Gpu, program: Option<u32>) -> bool {
+    let .Some(p) = program else { return false }
+    p < g.programs.len() && g.programs[p].writes_buffers
+}
+
+/// Copies what shaders wrote so far and sends it, so that it arrives while the GPU does the rest.
+fn Gpu.return_early(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if g.writers.len() == 0 || g.state.counting { return }
+    let k = g.slot()
+    let before = g.slots[k].landings.len()
+    g.return_buffers()?
+    if g.early is .Check && g.slot() == k {
+        for l in g.slots[k].landings[before..] {
+            if l.what is .Written { from, buffer } { g.early_copies.push(EarlyCopy { buffer, handle: g.buffers[buffer].handle, span: l.span, from, submission: g.submission }) }
+        }
+    }
+    g.work.early += 1
+    g.sent_early = true
+    g.flush()?
+}
+
+/// Copies the same parts again, to compare them.
+priv fn Gpu.copy_again(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    if g.early_copies.len() == 0 { return }
+    g.leave_pass()?
+    for c in std.mem.take(mut g.early_copies) {
+        // It was replaced by a larger one, which starts with what guest memory has.
+        if !g.buffers[c.buffer].live || g.buffers[c.buffer].handle != c.handle { continue }
+        g.put_in_order([Access { span: c.span, ..COPY_READS }])?
+        let place = g.stream(c.span.bytes, 4)?
+        let (handle, at) = g.place_of(c.buffer, c.span)
+        let part = g.d.scratch.put(vk.BufferCopy { src_offset: at, dst_offset: place.offset, size: c.span.bytes })
+        g.d.f.cmd_copy_buffer(g.commands(), handle, place.buffer, 1, part)
+        g.expect(Landing { span: NOWHERE, what: .Again { from: place.mapped, first: c.from, bytes: c.span.bytes, submission: c.submission } })
+    }
+    g.show_host(g.commands())
+}
+
+/// Counts what differs from the early copy, unless that is gone.
+fn Gpu.compare_again(mut g: Gpu, from: u64, first: u64, bytes: u64, submission: u64) needs { Native } {
+    if g.slots[submission % g.slots.len()].submission != submission { return }
+    g.work.rechecked += bytes
+    let at: u64 = 0
+    while at < bytes {
+        let n = std.num.min(CHANGE_STEP, bytes - at)
+        if C.compare(from + at, first + at, n) != 0 { for i in at..at + n { if load<u8>(from + i) != load<u8>(first + i) { g.work.too_early += 1 } } }
+        at += n
+    }
+}

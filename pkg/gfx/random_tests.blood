@@ -6,6 +6,7 @@ priv const COMMON: u64 = PICTURE
 priv const COMMON_BYTES: u64 = 0x3800
 priv const COPIED: u64 = RESULT
 priv const SAMPLES: u64 = RESULT + 0x1_0000
+priv const ASIDE: u64 = RESULT + 0x8_0000
 
 /// One level of one layer of `common_textures`.
 @derive(Copy, Eq, Show)
@@ -508,8 +509,9 @@ priv fn Programs.commands(p: Programs, s: Step) -> Vec<Command> needs { Tiling }
 }
 
 /// The first step after which something is wrong, and what.
-priv fn first_wrong(steps: [Step], patience: u64, how: Covering = .Skip, watched: u32 = NOT_WATCHED) -> Option<(u64, str)> needs { Native, Tiling, FakeWatch } fails { Error } {
-    let b = Bench.watched(watched)?
+/// With `early`, the guest only waits for results, while a picture is still drawn after them.
+priv fn first_wrong(steps: [Step], patience: u64, how: Covering = .Skip, watched: u32 = NOT_WATCHED, early: Early = .Off) -> Option<(u64, str)> needs { Native, Tiling, FakeWatch } fails { Error } {
+    let b = Bench.watched(watched, Options { early })?
     b.g.patience = patience
     b.g.set_covering(how)
     let p = Programs {
@@ -534,7 +536,16 @@ priv fn first_wrong(steps: [Step], patience: u64, how: Covering = .Skip, watched
             let sent = std.mem.take(mut waiting)
             if s is .Guest { .. } {
                 signal += 1
-                add(mut sent, [.CopyBuffer { from: Span { at: COMMON, bytes: COMMON_BYTES }, to: COPIED }, .Signal(signal)])
+                add(mut sent, [.CopyBuffer { from: Span { at: COMMON, bytes: COMMON_BYTES }, to: COPIED }])
+                if early != .Off {
+                    add(mut sent, [
+                        .SetComputeProgram(p.add), .SetStorage { stage: .Compute, slot: 0, span: Span { at: VERTICES, bytes: 16 } }, .SetStorage { stage: .Compute, slot: 1, span: Span { at: ASIDE, bytes: 16 } }
+                        .SetUniform { stage: .Compute, slot: 2, span: Span { at: VERTICES, bytes: 16 } }, .Dispatch([4, 1, 1])
+                    ])
+                    add(mut sent, setup(target(), p.plain, 192))
+                    add(mut sent, [.SetScissor(whole()), draw(0, 6)])
+                }
+                sent.push(.Signal(signal))
             }
             if (try b.g.submit(sent)) is .Err(e) { out = .Some((k, "refused: ${e.problem}")) }
         }
@@ -552,7 +563,8 @@ priv fn first_wrong(steps: [Step], patience: u64, how: Covering = .Skip, watched
             }
         }
         if out is .None && s is .Guest { at, bytes, .. } {
-            b.g.wait(signal)?
+            if early is .Off { b.g.wait(signal)? } else { b.g.finish(b.g.signal_of(signal).0)? }
+            if !b.g.has_results(signal) { out = .Some((k, "the results aren't there")) }
             for from in [COMMON, COPIED] {
                 let got = b.read(from, COMMON_BYTES)
                 for i in 0..COMMON_BYTES { if out is .None && got[i] != m.bytes[i] { out = .Some((k, "byte $i of the memory is ${got[i]}, not ${m.bytes[i]}")) } }
@@ -563,6 +575,7 @@ priv fn first_wrong(steps: [Step], patience: u64, how: Covering = .Skip, watched
         if out.is_some() { break }
     }
     b.g.wait_all()?
+    if out is .None && b.g.work().too_early > 0 { out = .Some((steps.len() - 1, "${b.g.work().too_early} bytes were sent too early")) }
     let wrong = b.watch_said().0 != 0
     let said = b.g.close_and_listen()
     if out is .None && said != "" { out = .Some((steps.len() - 1, said)) }
@@ -689,13 +702,13 @@ priv fn Dice.steps(mut d: Dice, count: u64) -> Vec<Step> needs { Tiling } fails 
 }
 
 /// The steps without those that a mistake happens without.
-priv fn fewest(move steps: Vec<Step>, patience: u64, how: Covering, watched: u32) -> Vec<Step> needs { Native, Tiling, FakeWatch } fails { Error } {
+priv fn fewest(move steps: Vec<Step>, patience: u64, how: Covering, watched: u32, early: Early) -> Vec<Step> needs { Native, Tiling, FakeWatch } fails { Error } {
     let size = steps.len() / 2
     while size > 0 {
         let at: u64 = 0
         while at < steps.len() {
             let fewer = [steps[k] for k in 0..steps.len() if k < at || k >= at + size]
-            if fewer.len() > 0 && first_wrong(fewer, patience, how, watched)? is .Some(w) { steps = [fewer[k] for k in 0..=w.0] } else { at += size }
+            if fewer.len() > 0 && first_wrong(fewer, patience, how, watched, early)? is .Some(w) { steps = [fewer[k] for k in 0..=w.0] } else { at += size }
         }
         size /= 2
     }
@@ -705,12 +718,15 @@ priv fn fewest(move steps: Vec<Step>, patience: u64, how: Covering, watched: u32
 test "random commands on shared memory do what they do one after another" (seed: u64) {
     provide { C, FakeWatch, std.Unsafe } { provide { vk.Calls, WatchCalls, Stacked } {
         let d = Dice { r: seed * 2 + 1 }
-        for (patience, how, watched) in [(30_000_000_000u64, Covering.Skip, NOT_WATCHED), (0, .Skip, WATCHED), (0, .Check, WATCH_CHECKED), (30_000_000_000, .Skip, WATCHED), (0, .Skip, NOT_WATCHED)] {
+        for (patience, how, watched, early) in [
+            (30_000_000_000u64, Covering.Skip, NOT_WATCHED, Early.Off), (0, .Skip, WATCHED, .Off), (0, .Check, WATCH_CHECKED, .Off), (30_000_000_000, .Skip, WATCHED, .Off)
+            (0, .Skip, NOT_WATCHED, .Off), (0, .Skip, NOT_WATCHED, .On), (0, .Skip, WATCHED, .On), (30_000_000_000, .Skip, WATCH_CHECKED, .Check)
+        ] {
             let steps = d.steps(150)?
-            if first_wrong(steps, patience, how, watched)? is .Some(w) {
-                let few = fewest([steps[k] for k in 0..=w.0], patience, how, watched)?
-                let what = first_wrong(few, patience, how, watched)?
-                let said = "seed $seed, patience $patience, $how, watched $watched: ${if what is .Some(x) { x.1 } else { "" }}\n${std.text.join(["$s" for s in few], "\n")}"
+            if first_wrong(steps, patience, how, watched, early)? is .Some(w) {
+                let few = fewest([steps[k] for k in 0..=w.0], patience, how, watched, early)?
+                let what = first_wrong(few, patience, how, watched, early)?
+                let said = "seed $seed, patience $patience, $how, watched $watched, early $early: ${if what is .Some(x) { x.1 } else { "" }}\n${std.text.join(["$s" for s in few], "\n")}"
                 assert said == ""
             }
         }
@@ -742,7 +758,7 @@ test "mistakes that random commands found" {
             ]
         ]
         let wrong: Vec<str> = []
-        for k in 0..lists.len() { for patience in [30_000_000_000u64, 0] { if first_wrong(lists[k], patience)? is .Some(w) { wrong.push("$k: ${w.1}") } } }
+        for k in 0..lists.len() { for (patience, early) in [(30_000_000_000u64, Early.Off), (0, .Off), (0, .Check)] { if first_wrong(lists[k], patience, .Skip, NOT_WATCHED, early)? is .Some(w) { wrong.push("$k: ${w.1}") } } }
         assert std.text.join(wrong, "\n") == ""
     } }
 }

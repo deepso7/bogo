@@ -201,6 +201,7 @@ priv fn Gpu.refresh_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { 
     }
     let parts: Vec<(u64, vk.BufferCopy)> = []
     for c in changes {
+        g.leave_written_over(k, Span { at: start + c.at, bytes: c.bytes })
         g.work.buffers += c.bytes
         let place = g.stream(c.bytes, 4)?
         let _ = C.copy(g.buffers[k].shadow + c.at, host + c.at, c.bytes)
@@ -280,17 +281,40 @@ priv fn Gpu.fetch_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Er
     let written = std.mem.take(mut g.buffers[k].written)
     if written.len() == 0 { return }
     g.writers = [w for w in g.writers if w != k]
-    g.leave_pass()?
-    for span in written {
-        g.put_in_order([Access { span, ..COPY_READS }])?
-        let place = g.stream(span.bytes, 4)?
-        let (handle, at) = g.place_of(k, span)
-        let part = g.d.scratch.put(vk.BufferCopy { src_offset: at, dst_offset: place.offset, size: span.bytes })
-        g.d.f.cmd_copy_buffer(g.commands(), handle, place.buffer, 1, part)
-        g.expect(Landing { span, what: .Written { from: place.mapped, buffer: k } })
+    let next: u64 = 0
+    let copied = try {
+        g.leave_pass()?
+        while next < written.len() {
+            g.fetch_part(k, written[next])?
+            next += 1
+        }
+    }
+    if copied is .Err(e) {
+        // They stay for the next signal.
+        if g.early != .Off && !g.d.lost {
+            g.still_written(k, written[next..])
+            g.buffers[k].used = g.submission
+            g.show_host(g.commands())
+        }
+        fail e.clone()
     }
     g.buffers[k].used = g.submission
     g.show_host(g.commands())
+}
+
+priv fn Gpu.fetch_part(mut g: Gpu, k: u64, span: Span) needs { Native, Tiling } fails { Error } {
+    g.put_in_order([Access { span, ..COPY_READS }])?
+    let place = g.stream(span.bytes, 4)?
+    let (handle, at) = g.place_of(k, span)
+    let part = g.d.scratch.put(vk.BufferCopy { src_offset: at, dst_offset: place.offset, size: span.bytes })
+    g.d.f.cmd_copy_buffer(g.commands(), handle, place.buffer, 1, part)
+    g.expect(Landing { span, what: .Written { from: place.mapped, buffer: k } })
+}
+
+priv fn Gpu.still_written(mut g: Gpu, k: u64, spans: [Span]) {
+    for s in spans { g.buffers[k].written.push(s) }
+    if !g.writers.contains(k) { g.writers.push(k) }
+    g.moment += 1
 }
 
 /// Puts what shaders changed in guest memory, and leaves the rest as the guest has it.

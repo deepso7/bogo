@@ -234,6 +234,35 @@ test "draws what lists say, in the order they were sent" {
     } }
 }
 
+test "a wait for results ends before the GPU is done, and what it said stays true" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe, Entry } { provide { host.Call } {
+        let r = rig("")?
+        // Three lists were sent. The GPU is done with the first and has the results of the second.
+        let _ = change(r.g, { s => Shared { fence: 3, done: 1, ..s } })
+        results_are_there(r.g, 2)
+        let now: Option<u64> = .Some(0)
+        assert wait_fence(r.g, 1, now, .Results) == .Some(true) && wait_fence(r.g, 1, now, .Told) == .Some(true)
+        // Who only looks hears of the end, until somebody was told more.
+        assert wait_fence(r.g, 2, now, .Told) == .Some(false) && wait_fence(r.g, 2, now) == .Some(false)
+        assert wait_fence(r.g, 2, now, .Results) == .Some(true) && wait_fence(r.g, 2, now, .Told) == .Some(true)
+        assert wait_fence(r.g, 2, now) == .Some(false) && wait_fence(r.g, 3, now, .Results) == .Some(false) && wait_fence(r.g, 4, now, .Results) is .None
+        reached(r.g, 3)
+        for wanted in [Wanted.End, .Results, .Told] { assert wait_fence(r.g, 3, now, wanted) == .Some(true) }
+        for (early, want) in [(gfx.Early.Check, gfx.Early.Check), (.On, .On), (.Off, .Off)] {
+            set_early(r.system, early)
+            assert early_of(shared_of(r.g)) == want
+        }
+        assert early_line(2, gfx.Work { early: 3, rechecked: 48 }, 5_000_000) == "graphics early: a picture has 1.5 lists with results sent before their end, 0 in all wrote more after that. Results were there 2.5 ms before the GPU was done. 0 of 48 bytes changed after they were sent"
+        // Without early copies there still are comparisons of those from before, and failures.
+        let skipped = gfx.Work {}.unchecked
+        skipped[0] = 2
+        skipped[3] = 1
+        let done = gfx.Work { early_failed: 1, parts_checked: 4, rechecked: 48, unchecked: skipped }
+        assert early_line(1, done, 0).ends_with("0 of 48 bytes changed after they were sent. 1 couldn't be sent early. 4 parts compared, 3 not: 2 x the buffer was replaced; 1 x there was no memory")
+        assert checks_line(done) == "graphics early, since the start: 0 of 48 bytes changed. 4 parts compared, 3 not: 2 x the buffer was replaced; 1 x there was no memory"
+    } }
+}
+
 test "each function's data names the graphics and the command" {
     provide { host.C, std.Unsafe, Entry } {
         for _ in 0..5u32 {
@@ -1050,6 +1079,81 @@ priv fn send_copy(r: Rig, from: u64, to: u64) -> u64 needs { host.C, std.Unsafe 
     let w = new_list(r.system) ?? { return 0 }
     w.add(.CopyBuffer { from: gfx.Span { at: from, bytes: 16 }, to })
     w.send(r.system) ?? 0
+}
+
+/// Runs the next job with more commands before its signal. Answers its fence.
+priv fn run_with(mut r: Renderer, more: [gfx.Command]) -> u64 needs { Drawing } {
+    let .Some(j) = take_job(r.g, true) else { return 0 }
+    let taken: Vec<gfx.Command> = []
+    each_command(r.g, j.list) { move c => taken.push(move c) }
+    free_list(r.g, j.list)
+    let commands = r.resolve(taken)
+    for c in more { commands.push(c.clone()) }
+    commands.push(.Signal(j.fence))
+    r.waiting.push(j.fence)
+    r.submit(move commands)
+    j.fence
+}
+
+/// Whether a program that waits for a fence before it sends more goes on within two seconds.
+priv fn comes_back(mut r: Renderer, fence: u64) -> bool needs { Drawing } {
+    let start = host.monotonic()
+    while host.monotonic() - start < 2_000_000_000 {
+        r.pass_fences()
+        if wait_fence(r.g, fence, .Some(0), .Results) == .Some(true) { return true }
+        let _ = host.C.nanosleep(host.timespec(1_000_000), 0)
+    }
+    false
+}
+
+test "a driver that refuses something around an early copy stops no program, and the next picture is right" {
+    provide { host.C, host.Entry, TestSystem, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, gfx.WatchCalls, gfx.Trouble, textures.BlockLinear, std.sys.Host } {
+        let wrong: Vec<str> = []
+        for early in [gfx.Early.On, .Check] {
+            // What is refused, how often, and whether only an early copy interrupts recording. The lists upload corners
+            // for the box, draw it, write numbers, and draw it again.
+            for (what, after, times, patient) in [
+                ("end", 0u64, 1u64, true), ("end", 1, 1, true), ("submit", 0, 1, true), ("submit", 0, 2, true), ("begin", 2, 1, true), ("begin", 3, 1, true)
+                ("submit", 1, 1, true), ("end", 2, 1, true), ("submit", 0, 1, false), ("begin", 2, 1, false)
+            ] {
+                let r = rig("")?
+                set_early(r.system, early)
+                let render = renderer_of(r)
+                let program = add_box(r)?
+                let _ = prepare(r.g, program, "")
+                let _ = change(r.g, { s => Shared { prepared: 1, ..s } })
+                let numbers = r.memory + RESULT + 0x8000
+                host.at<[u32; 4]>(numbers).write([10, 20, 30, 40])
+                host.at<[u32; 4]>(numbers + 0x100).write([3, 0, 0, 0])
+                let again: gfx.Command = .Draw { shape: .Triangles, first: 0, count: 6, instances: 1, first_instance: 0 }
+                // A list whose results nobody has looked at yet.
+                let first = render.gpu[0].adding(numbers, numbers + 0x200, numbers + 0x100)?
+                assert send_list(r.g, begin_list(r.g) ?? 0).is_some()
+                let _ = run_with(mut render, first)
+                let more = render.gpu[0].adding(numbers, numbers + 0x300, numbers + 0x100)?
+                more.push(again)
+                put_box(r, RIGHT_HALF_RED)
+                let list = set_up(r, program)?
+                assert paint(r, list) && send_list(r.g, list).is_some()
+                render.gpu[0].refuse(what, after, times, patient)
+                let fence = run_with(mut render, more)
+                let back = comes_back(mut render, fence)
+                let kept = host.at<[u32; 4]>(numbers + 0x200).read() == [13, 23, 33, 43]
+                // The program goes on with the same corners.
+                put_box(r, RIGHT_HALF_BLUE)
+                let next = begin_list(r.g) ?? 0
+                assert paint(r, next)
+                let last = send_list(r.g, next) ?? 0
+                run_next(mut render)
+                let done = comes_back(mut render, last)
+                if done { render.gpu[0].wait_all()? }
+                let good = back && kept && done && shows(r, BLUE) && render.losses == 1 && render.gpu[0].messages() == ""
+                if !good { wrong.push("$early $what $after x$times $patient: back $back, results before it $kept, next done $done, right ${shows(r, BLUE)}, ${render.losses} losses") }
+                render.close_gpu()
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    } }
 }
 
 test "losing the GPU doesn't overtake jobs that wait" {

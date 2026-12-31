@@ -1,0 +1,249 @@
+/// Uniform buffers that shaders take from two places, see `UniformSlot.near`.
+namespace gfx
+
+priv const WORDS: u64 = 0x4000
+/// Where the shaders find which words to read, and leave what they read.
+priv const PICKS: u64 = RESULT + 0x1_0000
+priv const MOST_PICKS: u64 = 64
+
+/// Reads words of the uniform buffer in `from` with one shader.
+priv fn pick(program: u32, from: Span, words: u64, to: u64) -> Vec<Command> {
+    [
+        .SetComputeProgram(program), .SetStorage { stage: .Compute, slot: 0, span: Span { at: PICKS, bytes: MOST_PICKS * 4 } }
+        .SetStorage { stage: .Compute, slot: 1, span: Span { at: to, bytes: MOST_PICKS * 4 } }, .SetUniform { stage: .Compute, slot: 2, span: from }
+        .Dispatch([words.to_u32(), 1, 1])
+    ]
+}
+
+priv fn numbered(first: u32, count: u64) -> Vec<u8> {
+    let v: Vec<u32> = [first + k.to_u32() for k in 0..count]
+    words(v)
+}
+
+/// The shader adds word 1 to all others.
+priv fn whole_buffer() -> Vec<u8> {
+    let v: Vec<u32> = [1000 + k.to_u32() for k in 0..WORDS]
+    v[1] = 0
+    words(v)
+}
+
+test "each dispatch reads a uniform buffer as it was at its place in the list" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let b = Bench.open()?
+        let programs = [b.g.add_compute(picking_compute(false))?, b.g.add_compute(picking_compute(true))?]
+        let all = Span { at: UNIFORMS, bytes: WORDS * 4 }
+        // Near the start, just before and after where the first place can end, and the last word.
+        let places: Vec<u32> = [2, 40, 4091, 4092, 9000, 0x3FFF]
+        b.write(PICKS, words(places))
+        for p in programs {
+            b.write(UNIFORMS, whole_buffer())
+            let commands = pick(p, all, 6, RESULT)
+            // One write after another: at each place, over two of them, and at a place that was written before.
+            let writes: Vec<(u64, u32)> = [(40, 1), (2, 2), (4091, 3), (4092, 4), (9000, 5), (0x3FFF, 6), (40, 7), (3, 8), (9000, 9)]
+            let now: Vec<u32> = [1000 + k for k in places]
+            let want: Vec<Vec<u32>> = [now.clone()]
+            for n in 0..writes.len() {
+                let (at, value) = writes[n]
+                commands.push(.Update { at: UNIFORMS + at * 4, bytes: words([value]) })
+                add(mut commands, pick(p, all, 6, RESULT + (n + 1) * 256))
+                for k in 0..places.len() { if places[k].to_u64() == at { now[k] = value } }
+                want.push(now.clone())
+            }
+            commands.push(.Signal(1))
+            b.g.submit(commands)?
+            b.g.wait_all()?
+            for n in 0..want.len() { assert "$n ${b.read(RESULT + n * 256, 24)}" == "$n ${words(want[n])}" }
+        }
+        b.close()?
+    } }
+}
+
+test "draws of one pass read a uniform buffer as it was at their place in the list" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let b = Bench.open()?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]))
+        for near in [false, true] {
+            let p = b.g.add_program(plain_vertex(), .Some(picking_fragment(near)))?
+            // Rows 100 and 3000 are red and green.
+            let nothing: Vec<u32> = [0 for _ in 0..WORDS]
+            b.write(UNIFORMS, words(nothing))
+            b.write(UNIFORMS + 1600, floats([1.0, 0.0, 0.0, 1.0]))
+            b.write(UNIFORMS + 48000, floats([0.0, 1.0, 0.0, 1.0]))
+            let commands = setup(target(), p, 192)
+            commands.push(.SetUniform { stage: .Fragment, slot: 0, span: Span { at: UNIFORMS, bytes: WORDS * 4 } })
+            for (k, row, blue) in [(0u32, 100u32, false), (1, 3000, false), (2, 100, true), (3, 3000, true)] {
+                if blue { commands.push(.Update { at: UNIFORMS + row.to_u64() * 16, bytes: floats([0.0, 0.0, if k == 2 { 1.0 } else { 0.5 }, 1.0]) }) }
+                add(mut commands, [.Update { at: UNIFORMS, bytes: words([row]) }, strip(k), draw(0, 6)])
+            }
+            let before = b.g.work()
+            b.g.submit(commands)?
+            let image = b.g.read(Slice { texture: target() })?
+            assert [pixel(image, x, 5) for x in [1u32, 9, 17, 25]] == [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 128, 255]]
+            // The copies are of the whole at first and after the write far from the start, if there are two places.
+            let copied = b.g.work().since(before).uniforms
+            assert if near { copied < 3 * 0x1_0000 } else { copied == 4 * 0x1_0000 }
+        }
+        b.close()?
+    } }
+}
+
+/// The `k`th quarter of the target.
+priv fn strip(k: u32) -> Command { .SetScissor(Area { x: k * 8, y: 0, width: 8, height: SIDE }) }
+
+test "the guest writes a uniform buffer while the GPU still reads its copies" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_compute(picking_compute(true))?
+        let all = Span { at: UNIFORMS, bytes: WORDS * 4 }
+        b.write(PICKS, words([2, 9000, 0x3FFF]))
+        b.write(UNIFORMS, whole_buffer())
+        for n in 0..12u64 {
+            // Each list has a write of its own near the start, so that both copies are used.
+            let commands = pick(p, all, 3, RESULT + n * 512)
+            commands.push(.Update { at: UNIFORMS + 8, bytes: words([n.to_u32()]) })
+            add(mut commands, pick(p, all, 3, RESULT + n * 512 + 256))
+            commands.push(.Signal(n + 1))
+            b.g.submit(commands)?
+            // Nobody waits. What was recorded has its copies, and the next list must see this.
+            b.write(UNIFORMS + 9000 * 4, words([n.to_u32() * 2 + 5]))
+            b.write(UNIFORMS + 0x3FFF * 4, words([n.to_u32() * 3 + 7]))
+        }
+        b.g.wait_all()?
+        for n in 0..12u32 {
+            let far: [u32; 2] = if n == 0 { [10000, 1000 + 0x3FFF] } else { [n * 2 + 3, n * 3 + 4] }
+            let at = RESULT + n.to_u64() * 512
+            assert "$n ${b.read(at, 12)} ${b.read(at + 256, 12)}" == "$n ${words([if n == 0 { 1002 } else { n - 1 }, far[0], far[1]])} ${words([n, far[0], far[1]])}"
+        }
+        b.close()?
+    } }
+}
+
+test "how much is copied of a uniform buffer in two places" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_compute(picking_compute(true))?
+        let all = Span { at: UNIFORMS, bytes: 0x1_0000 }
+        b.write(PICKS, words([2]))
+        // Small writes at the start: the whole once, and little for each.
+        let starts: Vec<u64> = [16 for _ in 0..100]
+        assert cost(mut b, p, all, starts)? < 0x1_0000 + 101 * 32
+        // At the end each needs the whole, and no more than that and the start.
+        let ends: Vec<u64> = [0xFFF0 for _ in 0..10]
+        assert cost(mut b, p, all, ends)? <= 11 * (0x1_0000 + 32)
+        // In between, copying what lies before the write costs at most as much as new copies of the whole.
+        let between: Vec<u64> = [0x3000 for _ in 0..100]
+        assert cost(mut b, p, all, between)? < 101 * 0x1_0000 / 2
+        let once: Vec<u64> = [if k == 0 { 0x3000 } else { 16 } for k in 0..100u64]
+        assert cost(mut b, p, all, once)? < 0x1_0000 * 4
+        b.close()?
+    } }
+}
+
+/// How many bytes are copied for a dispatch, then one after each write of 16 bytes.
+priv fn cost(mut b: Bench, p: u32, all: Span, writes: [u64]) -> u64 needs { Native, Tiling } fails { Error } {
+    let commands = pick(p, all, 1, RESULT)
+    for at in writes {
+        commands.push(.Update { at: all.at + at, bytes: numbered(0, 4) })
+        add(mut commands, pick(p, all, 1, RESULT))
+    }
+    let before = b.g.work()
+    b.g.submit(commands)?
+    b.g.wait_all()?
+    b.g.work().since(before).uniforms
+}
+
+/// Rolls a place in the buffer, half of the time near the start.
+priv fn some_word(mut d: Dice) -> u64 { if d.roll(2) == 0 { d.roll(64) } else if d.roll(2) == 0 { 4000 + d.roll(200) } else { d.roll(WORDS) } }
+
+/// Lists that write to overlapping uniform buffers in all ways there are, and read them with both shaders, one after
+/// the other. Answers what the two differ in.
+priv fn first_difference(seed: u64) -> str needs { Native, Tiling } fails { Error } {
+    let d = Dice { r: seed * 2 + 1 }
+    let b = Bench.open()?
+    let programs = [b.g.add_compute(picking_compute(false))?, b.g.add_compute(picking_compute(true))?]
+    let adds = b.g.add_compute(adding_compute())?
+    let bound: [Span; 6] = [
+        Span { at: UNIFORMS, bytes: 0x1_0000 }, Span { at: UNIFORMS + 256, bytes: 0x1_0000 - 256 }, Span { at: UNIFORMS + 0x3000, bytes: 0x5000 }
+        Span { at: UNIFORMS, bytes: 512 }, Span { at: UNIFORMS + 0x3F00, bytes: 260 }, Span { at: UNIFORMS + 0x8000, bytes: 0x8000 }
+    ]
+    b.write(UNIFORMS, whole_buffer())
+    let out = ""
+    let story: Vec<str> = []
+    let seen: u64 = 0
+    let empty: Vec<u8> = [0 for _ in 0..24 * 512u64]
+    for list in 0..6u64 {
+        let places: Vec<u32> = [some_word(mut d).to_u32() for _ in 0..MOST_PICKS]
+        b.g.wait_all()?
+        b.write(PICKS, words(places))
+        let commands: Vec<Command> = []
+        let done: u64 = 0
+        while done < 24 {
+            let at = UNIFORMS + some_word(mut d) * 4
+            let left = (UNIFORMS + 0x1_0000 - at) / 4
+            match d.roll(9) {
+                0 | 1 | 2 => {
+                    let count = std.num.min(1 + d.roll(20), left)
+                    story.push("update ${at - UNIFORMS} $count")
+                    commands.push(.Update { at, bytes: numbered(d.roll(1_000_000).to_u32(), count) })
+                }
+                3 => {
+                    // The GPU writes there.
+                    let to = UNIFORMS + (at - UNIFORMS) / 256 * 256
+                    story.push("add ${to - UNIFORMS}")
+                    add(mut commands, [
+                        .SetComputeProgram(adds), .SetStorage { stage: .Compute, slot: 0, span: Span { at: PICKS, bytes: 256 } }
+                        .SetStorage { stage: .Compute, slot: 1, span: Span { at: to, bytes: 256 } }, .SetUniform { stage: .Compute, slot: 2, span: Span { at: PICKS, bytes: 16 } }
+                        .Dispatch([1 + d.roll(64).to_u32(), 1, 1])
+                    ])
+                }
+                4 => {
+                    let count = std.num.min(4 * (1 + d.roll(100)), left * 4)
+                    let from = UNIFORMS + d.roll(0x8000) * 4 / 8
+                    if from + count <= at || at + count <= from {
+                        story.push("copy ${from - UNIFORMS} to ${at - UNIFORMS} $count")
+                        commands.push(.CopyBuffer { from: Span { at: from, bytes: count }, to: at })
+                    }
+                }
+                5 => {
+                    let n = 1 + d.roll(300)
+                    story.push("constants $n")
+                    let first = d.roll(2)
+                    for k in 0..2u64 {
+                        add(mut commands, pick(programs[(first + k) % 2], bound[0], MOST_PICKS, RESULT + done * 512 + (first + k) % 2 * 256))
+                        let last = commands.len() - 1
+                        commands[last] = .SetConstants { stage: .Compute, slot: 2, bytes: numbered(77, n) }
+                        commands.push(.Dispatch([MOST_PICKS.to_u32(), 1, 1]))
+                    }
+                    done += 1
+                }
+                _ => {
+                    let from = bound[d.roll(6)]
+                    story.push("read ${from.at - UNIFORMS} ${from.bytes}")
+                    let first = d.roll(2)
+                    for k in 0..2u64 { add(mut commands, pick(programs[(first + k) % 2], from, MOST_PICKS, RESULT + done * 512 + (first + k) % 2 * 256)) }
+                    done += 1
+                }
+            }
+        }
+        commands.push(.Signal(list + 1))
+        b.g.submit(commands)?
+        // Of the guest's own writes, what was submitted must see nothing.
+        for _ in 0..3 { b.write(UNIFORMS + some_word(mut d) * 4, words([d.roll(1_000_000).to_u32()])) }
+        story.push("the guest writes")
+        b.g.wait_all()?
+        for n in 0..done {
+            // Without what the lists before left there.
+            if b.read(RESULT + n * 512, 256).any({ x => x != 0 }) { seen += 1 }
+            if out == "" && b.read(RESULT + n * 512, 256) != b.read(RESULT + n * 512 + 256, 256) { out = "seed $seed, list $list, read $n of these:\n${std.text.join(story, "\n")}" }
+        }
+        if out != "" { break }
+        b.write(RESULT, empty)
+    }
+    b.close()?
+    if out == "" && seen < 100 { out = "seed $seed read next to nothing" }
+    out
+}
+
+test "random writes to uniform buffers look the same from one place and from two" (seed: u64) {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } { assert first_difference(seed)? == "" } }
+}

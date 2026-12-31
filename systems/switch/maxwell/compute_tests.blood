@@ -24,9 +24,12 @@ priv fn check_memory(code: [u64], options: Options, memory: [u32], want: [u32], 
     for k in 0..32 { all.push(if k < memory.len() { memory[k] } else { 0 }) }
     let jobs: Vec<Job> = []
     for flow in if dispatched { [Flow.Structured, Flow.Dispatched] } else { [Flow.Structured, Flow.Structured] } {
-        let banks: Vec<(u32, Vec<u32>)> = [(2, bank.clone())]
-        for c in options.constants { banks.push((c.bank, c.words.clone())) }
-        jobs.push(Job { shader: convert(bare(code), options, flow)?, banks, memory: [(POINTER, all.clone())] })
+        // Constant buffers read at computed places in one place, and in two.
+        for near_bytes in [0u32, NEAR_BYTES] {
+            let banks: Vec<(u32, Vec<u32>)> = [(2, bank.clone())]
+            for c in options.constants { banks.push((c.bank, c.words.clone())) }
+            jobs.push(Job { shader: convert(bare(code), Options { near_bytes, ..options.clone() }, flow)?, banks, memory: [(POINTER, all.clone())] })
+        }
     }
     for result in run(jobs) {
         let got = result[0]
@@ -296,6 +299,24 @@ test "a constant buffer read from a place counted backwards" {
     let o = options()
     o.constants = [Constants { bank: 3, words: far }]
     provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [70, 71, 72, 73])? } }
+}
+
+test "a constant buffer in two places, read on both sides of where they meet" {
+    let code = start()
+    // Word 5 at a known place, then words 14 to 17. `add_bank` puts 16 into the first place.
+    code.append_copy([ldc(4, 3, 20), ldc(5, 3, 56, 1), encode(.Iadd, .Register, [set(.Dst, 6), set(.A, 4), set(.B, 5)]), store(6, 2, 0), exit()])
+    let words: Vec<u32> = [100 * k for k in 0..64u32]
+    let o = options()
+    o.constants = [Constants { bank: 3, words }]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [1900, 2000, 2100, 2200])? } }
+    // `ldc` without a register reads at most 16 bytes from its place on.
+    o.near_bytes = NEAR_BYTES
+    let s = translate(bare(code), o)?
+    assert s.banks == [Bank { index: 2, binding: 0, bytes: 24 }, Bank { index: 3, binding: 1, bytes: 0x1_0000, near: .Some(36) }]
+    assert [b.binding for b in s.buffers] == [3]
+    // Too much of it is at known places, or the rest of the buffer starts with something else.
+    o.near_bytes = 48
+    assert [b.near for b in translate(bare(code), o)?.banks] == [.None, .None]
 }
 
 test "pointers under a guard, and put aside in shared and private memory" {

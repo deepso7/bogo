@@ -326,13 +326,41 @@ priv fn Gpu.pipeline(g: Gpu, s: Scene, layout: u64, format: u32) -> u64 needs { 
 }
 
 /// Makes a uniform buffer and returns its descriptor.
-priv fn Gpu.bank(g: Gpu, words: [u32]) -> u64 needs { std.Unsafe, C, Call } fails { VkFail } {
-    let (buffer, at) = g.buffer(0x1_0000, 0x10)?
+priv fn Gpu.bank(g: Gpu, words: [u32], bytes: u64 = 0x1_0000) -> u64 needs { std.Unsafe, C, Call } fails { VkFail } {
+    let (buffer, at) = g.buffer(bytes, 0x10)?
     for k in 0..words.len() { p32(at + k * 4, words[k]) }
     let info = C.calloc(1, 24)
     p64(info, buffer)
-    p64(info + 16, 0x1_0000)
+    p64(info + 16, bytes)
     info
+}
+
+/// The first place of a constant buffer in tests, and what stands where a shader has no business to look.
+const NEAR_BYTES: u32 = 0x4000
+priv const WRONG: u32 = 0xDEAD_BEEF
+
+/// Binds a constant buffer the way a shader wants it. One in two places has a row more at the first than it must.
+priv fn Gpu.add_bank(g: Gpu, mut set0: Set0, b: Bank, words: [u32]) needs { std.Unsafe, C, Call } fails { VkFail } {
+    let .Some(least) = b.near else {
+        set0.add(b.binding, 6, 0, g.bank(words)?)
+        return
+    }
+    let count = (least.to_u64() + 15) / 16 * 4 + 4
+    let near: Vec<u32> = [(count * 4).to_u32(), WRONG, WRONG, WRONG]
+    let whole = words.to_vec()
+    for k in 0..count {
+        near.push(if k < words.len() { words[k] } else { 0 })
+        if k < whole.len() { whole[k] = WRONG } else { whole.push(WRONG) }
+    }
+    while near.len() * 4 < NEAR_BYTES.to_u64() { near.push(WRONG) }
+    set0.add(b.binding, 6, 0, g.bank(near, NEAR_BYTES.to_u64())?)
+    set0.add(b.binding + 1, 6, 0, g.bank(whole)?)
+}
+
+priv fn bindings_of(banks: [Bank]) -> u64 {
+    let out = banks.len()
+    for b in banks { if b.near.is_some() { out += 1 } }
+    out
 }
 
 /// The descriptors for everything both shaders use.
@@ -340,9 +368,8 @@ priv fn Gpu.resources(g: Gpu, s: Scene, texture: u64) -> (u64, u64) needs { std.
     let set0 = Set0 { layouts: C.calloc(MAX_RESOURCES, 24), writes: C.calloc(MAX_RESOURCES, 64), count: 0 }
     let sampler = g.create(c"vkCreateSampler", made(80, 31))?
     for bank in s.banks {
-        let info = g.bank(bank.1)?
-        for b in s.vertex.banks { if b.index == bank.0 { set0.add(b.binding, 6, 0, info) } }
-        for b in s.fragment.banks { if b.index == bank.0 { set0.add(b.binding, 6, 0, info) } }
+        for b in s.vertex.banks { if b.index == bank.0 { g.add_bank(mut set0, b, bank.1)? } }
+        for b in s.fragment.banks { if b.index == bank.0 { g.add_bank(mut set0, b, bank.1)? } }
     }
     for t in s.fragment.textures {
         let info = C.calloc(1, 24)
@@ -351,7 +378,7 @@ priv fn Gpu.resources(g: Gpu, s: Scene, texture: u64) -> (u64, u64) needs { std.
         p32(info + 16, 1)
         set0.add(t.binding, 1, info, 0)
     }
-    assert set0.count.to_u64() == s.vertex.banks.len() + s.fragment.banks.len() + s.fragment.textures.len()
+    assert set0.count.to_u64() == bindings_of(s.vertex.banks) + bindings_of(s.fragment.banks) + s.fragment.textures.len()
     set0.finish(g)?
 }
 
@@ -457,8 +484,7 @@ struct Job {
 priv fn Gpu.compute(g: Gpu, job: Job) -> Vec<Vec<u32>> needs { std.Unsafe, C, Call } fails { VkFail } {
     let set0 = Set0 { layouts: C.calloc(MAX_RESOURCES, 24), writes: C.calloc(MAX_RESOURCES, 64), count: 0 }
     for bank in job.banks {
-        let info = g.bank(bank.1)?
-        for b in job.shader.banks { if b.index == bank.0 { set0.add(b.binding, 6, 0, info) } }
+        for b in job.shader.banks { if b.index == bank.0 { g.add_bank(mut set0, b, bank.1)? } }
     }
     let mapped: Vec<u64> = []
     for m in job.memory {
@@ -477,7 +503,7 @@ priv fn Gpu.compute(g: Gpu, job: Job) -> Vec<Vec<u32>> needs { std.Unsafe, C, Ca
         p32(info + 16, 1)
         set0.add(i.binding, 3, info, 0)
     }
-    assert set0.count.to_u64() == job.shader.banks.len() + job.shader.buffers.len() + job.shader.images.len()
+    assert set0.count.to_u64() == bindings_of(job.shader.banks) + job.shader.buffers.len() + job.shader.images.len()
     let (set_layout, set_) = set0.finish(g)?
     let layout = g.pipeline_layout(set_layout)?
     let info = made(96, 29)
@@ -519,10 +545,10 @@ fn draw(scenes: [Scene]) -> Vec<Vec<u32>> needs { std.Unsafe, C, Call } {
 }
 
 /// Translates a pair of programs, with the fragment shader's bindings after the vertex shader's.
-fn pair(vertex: [u8], fragment: [u8], colors: Number = .Float, flow: Flow = .Structured) -> Scene fails { Refused } {
+fn pair(vertex: [u8], fragment: [u8], colors: Number = .Float, flow: Flow = .Structured, near_bytes: u32 = 0) -> Scene fails { Refused } {
     Scene {
         vertex: convert(vertex, Options {}, flow)?
-        fragment: convert(fragment, Options { first_binding: 8, colors: [colors] }, flow)?
+        fragment: convert(fragment, Options { first_binding: 8, colors: [colors], near_bytes }, flow)?
         whole: colors is .Uint
     }
 }

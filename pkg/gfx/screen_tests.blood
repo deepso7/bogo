@@ -32,6 +32,8 @@ shareable extern service Fakes {
     @c_symbol("bogo_gfx_fake_acquire") fn acquire() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> i32>
     @c_symbol("bogo_gfx_fake_present") fn present() -> std.ffi.CFn<fn(u64, u64) -> i32>
     @c_symbol("bogo_gfx_fake_submit") fn submit() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_buffer") fn buffer() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("bogo_gfx_fake_bind") fn bind() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
     @c_symbol("bogo_gfx_test_drawer") fn drawer() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_gfx_test_shower") fn shower() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("bogo_gfx_test_app") fn app() -> std.ffi.CFn<fn(u64) -> u64>
@@ -166,6 +168,37 @@ fn fake_present(queue: u64, info: u64) -> i32 {
 
 @c_fn("bogo_gfx_fake_submit")
 fn fake_submit(_queue: u64, _count: u32, _info: u64, _fence: u64) -> i32 { vk.ERROR_DEVICE_LOST }
+
+/// No memory for buffers larger than this. What is streamed is smaller.
+const LARGE_BUFFER: u64 = 0x50_0000
+
+priv fn buffer_functions() -> vk.Functions needs { C, std.Unsafe } {
+    let library = C.dlopen(c"libvulkan.so.1", 2)
+    vk.Functions {
+        create_buffer_at: C.dlsym(library, c"vkCreateBuffer"), bind_buffer_memory_at: C.dlsym(library, c"vkBindBufferMemory")
+        get_buffer_memory_requirements_at: C.dlsym(library, c"vkGetBufferMemoryRequirements")
+    }
+}
+
+@c_fn("bogo_gfx_fake_buffer")
+fn fake_buffer(device: u64, info: u64, allocator: u64, out: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        if load<vk.BufferCreateInfo>(info).size > LARGE_BUFFER { return vk.ERROR_OUT_OF_DEVICE_MEMORY }
+        buffer_functions().create_buffer(device, info, allocator, out)
+    } }
+}
+
+@c_fn("bogo_gfx_fake_bind")
+fn fake_bind(device: u64, buffer: u64, memory: u64, offset: u64) -> i32 {
+    provide { C, std.Unsafe } { provide { vk.Calls } {
+        let (f, s) = (buffer_functions(), Scratch.new())
+        let needed = s.take(32)
+        f.get_buffer_memory_requirements(device, buffer, needed)
+        let large = load<vk.MemoryRequirements>(needed).size > LARGE_BUFFER
+        s.free()
+        if large { vk.ERROR_OUT_OF_DEVICE_MEMORY } else { f.bind_buffer_memory(device, buffer, memory, offset) }
+    } }
+}
 
 /// Makes a `Gpu` take these windows for Android's.
 priv fn Gpu.take_fakes(mut g: Gpu, windows: [u64]) needs { std.Unsafe, Fakes } {

@@ -61,3 +61,103 @@ test "a move of more rows than are copied at once" {
         b.close()?
     } }
 }
+
+/// 1 MB, from a row on.
+priv fn medium_from(row: u64, format: Format) -> Texture { Texture { at: TARGET + row * 4096, format, width: 1024, height: 256, layout: .Linear { stride: 4096 } } }
+
+@derive(Copy, Eq, Show)
+priv enum Without { Create, Allocate, Bind }
+
+priv const MB: u64 = 0x10_0000
+/// Four of 1 MB go into a fifth in the same place: its guest memory and the rows of one, or of up to all five. They
+/// are a little more than their pixels, so that copies start where they may.
+priv const LEAST_ROOM: u64 = 3 * MB
+priv const BEST_ROOM: u64 = 7 * MB
+
+/// Fills the heap up to one gap of `bytes`, and answers what does. From then on the GPU gives no more memory.
+priv fn Gpu.leave_gap(mut g: Gpu, bytes: u64) -> Vec<StreamBuffer> needs { Native } {
+    let all: Vec<StreamBuffer> = []
+    while (try g.make_buffer(MB, vk.BUFFER_USAGE_TRANSFER_SRC_BIT, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) is .Ok((buffer, piece)) {
+        all.push(StreamBuffer { buffer, piece })
+        g.d.f.allocate_memory_at = C.dlsym(0, c"getppid")
+    }
+    let n = bytes / MB
+    let from: u64 = 0
+    while n > 0 && !(all[from].piece.block == all[from + n - 1].piece.block && all[from + n - 1].piece.offset == all[from].piece.offset + bytes - MB) { from += 1 }
+    g.give_back(all[from..from + n])
+    [all[k] for k in 0..all.len() if k < from || k >= from + n]
+}
+
+priv fn Gpu.give_back(mut g: Gpu, all: [StreamBuffer]) needs { Native } {
+    for s in all {
+        g.d.f.destroy_buffer(g.d.at, s.buffer, 0)
+        g.d.release(mut g.heap, s.piece)
+    }
+}
+
+test "a move without memory for the best buffer makes do with less" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None, Fakes } {
+        for step in [Without.Create, .Allocate, .Bind] { for old in [0u64, 1, 3] { for nothing in [false, true] {
+            let what = "$step, $old MB before, ${if nothing { "no memory" } else { "a little" }}"
+            let b = Bench.open()?
+            // Each starts a row later than the one before, so a row of each is left.
+            let commands: Vec<Command> = [.SetScissor(Area { width: 1024, height: 256 })]
+            let values: [[u8; 4]] = [[255, 0, 0, 0], [0, 255, 0, 0], [255, 255, 0, 0], [0, 0, 255, 0]]
+            for n in 0..4u64 {
+                let v = values[n]
+                add(mut commands, [.SetTargets { colors: [Slice { texture: medium_from(n, .Rgba8) }], depth: .None }, .ClearColor { target: 0, value: color(v[0].to_f32() / 255.0, v[1].to_f32() / 255.0, v[2].to_f32() / 255.0, 0.0) }])
+            }
+            // Every slot gets the memory that this needs.
+            b.g.submit(commands)?
+            for _ in 0..SLOTS { let _ = b.g.read(Slice { texture: medium_from(3, .Rgba8) })? }
+            b.g.wait_all()?
+            let want: Vec<u8> = []
+            for row in 0..256u64 { for _ in 0..1024u32 { for k in 0..4u64 { want.push(values[std.num.min(row, 3)][k]) } } }
+
+            assert b.g.moves is .None
+            if old > 0 {
+                let usage = vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_STORAGE_BUFFER_BIT
+                let (buffer, piece) = b.g.make_buffer(old * MB, usage, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+                b.g.moves = .Some(StreamBuffer { buffer, piece })
+            }
+            let real = b.g.d.f.clone()
+            // As in the test of images.
+            let fails = C.dlsym(0, c"getppid")
+            let ballast: Vec<StreamBuffer> = []
+            match step {
+                .Create => { b.g.d.f.create_buffer_at = if nothing { fails } else { Fakes.buffer().raw() } }
+                .Bind => { b.g.d.f.bind_buffer_memory_at = if nothing { fails } else { Fakes.bind().raw() } }
+                .Allocate => { ballast = b.g.leave_gap(if nothing { 0 } else { LEAST_ROOM }) }
+            }
+            let source = Slice { texture: medium_from(0, .R32Uint) }
+            let before = b.g.heap.used_by_buffers()
+            let enough = old * MB >= LEAST_ROOM
+            let result = try b.g.read(source)
+            if nothing && !enough {
+                assert "$what: ${result is .Err(_)}, ${b.g.moves is .None}" == "$what: true, true"
+                b.g.wait_all()?
+                // Only the buffer that was too small is gone.
+                assert "$what: ${before - b.g.heap.used_by_buffers()}" == "$what: ${old * MB}"
+                let again = try b.g.read(source)
+                assert again is .Err(_)
+            } else {
+                assert "$what, bytes: ${result is .Ok(got) && got == want}" == "$what, bytes: true"
+                assert "$what, room: ${b.g.moves is .Some(m) && m.piece.bytes == LEAST_ROOM}" == "$what, room: true"
+                assert b.g.crowded_until > b.g.submission
+            }
+            assert "$what: ${b.g.is_lost()}" == "$what: false"
+
+            // With memory again, the next move works, and later ones have all the room.
+            b.g.d.f = move real
+            b.g.give_back(ballast)
+            b.g.submit(commands)?
+            assert "$what, bytes later: ${b.g.read(source)? == want}" == "$what, bytes later: true"
+            assert "$what, room: ${b.g.moves is .Some(m) && m.piece.bytes == LEAST_ROOM}" == "$what, room: true"
+            b.g.crowded_until = 0
+            b.g.submit(commands)?
+            assert "$what, bytes later: ${b.g.read(source)? == want}" == "$what, bytes later: true"
+            assert "$what, room: ${b.g.moves is .Some(m) && m.piece.bytes == BEST_ROOM}" == "$what, room: true"
+            b.close()?
+        } } }
+    } }
+}

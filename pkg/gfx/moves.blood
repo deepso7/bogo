@@ -21,6 +21,10 @@ priv struct Job {
 priv const MOST_MOVED: u64 = 0x800_0000
 /// How much room the rows of several images get, so that they can be copied at once.
 priv const MOST_ROWS: u64 = 0x100_0000
+/// The buffer for moves grows in steps of this size.
+priv const ROOM_STEP: u64 = 0x10_0000
+/// After there was no memory for more room, this many submissions pass before a move asks for it again.
+priv const CROWDED: u64 = 256
 /// Copies start at multiples of a texel, which can be 12 bytes, and of 16.
 priv const COPY_STEP: u64 = 48
 
@@ -47,7 +51,7 @@ fn Gpu.take_over(mut g: Gpu, k: u64, but: Option<ImagePiece>) -> bool needs { Na
         if !g.can_move(n) || !g.has_guests(n) { return false }
         covered = covered || g.images[n].covers(g.images[k])
     }
-    if g.room_for(k, from, span) > MOST_MOVED { return false }
+    if g.room_for(k, from, span).0 > MOST_MOVED { return false }
 
     // A new one gets guest memory once even if nothing of it will be left, for the bytes between rows.
     g.refresh_image(k, covered && !g.images[k].fresh)?
@@ -144,24 +148,26 @@ fn Gpu.pay(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.give_up(o.image, o.from)
 }
 
-/// How large the buffer for a move must be: with room for the rows of all images at once, unless that is much.
-priv fn Gpu.room_for(g: Gpu, k: u64, from: [u64], span: Span) -> u64 {
+/// How large the buffer for a move must be, and how large is best: with room for the rows of all images at once,
+/// unless that is much.
+priv fn Gpu.room_for(g: Gpu, k: u64, from: [u64], span: Span) -> (u64, u64) {
     let guest = up_to(span.bytes, COPY_STEP)
     let (largest, all) = (std.num.max(up_to(span.bytes, 4), g.images[k].packed_bytes()), g.images[k].packed_bytes())
     for n in from {
         largest = std.num.max(largest, g.images[n].packed_bytes())
         all += g.images[n].packed_bytes()
     }
-    guest + std.num.max(largest, std.num.min(all, std.num.min(MOST_ROWS, std.u64.saturating_sub(MOST_MOVED, guest))))
+    (guest + largest, guest + std.num.max(largest, std.num.min(all, std.num.min(MOST_ROWS, std.u64.saturating_sub(MOST_MOVED, guest)))))
 }
 
 /// Puts what the images `from` have in `span` over what image `k` has there, apart from its pieces `but`.
 ///
 /// Waiting costs a GPU more than such a small job. So all rows are copied out at once, each image's to a place of
-/// its own, and a job only waits for those before it if one of them wrote the same memory.
+/// its own, and a job only waits for those before it if one of them wrote the same memory. Where the buffer is too
+/// small for all, they go one part after the other.
 priv fn Gpu.gather(mut g: Gpu, k: u64, from: [u64], span: Span, but: [ImagePiece]) needs { Native, Tiling } fails { Error } {
-    let room = g.room_for(k, from, span)
-    let mirror = g.mirror(room)?
+    let (least, best) = g.room_for(k, from, span)
+    let (mirror, room) = g.mirror(least, best)?
     let rows = up_to(span.bytes, COPY_STEP)
     let first = g.taken(k, span, rows, false, but)?
     let end = first.end
@@ -227,7 +233,7 @@ fn which_wait(all: [Vec<Span>]) -> Vec<bool> {
 fn Gpu.gather_all(mut g: Gpu, k: u64, from: [u64]) -> bool needs { Native, Tiling } fails { Error } {
     for n in from { if !g.can_move(n) || !g.has_guests(n) { return false } }
     let span = g.images[k].span
-    if g.room_for(k, from, span) > MOST_MOVED { return false }
+    if g.room_for(k, from, span).0 > MOST_MOVED { return false }
     g.gather(k, from, span, [])?
     true
 }
@@ -328,18 +334,40 @@ priv fn Image.packed_bytes(i: Image) -> u64 {
     out * i.texture.layers.to_u64()
 }
 
-/// A buffer of the GPU's own, first for guest memory and then for rows. Its contents only matter until
-/// the next move.
-priv fn Gpu.mirror(mut g: Gpu, bytes: u64) -> u64 needs { Native } fails { Error } {
-    if g.moves is .Some(m) {
-        if m.piece.bytes >= bytes { return m.buffer }
-        g.retire(.Buffer { handle: m.buffer, piece: m.piece })
-        g.moves = .None
+/// A buffer of the GPU's own, first for guest memory and then for rows, and how large it is. Its contents only
+/// matter until the next move. It fails only if there is no memory for `least`.
+priv fn Gpu.mirror(mut g: Gpu, least: u64, best: u64) -> (u64, u64) needs { Native } fails { Error } {
+    let (must, wish) = (up_to(least, ROOM_STEP), up_to(best, ROOM_STEP))
+    let has = if g.moves is .Some(m) { m.piece.bytes } else { 0 }
+    if has < wish && wish > must && g.submission >= g.crowded_until {
+        try { g.grow_mirror(wish)? } catch { _ => { g.crowded_until = g.submission + CROWDED } }
+        has = if g.moves is .Some(m) { m.piece.bytes } else { 0 }
     }
+    if has < must {
+        g.grow_mirror(must) catch {
+            e => {
+                // It's too small, and the next try may need its memory.
+                g.drop_mirror()
+                fail e
+            }
+        }
+    }
+    let .Some(m) = g.moves else { fail bad("a move has no buffer") }
+    (m.buffer, m.piece.bytes)
+}
+
+/// Replaces the buffer for moves by a larger one, or leaves everything as it is. The memory of the old one is only
+/// free once the GPU is done with this submission, so to let go of it first wouldn't make room for the new one.
+priv fn Gpu.grow_mirror(mut g: Gpu, bytes: u64) needs { Native } fails { Error } {
     let usage = vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_STORAGE_BUFFER_BIT
-    let (buffer, piece) = g.make_buffer(up_to(bytes, 0x10_0000), usage, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+    let (buffer, piece) = g.make_buffer(bytes, usage, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+    g.drop_mirror()
     g.moves = .Some(StreamBuffer { buffer, piece })
-    buffer
+}
+
+priv fn Gpu.drop_mirror(mut g: Gpu) {
+    if g.moves is .Some(m) { g.retire(.Buffer { handle: m.buffer, piece: m.piece }) }
+    g.moves = .None
 }
 
 /// Has the steps of a move that follow wait for all before them.

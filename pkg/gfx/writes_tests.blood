@@ -1,0 +1,207 @@
+/// Writes between draws whose programs, buffers and textures stay bound, see `Gpu.touch_only`.
+namespace gfx
+
+/// Much of what is bound here is in the same few pages, and some in the same bytes. The rest is far from it.
+priv const NEAR: u64 = PICTURE
+priv const FAR: u64 = UNIFORMS
+priv const UNBOUND: u64 = RESULT + 0x5_0000
+
+priv fn uniform_spans() -> Vec<Span> { [Span { at: at, bytes: 32 } for at in [NEAR + 0x100, NEAR + 0x120, FAR + 0x100, FAR + 0x2_0000]] }
+priv fn storage_spans() -> Vec<Span> { [Span { at: at, bytes: 16 } for at in [NEAR + 0x100, NEAR + 0x200, FAR + 0x100, FAR + 0x3_0000]] }
+priv fn vertex_spans() -> Vec<Span> { [Span { at: at, bytes: 192 } for at in [NEAR + 0x3000, FAR + 0x4_0000]] }
+priv fn index_spans() -> Vec<Span> { [Span { at: at, bytes: 12 } for at in [NEAR + 0x30C0, FAR + 0x5_0000]] }
+priv fn textures() -> Vec<Texture> { [Texture { width: 16, height: 16, layout: .Linear { stride: 64 }, ..target(at) } for at in [NEAR + 0x1000, NEAR + 0x1200, FAR + 0x6_0000]] }
+priv fn targets() -> Vec<Texture> { [target(TARGET), target(NEAR + 0x8000)] }
+
+/// Numbers that are exact in a target.
+priv fn some_levels(mut d: Dice, count: u64) -> Vec<u8> {
+    let v: Vec<f32> = [d.roll(256).to_f32() / 255.0 for _ in 0..count]
+    floats(v)
+}
+
+priv fn some_words(mut d: Dice, count: u64) -> Vec<u8> {
+    let v: Vec<u32> = [d.roll(0x1_0000_0000).to_u32() for _ in 0..count]
+    words(v)
+}
+
+/// Bytes that suit one of the places, or a place that nothing uses.
+priv fn some_write(mut d: Dice) -> (Command, str) needs { Tiling } fails { Error } {
+    let levels = some_levels(mut d, 1 + d.roll(4))
+    let (at, bytes) = match d.roll(9) {
+        // Also over either end.
+        0 | 1 => (uniform_spans()[d.roll(4)].at + d.roll(10) * 4 - 16, some_levels(mut d, 1 + d.roll(9)))
+        2 => (storage_spans()[d.roll(4)].at, levels)
+        3 => (vertex_spans()[d.roll(2)].at + d.roll(6) * 32 + 16, some_levels(mut d, 4))
+        4 => {
+            let v: Vec<u8> = [d.roll(6).to_u8(), 0]
+            (index_spans()[d.roll(2)].at + d.roll(6) * 2, move v)
+        }
+        5 => (textures()[d.roll(3)].at + d.roll(250) * 4, some_words(mut d, 1 + d.roll(6)))
+        6 => (targets()[d.roll(2)].at + d.roll(1000) * 4, some_words(mut d, 1 + d.roll(6)))
+        _ => (UNBOUND + d.roll(100) * 4, words([d.roll(1000).to_u32()]))
+    }
+    (.Update { at, bytes: bytes.clone() }, "update ${at - BASE} $bytes")
+}
+
+priv fn some_cell(mut d: Dice) -> Area { Area { x: d.roll(8).to_u32() * 4, y: d.roll(8).to_u32() * 4, width: 4, height: 4 } }
+
+priv fn exact_sampler() -> Sampler { Sampler { shrink: .Nearest, grow: .Nearest, mix: .Nearest, wrap_x: .Edge, wrap_y: .Edge } }
+
+/// Binds one of the things that draws use to another place, or the same.
+priv fn some_binding(mut d: Dice) -> Command {
+    match d.roll(7) {
+        0 | 1 => .SetUniform { stage: .Fragment, slot: 3, span: uniform_spans()[d.roll(4)] }
+        2 => .SetUniform { stage: .Vertex, slot: 2, span: Span { at: FAR + 0x7_0000 + d.roll(2) * 256, bytes: 16 } }
+        3 => .SetStorage { stage: .Fragment, slot: 9, span: storage_spans()[d.roll(4)] }
+        4 => .SetVertexBuffer { index: 0, span: vertex_spans()[d.roll(2)] }
+        5 => .SetIndexBuffer { span: index_spans()[d.roll(2)], wide: false }
+        _ => .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: textures()[d.roll(3)] }, sampler: exact_sampler() }
+    }
+}
+
+priv struct Listed { commands: Vec<Command>, story: Vec<str> }
+
+priv fn some_list(mut d: Dice, count: u64, draws: u32, adds: u32) -> Listed needs { Tiling } fails { Error } {
+    let l = Listed { commands: [], story: [] }
+    add(mut l.commands, [
+        .SetTargets { colors: [Slice { texture: targets()[d.roll(2)] }], depth: .None }, .SetViewport(Viewport { width: SIDE.to_f32(), height: SIDE.to_f32() })
+        .SetProgram(draws), vertex_layout(), .SetVertexBuffer { index: 0, span: vertex_spans()[0] }, .SetIndexBuffer { span: index_spans()[1], wide: false }
+        .SetUniform { stage: .Fragment, slot: 3, span: uniform_spans()[2] }, .SetUniform { stage: .Vertex, slot: 2, span: Span { at: FAR + 0x7_0000, bytes: 16 } }
+        .SetStorage { stage: .Fragment, slot: 9, span: storage_spans()[3] }, .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: textures()[2] }, sampler: exact_sampler() }
+    ])
+    for _ in 0..l.commands.len() { l.story.push("first") }
+    while l.commands.len() < count {
+        let (c, what): (Command, str) = match d.roll(24) {
+            x if x < 8 => some_write(mut d)?
+            x if x < 11 => {
+                let c = some_binding(mut d)
+                (c.clone(), "$c")
+            }
+            x if x < 14 => {
+                let c: Command = .SetScissor(some_cell(mut d))
+                (c.clone(), "$c")
+            }
+            14 => {
+                let c: Command = .SetTargets { colors: [Slice { texture: targets()[d.roll(2)] }], depth: .None }
+                if d.roll(3) == 0 { (c.clone(), "$c") } else { continue }
+            }
+            15 => {
+                if d.roll(2) == 0 { continue }
+                // The GPU writes what is bound, and the guest hears of it later.
+                let to = if d.roll(4) == 0 { uniform_spans()[3] } else { storage_spans()[d.roll(4)] }
+                add(mut l.commands, [
+                    .SetComputeProgram(adds), .SetStorage { stage: .Compute, slot: 0, span: Span { at: UNBOUND + 0x2000 + d.roll(4) * 256, bytes: 16 } }
+                    .SetStorage { stage: .Compute, slot: 1, span: Span { at: to.at, bytes: 16 } }, .SetUniform { stage: .Compute, slot: 2, span: Span { at: UNBOUND + 0x1000, bytes: 16 } }
+                ])
+                for _ in 0..4 { l.story.push("add ${to.at - BASE}") }
+                (.Dispatch([4, 1, 1]), "add ${to.at - BASE}")
+            }
+            16 => {
+                let to = if d.roll(2) == 0 { uniform_spans()[d.roll(4)].at } else { textures()[d.roll(3)].at + d.roll(100) * 4 }
+                let from = vertex_spans()[d.roll(2)].at + d.roll(6) * 32 + 16
+                (.CopyBuffer { from: Span { at: from, bytes: 16 }, to }, "copy ${from - BASE} to ${to - BASE}")
+            }
+            17 => {
+                if d.roll(3) != 0 { continue }
+                let (from, to) = (targets()[d.roll(2)], textures()[d.roll(3)].at + d.roll(8) * 64)
+                (.CopyFromTexture { from: Slice { texture: from }, area: some_cell(mut d), to: Pixels { at: to, stride: 64 } }, "copy pixels to ${to - BASE}")
+            }
+            _ => (.DrawIndexed { shape: .Triangles, first: 0, count: 6, base: 0, instances: 1, first_instance: 0, restart: false }, "draw")
+        }
+        l.commands.push(c.clone())
+        l.story.push(what)
+    }
+    l
+}
+
+/// Everything afterwards: both targets, and the memory of the rest.
+priv fn outcome(l: Listed, seed: u64, pieces: u64) -> Vec<Vec<u8>> needs { Native, Tiling } fails { Error } {
+    let b = Bench.open()?
+    let _ = b.g.add_program(moving_vertex(), .Some(gathering_fragment()))?
+    let _ = b.g.add_compute(adding_compute())?
+    let d = Dice { r: seed * 2 + 77 }
+    for t in textures() { b.write(t.at, some_words(mut d, 256u64)) }
+    for s in uniform_spans() { b.write(s.at, some_levels(mut d, 8u64)) }
+    for s in storage_spans() { b.write(s.at, some_levels(mut d, 4u64)) }
+    for s in vertex_spans() { b.write(s.at, picture_box()) }
+    for k in 0..4u64 { b.write(UNBOUND + 0x2000 + k * 256, some_levels(mut d, 4)) }
+    for s in index_spans() { b.write(s.at, [0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0]) }
+    b.write(FAR + 0x7_0100, floats([0.25, 0.0, 0.0, 0.0]))
+    for k in 0..pieces {
+        let r = try b.g.submit(l.commands[l.commands.len() * k / pieces..l.commands.len() * (k + 1) / pieces])
+        if r is .Err(e) { fail bad("${e.command} ${e.problem} ${l.commands[l.commands.len() * k / pieces + (e.command ?? 0)]}") }
+        if pieces == l.commands.len() { b.g.wait_all()? }
+    }
+    let out = [b.g.read(Slice { texture: t })? for t in targets()]
+    b.g.submit([.Signal(1)])?
+    b.g.wait_all()?
+    out.push(b.read(NEAR, 0x4000))
+    out.push(b.read(FAR, 0x8_0000))
+    b.close()?
+    out
+}
+
+/// Whether a list does something else in a few pieces than command after command.
+priv fn differs(l: Listed, seed: u64, pieces: u64) -> bool needs { Native, Tiling } fails { Error } {
+    outcome(l, seed, pieces)? != outcome(l, seed, l.commands.len())?
+}
+
+test "writes between draws with everything still bound do what they do one after another" (seed: u64) {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let d = Dice { r: seed * 2 + 1 }
+        let l = some_list(mut d, 150, 0, 1)?
+        for pieces in [1u64, 3] {
+            let first = try differs(l, seed, pieces)
+            if first is .Err(e) { assert "${e.problem}" == "" }
+            if !first? { continue }
+            // Without all that isn't needed for it.
+            let k: u64 = 10
+            while k < l.commands.len() {
+                let less = Listed { commands: [l.commands[n].clone() for n in 0..l.commands.len() if n != k], story: [l.story[n].clone() for n in 0..l.story.len() if n != k] }
+                if differs(less, seed, pieces) catch { _ => false } { l = less } else { k += 1 }
+            }
+            let said = "seed $seed in $pieces:\n${std.text.join(l.story, "\n")}"
+            assert said == ""
+        }
+    } }
+}
+
+test "a write only takes away what is in its range" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let b = Bench.open()?
+        let p = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.0; 4]))
+        let one = Span { at: UNIFORMS, bytes: 32 }
+        let commands = setup(target(), p, 192)
+        add(mut commands, [.SetUniform { stage: .Vertex, slot: 2, span: Span { at: UNIFORMS + 0x2_0000, bytes: 16 } }, .SetUniform { stage: .Fragment, slot: 3, span: one }, draw(0, 6)])
+        let count = copied_for(mut b, commands)?
+        assert count == 48
+        // Nothing here is bound, not even where the next page of a buffer begins.
+        let far = commands.clone()
+        for k in 0..20u64 { add(mut far, [.Update { at: UNIFORMS + 0x4_0000 + k * 4, bytes: words([k.to_u32()]) }, draw(0, 6)]) }
+        assert copied_for(mut b, far)? == 48
+        // Just before and just after what is bound.
+        let beside = commands.clone()
+        for at in [UNIFORMS + 32, UNIFORMS + 0x2_0000 - 4, UNIFORMS + 0x2_0010] { add(mut beside, [.Update { at, bytes: words([1]) }, draw(0, 6)]) }
+        assert copied_for(mut b, beside)? == 48
+        // The first and the last word of one, and one after the other bound again.
+        let inside = commands.clone()
+        for at in [UNIFORMS, UNIFORMS + 28] { add(mut inside, [.Update { at, bytes: words([1]) }, draw(0, 6)]) }
+        assert copied_for(mut b, inside)? == 48 + 64
+        // Over its ends, with only one word of it.
+        let across = commands.clone()
+        for at in [UNIFORMS - 4, UNIFORMS + 28] { add(mut across, [.Update { at, bytes: words([1, 2]) }, draw(0, 6)]) }
+        assert copied_for(mut b, across)? == 48 + 64
+        let again = commands.clone()
+        for k in 0..6u64 { add(mut again, [.Update { at: UNIFORMS + 256, bytes: words([k.to_u32()]) }, .SetUniform { stage: .Fragment, slot: 3, span: Span { at: UNIFORMS + (k + 1) % 2 * 64, bytes: 32 } }, draw(0, 6)]) }
+        assert copied_for(mut b, again)? == 48 + 32
+        b.close()?
+    } }
+}
+
+/// How many bytes of uniform buffers the commands copy.
+priv fn copied_for(mut b: Bench, commands: [Command]) -> u64 needs { Native, Tiling } fails { Error } {
+    let before = b.g.work()
+    b.g.submit(commands)?
+    b.g.work().since(before).uniforms
+}

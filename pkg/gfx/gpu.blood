@@ -94,11 +94,13 @@ pub struct Gpu {
     /// The submission from which on moves ask for more room than they must have, after there was no memory for it.
     crowded_until: u64
     order: Order
-    uniforms: Map<UniformKey, Placed>
+    uniforms: Map<UniformKey, UniformCopy>
     /// Those that shaders take from two places. They outlast `uniforms`.
     wholes: Vec<WholeCopy>
-    /// Goes up when `uniforms` is emptied, so that slots don't use what they remember of it.
-    copies_of: u64
+    /// Guest memory that changed in this submission, in order. Copies of uniform buffers remember how many changes
+    /// there were, and only those after them can make them old. `changes_before` counts those of earlier submissions.
+    changed: Vec<Span>
+    changes_before: u64
     /// Descriptor sets of this submission, by what is in them.
     sets: Map<Vec<u64>, u64>
     samplers: Vec<(Sampler, u64, bool)>
@@ -232,6 +234,10 @@ const NOT_PLACED: Placed = Placed { near: .None, whole: NO_PLACE }
 /// Where the shader reads what it reads without looking.
 fn Placed.first(p: Placed) -> Place { p.near ?? p.whole }
 
+/// A copy of a uniform buffer, and the number of changes up to which it's sure to be up to date.
+@derive(Copy)
+struct UniformCopy { place: Placed, changes: u64 }
+
 /// A copy of a whole uniform buffer in this submission. All from `old` on is as it is in guest memory. `extra` is
 /// how much was copied so far because the first `old` bytes aren't.
 @derive(Copy)
@@ -319,7 +325,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, small_clears: [], owed: .None, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, crowded_until: 0, order: Order.new(), uniforms: Map.new(), wholes: [], copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, small_clears: [], owed: .None, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, crowded_until: 0, order: Order.new(), uniforms: Map.new(), wholes: [], changed: [], changes_before: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..SLOTS {
@@ -752,7 +758,6 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.start_marks()
     g.mark(g.slots[next].commands, "uploads")
     g.forget_uniforms()
-    g.wholes.clear()
     g.sets.clear()
     g.state.forget_bound()
 }
@@ -974,14 +979,38 @@ priv fn Gpu.return_images(mut g: Gpu, out: [u64]) needs { Native, Tiling } fails
     if move problem is .Some(e) { fail e }
 }
 
-/// Everything read from this range so far must be read again.
+/// Everything read from this range so far must be read again. What the GPU did may also be elsewhere now.
 fn Gpu.touch(mut g: Gpu, span: Span) {
     g.touch_images(span)
     for b in mut g.buffers { if b.live && b.span.overlaps(span) { b.checked = 0 } }
-    g.forget_uniforms()
     g.outdate_copies(span)
     g.state.ready = false
     g.moment += 1
+}
+
+/// The same after the processor wrote there. That is never newer than what the GPU did elsewhere, so whatever has
+/// nothing in this range is still up to date, and all that was found out about who wrote last still holds.
+priv fn Gpu.touch_only(mut g: Gpu, span: Span) {
+    g.forget_own_copies_in(span)
+    let met = false
+    for i in mut g.images {
+        if !i.live || !i.span.overlaps(span) { continue }
+        i.checked = 0
+        i.seen = 0
+        met = true
+    }
+    for b in mut g.buffers {
+        if !b.live || !b.span.overlaps(span) { continue }
+        b.checked = 0
+        b.seen = 0
+        met = true
+    }
+    g.outdate_copies(span)
+    g.state.outdate_uniforms(span)
+    if !met { return }
+    // The next draw may use one of them.
+    g.state.ready = false
+    g.state.prepared = .None
 }
 
 /// Only for images: guest memory isn't what changed.
@@ -995,7 +1024,7 @@ fn Gpu.write_guest(mut g: Gpu, span: Span, bytes: [u8]) needs { Native, Tiling }
     g.settle(span, .None)?
     g.will_write(g.host(span.at), span.bytes)
     let _ = C.copy_in(g.host(span.at), bytes)
-    g.touch(span)
+    g.touch_only(span)
 }
 
 /// The GPU will have written this when the submission is done. A draw that uses it must wait, even if it's the

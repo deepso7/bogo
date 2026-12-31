@@ -21,6 +21,10 @@ pub struct Gpu {
     early_copies: Vec<EarlyCopy>
     /// Whether results of the list being recorded were sent before its end.
     sent_early: bool
+    /// Submissions that end behind an early copy and that the driver didn't take. They go before the next one.
+    held: Vec<u64>
+    /// Whether no submission could be begun after an early copy, so that there is none to end.
+    unbegun: bool
     /// The number of the submission being recorded, or of the last one.
     submission: u64
     /// When recording it started, and `PATIENCE_NS` except in tests.
@@ -205,11 +209,18 @@ pub struct Work {
     /// Bytes that `Early.Check` compared, and those that had changed since the early copy. There should be none.
     pub rechecked: u64 = 0
     pub too_early: u64 = 0
+    /// Early copies that failed, so that their results come with the signal.
+    pub early_failed: u64 = 0
+    /// Parts of buffers that `Early.Check` compared, and those it couldn't, by `UNCHECKED`.
+    pub parts_checked: u64 = 0
+    pub unchecked: [u64; 7] = [0; 7]
 }
 
 pub fn Gpu.work(g: Gpu) -> Work { g.work }
 
 pub fn Work.since(a: Work, b: Work) -> Work {
+    let unchecked = a.unchecked
+    for k in 0..unchecked.len() { unchecked[k] -= b.unchecked[k] }
     Work {
         submissions: a.submissions - b.submissions, draws: a.draws - b.draws, passes: a.passes - b.passes, refused: a.refused - b.refused
         compared: a.compared - b.compared, comparing: a.comparing - b.comparing, watching: a.watching - b.watching, missed: a.missed - b.missed, textures: a.textures - b.textures, texturing: a.texturing - b.texturing
@@ -219,6 +230,7 @@ pub fn Work.since(a: Work, b: Work) -> Work {
         pipelines: a.pipelines - b.pipelines, compiling: a.compiling - b.compiling
         compute_pipelines: a.compute_pipelines - b.compute_pipelines, compute_compiling: a.compute_compiling - b.compute_compiling
         early: a.early - b.early, guessed_wrong: a.guessed_wrong - b.guessed_wrong, rechecked: a.rechecked - b.rechecked, too_early: a.too_early - b.too_early
+        early_failed: a.early_failed - b.early_failed, parts_checked: a.parts_checked - b.parts_checked, unchecked
     }
 }
 
@@ -314,7 +326,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 /// Opens the GPU. `vk.Calls` must be provided inside the other services.
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
-        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], early: options.early, early_copies: [], sent_early: false, submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
+        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], early: options.early, early_copies: [], sent_early: false, held: [], unbegun: false, submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
         images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, small_clears: [], owed: .None, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, crowded_until: 0, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
@@ -470,6 +482,13 @@ fn Device.make_semaphore(mut d: Device) -> u64 needs { Native } fails { Error } 
 
 /// Checks a list of commands and runs it. If one of them can't be drawn, those before it still are.
 pub fn Gpu.submit(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
+    g.leave_unchecked(NO_SIGNAL)
+    g.sent_early = false
+    g.submit_rest(commands)?
+}
+
+/// The same for what follows a refused command, in the same list.
+pub fn Gpu.submit_rest(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
     let (start, before) = (g.now(), g.times)
     let result = try g.run_all(commands)
     let apart = g.times.submission + g.times.waiting - before.submission - before.waiting
@@ -487,8 +506,6 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
     let problem: Option<Error> = .None
     g.looked_until = 0
     g.colorless_until = 0
-    g.early_copies.clear()
-    g.sent_early = false
     let last_write = g.last_write(commands)
     for k in 0..commands.len() {
         g.at = k
@@ -505,7 +522,7 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
             break
         }
     }
-    g.end()?
+    if g.unbegun { g.unbegun = false } else { g.end()? }
     if move problem is .Some(e) { fail e }
 }
 
@@ -730,6 +747,7 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.d.lost { fail bad("the GPU stopped working") }
     g.d.scratch.clear()
     let next = (g.submission + 1) % g.slots.len()
+    if g.held.contains(g.slots[next].submission) { g.send_held()? }
     let waited = g.times.waiting
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
     g.times.behind += g.times.waiting - waited
@@ -759,6 +777,12 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 
 /// Sends what is recorded. With `shown`, it waits for the window's image and signals that semaphore.
 fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } {
+    g.end_recording()?
+    g.send_held()?
+    g.send(g.submission, shown)?
+}
+
+fn Gpu.end_recording(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.do_small_clears()?
     g.leave_pass()?
     let k = g.slot()
@@ -766,6 +790,19 @@ fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } 
     g.mark(g.commands(), "after the last pass")
     ok(g.d.f.end_command_buffer(g.slots[k].uploads), "recording")?
     ok(g.d.f.end_command_buffer(g.slots[k].commands), "recording")?
+}
+
+/// Gives the driver what waits since it refused it.
+fn Gpu.send_held(mut g: Gpu) needs { Native } fails { Error } {
+    while g.held.len() > 0 {
+        let first = g.held[0]
+        g.send(first)?
+        g.held.retain({ n => n != first })
+    }
+}
+
+fn Gpu.send(mut g: Gpu, submission: u64, shown: u64 = 0) needs { Native } fails { Error } {
+    let k = submission % g.slots.len()
     let waits: u32 = if shown == 0 { 0 } else { 1 }
     let info = g.d.scratch.put(vk.SubmitInfo {
         wait_semaphore_count: waits, p_wait_semaphores: g.d.scratch.list([g.slots[k].acquired])
@@ -801,6 +838,7 @@ fn Gpu.send_early(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 
 /// Waits for a submission and those before it, and does what was left until then.
 fn Gpu.finish(mut g: Gpu, submission: u64) needs { Native, Tiling } fails { Error } {
+    if g.held.len() > 0 && g.held[0] <= submission { g.send_held()? }
     let slots = g.slots.len()
     let first = if submission >= slots { submission + 1 - slots } else { 1 }
     for n in first..=submission {

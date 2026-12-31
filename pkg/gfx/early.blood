@@ -6,7 +6,8 @@
 ///
 /// Which write is the last is a guess from the commands. It only says when to copy. What a signal waits for is
 /// found when the signal is recorded, after everything else was copied too: the last submission that really has
-/// something for guest memory. So a wrong guess costs time, and never makes a signal early.
+/// something for guest memory. So a wrong guess costs time, and never makes a signal early. The same holds for an early
+/// copy that fails: what couldn't be copied or sent stays, and comes with the signal.
 namespace gfx
 
 @derive(Copy, Eq, Show)
@@ -68,7 +69,7 @@ priv fn Gpu.last_landing(g: Gpu) -> u64 {
     if g.early is .Off || g.state.counting || g.writers.len() > 0 { return g.submission }
     let last: u64 = 0
     for k in 0..g.slots.len() {
-        if !g.slots[k].running && k != g.slot() { continue }
+        if !g.slots[k].running && k != g.slot() && !g.held.contains(g.slots[k].submission) { continue }
         for l in g.slots[k].landings { if !(l.what is .Again { .. }) { last = std.num.max(last, g.slots[k].submission) } }
     }
     last
@@ -78,9 +79,11 @@ fn Gpu.signal(mut g: Gpu, number: u64) needs { Native, Tiling } fails { Error } 
     let all_early = g.sent_early && g.writers.len() == 0
     if g.sent_early && !all_early { g.work.guessed_wrong += 1 }
     g.return_buffers()?
-    if g.early is .Check && all_early { g.copy_again()? }
     let k = g.slot()
     g.slots[k].signals.push(Signal { number, needs: g.last_landing() })
+    // The signal is there whatever becomes of the check.
+    if all_early { g.copy_again()? } else { g.leave_unchecked(WROTE_MORE) }
+    g.sent_early = false
 }
 
 /// The last command of a list that writes guest memory, if it's a dispatch and something is drawn or copied after
@@ -120,42 +123,135 @@ priv fn Gpu.writes_buffers(g: Gpu, program: Option<u32>) -> bool {
     p < g.programs.len() && g.programs[p].writes_buffers
 }
 
-/// Copies what shaders wrote so far and sends it, so that it arrives while the GPU does the rest.
+/// Copies what shaders wrote so far and sends it, so that it arrives while the GPU does the rest. Without memory for
+/// that, the results come at the signal like any others.
 fn Gpu.return_early(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.writers.len() == 0 || g.state.counting { return }
-    let k = g.slot()
+    let (k, submission) = (g.slot(), g.submission)
     let before = g.slots[k].landings.len()
-    g.return_buffers()?
-    if g.early is .Check && g.slot() == k {
-        for l in g.slots[k].landings[before..] {
-            if l.what is .Written { from, buffer } { g.early_copies.push(EarlyCopy { buffer, handle: g.buffers[buffer].handle, span: l.span, from, submission: g.submission }) }
-        }
+    let copied = try g.return_buffers()
+    if copied is .Err(e) {
+        if g.d.lost { fail e.clone() }
+        g.work.early_failed += 1
+        return
     }
+    if g.early is .Check { g.remember_copies(submission, before) }
     g.work.early += 1
     g.sent_early = true
-    g.flush()?
+    g.send_or_hold()?
 }
 
-/// Copies the same parts again, to compare them.
+/// Ends a submission. If the driver doesn't take it now, it goes before the next one: what was recorded stays good.
+priv fn Gpu.send_or_hold(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    let ended = try g.end_recording()
+    if ended is .Ok(_) {
+        let sent = try {
+            g.send_held()?
+            g.send(g.submission)?
+        }
+        if sent is .Err(e) {
+            if g.d.lost { fail e.clone() }
+            g.held.push(g.submission)
+            g.work.early_failed += 1
+        }
+    } else {
+        // Nothing can bring back what was recorded. The rest of the list still runs.
+        let k = g.slot()
+        g.slots[k].landings.clear()
+        g.leave_unchecked(FAILED)
+    }
+    let begun = try g.begin()
+    if begun is .Err(e) {
+        g.unbegun = true
+        fail e.clone()
+    }
+    if ended is .Err(e) { fail e.clone() }
+}
+
+// Checking
+
+/// Why `Early.Check` couldn't compare part of a buffer, by its place in `Work.unchecked`.
+pub const UNCHECKED: [str; 7] = [
+    "the buffer was replaced", "the early copy was gone", "the copies were sent in parts", "there was no memory", "the list wrote more after its early copy"
+    "the list never got to its signal", "the GPU or the program ended first"
+]
+priv const REPLACED: u64 = 0
+priv const GONE: u64 = 1
+priv const IN_PARTS: u64 = 2
+priv const FAILED: u64 = 3
+priv const WROTE_MORE: u64 = 4
+const NO_SIGNAL: u64 = 5
+priv const ENDED: u64 = 6
+
+/// Counts what won't be compared any more.
+fn Gpu.leave_unchecked(mut g: Gpu, why: u64) {
+    g.work.unchecked[why] += g.early_copies.len()
+    g.early_copies.clear()
+}
+
+/// Counts what can't be compared any more because this GPU ends now.
+pub fn Gpu.end_checks(mut g: Gpu) {
+    g.leave_unchecked(ENDED)
+    for k in 0..g.slots.len() {
+        let left = std.mem.take(mut g.slots[k].landings)
+        g.slots[k].landings = [l for l in left if !(l.what is .Again { .. })]
+        g.work.unchecked[ENDED] += left.len() - g.slots[k].landings.len()
+    }
+}
+
+/// Keeps where the copies are that were recorded since `submission` had `before` landings.
+priv fn Gpu.remember_copies(mut g: Gpu, submission: u64, before: u64) {
+    // A second early copy in a list: what the first one had may rightly have changed since.
+    g.leave_unchecked(WROTE_MORE)
+    for n in submission..=g.submission {
+        let k = n % g.slots.len()
+        for l in g.slots[k].landings[if n == submission { before } else { 0 }..] {
+            let .Written { from, buffer } = l.what else { continue }
+            if n < g.submission { g.work.unchecked[IN_PARTS] += 1 } else { g.early_copies.push(EarlyCopy { buffer, handle: g.buffers[buffer].handle, span: l.span, from, submission: n }) }
+        }
+    }
+}
+
+/// Copies the same parts again, to compare them. One that can't be copied is counted.
 priv fn Gpu.copy_again(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.early_copies.len() == 0 { return }
-    g.leave_pass()?
-    for c in std.mem.take(mut g.early_copies) {
-        // It was replaced by a larger one, which starts with what guest memory has.
-        if !g.buffers[c.buffer].live || g.buffers[c.buffer].handle != c.handle { continue }
-        g.put_in_order([Access { span: c.span, ..COPY_READS }])?
-        let place = g.stream(c.span.bytes, 4)?
-        let (handle, at) = g.place_of(c.buffer, c.span)
-        let part = g.d.scratch.put(vk.BufferCopy { src_offset: at, dst_offset: place.offset, size: c.span.bytes })
-        g.d.f.cmd_copy_buffer(g.commands(), handle, place.buffer, 1, part)
-        g.expect(Landing { span: NOWHERE, what: .Again { from: place.mapped, first: c.from, bytes: c.span.bytes, submission: c.submission } })
+    let copies = std.mem.take(mut g.early_copies)
+    let done: u64 = 0
+    let copied = try {
+        g.leave_pass()?
+        while done < copies.len() {
+            g.copy_part_again(copies[done])?
+            done += 1
+        }
     }
     g.show_host(g.commands())
+    if copied is .Err(e) {
+        g.work.unchecked[FAILED] += copies.len() - done
+        if g.d.lost { fail e.clone() }
+    }
+}
+
+priv fn Gpu.copy_part_again(mut g: Gpu, c: EarlyCopy) needs { Native, Tiling } fails { Error } {
+    // It was replaced by a larger one, which starts with what guest memory has.
+    if !g.buffers[c.buffer].live || g.buffers[c.buffer].handle != c.handle {
+        g.work.unchecked[REPLACED] += 1
+        return
+    }
+    g.put_in_order([Access { span: c.span, ..COPY_READS }])?
+    let place = g.stream(c.span.bytes, 4)?
+    let (handle, at) = g.place_of(c.buffer, c.span)
+    let part = g.d.scratch.put(vk.BufferCopy { src_offset: at, dst_offset: place.offset, size: c.span.bytes })
+    g.d.f.cmd_copy_buffer(g.commands(), handle, place.buffer, 1, part)
+    g.expect(Landing { span: NOWHERE, what: .Again { from: place.mapped, first: c.from, bytes: c.span.bytes, submission: c.submission } })
 }
 
 /// Counts what differs from the early copy, unless that is gone.
 fn Gpu.compare_again(mut g: Gpu, from: u64, first: u64, bytes: u64, submission: u64) needs { Native } {
-    if g.slots[submission % g.slots.len()].submission != submission { return }
+    if g.slots[submission % g.slots.len()].submission != submission {
+        g.work.unchecked[GONE] += 1
+        return
+    }
+    g.work.parts_checked += 1
     g.work.rechecked += bytes
     let at: u64 = 0
     while at < bytes {

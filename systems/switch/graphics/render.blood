@@ -59,6 +59,8 @@ struct Renderer {
     ready: u64 = 0
     ready_at: u64 = 0
     ahead: u64 = 0
+    /// What `gfx.Early.Check` found since the start.
+    checked: gfx.Work = gfx.Work {}
     /// The last picture, for a window that opens while the program shows nothing new.
     shown: Option<gfx.Command>
     compiled: Compiled
@@ -116,6 +118,11 @@ fn render(g: Graphics) needs { Drawing } {
         if job is .Some(j) { r.run(j) }
         r.pass_fences()
         r.keep_pipelines()
+        if shared_of(g).last_word == LAST_WORD_ASKED {
+            r.say_rest()
+            let _ = change(g, { s => Shared { last_word: LAST_WORD_SAID, ..s } })
+            let _ = host.C.cond_broadcast(g.progress)
+        }
     }
     for old in move std.mem.take(mut r.gpu) {
         if screen_of(g) is .Some(screen) { screen.leave(mut old) }
@@ -257,7 +264,7 @@ priv fn Renderer.submit_what_works(mut r: Renderer, mut commands: Vec<gfx.Comman
     let (start, failures): (u64, u64) = (0, 0)
     while failures < MAX_FAILURES {
         let known = std.mem.take(mut failed)
-        let .Some(e) = (if known.is_some() { known } else { r.attempt(commands[start..]) }) else { return }
+        let .Some(e) = (if known.is_some() { known } else { r.attempt(commands[start..], start > 0) }) else { return }
         // Nor is it sure that its programs were bound, so the next draw and dispatch bind theirs again.
         r.draws = Chosen { program: r.draws.program }
         r.dispatches = Chosen { program: r.dispatches.program }
@@ -279,7 +286,7 @@ priv fn Renderer.submit_what_works(mut r: Renderer, mut commands: Vec<gfx.Comman
         start = k + 1
         if lost_targets {
             let losses = r.losses
-            if r.attempt([no_targets()]) is .Some(err) { r.warn(err.problem) }
+            if r.attempt([no_targets()], true) is .Some(err) { r.warn(err.problem) }
             // A recovery already reopened the GPU with `r.state` and reached this job's fence.
             if r.losses != losses || r.gpu.is_empty() { return }
             if r.lacks_targets(commands, start) { r.drop_targetless(mut commands, start) }
@@ -290,10 +297,10 @@ priv fn Renderer.submit_what_works(mut r: Renderer, mut commands: Vec<gfx.Comman
 }
 
 /// Runs commands and gives what went wrong, unless that was the end of the GPU. Then there is a new one, with the
-/// state that the program has set.
-priv fn Renderer.attempt(mut r: Renderer, commands: [gfx.Command]) -> Option<gfx.Error> needs { Drawing } {
+/// state that the program has set. `rest` is for what follows a command that failed, in the same list.
+priv fn Renderer.attempt(mut r: Renderer, commands: [gfx.Command], rest: bool = false) -> Option<gfx.Error> needs { Drawing } {
     let failed: Option<gfx.Error> = .None
-    try { r.gpu[0].submit(commands)? } catch { gfx.Error { command, problem } => { failed = .Some(gfx.Error { command, problem: problem.clone() }) } }
+    try { if rest { r.gpu[0].submit_rest(commands)? } else { r.gpu[0].submit(commands)? } } catch { gfx.Error { command, problem } => { failed = .Some(gfx.Error { command, problem: problem.clone() }) } }
     // The list went on without these, so they don't count as failures.
     for (k, why) in r.gpu[0].take_skipped() { r.leave_out(commands[k], why) }
     if failed.is_some() && r.gpu[0].is_lost() {
@@ -766,9 +773,31 @@ priv fn Renderer.say_work(mut r: Renderer, spent: gfx.Times) needs { Drawing } {
     let done = work.since(last.work)
     say(r.g, work_line(n, gfx_since(spent, last.times), done))
     if watcher_of(r.g).mode == gfx.WATCH_CHECKED { say(r.g, "graphics watch: ${done.missed} bytes had changed in memory that was called clean, ${work.missed} since the start") }
-    if done.early > 0 { say(r.g, early_line(n, done, r.ahead)) }
-    r.ahead = 0
+    r.say_early(n, done)
     r.say_timings()
+}
+
+/// Says what early results did in `n` pictures, if anything, and adds up what was checked. What was sent early in one
+/// span of time may be compared in the next.
+priv fn Renderer.say_early(mut r: Renderer, n: u64, done: gfx.Work) needs { Drawing } {
+    let skipped = r.checked.unchecked
+    for k in 0..skipped.len() { skipped[k] += done.unchecked[k] }
+    r.checked = gfx.Work { parts_checked: r.checked.parts_checked + done.parts_checked, rechecked: r.checked.rechecked + done.rechecked, too_early: r.checked.too_early + done.too_early, unchecked: skipped }
+    if done.early + done.early_failed + done.parts_checked + not_compared(done) > 0 { say(r.g, early_line(n, done, r.ahead)) }
+    r.ahead = 0
+}
+
+/// Everything about early results that wasn't said yet, and the sum of all checks.
+fn Renderer.say_rest(mut r: Renderer) needs { Drawing } {
+    if !r.gpu.is_empty() {
+        // Comparisons that the GPU still works on.
+        let _ = try r.gpu[0].wait_all()
+        r.gpu[0].end_checks()
+        let work = r.gpu[0].work()
+        r.say_early(std.num.max(r.pictures, 1), work.since(r.last.work))
+        r.last.work = work
+    }
+    say(r.g, checks_line(r.checked))
 }
 
 priv fn Renderer.say_left_out(mut r: Renderer, n: u64) needs { host.Native } {
@@ -846,8 +875,24 @@ fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
 
 /// What early results brought. The last two numbers are only looked for with `gfx.Early.Check`.
 fn early_line(n: u64, w: gfx.Work, ahead: u64) -> str {
-    "graphics early: a picture has ${host.tenths(w.early * 10 / n)} lists with results sent before their end, ${w.guessed_wrong} in all wrote more after that. Results were there ${host.milliseconds(ahead / n)} ms before the GPU was done. ${w.too_early} of ${w.rechecked} bytes changed after they were sent"
+    let failed = if w.early_failed > 0 { ". ${w.early_failed} couldn't be sent early" } else { "" }
+    let checks = if w.parts_checked + not_compared(w) > 0 { ". ${compared_text(w)}" } else { "" }
+    "graphics early: a picture has ${host.tenths(w.early * 10 / n)} lists with results sent before their end, ${w.guessed_wrong} in all wrote more after that. Results were there ${host.milliseconds(ahead / n)} ms before the GPU was done. ${w.too_early} of ${w.rechecked} bytes changed after they were sent$failed$checks"
 }
+
+priv fn not_compared(w: gfx.Work) -> u64 {
+    let n: u64 = 0
+    for k in w.unchecked { n += k }
+    n
+}
+
+priv fn compared_text(w: gfx.Work) -> str {
+    let why = std.text.join(["${w.unchecked[k]} x ${gfx.UNCHECKED[k]}" for k in 0..w.unchecked.len() if w.unchecked[k] > 0], "; ")
+    "${w.parts_checked} parts compared, ${not_compared(w)} not${if why.is_empty() { "" } else { ": $why" }}"
+}
+
+/// The last word about `gfx.Early.Check`. Without it, a report may lack the end.
+fn checks_line(w: gfx.Work) -> str { "graphics early, since the start: ${w.too_early} of ${w.rechecked} bytes changed. ${compared_text(w)}" }
 
 /// How many pipelines the GPU had made when they were last kept, and when the first one after that was seen, or 0.
 @derive(Copy)
@@ -889,6 +934,10 @@ fn Renderer.recover(mut r: Renderer, gone: Range = NOWHERE) needs { Drawing } {
     r.losses += 1
     say(r.g, "warning: graphics: the GPU stopped working, starting it again")
     for old in move std.mem.take(mut r.gpu) {
+        if !(early_of(shared_of(r.g)) is .Off) {
+            old.end_checks()
+            r.say_early(std.num.max(r.pictures, 1), old.work().since(r.last.work))
+        }
         let spent = old.times()
         r.worked += spent.recording + spent.submission
         if screen_of(r.g) is .Some(screen) { screen.leave(mut old) }

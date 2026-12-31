@@ -40,7 +40,7 @@ struct Graphics {
 /// Whether the threads run and the GPU works.
 priv const STATE_NEW: u32 = 0
 priv const STATE_OPENING: u32 = 1
-priv const STATE_READY: u32 = 2
+const STATE_READY: u32 = 2
 priv const STATE_FAILED: u32 = 3
 priv const STATE_ENDED: u32 = 4
 
@@ -64,6 +64,8 @@ struct Shared {
     told: u64
     /// A `gfx.Early`, as a number.
     early: u32
+    /// `LAST_WORD_ASKED` once the app wants to hear what `Renderer.say_rest` says.
+    last_word: u32
     /// The fences of the last two frames.
     frames: [u64; 2]
     /// Whether the window opened or changed, and whether the app is waiting to close it.
@@ -145,6 +147,9 @@ priv struct List {
     generation: u32
     used: u64
 }
+
+const LAST_WORD_ASKED: u32 = 1
+const LAST_WORD_SAID: u32 = 2
 
 priv const LIST_FREE: u32 = 0
 priv const LIST_OPEN: u32 = 1
@@ -375,14 +380,34 @@ fn send_picture(g: Graphics, picture: gfx.Slice, upside_down: bool = false, part
 
 /// What somebody who waits for a fence needs. The GPU may still draw when the results are there, if
 /// `Options.early` allows that.
+///
+/// NVN promises more for its sync condition 0: that all of the GPU's commands are done. `Results` departs from that. A
+/// program can only notice by the time it takes, for these reasons. The GPU never uses the program's memory itself. We
+/// copy what it needs when a list is recorded, and write what it answers when a submission is done, and `Results`
+/// waits for the last submission that has such an answer, and until all of the list was sent. So:
+/// - Memory that the GPU still reads: it reads our copies, so the program may write over its own.
+/// - Buffers that shaders wrote, copies of textures, counters and events: they are answers. While samples are counted,
+///   `Results` is the end.
+/// - Render targets and images that shaders wrote: no fence brings them to memory, early or not. What does is a command
+///   that needs them there, and that is an answer again.
+/// - Memory that is given back: `remove_range` waits for the end.
+/// - Memory used for something else, pages of virtual pools put elsewhere, textures and pools changed: addresses are
+///   looked up when a list is sent, and contents copied when it is recorded.
+/// - Times in counters: they are the processor's, from when the list is sent.
+/// - A window's texture and `nvnQueueFinish`: they ask for the `End`. So does everybody who doesn't say.
+/// - Other queues: all share ours, so what was sent first is done first.
+///
+/// Time itself does differ. A program that measures how long the GPU takes by waiting for it takes it for faster, and
+/// may draw more. That is why this is a setting and off by default. A case that isn't in this list must ask for the
+/// `End`.
 @derive(Copy, Eq, Show)
 pub enum Wanted {
     /// That the GPU is done with everything.
     End
     /// What shaders wrote to buffers, in memory.
     Results
-    /// The same, but only if an earlier wait already said so. For those who only look: what they were told once
-    /// must stay true.
+    /// The same, but only for fences up to the last one that a wait for `Results` ended with. For those who only look:
+    /// what they were told once must stay true, and what was sent before it has its results as well.
     Told
 }
 
@@ -417,7 +442,7 @@ fn results_are_there(g: Graphics, fence: u64) needs { host.C, std.Unsafe } {
 fn take_job(g: Graphics, busy: bool, until: Option<u64> = .None) -> Option<Job> needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(g.lock)
     let s = host.at<Shared>(g.shared).read()
-    let idle = s.jobs_added == s.jobs_taken && s.window_news == 0 && s.quit == 0
+    let idle = s.jobs_added == s.jobs_taken && s.window_news == 0 && s.quit == 0 && s.last_word != LAST_WORD_ASKED
     if idle || s.closing != 0 {
         let end: Option<u64> = if busy || s.closing != 0 { .Some(host.monotonic() + POLL_NS) } else { until }
         let _ = match end {

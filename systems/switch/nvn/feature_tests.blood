@@ -1686,10 +1686,14 @@ priv fn Busy.is_busy(b: Busy) -> bool needs { host.Native } {
     switch.graphics.wait_for(b.s.r.c.graphics(), host.host_of(b.s.r.c.guest).clock, host.at<Sync>(b.sync).read().fence, 0) == .Some(false)
 }
 
-/// Whether every pixel of a small texture is what it should be, once the GPU is done.
+/// Whether every pixel of a small texture is what it should be. The list that reads it is sent before the GPU is let go.
 priv fn Busy.shows(b: Busy, texture: u64, want: (u64, u64) -> u32) -> bool needs { Held } {
-    b.holder.release()
-    b.s.go() { b.s.read_back(texture, 0, WHOLE, 0) }
+    let r = b.s.r
+    r.put<u64>(LISTS, [r.record() { b.s.read_back(texture, 0, WHOLE, 0) }])
+    r.run("nvnQueueSubmitCommands", [b.s.queue, 1, r.memory + LISTS])
+    r.run("nvnQueueFlush", [b.s.queue])
+    b.holder.wait_until_held()
+    b.finish(b.s.queue)
     b.s.wrong(want) == 0
 }
 
@@ -1794,6 +1798,18 @@ test "after an early sync a program can use a target's memory for something else
     } }
 }
 
+/// Puts pages of a physical pool behind the texture of a virtual one.
+priv fn Rig.map_to(r: Rig, pool: u64, physical: u64, from: u64) -> bool needs { Native } {
+    r.put<Mapping>(LISTS + 0x100, [Mapping { pool: physical, from, to: 0x4000, bytes: 0x4000, storage_class: 0 }])
+    r.map_pages(pool, 1) == 1
+}
+
+priv fn Scene.paint_whole(s: Scene, target: u64, color: [f32; 4]) needs { Native } {
+    s.set_target(target, 0, 0)
+    s.r.run("nvnCommandBufferSetScissor", [s.r.buffer, 0, 0, SIDE, SIDE])
+    s.clear(color)
+}
+
 test "after an early sync a program can put other pages in a virtual pool" {
     provide { host.C, host.Entry, gfx.C, std.Unsafe, switch.graphics.Entry, switch.graphics.HoldingEntry, TestSystem } { provide { host.Call, gfx.Trouble } {
         for early in [gfx.Early.Off, .On, .Check] {
@@ -1808,18 +1824,14 @@ test "after an early sync a program can put other pages in a virtual pool" {
                 assert r.call("nvnMemoryPoolInitialize", [p, builder]) == 1
             }
             let target = Rig { pool, ..r }.make_texture(47, 0x4000, SIDE, RGBA8)
-            for (from, color) in [(0u64, RED), (0x1_0000, GREEN)] {
-                r.put<Mapping>(LISTS + 0x100, [Mapping { pool: physical, from, to: 0x4000, bytes: 0x4000, storage_class: 0 }])
-                assert r.map_pages(pool, 1) == 1
-                // The second time, the GPU still has to draw to the pages from before.
-                if from != 0 { assert b.is_busy() == b.early }
-                b.send() {
-                    s.set_target(target, 0, 0)
-                    r.run("nvnCommandBufferSetScissor", [r.buffer, 0, 0, SIDE, SIDE])
-                    s.clear(color)
-                }
-            }
-            assert b.waits() { r.run("nvnMemoryPoolFinalize", [physical]) }
+            assert r.map_to(pool, physical, 0)
+            b.send() { s.paint_whole(target, RED) }
+            // The GPU still has to draw to the pages from before, also when the next list is sent.
+            assert r.map_to(pool, physical, 0x1_0000)
+            let next = Busy { sync: r.object(48), out: b.out + 0x200, ..b }
+            next.start({ => s.paint_whole(target, GREEN) }, s.queue)
+            if b.early { assert next.stays_busy() && b.is_busy() }
+            assert b.waits() { r.run("nvnMemoryPoolFinalize", [physical]) } && next.gets_results() && next.has_numbers()
             for (from, color) in [(0u64, RED), (0x1_0000, GREEN)] { for k in 0..SIDE * SIDE { assert host.at<u32>(memory + from).read_at(k) == bytes_of(color) } }
             assert s.is_quiet()
             switch.graphics.end(r.c.graphics())
@@ -1839,9 +1851,9 @@ test "copies and windows wait for the end of the GPU's work, times don't, and qu
             }, 0, false, false)
             assert s.wrong() { _, _ => bytes_of(BLUE) } == 0
             b.send() { r.run("nvnCommandBufferReportCounter", [r.buffer, 0, at]) }
-            b.holder.release()
             let time = r.call("nvnDeviceGetTimestampInNanoseconds", [r.device, at])
             assert time > 0 && time <= r.call("nvnDeviceGetCurrentTimestampInNanoseconds", [r.device])
+            assert b.is_busy() == b.early
             // The second queue's results are only there after the first's.
             b.send() { }
             let (second, queue) = (Busy { sync: r.object(48), out: b.out + 0x200, ..b }, r.make_queue(49))

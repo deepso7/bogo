@@ -523,7 +523,13 @@ clear_cache() {
 # The second start must take every shader from the cache that the first one filled.
 test_graphics() {
     expect "$1" graphics 0 0 '*result: returned 0' || return 0
-    case $output in *skipped*) echo "$1: no GPU, so graphics aren't tested"; return ;; esac
+    case $output in
+    *skipped*)
+        # With Vulkan for qemu there is a GPU, unless it lacks what it needs, like the validation layer.
+        if [ "$1" = qemu ] && [ -n "$VULKAN" ]; then fail "qemu: no GPU in spite of VULKAN" "$output"; else echo "$1: no GPU, so graphics aren't tested"; fi
+        return
+        ;;
+    esac
     test_nvn "$1"
     clear_cache "$1"
     test_pictures "$1" "0 of 10" && test_pictures "$1" "10 of 10"

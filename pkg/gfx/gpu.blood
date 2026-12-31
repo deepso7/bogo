@@ -21,10 +21,6 @@ pub struct Gpu {
     early_copies: Vec<EarlyCopy>
     /// Whether results of the list being recorded were sent before its end.
     sent_early: bool
-    /// Submissions that end behind an early copy and that the driver didn't take. They go before the next one.
-    held: Vec<u64>
-    /// Whether no submission could be begun after an early copy, so that there is none to end.
-    unbegun: bool
     /// The number of the submission being recorded, or of the last one.
     submission: u64
     /// When recording it started, and `PATIENCE_NS` except in tests.
@@ -326,7 +322,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 /// Opens the GPU. `vk.Calls` must be provided inside the other services.
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
-        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], early: options.early, early_copies: [], sent_early: false, held: [], unbegun: false, submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
+        d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], early: options.early, early_copies: [], sent_early: false, submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
         images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, small_clears: [], owed: .None, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, crowded_until: 0, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
@@ -522,7 +518,9 @@ priv fn Gpu.run_all(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fa
             break
         }
     }
-    if g.unbegun { g.unbegun = false } else { g.end()? }
+    let ended = try g.end()
+    // After a refusal in the middle of the list, what was refused says more than that nothing works now.
+    if ended is .Err(e) { if problem.is_none() || g.early is .Off { fail e.clone() } }
     if move problem is .Some(e) { fail e }
 }
 
@@ -744,10 +742,14 @@ fn Gpu.slot(g: Gpu) -> u64 { g.submission % g.slots.len() }
 fn Gpu.commands(g: Gpu) -> u64 { g.slots[g.slot()].commands }
 
 fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    let begun = try g.start_submission()
+    if begun is .Err(e) { g.refused(e)? }
+}
+
+priv fn Gpu.start_submission(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.d.lost { fail bad("the GPU stopped working") }
     g.d.scratch.clear()
     let next = (g.submission + 1) % g.slots.len()
-    if g.held.contains(g.slots[next].submission) { g.send_held()? }
     let waited = g.times.waiting
     if g.slots[next].running { g.finish(g.slots[next].submission)? }
     g.times.behind += g.times.waiting - waited
@@ -777,12 +779,24 @@ fn Gpu.begin(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 
 /// Sends what is recorded. With `shown`, it waits for the window's image and signals that semaphore.
 fn Gpu.end(mut g: Gpu, shown: u64 = 0) needs { Native, Tiling } fails { Error } {
-    g.end_recording()?
-    g.send_held()?
-    g.send(g.submission, shown)?
+    // `refused` was here before, in the middle of the list.
+    if g.d.lost && g.early != .Off { fail bad("the GPU stopped working") }
+    let sent = try g.send_recorded(shown)
+    if sent is .Err(e) { g.refused(e)? }
 }
 
-fn Gpu.end_recording(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+/// The driver refused to begin, end or take a submission. What was recorded can't be undone: uploads count as done, and
+/// signals as on their way. So with early results the GPU counts as lost, and whoever opens the next one starts clean.
+/// What this one was already given still gets to guest memory first.
+priv fn Gpu.refused(mut g: Gpu, e: Error) needs { Native, Tiling } fails { Error } {
+    if g.early != .Off && !g.d.lost {
+        let _ = try g.finish(g.submission)
+        g.d.lost = true
+    }
+    fail e.clone()
+}
+
+priv fn Gpu.send_recorded(mut g: Gpu, shown: u64) needs { Native, Tiling } fails { Error } {
     g.do_small_clears()?
     g.leave_pass()?
     let k = g.slot()
@@ -790,19 +804,6 @@ fn Gpu.end_recording(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.mark(g.commands(), "after the last pass")
     ok(g.d.f.end_command_buffer(g.slots[k].uploads), "recording")?
     ok(g.d.f.end_command_buffer(g.slots[k].commands), "recording")?
-}
-
-/// Gives the driver what waits since it refused it.
-fn Gpu.send_held(mut g: Gpu) needs { Native } fails { Error } {
-    while g.held.len() > 0 {
-        let first = g.held[0]
-        g.send(first)?
-        g.held.retain({ n => n != first })
-    }
-}
-
-fn Gpu.send(mut g: Gpu, submission: u64, shown: u64 = 0) needs { Native } fails { Error } {
-    let k = submission % g.slots.len()
     let waits: u32 = if shown == 0 { 0 } else { 1 }
     let info = g.d.scratch.put(vk.SubmitInfo {
         wait_semaphore_count: waits, p_wait_semaphores: g.d.scratch.list([g.slots[k].acquired])
@@ -838,7 +839,6 @@ fn Gpu.send_early(mut g: Gpu) needs { Native, Tiling } fails { Error } {
 
 /// Waits for a submission and those before it, and does what was left until then.
 fn Gpu.finish(mut g: Gpu, submission: u64) needs { Native, Tiling } fails { Error } {
-    if g.held.len() > 0 && g.held[0] <= submission { g.send_held()? }
     let slots = g.slots.len()
     let first = if submission >= slots { submission + 1 - slots } else { 1 }
     for n in first..=submission {

@@ -18,7 +18,7 @@ priv const HOLDER: u64 = 80
 /// What a failure answers.
 priv const ANSWER: u64 = 88
 
-shareable extern service Trouble {
+pub shareable extern service Trouble {
     @c_symbol("bogo_gfx_fails_buffer") fn create_buffer() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
     @c_symbol("bogo_gfx_fails_end") fn end_commands() -> std.ffi.CFn<fn(u64) -> i32>
     @c_symbol("bogo_gfx_fails_begin") fn begin_commands() -> std.ffi.CFn<fn(u64, u64) -> i32>
@@ -97,25 +97,47 @@ priv fn TroubleBench.open(early: Early) -> TroubleBench needs { Troubled } fails
     let e = EarlyBench.open(early)?
     // Only a wait or an early copy ends a submission before its list ends.
     e.b.g.patience = std.u64.MAX / 2
-    let at = C.calloc(16, 8)
-    store(at + CREATE_BUFFER, e.b.g.d.f.create_buffer_at)
-    store(at + END_COMMANDS, e.b.g.d.f.end_command_buffer_at)
-    store(at + BEGIN_COMMANDS, e.b.g.d.f.begin_command_buffer_at)
-    store(at + SUBMIT, e.b.g.d.f.queue_submit_at)
-    store(at + ANSWER, vk.ERROR_OUT_OF_DEVICE_MEMORY)
-    store(C.dlsym(0, c"optarg"), at)
-    let t = TroubleBench { e, at, pool: 0, event: 0 }
+    let t = TroubleBench { e, at: C.calloc(16, 8), pool: 0, event: 0 }
     // Makes the buffers of the lists. The next submissions are in other slots, where only copies need new ones.
     let _ = t.go(t.lots(100))?
     t.e.b.g.wait_all()?
     t.e.b.g.work = Work {}
     t.e.b.write(COPY, words([0u32; 4]))
     t.e.b.write(LARGE_RESULT, words([0u32; 4]))
-    t.e.b.g.d.f.create_buffer_at = Trouble.create_buffer().raw()
-    t.e.b.g.d.f.end_command_buffer_at = Trouble.end_commands().raw()
-    t.e.b.g.d.f.begin_command_buffer_at = Trouble.begin_commands().raw()
-    t.e.b.g.d.f.queue_submit_at = Trouble.submit().raw()
+    t.e.b.g.replace_functions(t.at)
     t
+}
+
+/// Puts our functions in place of the driver's, which they find at `at`.
+priv fn Gpu.replace_functions(mut g: Gpu, at: u64) needs { C, std.Unsafe, Trouble } {
+    store(at + CREATE_BUFFER, g.d.f.create_buffer_at)
+    store(at + END_COMMANDS, g.d.f.end_command_buffer_at)
+    store(at + BEGIN_COMMANDS, g.d.f.begin_command_buffer_at)
+    store(at + SUBMIT, g.d.f.queue_submit_at)
+    store(at + ANSWER, vk.ERROR_OUT_OF_DEVICE_MEMORY)
+    store(C.dlsym(0, c"optarg"), at)
+    g.d.f.create_buffer_at = Trouble.create_buffer().raw()
+    g.d.f.end_command_buffer_at = Trouble.end_commands().raw()
+    g.d.f.begin_command_buffer_at = Trouble.begin_commands().raw()
+    g.d.f.queue_submit_at = Trouble.submit().raw()
+}
+
+/// For tests of who uses the GPU: after `after` calls, it refuses `times` to "end", "begin" or take ("submit") a
+/// submission. With `patient`, recording is only interrupted by an early copy.
+pub fn Gpu.refuse(mut g: Gpu, what: str, after: u64, times: u64, patient: bool) needs { C, std.Unsafe, Trouble } {
+    let at = C.calloc(16, 8)
+    g.replace_functions(at)
+    g.patience = if patient { std.u64.MAX / 2 } else { 0 }
+    store(at + match what { "end" => END_COMMANDS, "begin" => BEGIN_COMMANDS, _ => SUBMIT } + 8, after + 1 | times << 32)
+}
+
+/// Commands that add 3 to four numbers. `three` is where that number is.
+pub fn Gpu.adding(mut g: Gpu, from: u64, to: u64, three: u64) -> Vec<Command> needs { Native } fails { Error } {
+    let program = g.add_compute(adding_compute())?
+    [
+        .SetComputeProgram(program), .SetStorage { stage: .Compute, slot: 0, span: Span { at: from, bytes: 16 } }, .SetStorage { stage: .Compute, slot: 1, span: Span { at: to, bytes: 16 } }
+        .SetUniform { stage: .Compute, slot: 2, span: Span { at: three, bytes: 16 } }, .Dispatch([4, 1, 1])
+    ]
 }
 
 priv const LARGE_RESULT: u64 = RESULT + 0x10_0000
@@ -244,46 +266,21 @@ test "without memory for an early copy its results come at the signal" {
     } }
 }
 
-test "a submission that the driver refuses goes before the next one" {
+test "a driver that refuses a submission ends the GPU, and what was sent before is there" {
     provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None, Trouble } {
         for how in [Early.On, .Check] {
-            let t = TroubleBench.open(how)?
-            t.fail(SUBMIT)
-            assert t.go(t.lots(1))?.is_empty()
-            assert t.e.b.g.has_signal(1) && t.e.b.g.held.is_empty()
-            t.e.b.g.wait(1)?
-            assert t.has_all() && t.e.b.g.messages() == ""
-            // Twice, so the list can't end. What it did until its early copy still goes before the next.
-            t.e.b.write(COPY, words([0u32; 4]))
-            t.e.b.write(LARGE_RESULT, words([0u32; 4]))
-            t.fail(SUBMIT, 0, 2)
-            assert (try t.e.b.g.submit(t.lots(2))) is .Err(_) && t.e.b.g.held.len() == 1
-            assert t.go(joined([t.e.picture(), [.Signal(3)]]))?.is_empty() && t.e.b.g.held.is_empty()
-            t.e.b.g.wait_all()?
-            assert t.has_all() && t.e.b.g.messages() == ""
-            t.close()?
-        }
-    } }
-}
-
-test "what can't be ended or begun after an early copy costs no more than it must" {
-    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None, Trouble } {
-        for how in [Early.On, .Check] {
-            // The first ends the uploads, the second the commands.
-            for (what, after) in [(END_COMMANDS, 0u64), (END_COMMANDS, 1), (BEGIN_COMMANDS, 2), (BEGIN_COMMANDS, 3)] {
+            // The first two calls end or begin the uploads, the others the commands. The last is for the end of the list.
+            for (what, after) in [(END_COMMANDS, 0u64), (END_COMMANDS, 1), (SUBMIT, 0), (BEGIN_COMMANDS, 2), (BEGIN_COMMANDS, 3), (SUBMIT, 1)] {
                 let t = TroubleBench.open(how)?
+                // Done by now, but nobody has looked.
+                t.e.b.g.submit(joined([t.e.sum(SOURCE, RESULT + 0x100), t.e.picture(), [.Signal(1)]]))?
                 t.fail(what, after)
-                let list = t.lots(1)
-                let refused = t.go(list)?
-                // One command stands for what is lost, and the rest of the list runs.
-                assert refused.len() == 1 && list[refused[0]] is .Dispatch(_)
-                assert t.e.b.g.has_signal(1) && t.e.b.g.messages() == ""
-                t.e.b.g.wait(1)?
-                // What was sent before it couldn't go on is there.
-                assert what == END_COMMANDS || t.has_all()
-                assert t.go(t.lots(2))?.is_empty()
-                t.e.b.g.wait_all()?
-                assert t.has_all() && t.e.b.g.work().too_early == 0
+                assert !t.go(t.lots(2))?.is_empty() && t.e.b.g.is_lost()
+                assert t.e.b.read(RESULT + 0x100, 16) == words([13, 23, 33, 43])
+                // The early copy was sent, if that went well.
+                let was_sent = what == BEGIN_COMMANDS || what == SUBMIT && after == 1
+                assert "$what $after: ${t.has_all()}" == "$what $after: $was_sent"
+                assert (try t.e.b.g.submit([.Signal(3)])) is .Err(_) && !t.e.b.g.has_results(2)
                 t.close()?
             }
         }

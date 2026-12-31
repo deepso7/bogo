@@ -7,7 +7,8 @@
 /// Which write is the last is a guess from the commands. It only says when to copy. What a signal waits for is
 /// found when the signal is recorded, after everything else was copied too: the last submission that really has
 /// something for guest memory. So a wrong guess costs time, and never makes a signal early. The same holds for an early
-/// copy that fails: what couldn't be copied or sent stays, and comes with the signal.
+/// copy without memory: what couldn't be copied stays, and comes with the signal. If the driver refuses the submission
+/// itself, see `Gpu.refused`.
 namespace gfx
 
 @derive(Copy, Eq, Show)
@@ -69,7 +70,7 @@ priv fn Gpu.last_landing(g: Gpu) -> u64 {
     if g.early is .Off || g.state.counting || g.writers.len() > 0 { return g.submission }
     let last: u64 = 0
     for k in 0..g.slots.len() {
-        if !g.slots[k].running && k != g.slot() && !g.held.contains(g.slots[k].submission) { continue }
+        if !g.slots[k].running && k != g.slot() { continue }
         for l in g.slots[k].landings { if !(l.what is .Again { .. }) { last = std.num.max(last, g.slots[k].submission) } }
     }
     last
@@ -127,8 +128,8 @@ priv fn Gpu.writes_buffers(g: Gpu, program: Option<u32>) -> bool {
 /// that, the results come at the signal like any others.
 fn Gpu.return_early(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.writers.len() == 0 || g.state.counting { return }
-    let (k, submission) = (g.slot(), g.submission)
-    let before = g.slots[k].landings.len()
+    let submission = g.submission
+    let before = g.slots[g.slot()].landings.len()
     let copied = try g.return_buffers()
     if copied is .Err(e) {
         if g.d.lost { fail e.clone() }
@@ -138,34 +139,7 @@ fn Gpu.return_early(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.early is .Check { g.remember_copies(submission, before) }
     g.work.early += 1
     g.sent_early = true
-    g.send_or_hold()?
-}
-
-/// Ends a submission. If the driver doesn't take it now, it goes before the next one: what was recorded stays good.
-priv fn Gpu.send_or_hold(mut g: Gpu) needs { Native, Tiling } fails { Error } {
-    let ended = try g.end_recording()
-    if ended is .Ok(_) {
-        let sent = try {
-            g.send_held()?
-            g.send(g.submission)?
-        }
-        if sent is .Err(e) {
-            if g.d.lost { fail e.clone() }
-            g.held.push(g.submission)
-            g.work.early_failed += 1
-        }
-    } else {
-        // Nothing can bring back what was recorded. The rest of the list still runs.
-        let k = g.slot()
-        g.slots[k].landings.clear()
-        g.leave_unchecked(FAILED)
-    }
-    let begun = try g.begin()
-    if begun is .Err(e) {
-        g.unbegun = true
-        fail e.clone()
-    }
-    if ended is .Err(e) { fail e.clone() }
+    g.flush()?
 }
 
 // Checking
@@ -224,11 +198,11 @@ priv fn Gpu.copy_again(mut g: Gpu) needs { Native, Tiling } fails { Error } {
             done += 1
         }
     }
-    g.show_host(g.commands())
     if copied is .Err(e) {
         g.work.unchecked[FAILED] += copies.len() - done
         if g.d.lost { fail e.clone() }
     }
+    g.show_host(g.commands())
 }
 
 priv fn Gpu.copy_part_again(mut g: Gpu, c: EarlyCopy) needs { Native, Tiling } fails { Error } {

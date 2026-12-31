@@ -153,18 +153,21 @@ static int is_free(const void *at) {
 
 // A third of a second of other sound waits already, when a renderer opens.
 static int after_other_sound(void) {
-    static s16 samples[16000 * 2];
+    static s16 samples[16000 * 2], silence[240 * 2];
     static u8 out[128] __attribute__((aligned(16)));
     static struct event played;
-    struct sound_buffer buffer;
+    struct sound_buffer buffer, last;
     struct sound_parameter wanted;
     struct parameter p = usual();
     struct handle h;
     struct event frame;
-    // What the renderers before this one left has to run out, or there is no room.
-    call_sleep(300 * MILLISECOND, 0, 0, 0);
     sound_defaults(&wanted);
     CHECK(open_sound(out, &played, &wanted) == 0 && start_output(out) == 0);
+    // What the renderers before this one left has to run out, or there is no room. A short silence behind it comes back
+    // once both were played, however busy the machine is.
+    set_buffer(&last, silence, sizeof silence, sizeof silence);
+    for (u64 since = ticks(); append(out, &last) != 1; call_sleep(2 * MILLISECOND, 0, 0, 0)) CHECK(milliseconds(since) < 20000);
+    for (u64 since = ticks(); released(out) != &last; call_sleep(2 * MILLISECOND, 0, 0, 0)) CHECK(milliseconds(since) < 20000);
     set_buffer(&buffer, samples, sizeof samples, sizeof samples);
     CHECK(append(out, &buffer) == 1);
     CHECK(open_from_stack(&h, &frame, &p, work[0], sizeof work[0]) == 0 && start_renderer(h) == 0);

@@ -96,6 +96,9 @@ test "passes whose targets share memory or are read aren't cut" {
     fine.colors = [one]
     fine.clashes = [0; 8]
     fine.hidden = 0
+    fine.crossed = true
+    assert !fine.can_go_on()
+    fine.crossed = false
     fine.shared = [(0, DEPTH_READ)]
     assert !fine.can_go_on()
     fine.shared = []
@@ -111,14 +114,22 @@ test "pictures are late if most of them take longer than the program wants" {
     for took in [0u64, 36, 37, 40, 99, 32, 37, 37, 37, 37, 37, 37, 37, 37, 37, 36, 37, 36, 36, 36] {
         at += took
         c.made = 2
-        c.show(at)
+        c.show(at, 32)
         assert c.made == 0
         late.push(c.late)
     }
     assert late == [0, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 5, 6, 3, 0, 0]
     let never = Cuts { on: true }
-    for k in 1..9u64 { never.show(k * 1_000_000_000) }
+    for k in 1..9u64 { never.show(k * 1_000_000_000, 0) }
     assert never.late == 0
+    // The time to a picture is the one that the picture before it was to stay: first 32, then 16, then 32 again.
+    let mixed = Cuts { on: true }
+    let said: Vec<u32> = []
+    for (at, pace) in [(1000u64, 32u64), (1032, 16), (1048, 16), (1070, 32), (1102, 32)] {
+        mixed.show(at, pace)
+        said.push(mixed.late)
+    }
+    assert said == [0, 0, 0, 1, 0]
 }
 
 /// How often passes of so many draws each are cut in one picture, with a GPU that has nothing to do.
@@ -163,8 +174,13 @@ test "a pass is only cut for a GPU with nothing to do, when pictures are late an
         b.g.cuts.made = 0
         let many = cuts_of(mut b, flat, [3000, 3000])? + cuts_of(mut b, flat, [3000])? + cuts_of(mut b, flat, [3000])?
         assert many == 3
+        // The last picture shown again, as in a window that changed, is no new one.
+        let shown = b.g.cuts.shown
         b.g.submit([.Present(Slice { texture: target() })])?
-        assert b.g.cuts.made == 0 && b.g.cuts.late == 1
+        assert (b.g.cuts.made, b.g.cuts.late, b.g.cuts.shown) == (3, LATE_PICTURES, shown)
+        b.g.set_pace(0)
+        b.g.submit([.Present(Slice { texture: target() })])?
+        assert b.g.cuts.made == 0 && b.g.cuts.late == 1 && b.g.cuts.shown > shown
         // Too little was recorded.
         b.g.cuts.late = LATE_PICTURES
         b.g.cuts.part = 30_000_000_000
@@ -189,6 +205,7 @@ test "a pass is only cut for a GPU with nothing to do, when pictures are late an
         let said = b.g.close_and_listen()
         assert [l.clone() for l in said.split("\n") if !l.is_empty() && !is_about_holding(l)].is_empty()
         C.free(b.host)
+        C.free(at)
     } }
 }
 
@@ -325,6 +342,120 @@ test "a pass that has one image twice is cut and stays the same" {
             let got = by_two_numbers(every)?
             assert (every, got.0 == want.0, got.1 == want.1, got.2 > 8) == (every, true, true, true)
         }
+    } }
+}
+
+test "draws that may have no pass in common aren't counted together" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let b = Bench.open(Options { cut_passes: true })?
+        b.g.be_patient()
+        b.g.cuts.part = 0
+        let (flat, both) = (b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?, b.g.add_program(plain_vertex(), .Some(two_colors_fragment()))?)
+        b.write(VERTICES, box(2.0, 2.0, 3.0, 3.0, 0.0, [0.0; 4]))
+        b.g.submit([in_color(1.0, 1.0)])?
+        let (one, twin) = (Slice { texture: target() }, Slice { texture: target(TARGET, .Rgba8Srgb) })
+        let (first, second) = ([Blend {}, Blend { write_mask: 0 }], [Blend { write_mask: 0 }, Blend {}])
+        let told: Vec<(str, u64)> = []
+        let between: [(str, Option<Command>); 7] = [
+            ("nothing", .None), ("the same again", .Some(who_writes(first))), ("the other number", .Some(who_writes(second))), ("a clear by the other number", .Some(.ClearColor { target: 1, value: color(0.0, 0.0, 0.0, 0.0) }))
+            ("a copy", .Some(.CopyBuffer { from: Span { at: RESULT, bytes: 16 }, to: RESULT + 64 }))
+            ("a condition", .Some(.SetCondition(.Some(Condition { a: RESULT + 128, b: RESULT + 128, same: true })))), ("no condition", .Some(.SetCondition(.None)))
+        ]
+        for (what, c) in between {
+            told.push((what.clone(), cuts_around(mut b, both, [one, twin], who_writes(first), [c.clone()])?))
+        }
+        // `flat` has no second colour, so the program alone decides who is written.
+        told.push(("another program", cuts_around(mut b, flat, [one, twin], who_writes(second), [.Some(.SetProgram(both))])?))
+        assert told == [("nothing", 1), ("the same again", 1), ("the other number", 0), ("a clear by the other number", 0), ("a copy", 0), ("a condition", 0), ("no condition", 1), ("another program", 0)]
+        b.close()?
+    } }
+}
+
+priv fn who_writes(targets: [Blend]) -> Command { .SetBlend { targets: targets.to_vec(), constant: [0.0; 4] } }
+
+/// Cuts of 200 draws, these commands, and 200 more draws, with a GPU that has nothing to do.
+priv fn cuts_around(mut b: Bench, program: u32, colors: [Slice], blend: Command, between: [Option<Command>]) -> u64 needs { Native, Tiling } fails { Error } {
+    b.g.wait_all()?
+    b.g.cuts.late = LATE_PICTURES
+    b.g.cuts.made = 2
+    b.g.cuts.draws = 0
+    let commands = setup(target(), program, 192)
+    add(mut commands, [.SetTargets { colors: colors.to_vec(), depth: .None }, blend.clone()])
+    for _ in 0..200u32 { commands.push(draw(0, 3)) }
+    for c in between { if c is .Some(c) { commands.push(c.clone()) } }
+    for _ in 0..200u32 { commands.push(draw(0, 3)) }
+    commands.push(.SetCondition(.None))
+    let before = b.g.work()
+    b.g.submit(commands)?
+    b.g.work().since(before).cuts
+}
+
+test "a target that shares memory with the depth isn't cut" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let b = Bench.open(Options { cut_passes: true })?
+        b.g.be_patient()
+        b.g.cuts.every = 1
+        let flat = b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?
+        b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.5, [0.0; 4]))
+        for (at, cut) in [(DEPTH_TARGET, true), (TARGET, false), (TARGET + 0x800, false)] {
+            let commands = setup(target(), flat, 192)
+            commands.push(.SetTargets { colors: [Slice { texture: target() }], depth: .Some(Slice { texture: target(at, .D32Float) }) })
+            commands.push(in_color(1.0, 1.0))
+            for _ in 0..4u32 { commands.push(draw(0, 6)) }
+            let before = b.g.work()
+            b.g.submit(commands)?
+            assert (at, b.g.work().since(before).cuts > 0) == (at, cut)
+        }
+        b.close()?
+    } }
+}
+
+test "a count that isn't exact isn't made of two" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for (exact, most) in [(true, 7u64), (false, 4)] {
+            let b = Bench.open(Options { cut_passes: true })?
+            b.g.d.can.exact_counts = exact
+            b.g.be_patient()
+            b.g.cuts.every = 1
+            let flat = b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?
+            b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.5, [0.0; 4]))
+            let commands = setup(target(), flat, 192)
+            // The first draw opens the pass. Then come three that aren't counted, three that are, and one that isn't again.
+            add(mut commands, [in_color(1.0, 1.0), draw(0, 6), draw(0, 6), draw(0, 6), draw(0, 6), .StartCounting, draw(0, 6), draw(0, 6), draw(0, 6), .WriteCount { at: RESULT }, .StopCounting, draw(0, 6), .Signal(1)])
+            b.g.submit(commands)?
+            b.g.wait(1)?
+            assert (exact, b.g.work().cuts) == (exact, most) && word_at(b.read(RESULT, 8), 0) > 0
+            b.close()?
+        }
+    } }
+}
+
+/// What is drawn after a condition that looks at a number which the GPU is still to write, and how often that pass was cut.
+/// Nobody asks for the number, so it only comes to memory if somebody needs the submission's place.
+priv fn after_condition(every: u64) -> (Vec<u8>, u64) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open(Options { cut_passes: true })?
+    b.g.be_patient()
+    let flat = b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?
+    b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.5, [0.0; 4]))
+    b.g.submit([.Announce { at: RESULT, value: 5, adds: false }])?
+    b.g.cuts.every = every
+    let commands = setup(target(), flat, 192)
+    // They are the same in memory, but not once the number is there.
+    add(mut commands, [.ClearColor { target: 0, value: color(0.0, 0.0, 0.0, 1.0) }, in_color(0.0, 1.0), draw(0, 6), .SetCondition(.Some(Condition { a: RESULT, b: RESULT + 8, same: true }))])
+    for k in 0..40u32 { add(mut commands, [in_color(k.to_f32() / 39.0, 1.0), draw(0, 6)]) }
+    commands.push(.SetCondition(.None))
+    b.g.submit(commands)?
+    let cuts = b.g.work().cuts
+    let image = b.g.read(Slice { texture: target() })?
+    b.close()?
+    (image, cuts)
+}
+
+test "a cut doesn't change what a condition sees" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let (want, got) = (after_condition(0)?, after_condition(1)?)
+        assert pixel(want.0, 5, 5)[0] == 255
+        assert got.0 == want.0 && got.1 == 0
     } }
 }
 

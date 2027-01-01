@@ -29,10 +29,13 @@ struct Cuts {
     /// Cuts the picture had so far, and draws since somebody looked.
     made: u32 = 0
     draws: u64 = 0
-    /// How long a picture may take, or 0 if nobody said, how many more took longer, and when the last one was shown.
+    /// How long the picture after the last one may take, or 0 if nobody said, how many more took longer, and when the last
+    /// one was shown.
     pace: u64 = 0
     late: u32 = 0
     shown: u64 = 0
+    /// What `set_pace` said about a picture that wasn't shown yet.
+    coming: Option<u64> = .None
     /// `PART_NS` except in tests. Those can also have cuts before every so many draws, whatever the GPU does.
     part: u64 = PART_NS
     every: u64 = 0
@@ -41,16 +44,23 @@ struct Cuts {
     enough_until: u64 = 0
 }
 
-/// Says how long the program wants each picture to take. Without that, no pass is cut.
-pub fn Gpu.set_pace(mut g: Gpu, ns: u64) { g.cuts.pace = ns }
+/// Call this before each new picture is shown, with how long the program wants it to stay. Without that, no pass is cut.
+pub fn Gpu.set_pace(mut g: Gpu, ns: u64) { g.cuts.coming = .Some(ns) }
 
-/// Call this when a picture is shown.
-fn Gpu.next_picture(mut g: Gpu) needs { Native } { g.cuts.show(g.now()) }
+/// Call this when a picture is shown. One that is only shown again, as in a window that changed, says nothing about the
+/// program.
+fn Gpu.next_picture(mut g: Gpu) needs { Native } {
+    let .Some(pace) = g.cuts.coming else { return }
+    g.cuts.coming = .None
+    g.cuts.show(g.now(), pace)
+}
 
-fn Cuts.show(mut c: Cuts, now: u64) {
+/// A picture that may stay for `pace`. Whether it's late depends on how long the one before it was to stay.
+fn Cuts.show(mut c: Cuts, now: u64, pace: u64) {
     let took = now - c.shown
     c.late = if c.pace > 0 && c.shown > 0 && took > c.pace + c.pace / 8 { std.num.min(c.late + 1, MOST_LATE) } else { c.late - std.num.min(c.late, IN_TIME) }
     c.shown = now
+    c.pace = pace
     c.made = 0
 }
 
@@ -59,13 +69,18 @@ fn Cuts.show(mut c: Cuts, now: u64) {
 /// Where targets share memory, which one is the newest could change. Not if it's one image that is bound twice: programs
 /// do that in their longest passes.
 fn State.can_go_on(s: State) -> bool {
-    if !s.drawing || s.samples() != 1 || !s.shared.is_empty() { return false }
+    if !s.drawing || s.samples() != 1 || !s.shared.is_empty() || s.crossed { return false }
     for k in 0..s.colors.len() {
         if !s.hides(k) { continue }
         for n in 0..s.colors.len() { if (s.clashes[k] >> n.to_u32()) & 1 != 0 && !s.colors[n].is_same_place(s.colors[k]) { return false } }
     }
     true
 }
+
+/// Whether a cut changes nothing but when the GPU starts. It can bring results of earlier work to memory, and a draw with a
+/// condition looks there. And a GPU that can't count exactly may say 1 for however many samples of a pass, which would be 2
+/// for two.
+priv fn Gpu.can_cut(g: Gpu) -> bool { g.state.can_go_on() && g.state.condition.is_none() && (g.d.can.exact_counts || !g.state.counting) }
 
 /// Call this before a command. If it's a draw in a long pass and the GPU has run out of work, it gets what there is.
 fn Gpu.cut_pass(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
@@ -76,9 +91,9 @@ fn Gpu.cut_pass(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails 
     } else {
         if g.cuts.late < LATE_PICTURES || g.cuts.made >= MOST_CUTS || g.cuts.draws % DRAWS_APART != 0 { return }
         // The cheapest first. Nothing is asked of a pass that can't be cut, or is nearly over.
-        if !g.state.can_go_on() || g.now() - g.started < g.cuts.part || !g.goes_on_for(commands) || g.is_busy() { return }
+        if !g.can_cut() || g.now() - g.started < g.cuts.part || !g.goes_on_for(commands) || g.is_busy() { return }
     }
-    if !g.state.can_go_on() { return }
+    if !g.can_cut() { return }
     g.cuts.made += 1
     g.work.cuts += 1
     g.flush()?
@@ -93,8 +108,7 @@ priv fn Gpu.is_busy(g: Gpu) -> bool needs { Native } {
 /// Whether `DRAWS_LEFT` draws come before something that ends the pass anyway. Each command is looked at once.
 priv fn Gpu.goes_on_for(mut g: Gpu, commands: [Command]) -> bool {
     if g.at >= g.cuts.known_until {
-        let end = g.at
-        while end < commands.len() && !commands[end].ends_pass(g.state) { end += 1 }
+        let end = g.end_of_pass(commands)
         g.cuts.known_until = end
         g.cuts.enough_until = 0
         let (left, k) = (DRAWS_LEFT, end)
@@ -108,12 +122,43 @@ priv fn Gpu.goes_on_for(mut g: Gpu, commands: [Command]) -> bool {
     g.at < g.cuts.enough_until
 }
 
+/// The first command from here on that ends the pass, or may do so, or after which it isn't cut.
+priv fn Gpu.end_of_pass(g: Gpu, commands: [Command]) -> u64 {
+    // `blends` is the last command that set those. This one is a draw, so until then the state's hold.
+    let (program, blends) = (g.state.program, g.at)
+    let asks = g.state.hidden != 0
+    for k in g.at..commands.len() {
+        if commands[k].ends_pass(g.state) { return k }
+        if g.state.hidden == 0 { continue }
+        // A draw that writes a target by its other number has the pass start again with that one.
+        match commands[k] {
+            .SetProgram(p) => {
+                program = .Some(p)
+                asks = true
+            }
+            .SetBlend { .. } => {
+                blends = k
+                asks = true
+            }
+            _ => {}
+        }
+        if !asks || !commands[k].draws() { continue }
+        asks = false
+        let written = if commands[blends] is .SetBlend { targets, .. } { g.written_colors(program ?? 0, targets) } else { g.written_colors(program ?? 0, g.state.blends) }
+        if written & g.state.hidden != 0 { return k }
+    }
+    commands.len()
+}
+
 priv fn Command.draws(c: Command) -> bool { c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } }
 
 priv fn Command.ends_pass(c: Command, s: State) -> bool {
     match c {
         .SetTargets { colors, depth } => !(s.colors.view_of().eq(colors) && s.depth == depth)
-        .Dispatch(_) | .DispatchIndirect { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .PresentPart { .. } | .Signal(_) => true
+        // For one that the pass goes without.
+        .ClearColor { target, .. } => target.to_u64() < s.colors.len() && s.hides(target.to_u64())
+        .SetCondition(c) => c.is_some()
+        .Dispatch(_) | .DispatchIndirect { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .PresentPart { .. } | .Signal(_) => true
         _ => false
     }
 }

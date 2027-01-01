@@ -6,32 +6,42 @@
 /// leaves memory where an older image still shows.
 namespace gfx
 
-/// 16 bytes of a row are always next to each other.
-priv const CELL: u64 = 16
-/// A move that would have to look at more cells than this has all its sources copied, as looking takes time too.
-priv const MOST_CELLS: u64 = 0x20_0000
-/// How many answers are kept. Programs make the same moves in every picture.
-priv const MOST_KEPT: u64 = 64
+/// 16 bytes of a row are always next to each other: a cell.
+priv const CELL: u32 = 16
+/// Tiled memory comes in units of 512 bytes, in which every image has 4 cells of each of 8 rows, all at the same places. A
+/// number of 32 bits, one for each cell, says which of them are meant.
+priv const UNIT: u64 = 512
+priv const UNIT_ROWS: u32 = 8
+priv const UNIT_CELLS: u32 = 4
+/// How much work one answer may be: about one for each unit of each image that is looked at. Recorded pictures of games
+/// need up to 34 thousand. A move that needs more has all its sources copied, as looking takes the drawing thread's time.
+const MOST_WORK: u64 = 0x1_0000
+/// What it takes to find out where a piece is, and for each row and column of units besides the units themselves.
+priv const PIECE_WORK: u64 = 16
+priv const LINE_WORK: u64 = 8
+/// How many answers are kept. Programs make the same moves in every picture, up to 50 different ones in those recorded.
+priv const MOST_KEPT: u64 = 256
 
 /// An answer: for a move of `from`, the oldest first, to all of `to` but some pieces. Its range follows from those.
 struct Seen { to: Texture, but: Vec<ImagePiece>, from: Vec<Texture>, seen: Vec<bool> }
 
-/// Where the cells of some rows of a level are: each of `rows` plus each of `columns`. Only the first `whole` columns
-/// are full of pixels; there can be one more.
-priv struct Cells { rows: Vec<u64>, columns: Vec<u64>, whole: u64 }
+/// The work that is left for an answer.
+struct Looks { left: u64 }
 
-priv fn Image.pieces(i: Image) -> Vec<ImagePiece> {
-    let out: Vec<ImagePiece> = []
-    for layer in 0..i.texture.layers { for level in 0..i.texture.levels { out.push(ImagePiece { level, layer }) } }
-    out
+/// Whether there is still that much left, which is then gone.
+priv fn Looks.take(mut w: Looks, n: u64) -> bool {
+    if n > w.left { return false }
+    w.left -= n
+    true
 }
 
 /// As `spread` in `gen/moves.comp`.
 priv fn spread(v: u32, bits: u32) -> u64 {
-    let (from, to) = (v, 0u32)
-    for n in 0..32u32 {
-        if bits >> n & 1 == 0 { continue }
-        to |= (from & 1) << n
+    let (from, left, to) = (v, bits, 0u32)
+    while left != 0 && from != 0 {
+        let rest = left & (left - 1)
+        if from & 1 == 1 { to |= left ^ rest }
+        left = rest
         from >>= 1
     }
     to.to_u64()
@@ -43,61 +53,114 @@ fn ones(bits: u32) -> u32 {
     out
 }
 
-/// None if the cells don't start at multiples of their size.
-priv fn Image.cells(i: Image, p: ImagePiece, span: Span) -> Option<Cells> needs { Tiling } {
-    let l = i.places.levels[p.level]
-    let s = steps(i.texture, l)?
-    let start = i.span.at + p.layer.to_u64() * i.places.layer_bytes + l.offset
-    if start % CELL != 0 || s.block_step.to_u64() % CELL != 0 || s.row_step.to_u64() % CELL != 0 { return .None }
+/// A row or a column of units: where it is, and which cells of its units have pixels. `whole` are those that are full of them.
+@derive(Copy)
+struct Line { at: u64, whole: u32, some: u32 }
+
+/// The units of a level: where each of `rows` and each of `columns` meet, with the cells that both have.
+struct Units { rows: Vec<Line>, columns: Vec<Line> }
+
+enum Laid {
+    /// Maybe none of them are in the span.
+    Units(Units)
+    /// The level isn't made of such units.
+    Unknown
+    TooMuch
+}
+
+/// Where a piece of a texture has pixels, for the rows that have some in `span`. All work that this is, and that looking
+/// at each unit once will be, is taken from `w` before it's done.
+fn units_of(t: Texture, places: Places, p: ImagePiece, span: Span, mut w: Looks) -> Laid needs { Tiling } {
+    if !w.take(PIECE_WORK) { return .TooMuch }
+    let l = places.levels[p.level]
+    let .Some(s) = steps(t, l) else { return .Unknown }
+    let start = t.at + p.layer.to_u64() * places.layer_bytes + l.offset
+    // The bits of a column and those of a row within a unit.
+    let low = UNIT.to_u32() - 1
+    let fits = start % UNIT == 0 && s.block_step.to_u64() % UNIT == 0 && s.row_step.to_u64() % UNIT == 0
+    if !fits || ones(s.x_bits) != 6 || s.x_bits > low || ones(s.y_bits & low) != 3 || s.x_bits & s.y_bits != 0 { return .Unknown }
     let (first, count) = s.rows_in(l, start, span)
-    let (across, down) = (ones(s.x_bits), ones(s.y_bits))
-    .Some(Cells {
-        rows: [start + (y >> down).to_u64() * s.row_step.to_u64() + spread(y, s.y_bits) for y in first..first + count]
-        columns: [(x >> across).to_u64() * s.block_step.to_u64() + spread(x, s.x_bits) for x in [n * CELL.to_u32() for n in 0..(l.row_bytes + CELL.to_u32() - 1) / CELL.to_u32()]]
-        whole: l.row_bytes.to_u64() / CELL
+    let (across, down) = ((count + UNIT_ROWS - 1) / UNIT_ROWS, ones(s.y_bits))
+    let wide = (l.row_bytes + UNIT_CELLS * CELL - 1) / (UNIT_CELLS * CELL)
+    if !w.take((across.to_u64() + LINE_WORK) * (wide.to_u64() + LINE_WORK)) { return .TooMuch }
+    .Units(Units {
+        rows: [row_line(s, first + n * UNIT_ROWS, std.num.min(count - n * UNIT_ROWS, UNIT_ROWS), start, down) for n in 0..across]
+        columns: [column_line(s, n, l.row_bytes - n * UNIT_CELLS * CELL) for n in 0..wide]
     })
 }
+
+/// `count` rows of cells from row `y` on.
+priv fn row_line(s: Steps, y: u32, count: u32, start: u64, down: u32) -> Line {
+    let cells = 0xFFFF_FFFFu32
+    if count < UNIT_ROWS {
+        cells = 0
+        for row in 0..count { for x in 0..UNIT_CELLS { cells |= cell_at(s, x, row) } }
+    }
+    Line { at: start + (y >> down).to_u64() * s.row_step.to_u64() + spread(y, s.y_bits), whole: cells, some: cells }
+}
+
+/// Column `n` of units, where rows have `bytes` from its start on.
+priv fn column_line(s: Steps, n: u32, bytes: u32) -> Line {
+    let (whole, some) = (0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+    if bytes < UNIT_CELLS * CELL {
+        whole = 0
+        some = 0
+        for x in 0..(bytes + CELL - 1) / CELL { for row in 0..UNIT_ROWS {
+            some |= cell_at(s, x, row)
+            if (x + 1) * CELL <= bytes { whole |= cell_at(s, x, row) }
+        } }
+    }
+    Line { at: n.to_u64() * s.block_step.to_u64(), whole, some }
+}
+
+/// The bit of a cell in its unit.
+priv fn cell_at(s: Steps, x: u32, row: u32) -> u32 { 1u32 << ((spread(x * CELL, s.x_bits) + spread(row, s.y_bits)) / CELL.to_u64()).to_u32() }
 
 /// For each of the textures `from`, the oldest first, whether a move of `span` to image `k`, but not to the pieces
 /// `but`, needs it. Whatever isn't sure counts as seen.
 priv fn Gpu.find_seen(g: Gpu, k: u64, from: [u64], span: Span, but: [ImagePiece]) -> Vec<bool> needs { Tiling } {
     let all = [true for _ in from]
-    let base = span.at / CELL * CELL
-    let count = (span.end() - base + CELL - 1) / CELL
-    if count * (from.len() + 1) > MOST_CELLS { return all }
-    // The cells that the image has pixels in and that no source, from the newest on, has filled yet.
-    let open = Vec.zeroed_u8(count)
+    let w = Looks { left: MOST_WORK }
+    let base = span.at / UNIT * UNIT
+    let count = (span.end() - base + UNIT - 1) / UNIT
+    if !w.take(count / 4) { return all }
+    // The cells that the image has pixels in and that no source, from the newest on, has filled yet, and how many units
+    // have such.
+    let open = [0u32 for _ in 0..count]
     let left: u64 = 0
-    for p in g.images[k].pieces() {
+    let t = g.images[k].texture
+    for layer in 0..t.layers { for level in 0..t.levels {
+        let p = ImagePiece { level, layer }
+        if !w.take(but.len()) { return all }
         if p.is_in(but) { continue }
-        let .Some(c) = g.images[k].cells(p, span) else { return all }
-        for y in c.rows { for x in c.columns {
-            let n = (std.u64.wrapping_sub(y + x, base)) / CELL
-            if n < count && open[n] == 0 {
-                open[n] = 1
-                left += 1
-            }
+        let .Units(u) = units_of(t, g.images[k].places, p, span, mut w) else { return all }
+        for y in u.rows { for x in u.columns {
+            let n = std.u64.wrapping_sub(y.at + x.at, base) / UNIT
+            if n >= count { continue }
+            if open[n] == 0 { left += 1 }
+            open[n] |= y.some & x.some
         } }
-    }
+    } }
     let out = [false for _ in from]
     for back in 0..from.len() {
         let j = from.len() - 1 - back
         if left == 0 { break }
-        for p in g.images[from[j]].pieces() {
-            let .Some(c) = g.images[from[j]].cells(p, span) else {
-                out[j] = true
-                continue
-            }
-            for y in c.rows { for x in 0..c.columns.len() {
-                let n = (std.u64.wrapping_sub(y + c.columns[x], base)) / CELL
-                if n >= count || open[n] == 0 { continue }
-                out[j] = true
-                if x < c.whole {
-                    open[n] = 0
-                    left -= 1
+        let t = g.images[from[j]].texture
+        for layer in 0..t.layers { for level in 0..t.levels {
+            match units_of(t, g.images[from[j]].places, ImagePiece { level, layer }, span, mut w) {
+                .TooMuch => { return all }
+                .Unknown => { out[j] = true }
+                .Units(u) => {
+                    for y in u.rows { for x in u.columns {
+                        let n = std.u64.wrapping_sub(y.at + x.at, base) / UNIT
+                        if n >= count || open[n] & y.some & x.some == 0 { continue }
+                        out[j] = true
+                        open[n] &= ~(y.whole & x.whole)
+                        if open[n] == 0 { left -= 1 }
+                    } }
                 }
-            } }
-        }
+            }
+        } }
     }
     out
 }

@@ -1,0 +1,103 @@
+/// Where images have pixels, unit by unit, against a look at every cell.
+namespace gfx
+
+/// Blocks of 2 to the power of `n` units, as `systems/switch/textures` has them, in any place. For 10 blocks are two
+/// units wide, and for more there is no formula.
+layer InUnits: Tiling {
+    fn places(t: Texture) -> Places fails { Error } {
+        let l = t.level(0)
+        l.bytes = 0x10_0000
+        Places { levels: [l], layer_bytes: l.bytes }
+    }
+    fn untile(_: Texture, _: Level, _: [u8], mut _: Vec<u8>) {}
+    fn tile(_: Texture, _: Level, _: [u8], mut _: [u8]) {}
+    fn steps(t: Texture, l: Level) -> Option<Steps> {
+        let .Tiled(n) = t.layout else { return .None }
+        if n > 10 { return .None }
+        if n == 10 { return .Some(Steps { x_bits: 0x32F, y_bits: 0xD0, block_step: 1024, row_step: (l.row_bytes + 127) / 128 * 1024 }) }
+        .Some(Steps { x_bits: 0x12F, y_bits: 0xD0 | ((1 << n) - 1) << 9, block_step: 512 << n, row_step: (l.row_bytes + 63) / 64 * (512 << n) })
+    }
+}
+
+/// Cells that a texture has pixels in, and those that are full of them, as far as they are in units that `span` touches.
+priv fn cells_of(t: Texture, span: Span) -> (Set<u64>, Set<u64>) needs { Tiling } fails { Error } {
+    let l = Tiling.places(t)?.levels[0]
+    let .Some(s) = Tiling.steps(t, l) else { fail bad("no formula") }
+    let (some, whole): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for y in 0..l.rows { for x in 0..l.row_bytes {
+        let block = (y >> ones(s.y_bits)).to_u64() * s.row_step.to_u64() + (x >> ones(s.x_bits)).to_u64() * s.block_step.to_u64()
+        let (to, from) = (0u64, (x, y))
+        for k in 0..32u32 {
+            if s.x_bits >> k & 1 == 1 {
+                to |= (from.0 & 1).to_u64() << k.to_u64()
+                from.0 >>= 1
+            } else if s.y_bits >> k & 1 == 1 {
+                to |= (from.1 & 1).to_u64() << k.to_u64()
+                from.1 >>= 1
+            }
+        }
+        let at = t.at + block + to
+        if at < span.at / 512 * 512 || at >= (span.end() + 511) / 512 * 512 { continue }
+        let _ = some.insert(at / 16)
+        if x % 16 == 15 { let _ = whole.insert(at / 16) }
+    } }
+    (some, whole)
+}
+
+test "units have the cells that a look at each byte finds" (seed: u64) {
+    provide { InUnits } {
+        let random = std.rand.seeded(seed)
+        let formats: [Format] = [.R8, .D16, .Rgba8, .Rgba16Float]
+        let t = Texture { at: 0x1_0000, format: formats[random.below(4)], width: 1 + random.below(90).to_u32(), height: 1 + random.below(90).to_u32(), layout: .Tiled(random.below(5).to_u32()) }
+        let span = Span { at: 0x1_0000 + random.below(40) * 0x100, bytes: 1 + random.below(0x6000) }
+        let (some, whole) = cells_of(t, span)?
+        let w = Looks { left: MOST_WORK }
+        let .Units(u) = units_of(t, Tiling.places(t)?, ImagePiece { level: 0, layer: 0 }, span, mut w) else { fail bad("no units") }
+        let (found, full): (u64, u64) = (0, 0)
+        for y in u.rows { for x in u.columns {
+            let at = y.at + x.at
+            assert at % 512 == 0
+            if at + 512 <= span.at || at >= span.end() { continue }
+            for k in 0..32u32 {
+                let cell = at / 16 + k.to_u64()
+                if (y.some & x.some) >> k & 1 == 1 {
+                    found += 1
+                    assert some.contains(cell)
+                }
+                if (y.whole & x.whole) >> k & 1 == 1 {
+                    full += 1
+                    assert whole.contains(cell)
+                }
+            }
+        } }
+        assert (found, full) == (some.len(), whole.len())
+        assert MOST_WORK - w.left >= u.rows.len() * u.columns.len()
+    }
+}
+
+/// What is found for a texture, and how much of the work it took.
+priv fn what_is(t: Texture, span: Span, left: u64) -> (str, u64) needs { Tiling } {
+    let w = Looks { left }
+    let found = match units_of(t, Places { levels: [t.level(0)], layer_bytes: 0 }, ImagePiece { level: 0, layer: 0 }, span, mut w) { .Units(_) => "units", .Unknown => "unknown", .TooMuch => "too much" }
+    (found, left - w.left)
+}
+
+test "what can't be looked at in units, or only with too much work, is said before any of it" {
+    provide { InUnits } {
+        let t = Texture { at: 0x1_0000, format: .Rgba8, width: 64, height: 64, layout: .Tiled(3) }
+        let all = Span { at: 0x1_0000, bytes: 0x4000 }
+        // 8 rows and 4 columns of units.
+        let needed = PIECE_WORK + (8 + LINE_WORK) * (4 + LINE_WORK)
+        assert what_is(t, all, needed) == ("units", needed)
+        assert what_is(t, all, needed - 1) == ("too much", PIECE_WORK)
+        assert what_is(t, all, PIECE_WORK - 1) == ("too much", 0)
+        // No formula, as for a volume, two for memory with other blocks, and a start between two units.
+        assert what_is(Texture { layout: .Tiled(11), ..t }, all, MOST_WORK) == ("unknown", PIECE_WORK)
+        assert what_is(Texture { layout: .Tiled(10), ..t }, all, MOST_WORK) == ("unknown", PIECE_WORK)
+        assert what_is(Texture { layout: .Linear(256), ..t }, all, MOST_WORK) == ("unknown", PIECE_WORK)
+        assert what_is(Texture { at: 0x1_0100, ..t }, all, MOST_WORK) == ("unknown", PIECE_WORK)
+        // One unit of a texture whose blocks are in rows of 4096: each row of blocks has 131072 units.
+        let wide = Texture { format: .Rgba32Float, width: 16384, height: 255, layout: .Tiled(5), ..t }
+        assert what_is(wide, Span { at: 0x1_0000, bytes: 512 }, MOST_WORK) == ("too much", PIECE_WORK)
+    }
+}

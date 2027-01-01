@@ -43,13 +43,13 @@ test "a wrong pixel is noticed" {
 }
 
 /// Commands that change one corner, or another area, of level `level`, so that the GPU has the newest contents.
-priv fn touch(t: gfx.Texture, level: u32, area: gfx.Area = gfx.Area { width: 3, height: 2 }, value: f32 = 0.25) -> Vec<gfx.Command> {
+priv fn touch(t: gfx.Texture, level: u32, area: gfx.Area = gfx.Area { width: 3, height: 2 }, values: [f32; 4] = [0.25, 0.25, 0.0, 0.0]) -> Vec<gfx.Command> {
     let s = gfx.Slice { texture: t, level }
     let depth = t.format is .D16 | .D32Float
     [
         if depth { .SetTargets { colors: [], depth: .Some(s) } } else { .SetTargets { colors: [s], depth: .None } }
         .SetScissor(area)
-        if depth { .ClearDepth { depth: .Some(value), stencil: .None } } else { .ClearColor { target: 0, value: [value.to_bits(), value.to_bits(), 0, 0] } }
+        if depth { .ClearDepth { depth: .Some(values[0]), stencil: .None } } else { .ClearColor { target: 0, value: [values[0].to_bits(), values[1].to_bits(), values[2].to_bits(), values[3].to_bits()] } }
     ]
 }
 
@@ -60,7 +60,7 @@ priv fn of(at: u64, format: gfx.Format, width: u32, height: u32, gobs: u32, leve
 /// Compares level `level` of a texture on the GPU with `memory`, apart from an area that was just drawn to, and puts that
 /// into `memory`. `host` is where the guest's memory is: as much as `memory`, and the same again for results.
 priv fn look_again(mut g: gfx.Gpu, host: u64, bytes: u64, mut memory: Vec<u8>, t: gfx.Texture, level: u32, area: gfx.Area, what: str) needs { gfx.Native, gfx.Tiling } fails { gfx.Error } {
-    let l = gfx.Tiling.places(t)?.levels[level]
+    let l = t.places()?.levels[level]
     let to = gfx.Pixels { at: BASE + bytes, stride: l.row_bytes }
     g.submit([.CopyFromTexture { from: gfx.Slice { texture: t, level }, area: gfx.Area { width: l.width, height: l.height }, to }])?
     g.wait_all()?
@@ -68,7 +68,7 @@ priv fn look_again(mut g: gfx.Gpu, host: u64, bytes: u64, mut memory: Vec<u8>, t
     let _ = gfx.C.copy_out(mut rows, host + bytes, l.packed_bytes())
     let start = t.at - BASE + l.offset
     let had: Vec<u8> = []
-    gfx.Tiling.untile(t, l, memory[start..start + l.bytes], mut had)
+    gfx.untile(t, l, memory[start..start + l.bytes], mut had)
     // Only the area is another.
     let texel = t.format.storage().bytes
     assert rows.len() == had.len()
@@ -77,36 +77,45 @@ priv fn look_again(mut g: gfx.Gpu, host: u64, bytes: u64, mut memory: Vec<u8>, t
         if x >= area.width.to_u64() * texel.to_u64() || y >= area.height.to_u64() { assert "$what: $x $y ${rows[n]}" == "$what: $x $y ${had[n]}" }
     }
     let part = memory[start..start + l.bytes].to_vec()
-    gfx.Tiling.tile(t, l, rows, mut part)
+    gfx.tile(t, l, rows, mut part)
     for n in 0..l.bytes { memory[start + n] = part[n] }
 }
 
-/// The bytes that `touch` leaves in each texel for a value of `n` 64ths, which is less than a quarter.
+/// What to clear a format with, one of 16 for a number below 16, so that Vulkan leaves no choice in how it is rounded: 0 or 1
+/// for what goes from 0 to 1, and 64ths for floats.
+priv fn exact(f: gfx.Format, n: u32) -> [f32; 4] {
+    match f {
+        .R8 | .Rg8 | .Rgba8 | .D16 => [(n & 1).to_f32(), (n >> 1 & 1).to_f32(), (n >> 2 & 1).to_f32(), (n >> 3 & 1).to_f32()]
+        _ => [n.to_f32() / 64.0, n.to_f32() / 64.0, 0.0, 0.0]
+    }
+}
+
+/// The bytes that this leaves in each texel.
 priv fn texel_of(f: gfx.Format, n: u32) -> Vec<u8> {
     let bits = (n.to_f32() / 64.0).to_bits()
     // Their exponents have other ranges, and these values need few bits.
-    let (half, short) = (((bits >> 13) - (112 << 10)).to_u16(), (bits >> 17) - (112 << 6))
-    let byte = ((n * 255 + 32) / 64).to_u8()
+    let (half, short) = if n == 0 { (0u16, 0u32) } else { (((bits >> 13) - (112 << 10)).to_u16(), (bits >> 17) - (112 << 6)) }
+    let full = [if n >> k & 1 == 1 { 255u8 } else { 0u8 } for k in 0..4u32]
     match f {
-        .R8 => [byte]
-        .Rg8 => [byte, byte]
-        .Rgba8 => [byte, byte, 0, 0]
+        .R8 => [full[0]]
+        .Rg8 => [full[0], full[1]]
+        .Rgba8 => full
+        .D16 => [full[0], full[0]]
         .R16Float => [half.to_u8(), (half >> 8).to_u8()]
         .Rgba16Float => [half.to_u8(), (half >> 8).to_u8(), half.to_u8(), (half >> 8).to_u8(), 0, 0, 0, 0]
-        .D16 => [((n * 65535 + 32) / 64).to_u8(), ((n * 65535 + 32) / 64 >> 8).to_u8()]
         _ => [((short | short << 11) >> k * 8).to_u8() for k in 0..4u32]
     }
 }
 
 /// What a clear leaves in memory.
 priv fn fill(mut memory: Vec<u8>, t: gfx.Texture, level: u32, area: gfx.Area, texel: [u8]) needs { gfx.Tiling } fails { gfx.Error } {
-    let l = gfx.Tiling.places(t)?.levels[level]
+    let l = t.places()?.levels[level]
     let start = t.at - BASE + l.offset
     let part = memory[start..start + l.bytes].to_vec()
     let rows: Vec<u8> = []
-    gfx.Tiling.untile(t, l, part, mut rows)
+    gfx.untile(t, l, part, mut rows)
     for y in 0..std.num.min(area.height, l.height).to_u64() { for x in 0..std.num.min(area.width, l.width).to_u64() * texel.len() { rows[y * l.row_bytes.to_u64() + x] = texel[x % texel.len()] } }
-    gfx.Tiling.tile(t, l, rows, mut part)
+    gfx.tile(t, l, rows, mut part)
     for n in 0..l.bytes { memory[start + n] = part[n] }
 }
 
@@ -194,7 +203,7 @@ test "a move leaves out images that newer ones hide, and only those" {
                     let last = n + 1 == cases[k].0.len()
                     if last { before = g.work() }
                     for level in 0..t.levels {
-                        g.submit(touch(t, level, if last { gfx.Area { width: 3, height: 2 } } else { whole }, (n + 1).to_f32() / 32.0))?
+                        g.submit(touch(t, level, if last { gfx.Area { width: 3, height: 2 } } else { whole }, [(n + 1).to_f32() / 32.0, (n + 1).to_f32() / 32.0, 0.0, 0.0]))?
                     }
                     for level in 0..t.levels { look_again(mut g, host, bytes, mut memory, t, level, if last { gfx.Area { width: 3, height: 2 } } else { whole }, "case $k, $round, $n")? }
                 }
@@ -218,19 +227,19 @@ test "what hides an image from one level of another says nothing about the other
         let memory: Vec<u8> = [(n % 0x3C).to_u8() for n in 0..bytes]
         let _ = gfx.C.copy_in(host, memory)
         // The second lies over the last one's second level.
-        let (under, over, last) = (of(0, .Rgba8, 128, 64, 3, 1), of(0x4000, .Rgba8, 32, 32, 2, 1), of(0, .R16Float, 128, 64, 3, 2))
+        let (under, over, last) = (of(0, .R11g11b10Float, 128, 64, 3, 1), of(0x4000, .R11g11b10Float, 32, 32, 2, 1), of(0, .R16Float, 128, 64, 3, 2))
         assert gfx.Tiling.places(last)?.levels[1].offset == 0x4000
         let hidden: Vec<u64> = []
         for (first, start) in [(whole, 2u32), (corner, 7)] {
             let value = start
             for t in [under, over] {
                 value += 1
-                g.submit(touch(t, 0, whole, value.to_f32() / 64.0))?
+                g.submit(touch(t, 0, whole, exact(t.format, value)))?
                 fill(mut memory, t, 0, whole, texel_of(t.format, value))?
             }
             let before = g.work()
             for (level, area) in [(0u32, first), (1, corner)] {
-                g.submit(touch(last, level, area, 0.1875))?
+                g.submit(touch(last, level, area, exact(last.format, 12)))?
                 fill(mut memory, last, level, area, texel_of(last.format, 12))?
             }
             for level in 0..2u32 { look_again(mut g, host, bytes, mut memory, last, level, gfx.Area { width: 0, height: 0 }, "$value")? }
@@ -260,15 +269,18 @@ test "random images over each other leave what the newest had at each byte" (see
             if random.below(3) > 0 { width = (width + 31) / 32 * 32 }
             if random.below(3) > 0 { height = (height + 31) / 32 * 32 }
             let at = random.below(8) * [0u64, 0x200, 0x400, 0x1000][random.below(4)]
-            let t = of(at, formats[random.below(7)], width, height, random.below(5).to_u32(), 1 + random.below(3).to_u32())
-            if width > 1 && height > 1 && at + gfx.Tiling.places(t)?.layer_bytes <= bytes && !some.contains(t) { some.push(t) }
+            let levels = std.num.min(1 + random.below(3).to_u32(), 32 - std.num.max(width, height).leading_zeros())
+            let t = of(at, formats[random.below(7)], width, height, random.below(5).to_u32(), levels)
+            // Some without blocks, which nothing can be said about.
+            if random.below(6) == 0 { t = gfx.Texture { at: t.at + random.below(4) * 64, levels: 1, layout: .Linear((t.level(0).row_bytes + 63) / 64 * 64 + random.below(2).to_u32() * 64), ..t } }
+            if width > 1 && height > 1 && t.at - BASE + t.places()?.layer_bytes <= bytes && !some.contains(t) { some.push(t) }
         }
         for n in 0..24u32 {
             let t = some[random.below(some.len())]
             let level = random.below(t.levels.to_u64()).to_u32()
             let area = if random.below(2) == 0 { gfx.Area { width: 4096, height: 4096 } } else { gfx.Area { width: 1 + random.below(40).to_u32(), height: 1 + random.below(40).to_u32() } }
-            let value = 1 + random.below(15).to_u32()
-            g.submit(touch(t, level, area, value.to_f32() / 64.0))?
+            let value = random.below(16).to_u32()
+            g.submit(touch(t, level, area, exact(t.format, value)))?
             fill(mut memory, t, level, area, texel_of(t.format, value))?
             if random.below(3) == 0 { look_again(mut g, host, bytes, mut memory, t, level, gfx.Area { width: 0, height: 0 }, "$seed, $n")? }
         }
@@ -279,5 +291,59 @@ test "random images over each other leave what the newest had at each byte" (see
         for n in 0..bytes { assert "$seed, $n: ${end[n]}" == "$seed, $n: ${memory[n]}" }
         assert g.close_and_listen() == ""
         gfx.C.free(host)
+    } }
+}
+
+test "a move that can't be looked through, or only with too much work, reads all its sources" {
+    provide { gfx.C, std.Unsafe } { provide { vk.Calls, gfx.WatchCalls, textures.BlockLinear } {
+        let whole = gfx.Area { width: 4096, height: 4096 }
+        let linear = gfx.Texture { layout: .Linear(256), ..of(0, .R16Float, 128, 64, 0, 1) }
+        // Each is shorter than the one before, and hides that from the last one. None has the last 16 bytes of its rows, so
+        // a look for what is open there goes through all of them.
+        let large = [of(0, .R8, 2032, 1024 + 64 * (14 - n), 3, 1) for n in 0..14u32]
+        let all = of(0, .Rgba8, 512, 1024, 3, 1)
+        let tall = of(0, .R11g11b10Float, 64, 128, 3, 1)
+        // What is drawn to, the last of which takes over the others, in how much memory, and how many it doesn't read.
+        let cases: [(Vec<gfx.Texture>, u64, u64)] = [
+            ([tall, of(0, .R16Float, 128, 64, 3, 1), of(0, .Rgba8, 64, 64, 3, 1)], 0x8000, 1)
+            // The newest has no blocks, so nobody knows what it hides.
+            ([tall, linear, of(0, .Rgba8, 64, 64, 3, 1)], 0x8000, 0)
+            // Nor what hides something from the last one.
+            ([tall, of(0, .Rgba8, 64, 64, 3, 1), linear], 0x8000, 0)
+            ([tall, of(0, .Rgba8, 64, 64, 3, 1), gfx.Texture { at: BASE + 0x40, height: 63, ..linear }], 0x8000, 0)
+            // 9 are little enough work, and 14 aren't.
+            ([if n < 9 { large[n + 5].clone() } else { all.clone() } for n in 0..10u64], 0x40_0000, 8)
+            ([if n < 14 { large[n].clone() } else { all.clone() } for n in 0..15u64], 0x40_0000, 0)
+        ]
+        let (found, wanted): (Vec<str>, Vec<str>) = ([], [])
+        for k in 0..cases.len() {
+            let bytes = cases[k].1
+            let g = gfx.Gpu.open(gfx.Options { validate: true })?
+            let host = gfx.C.calloc(bytes * 2, 1)
+            g.add_memory(gfx.Memory { span: gfx.Span { at: BASE, bytes: bytes * 2 }, host })?
+            let memory: Vec<u8> = [((n * 7 + n / 61 + k) % 0x3C).to_u8() for n in 0..bytes]
+            let _ = gfx.C.copy_in(host, memory)
+            let before = g.work()
+            for n in 0..cases[k].0.len() {
+                let t = cases[k].0[n]
+                let last = n + 1 == cases[k].0.len()
+                let area = if last { gfx.Area { width: 3, height: 2 } } else { whole }
+                if last { before = g.work() }
+                g.submit(touch(t, 0, area, exact(t.format, n.to_u32() + 1)))?
+                fill(mut memory, t, 0, area, texel_of(t.format, n.to_u32() + 1))?
+            }
+            let did = g.work().since(before)
+            g.submit([.CopyBuffer { from: gfx.Span { at: BASE, bytes }, to: BASE + bytes }])?
+            g.wait_all()?
+            let end = Vec.zeroed_u8(bytes)
+            let _ = gfx.C.copy_out(mut end, host + bytes, bytes)
+            let wrong: u64 = 0
+            for n in 0..bytes { if end[n] != memory[n] { wrong += 1 } }
+            found.push("$k: ${did.hidden} ${did.moved > 0} $wrong")
+            wanted.push("$k: ${cases[k].2} true 0")
+            assert g.close_and_listen() == ""
+            gfx.C.free(host)
+        }
+        assert std.text.join(found, ", ") == std.text.join(wanted, ", ")
     } }
 }

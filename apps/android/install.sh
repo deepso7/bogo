@@ -52,7 +52,10 @@ if [ "$1" = --report ]; then
     exec python3 "$root/apps/android/install.py" "$@"
 fi
 mkdir -p "$WORK"
-[ -n "${APK:-}" ] || build_app
+if [ -z "${APK:-}" ]; then
+    build_app
+    [ "$failures" = 0 ] || stop "the app that was built isn't right, so it isn't installed"
+fi
 python3 "$root/apps/android/install.py" --make-way "$@"
 install_app "${APK:-$WORK/bogo.apk}"
 exec python3 "$root/apps/android/install.py" --install "$@"

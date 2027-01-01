@@ -91,7 +91,8 @@ pack() {
 
 # What must be passed on with the app: our licence, those of others, and the ones that came with Blood.
 put_notices() {
-    of_blood=${BLOOD_FOLDER:-$(dirname "$(readlink -f "$(command -v "$BLOOD")")")}
+    # Looked for from the same folder as in `build`.
+    of_blood=${BLOOD_FOLDER:-$(cd "$root" && dirname "$(readlink -f "$(command -v "$BLOOD")")")}
     rm -rf "$WORK/assets" && mkdir -p "$WORK/assets/notices/blood"
     cp "$root/LICENSE" "$root/NOTICE" "$WORK/assets/notices"
     cp "$of_blood/LICENSE" "$of_blood/THIRD-PARTY-NOTICES.md" "$of_blood/UNICODE-LICENSE.txt" "$WORK/assets/notices/blood"

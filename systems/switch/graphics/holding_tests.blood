@@ -1,0 +1,114 @@
+/// A drawing thread whose GPU a test can hold back, for tests of what a program may do while the GPU still works. How
+/// long a real one takes depends on the machine and on what else that does.
+namespace switch.graphics
+
+/// What the threads here know: the graphics, where `gfx.hold` finds its things, whether `waits` let go yet, and whether
+/// its call came back.
+@repr(C) @derive(Copy)
+priv struct Holding { system: u64, holder: u64 = 0, let_go: u64 = 0, back: u64 = 0 }
+
+/// The address of a `Holding`.
+@derive(Copy)
+pub struct Holder { at: u64 }
+
+pub shareable extern service HoldingEntry {
+    @c_symbol("bogo_graphics_test_draw") fn draw() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bogo_graphics_test_let_go") fn let_go() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+/// Like `render`, but the GPU can be held, and only an early copy ends a submission before its list ends.
+@c_fn("bogo_graphics_test_draw")
+priv fn draw_holdable(at: u64) -> u64 {
+    provide { host.C, host.Entry, gfx.C, std.Unsafe } { provide { host.Call, vk.Calls, gfx.WatchCalls, gfx.Trouble, textures.BlockLinear, std.sys.Host } {
+        let g = graphics_at(host.at<Holding>(at).read().system)
+        let r = Renderer.new(g)
+        r.open()
+        let state = STATE_FAILED
+        if !r.gpu.is_empty() && (try r.gpu[0].make_holdable()) is .Ok(holder) {
+            r.gpu[0].be_patient()
+            host.at<Holding>(at).write(Holding { holder, ..host.at<Holding>(at).read() })
+            state = STATE_READY
+        }
+        let _ = change(g, { s => Shared { state, ..s } })
+        let _ = host.C.cond_broadcast(g.progress)
+        if state != STATE_READY { return 1 }
+        while shared_of(g).quit == 0 {
+            if take_job(g, !r.waiting.is_empty()) is .Some(j) { r.run(j) }
+            r.pass_fences()
+            if shared_of(g).last_word == LAST_WORD_ASKED {
+                r.say_rest()
+                let _ = change(g, { s => Shared { last_word: LAST_WORD_SAID, ..s } })
+                let _ = host.C.cond_broadcast(g.progress)
+            }
+        }
+        for old in move std.mem.take(mut r.gpu) {
+            let _ = try old.end_holding(host.at<Holding>(at).read().holder)
+            old.close()
+        }
+        let _ = change(g, { s => Shared { state: STATE_ENDED, ..s } })
+        let _ = host.C.cond_broadcast(g.progress)
+    } }
+    0
+}
+
+pub fn new_holder() -> Holder needs { host.C } fails { host.Error } { Holder { at: host.allocate(std.mem.size_of<Holding>())? } }
+
+/// Starts the graphics of `s` with that thread. Whoever starts them later finds them started.
+pub fn Holder.start_drawing(holder: Holder, s: System, h: host.Host) needs { host.C, std.Unsafe, Entry, HoldingEntry } {
+    let (g, at) = (graphics_at(s.address), holder.at)
+    host.at<Holding>(at).write(Holding { system: s.address })
+    host.at<host.Host>(g.host).write(h)
+    let _ = change(g, { now => Shared { state: STATE_OPENING, ..now } })
+    let id: u64 = 0
+    assert host.C.pthread_create(mut id, 0, HoldingEntry.draw(), at) == 0 && host.C.pthread_create(mut id, 0, Entry.prepare(), s.address) == 0
+    assert start(g, s.address, h)
+}
+
+/// Holds the GPU before the submission after `after` others. It must have nothing to do.
+pub fn Holder.hold(h: Holder, after: u64) needs { std.Unsafe, gfx.Trouble } {
+    gfx.hold(host.at<Holding>(h.at).read().holder, after)
+}
+
+/// Waits until the GPU is held and all that the program sent is on its way to it.
+pub fn Holder.wait_until_held(h: Holder) needs { host.C, std.Unsafe } {
+    let start = host.monotonic()
+    loop {
+        let s = shared_of(graphics_at(host.at<Holding>(h.at).read().system))
+        if gfx.has_held(host.at<Holding>(h.at).read().holder) && s.jobs_taken == s.jobs_added { break }
+        assert host.monotonic() - start < 20_000_000_000
+        let _ = host.C.nanosleep(host.timespec(1_000_000), 0)
+    }
+}
+
+pub fn Holder.release(h: Holder) needs { std.Unsafe, gfx.Trouble } { gfx.release(host.at<Holding>(h.at).read().holder) }
+
+@c_fn("bogo_graphics_test_let_go")
+priv fn let_go(at: u64) -> u64 {
+    provide { host.C, std.Unsafe } { provide { gfx.Trouble } {
+        let start = host.monotonic()
+        while host.monotonic() - start < 20_000_000_000 && host.at<Holding>(at).read().back == 0 {
+            let s = shared_of(graphics_at(host.at<Holding>(at).read().system))
+            if s.blocked.any({ n => n > 0 }) || s.last_word == LAST_WORD_ASKED { break }
+            let _ = host.C.nanosleep(host.timespec(1_000_000), 0)
+        }
+        // For what waits, but not for the end of the GPU's work.
+        let _ = host.C.nanosleep(host.timespec(50_000_000), 0)
+        // First, so that whoever comes back because of it finds it said.
+        host.at<Holding>(at).write(Holding { let_go: 1, ..host.at<Holding>(at).read() })
+        Holder { at }.release()
+    } }
+    0
+}
+
+/// Whether `call` only comes back once the GPU, which is held, was let go. That happens after the call began to wait.
+pub fn Holder.waits(h: Holder, call: () -> ()) -> bool needs { host.C, std.Unsafe, HoldingEntry } {
+    h.wait_until_held()
+    host.at<Holding>(h.at).write(Holding { let_go: 0, back: 0, ..host.at<Holding>(h.at).read() })
+    let id: u64 = 0
+    assert host.C.pthread_create(mut id, 0, HoldingEntry.let_go(), h.at) == 0
+    call()
+    let waited = host.at<Holding>(h.at).read().let_go == 1
+    host.at<Holding>(h.at).write(Holding { back: 1, ..host.at<Holding>(h.at).read() })
+    let _ = host.C.pthread_join(id, 0)
+    waited
+}

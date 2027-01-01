@@ -201,6 +201,7 @@ priv fn Gpu.refresh_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { 
     }
     let parts: Vec<(u64, vk.BufferCopy)> = []
     for c in changes {
+        g.leave_written_over(k, Span { at: start + c.at, bytes: c.bytes })
         g.work.buffers += c.bytes
         let place = g.stream(c.bytes, 4)?
         let _ = C.copy(g.buffers[k].shadow + c.at, host + c.at, c.bytes)
@@ -274,23 +275,83 @@ fn Gpu.fetch_buffers(mut g: Gpu, span: Span) needs { Native, Tiling } fails { Er
     }
 }
 
+/// `return_buffers` with the memory that is there, if there is no more: in small parts, and the GPU is done with some before the
+/// next. Answers whether all of it is on its way.
+fn Gpu.return_in_parts(mut g: Gpu) -> bool needs { Native, Tiling } fails { Error } {
+    for k in g.writers {
+        let parts: Vec<Span> = []
+        for w in g.buffers[k].written {
+            let at = w.at
+            while at < w.end() {
+                parts.push(Span { at, bytes: std.num.min(PART_BYTES, w.end() - at) })
+                at += PART_BYTES
+            }
+        }
+        g.buffers[k].written = parts
+    }
+    // Each submission has memory of its own, or none.
+    let (left, tries) = (g.parts_left(), 0u64)
+    while tries < g.slots.len() {
+        g.flush()?
+        g.finish(g.submission - 1)?
+        let returned = try g.return_buffers()
+        if returned is .Ok(_) { return true }
+        if returned is .Err(e) && g.d.lost { fail e.clone() }
+        let now = g.parts_left()
+        tries = if now < left { 0 } else { tries + 1 }
+        left = now
+    }
+    false
+}
+
+priv const PART_BYTES: u64 = 0x1_0000
+
+priv fn Gpu.parts_left(g: Gpu) -> u64 {
+    let n: u64 = 0
+    for k in g.writers { n += g.buffers[k].written.len() }
+    n
+}
+
 priv fn Gpu.fetch_buffer(mut g: Gpu, k: u64) needs { Native, Tiling } fails { Error } {
     // As in `settle_images`. They may fetch this one too.
     g.do_clears()?
     let written = std.mem.take(mut g.buffers[k].written)
     if written.len() == 0 { return }
     g.writers = [w for w in g.writers if w != k]
-    g.leave_pass()?
-    for span in written {
-        g.put_in_order([Access { span, ..COPY_READS }])?
-        let place = g.stream(span.bytes, 4)?
-        let (handle, at) = g.place_of(k, span)
-        let part = g.d.scratch.put(vk.BufferCopy { src_offset: at, dst_offset: place.offset, size: span.bytes })
-        g.d.f.cmd_copy_buffer(g.commands(), handle, place.buffer, 1, part)
-        g.expect(Landing { span, what: .Written { from: place.mapped, buffer: k } })
+    let next: u64 = 0
+    let copied = try {
+        g.leave_pass()?
+        while next < written.len() {
+            g.fetch_part(k, written[next])?
+            next += 1
+        }
+    }
+    if copied is .Err(e) {
+        // They stay for the next signal.
+        if !g.d.lost {
+            g.still_written(k, written[next..])
+            g.buffers[k].used = g.submission
+            g.show_host(g.commands())
+        }
+        fail e.clone()
     }
     g.buffers[k].used = g.submission
     g.show_host(g.commands())
+}
+
+priv fn Gpu.fetch_part(mut g: Gpu, k: u64, span: Span) needs { Native, Tiling } fails { Error } {
+    g.put_in_order([Access { span, ..COPY_READS }])?
+    let place = g.stream(span.bytes, 4)?
+    let (handle, at) = g.place_of(k, span)
+    let part = g.d.scratch.put(vk.BufferCopy { src_offset: at, dst_offset: place.offset, size: span.bytes })
+    g.d.f.cmd_copy_buffer(g.commands(), handle, place.buffer, 1, part)
+    g.expect(Landing { span, what: .Written { from: place.mapped, buffer: k } })
+}
+
+priv fn Gpu.still_written(mut g: Gpu, k: u64, spans: [Span]) {
+    for s in spans { g.buffers[k].written.push(s) }
+    if !g.writers.contains(k) { g.writers.push(k) }
+    g.moment += 1
 }
 
 /// Puts what shaders changed in guest memory, and leaves the rest as the guest has it.

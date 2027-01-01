@@ -80,11 +80,13 @@ tests/homebrew/doom.sh SERIAL FOLDER
 ### Tests
 
 ```sh
-blood test --release
+BOGO_NEED_VALIDATION=1 LAYER=FOLDER tests/units.sh
 tests/run.sh
 ```
 
-`blood test --release` runs the 360 unit tests. `tests/run.sh` runs tests for qemu, the adb shell, and the app.
+`tests/units.sh` runs the unit tests with `blood test --release` and says whether Vulkan's validation layer watches them. Without it nobody notices mistakes in the use of Vulkan or things left behind, and with `BOGO_NEED_VALIDATION=1` that is a failure. The layer is in Debian's `vulkan-validationlayers`. `LAYER` is the folder with `VkLayer_khronos_validation.json`, and isn't needed if the package is installed.
+
+`tests/run.sh` runs tests for qemu, the adb shell, and the app. In qemu it needs the layer whenever `VULKAN` is set.
 
 ## Layout
 

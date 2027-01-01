@@ -7,13 +7,16 @@
 /// back.
 ///
 /// So that only happens when it gains something. A GPU that had nothing to do isn't enough for that: with a light
-/// scene it's done early, and nobody waits. The program must also miss its own pace, for several pictures in a row.
+/// scene it's done early, and nobody waits. The program must also miss its own pace, for most of its pictures.
 namespace gfx
 
 /// How often one picture may pay for it.
-priv const MOST_CUTS: u32 = 2
-/// How many pictures in a row must be late. One that is late alone had another reason.
+priv const MOST_CUTS: u32 = 3
+/// How many pictures must be late, as one that is late alone had another reason. One in time takes back `IN_TIME`. In a
+/// scene that is always late, one that happens to be in time then changes nothing.
 const LATE_PICTURES: u32 = 4
+priv const IN_TIME: u32 = 3
+const MOST_LATE: u32 = 8
 /// How long to have recorded since something was sent, as the cut itself costs the GPU some 0.6 ms on a phone.
 priv const PART_NS: u64 = 1_500_000
 /// How many draws must still come in the pass. It's about as long again until those are recorded.
@@ -26,13 +29,16 @@ struct Cuts {
     /// Cuts the picture had so far, and draws since somebody looked.
     made: u32 = 0
     draws: u64 = 0
-    /// How long a picture may take, or 0 if nobody said, how many in a row took longer, and when the last one was shown.
+    /// How long a picture may take, or 0 if nobody said, how many more took longer, and when the last one was shown.
     pace: u64 = 0
     late: u32 = 0
     shown: u64 = 0
     /// `PART_NS` except in tests. Those can also have cuts before every so many draws, whatever the GPU does.
     part: u64 = PART_NS
     every: u64 = 0
+    /// What `goes_on_for` found: up to which command of the list it knows, and the last one that has enough draws after it.
+    known_until: u64 = 0
+    enough_until: u64 = 0
 }
 
 /// Says how long the program wants each picture to take. Without that, no pass is cut.
@@ -43,15 +49,23 @@ fn Gpu.next_picture(mut g: Gpu) needs { Native } { g.cuts.show(g.now()) }
 
 fn Cuts.show(mut c: Cuts, now: u64) {
     let took = now - c.shown
-    c.late = if c.pace > 0 && c.shown > 0 && took > c.pace + c.pace / 8 { std.num.min(c.late + 1, LATE_PICTURES) } else { 0 }
+    c.late = if c.pace > 0 && c.shown > 0 && took > c.pace + c.pace / 8 { std.num.min(c.late + 1, MOST_LATE) } else { c.late - std.num.min(c.late, IN_TIME) }
     c.shown = now
     c.made = 0
 }
 
 /// Whether the open pass has the same picture in the end if it's closed and opened again. One with several samples, or
 /// whose shaders read a target, would too, but the one costs much more, and the other depends on how images are laid out.
-/// Where targets share memory, which one is the newest could change.
-fn State.can_go_on(s: State) -> bool { s.drawing && s.samples() == 1 && s.shared.is_empty() && s.hidden == 0 }
+/// Where targets share memory, which one is the newest could change. Not if it's one image that is bound twice: programs
+/// do that in their longest passes.
+fn State.can_go_on(s: State) -> bool {
+    if !s.drawing || s.samples() != 1 || !s.shared.is_empty() { return false }
+    for k in 0..s.colors.len() {
+        if !s.hides(k) { continue }
+        for n in 0..s.colors.len() { if (s.clashes[k] >> n.to_u32()) & 1 != 0 && !s.colors[n].is_same_place(s.colors[k]) { return false } }
+    }
+    true
+}
 
 /// Call this before a command. If it's a draw in a long pass and the GPU has run out of work, it gets what there is.
 fn Gpu.cut_pass(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
@@ -61,7 +75,8 @@ fn Gpu.cut_pass(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails 
         if g.cuts.draws % g.cuts.every != 0 { return }
     } else {
         if g.cuts.late < LATE_PICTURES || g.cuts.made >= MOST_CUTS || g.cuts.draws % DRAWS_APART != 0 { return }
-        if g.now() - g.started < g.cuts.part || g.is_busy() || !g.goes_on_for(commands, DRAWS_LEFT) { return }
+        // The cheapest first. Nothing is asked of a pass that can't be cut, or is nearly over.
+        if !g.state.can_go_on() || g.now() - g.started < g.cuts.part || !g.goes_on_for(commands) || g.is_busy() { return }
     }
     if !g.state.can_go_on() { return }
     g.cuts.made += 1
@@ -75,16 +90,22 @@ priv fn Gpu.is_busy(g: Gpu) -> bool needs { Native } {
     false
 }
 
-/// Whether so many draws come before something that ends the pass anyway.
-priv fn Gpu.goes_on_for(g: Gpu, commands: [Command], count: u64) -> bool {
-    let left = count
-    for k in g.at..commands.len() {
-        if commands[k].draws() {
-            left -= 1
-            if left == 0 { return true }
-        } else if commands[k].ends_pass(g.state) { return false }
+/// Whether `DRAWS_LEFT` draws come before something that ends the pass anyway. Each command is looked at once.
+priv fn Gpu.goes_on_for(mut g: Gpu, commands: [Command]) -> bool {
+    if g.at >= g.cuts.known_until {
+        let end = g.at
+        while end < commands.len() && !commands[end].ends_pass(g.state) { end += 1 }
+        g.cuts.known_until = end
+        g.cuts.enough_until = 0
+        let (left, k) = (DRAWS_LEFT, end)
+        while k > g.at && left > 0 {
+            k -= 1
+            if commands[k].draws() { left -= 1 }
+        }
+        // Commands count from 0, and this one is a draw.
+        if left == 0 { g.cuts.enough_until = k + 1 }
     }
-    false
+    g.at < g.cuts.enough_until
 }
 
 priv fn Command.draws(c: Command) -> bool { c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } }

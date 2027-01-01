@@ -66,7 +66,7 @@ With `"write_watch": "on"` the host finds out which of the memory that graphics 
 
 With `"early_fences": "on"` a program that waits for the GPU goes on as soon as what shaders wrote to buffers is in memory, while the GPU still draws the rest of the picture. With `"check"` everything is copied a second time at the end, and the report says how many bytes had changed. It is `"off"` unless the settings say otherwise.
 
-With `"cut_passes": true` the GPU starts on a long pass while the rest of it is still recorded, at most twice for each picture, and only if it has nothing else to do and the last four pictures took longer than the program wants. The picture stays the same. It is `false` unless the settings say otherwise.
+With `"cut_passes": true` the GPU starts on a long pass while the rest of it is still recorded, at most three times for each picture, and only if it has nothing else to do and most of the last pictures took longer than the program wants. The picture stays the same. It is `false` unless the settings say otherwise.
 
 With `"handheld": true` a program hears that the console is in somebody's hands instead of on a television, and many draw fewer pixels then: 1280 by 720 instead of 1920 by 1080. It can use the touch screen then, too. See "Docked or handheld" in `systems/switch/sdk`.
 

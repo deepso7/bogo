@@ -83,8 +83,18 @@ test "passes whose targets share memory or are read aren't cut" {
     fine.drawing = true
     fine.colors = [Slice { texture: target() }]
     assert fine.can_go_on()
-    fine.hidden = 1
-    assert !fine.can_go_on()
+    // One image twice, also as sRGB, has nothing that could be newer. The same memory as something else has.
+    let one = Slice { texture: target() }
+    for (other, goes_on) in [(one, true), (Slice { texture: target(TARGET, .Rgba8Srgb) }, true), (Slice { texture: target(TARGET, .R32Float) }, false)] {
+        fine.colors = [one, other]
+        fine.clashes = [2, 1, 0, 0, 0, 0, 0, 0]
+        for hidden in [1u32, 2] {
+            fine.hidden = hidden
+            assert (hidden, fine.can_go_on()) == (hidden, goes_on)
+        }
+    }
+    fine.colors = [one]
+    fine.clashes = [0; 8]
     fine.hidden = 0
     fine.shared = [(0, DEPTH_READ)]
     assert !fine.can_go_on()
@@ -93,19 +103,19 @@ test "passes whose targets share memory or are read aren't cut" {
     assert !fine.can_go_on()
 }
 
-test "pictures are late if several in a row take longer than the program wants" {
+test "pictures are late if most of them take longer than the program wants" {
     let c = Cuts { on: true, pace: 32 }
     let at: u64 = 1000
     let late: Vec<u32> = []
-    // One just in time, three late, one in time, and four late.
-    for took in [0u64, 36, 37, 40, 99, 32, 37, 37, 37, 37, 37, 36] {
+    // One just in time, three late, one in time, many late, one in time alone, and then three.
+    for took in [0u64, 36, 37, 40, 99, 32, 37, 37, 37, 37, 37, 37, 37, 37, 37, 36, 37, 36, 36, 36] {
         at += took
         c.made = 2
         c.show(at)
         assert c.made == 0
         late.push(c.late)
     }
-    assert late == [0, 0, 1, 2, 3, 0, 1, 2, 3, 4, 4, 0]
+    assert late == [0, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 5, 6, 3, 0, 0]
     let never = Cuts { on: true }
     for k in 1..9u64 { never.show(k * 1_000_000_000) }
     assert never.late == 0
@@ -145,12 +155,16 @@ test "a pass is only cut for a GPU with nothing to do, when pictures are late an
         assert cuts_of(mut b, flat, [200, 200, 200])? == 0
         b.g.cuts.draws = 0
         assert cuts_of(mut b, flat, [272])? == 1
-        // Never more than two for a picture, however long it is.
+        // What was found for one pass says nothing about the next.
+        b.g.cuts.draws = 0
+        b.g.cuts.made = 0
+        assert cuts_of(mut b, flat, [200, 300])? == 1
+        // Never more than three for a picture, however long it is.
         b.g.cuts.made = 0
         let many = cuts_of(mut b, flat, [3000, 3000])? + cuts_of(mut b, flat, [3000])? + cuts_of(mut b, flat, [3000])?
-        assert many == 2
+        assert many == 3
         b.g.submit([.Present(Slice { texture: target() })])?
-        assert b.g.cuts.made == 0 && b.g.cuts.late == 0
+        assert b.g.cuts.made == 0 && b.g.cuts.late == 1
         // Too little was recorded.
         b.g.cuts.late = LATE_PICTURES
         b.g.cuts.part = 30_000_000_000
@@ -185,6 +199,7 @@ priv fn random_lists(mut d: Dice, programs: [u32; 3]) -> Vec<Vec<Command>> {
     let depth = Slice { texture: target(DEPTH_TARGET, .D32FloatS8) }
     // The same memory as the first, which can't be in a pass with it.
     let same = Slice { texture: target(TARGET, .R32Float) }
+    let twin = Slice { texture: target(TARGET, .Rgba8Srgb) }
     let out: Vec<Vec<Command>> = []
     let counting = false
     for n in 0..4u64 {
@@ -197,7 +212,7 @@ priv fn random_lists(mut d: Dice, programs: [u32; 3]) -> Vec<Vec<Command>> {
             match d.roll(if k == 0 { 1 } else { 30 }) {
                 0 => {
                     deep = d.roll(3) > 0
-                    let colors: Vec<Slice> = match d.roll(8) { 0 => [one, same], 1 | 2 => [one, two], 3 => [two], _ => [one] }
+                    let colors: Vec<Slice> = match d.roll(10) { 0 => [one, same], 1 | 2 => [one, two], 3 => [two], 4 => [one, one, two], 5 => [twin, two, one], _ => [one] }
                     list.push(.SetTargets { colors, depth: if deep { .Some(depth) } else { .None } })
                     if d.roll(2) == 0 { add(mut list, [.SetScissor(whole()), .ClearColor { target: 0, value: color(b, 0.5, 0.25, 1.0) }]) }
                 }
@@ -271,6 +286,44 @@ test "random draws give the same wherever their passes are cut" (seed: u64) {
             let first = [k for k in 0..got.0.len() if got.0[k] != want.0[k]]
             assert "$every: ${first.len()} bytes differ, ${if first.len() > 0 { first[0] } else { 0 }}, ${got.1}" == "$every: 0 bytes differ, 0, ${want.1}"
             assert got.2 > 0 || every > 1
+        }
+    } }
+}
+
+/// Draws that write one image by two numbers in turn, as itself and as sRGB, with clears by both and one of another target.
+priv fn by_two_numbers(every: u64) -> (Vec<u8>, Vec<u8>, u64) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open(Options { cut_passes: every > 0 })?
+    b.g.be_patient()
+    b.g.cuts.every = every
+    let p = b.g.add_program(plain_vertex(), .Some(two_colors_fragment()))?
+    b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.75, 0.0, 0.25, 0.5]))
+    let (one, twin, two) = (Slice { texture: target() }, Slice { texture: target(TARGET, .Rgba8Srgb) }, Slice { texture: target(OTHER_TARGET) })
+    let commands = setup(target(), p, 192)
+    for colors in [[one, one, two], [one, twin, two], [two, one, two]] {
+        add(mut commands, [.SetTargets { colors: colors.to_vec(), depth: .None }, .SetScissor(whole()), .ClearColor { target: 1, value: color(0.0, 0.5, 0.0, 1.0) }])
+        for k in 0..12u32 {
+            let adds = Blend { on: k % 3 > 0, source: .SourceAlpha, target: .One, target_alpha: .One }
+            let off = Blend { write_mask: 0 }
+            let only: [Blend; 2] = if k % 2 == 0 { [adds, off] } else { [off, adds] }
+            add(mut commands, [.SetBlend { targets: only.to_vec(), constant: [0.0; 4] }, .SetScissor(Area { x: k * 2, width: 8, height: 32 - k * 2 }), draw(0, 6), draw(0, 6)])
+            if k == 7 { add(mut commands, [.SetScissor(Area { y: 20, width: 32, height: 2 }), .ClearColor { target: 0, value: color(0.25, 0.0, 1.0, 1.0) }]) }
+        }
+    }
+    b.g.submit(commands)?
+    let (first, second) = (b.g.read(one)?, b.g.read(two)?)
+    assert b.g.take_skipped().is_empty()
+    let cuts = b.g.work().cuts
+    b.close()?
+    (first, second, cuts)
+}
+
+test "a pass that has one image twice is cut and stays the same" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let want = by_two_numbers(0)?
+        assert want.2 == 0
+        for every in [1u64, 2, 5] {
+            let got = by_two_numbers(every)?
+            assert (every, got.0 == want.0, got.1 == want.1, got.2 > 8) == (every, true, true, true)
         }
     } }
 }

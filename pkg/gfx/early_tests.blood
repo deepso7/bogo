@@ -117,6 +117,72 @@ test "a check finds a write that nobody told of" {
     } }
 }
 
+test "a check compares early copies whose slot is used again" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        // Before the signal is recorded, and after it while the second copy is still on its way.
+        for (before, after) in [(20u64, 0u64), (2, 10), (2, 30)] {
+            let e = EarlyBench.open(.Check)?
+            e.b.g.round += 1
+            e.b.g.begin()?
+            for c in e.sum(SOURCE, COPY) { e.b.g.run(c)? }
+            e.b.g.return_early()?
+            // A write that nobody told of.
+            let (from, to) = (Span { at: SOURCE, bytes: 8 }, Span { at: COPY, bytes: 8 })
+            e.b.g.put_in_order([Access { span: from, ..COPY_READS }, Access { span: to, ..COPY_WRITES }])?
+            let ((source, start), (handle, at)) = (e.b.g.place_of(e.b.g.ready_buffer(from)?, from), e.b.g.place_of(e.b.g.ready_buffer(to)?, to))
+            e.b.g.d.f.cmd_copy_buffer(e.b.g.commands(), source, handle, 1, e.b.g.d.scratch.put(vk.BufferCopy { src_offset: start, dst_offset: at, size: 8 }))
+            for _ in 0..before { e.b.g.overwrite_stream()? }
+            e.b.g.run(.Signal(1))?
+            for _ in 0..after { e.b.g.overwrite_stream()? }
+            e.b.g.end()?
+            e.b.g.wait_all()?
+            let w = e.b.g.work()
+            assert "$before, $after: ${w.parts_checked} ${w.rechecked} ${w.too_early} ${w.unchecked[GONE]} ${e.b.g.aside.len()}" == "$before, $after: 1 16 2 0 0"
+            e.b.close()?
+        }
+    } }
+}
+
+test "what a check sets aside has a limit, and is given back" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let e = EarlyBench.open(.Check)?
+        e.b.g.aside_room = 16
+        let list = joined([e.sum(SOURCE, COPY), e.sum(SOURCE, RESULT), e.picture()])
+        e.b.g.submit(list)?
+        e.b.g.round += 1
+        e.b.g.begin()?
+        for c in joined([e.sum(SOURCE, COPY), e.sum(SOURCE, RESULT)]) { e.b.g.run(c)? }
+        e.b.g.return_early()?
+        for _ in 0..20 { e.b.g.overwrite_stream()? }
+        assert e.b.g.aside.len() == 1
+        e.b.g.run(.Signal(1))?
+        e.b.g.end()?
+        e.b.g.wait_all()?
+        let w = e.b.g.work()
+        assert w.parts_checked == 1 && w.unchecked[GONE] == 1 && w.too_early == 0 && e.b.g.aside.len() == 0
+        // One that won't be compared any more makes room at the next start.
+        e.b.g.round += 1
+        e.b.g.begin()?
+        for c in e.sum(SOURCE, COPY) { e.b.g.run(c)? }
+        e.b.g.return_early()?
+        for _ in 0..20 { e.b.g.overwrite_stream()? }
+        assert e.b.g.aside.len() == 1
+        e.b.g.leave_unchecked(NO_SIGNAL)
+        e.b.g.flush()?
+        assert e.b.g.aside.len() == 0
+        e.b.g.end()?
+        e.b.g.wait_all()?
+        e.b.close()?
+    } }
+}
+
+/// Goes on in a new submission that uses the start of its slot's memory for something else.
+fn Gpu.overwrite_stream(mut g: Gpu) needs { Native, Tiling } fails { Error } {
+    g.flush()?
+    let place = g.stream(256, 4)?
+    let _ = C.fill(place.mapped, 0x5A, 256)
+}
+
 test "signals wait for the end if that is when the last results come" {
     provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
         let e = EarlyBench.open(.On)?

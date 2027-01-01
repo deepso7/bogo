@@ -24,22 +24,28 @@ fn Gpu.set_targets(mut g: Gpu, colors: [Slice], depth: Option<Slice>) needs { Na
         for n in 0..colors.len() { if n != k && colors[n].clashes(colors[k])? { clashes[k] |= 1 << n.to_u32() } }
         if clashes[k] & ~hidden & ((1 << k.to_u32()) - 1) != 0 { hidden |= 1 << k.to_u32() }
     }
+    // Only for `can_go_on`. What can't be told counts as shared.
+    let crossed = false
+    if g.cuts.on && depth is .Some(d) { for c in colors { if (try c.texture.meets(d.texture)) != .Ok(false) { crossed = true } } }
     g.leave_pass()?
     g.send_early()?
     g.state.shared.clear()
     g.state.colors = colors.to_vec()
     g.state.clashes = clashes
     g.state.hidden = hidden
+    g.state.crossed = crossed
     g.state.depth = depth
     g.state.ready = false
     g.state.steady = false
 }
 
+priv fn Texture.meets(a: Texture, b: Texture) -> bool needs { Tiling } fails { Error } { a.span()?.overlaps(b.span()?) }
+
 /// Whether a draw with this program and these blend states changes any colour target.
 priv fn Gpu.writes_color(g: Gpu, program: u32, blends: [Blend]) -> bool { g.written_colors(program, blends) != 0 }
 
 /// A bit for each colour target that such a draw changes.
-priv fn Gpu.written_colors(g: Gpu, program: u32, blends: [Blend]) -> u32 {
+fn Gpu.written_colors(g: Gpu, program: u32, blends: [Blend]) -> u32 {
     if program >= g.programs.len() || g.programs[program].shaders.len() < 2 { return 0 }
     let out: u32 = 0
     for o in g.programs[program].shaders[1].shader.outputs {
@@ -57,9 +63,16 @@ fn State.hides(s: State, k: u64) -> bool { (s.hidden >> k.to_u32()) & 1 != 0 }
 /// in more than sRGB are images of their own, and of those that share memory only one can be the newest, even if the
 /// slices are apart.
 priv fn Slice.clashes(a: Slice, b: Slice) -> bool needs { Tiling } fails { Error } {
-    let same = Texture { format: a.texture.format.plain(), ..a.texture } == Texture { format: b.texture.format.plain(), ..b.texture }
-    if same { (a.level, a.layer) == (b.level, b.layer) } else { a.texture.span()?.overlaps(b.texture.span()?) }
+    if a.texture.is_same_image(b.texture) { (a.level, a.layer) == (b.level, b.layer) } else { a.texture.span()?.overlaps(b.texture.span()?) }
 }
+
+/// Whether two textures differ in no more than sRGB.
+priv fn Texture.is_same_image(a: Texture, b: Texture) -> bool {
+    Texture { format: a.format.plain(), ..a } == Texture { format: b.format.plain(), ..b }
+}
+
+/// Whether two targets are one slice of one image.
+fn Slice.is_same_place(a: Slice, b: Slice) -> bool { a.texture.is_same_image(b.texture) && (a.level, a.layer) == (b.level, b.layer) }
 
 /// Says so if the next draw writes two targets that share memory. Nobody knows which stays then.
 fn Gpu.writes_twice(g: Gpu) -> Option<str> {
@@ -163,7 +176,7 @@ priv fn Slice.size(s: Slice) -> (u32, u32) {
 }
 
 /// How many samples the targets have. `check` made sure it's the same for all.
-priv fn State.samples(s: State) -> u32 {
+fn State.samples(s: State) -> u32 {
     if s.colors.len() > 0 { return s.colors[0].texture.samples }
     if s.depth is .Some(d) { d.texture.samples } else { 1 }
 }

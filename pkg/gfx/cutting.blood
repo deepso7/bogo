@@ -1,0 +1,164 @@
+/// Long passes that go to the GPU in parts.
+///
+/// `send_early` only sends between two passes. While a long one is recorded the GPU can run out of work, and a program
+/// that waits for the picture waits for that too. So such a pass may end, go to the GPU, and open again for the next
+/// draw. Vulkan keeps what its targets have, as for any pass that starts without a clear, and counts of samples are
+/// added up over passes anyway. But it costs: a GPU that draws in tiles writes all targets to memory and reads them
+/// back.
+///
+/// So that only happens when it gains something. A GPU that had nothing to do isn't enough for that: with a light
+/// scene it's done early, and nobody waits. The program must also miss its own pace, for most of its pictures.
+namespace gfx
+
+/// How often one picture may pay for it.
+priv const MOST_CUTS: u32 = 3
+/// How many pictures must be late, as one that is late alone had another reason. One in time takes back `IN_TIME`. In a
+/// scene that is always late, one that happens to be in time then changes nothing.
+const LATE_PICTURES: u32 = 4
+priv const IN_TIME: u32 = 3
+const MOST_LATE: u32 = 8
+/// How long to have recorded since something was sent, as the cut itself costs the GPU some 0.6 ms on a phone.
+priv const PART_NS: u64 = 1_500_000
+/// How many draws must still come in the pass. It's about as long again until those are recorded.
+priv const DRAWS_LEFT: u64 = 256
+/// Asking for the GPU isn't free, so only every so many draws do it.
+priv const DRAWS_APART: u64 = 16
+
+struct Cuts {
+    on: bool
+    /// Cuts the picture had so far, and draws since somebody looked.
+    made: u32 = 0
+    draws: u64 = 0
+    /// How long the picture after the last one may take, or 0 if nobody said, how many more took longer, and when the last
+    /// one was shown.
+    pace: u64 = 0
+    late: u32 = 0
+    shown: u64 = 0
+    /// What `set_pace` said about a picture that wasn't shown yet.
+    coming: Option<u64> = .None
+    /// `PART_NS` except in tests. Those can also have cuts before every so many draws, whatever the GPU does.
+    part: u64 = PART_NS
+    every: u64 = 0
+    /// What `goes_on_for` found: up to which command of the list it knows, and the last one that has enough draws after it.
+    known_until: u64 = 0
+    enough_until: u64 = 0
+}
+
+/// Call this before each new picture is shown, with how long the program wants it to stay. Without that, no pass is cut.
+pub fn Gpu.set_pace(mut g: Gpu, ns: u64) { g.cuts.coming = .Some(ns) }
+
+/// Call this when a picture is shown. One that is only shown again, as in a window that changed, says nothing about the
+/// program.
+fn Gpu.next_picture(mut g: Gpu) needs { Native } {
+    let .Some(pace) = g.cuts.coming else { return }
+    g.cuts.coming = .None
+    g.cuts.show(g.now(), pace)
+}
+
+/// A picture that may stay for `pace`. Whether it's late depends on how long the one before it was to stay.
+fn Cuts.show(mut c: Cuts, now: u64, pace: u64) {
+    let took = now - c.shown
+    c.late = if c.pace > 0 && c.shown > 0 && took > c.pace + c.pace / 8 { std.num.min(c.late + 1, MOST_LATE) } else { c.late - std.num.min(c.late, IN_TIME) }
+    c.shown = now
+    c.pace = pace
+    c.made = 0
+}
+
+/// Whether the open pass has the same picture in the end if it's closed and opened again. One with several samples, or
+/// whose shaders read a target, would too, but the one costs much more, and the other depends on how images are laid out.
+/// Where targets share memory, which one is the newest could change. Not if it's one image that is bound twice: programs
+/// do that in their longest passes.
+fn State.can_go_on(s: State) -> bool {
+    if !s.drawing || s.samples() != 1 || !s.shared.is_empty() || s.crossed { return false }
+    for k in 0..s.colors.len() {
+        if !s.hides(k) { continue }
+        for n in 0..s.colors.len() { if (s.clashes[k] >> n.to_u32()) & 1 != 0 && !s.colors[n].is_same_place(s.colors[k]) { return false } }
+    }
+    true
+}
+
+/// Whether a cut changes nothing but when the GPU starts. It can bring results of earlier work to memory, and a draw with a
+/// condition looks there. And a GPU that can't count exactly may say 1 for however many samples of a pass, which would be 2
+/// for two.
+priv fn Gpu.can_cut(g: Gpu) -> bool { g.state.can_go_on() && g.state.condition.is_none() && (g.d.can.exact_counts || !g.state.counting) }
+
+/// Call this before a command. If it's a draw in a long pass and the GPU has run out of work, it gets what there is.
+fn Gpu.cut_pass(mut g: Gpu, commands: [Command]) needs { Native, Tiling } fails { Error } {
+    if !g.cuts.on || !g.state.drawing || !commands[g.at].draws() { return }
+    g.cuts.draws += 1
+    if g.cuts.every > 0 {
+        if g.cuts.draws % g.cuts.every != 0 { return }
+    } else {
+        if g.cuts.late < LATE_PICTURES || g.cuts.made >= MOST_CUTS || g.cuts.draws % DRAWS_APART != 0 { return }
+        // The cheapest first. Nothing is asked of a pass that can't be cut, or is nearly over.
+        if !g.can_cut() || g.now() - g.started < g.cuts.part || !g.goes_on_for(commands) || g.is_busy() { return }
+    }
+    if !g.can_cut() { return }
+    g.cuts.made += 1
+    g.work.cuts += 1
+    g.flush()?
+}
+
+/// Whether the GPU still has something to do.
+priv fn Gpu.is_busy(g: Gpu) -> bool needs { Native } {
+    for s in g.slots { if s.running && g.d.f.get_fence_status(g.d.at, s.fence) == vk.NOT_READY { return true } }
+    false
+}
+
+/// Whether `DRAWS_LEFT` draws come before something that ends the pass anyway. Each command is looked at once.
+priv fn Gpu.goes_on_for(mut g: Gpu, commands: [Command]) -> bool {
+    if g.at >= g.cuts.known_until {
+        let end = g.end_of_pass(commands)
+        g.cuts.known_until = end
+        g.cuts.enough_until = 0
+        let (left, k) = (DRAWS_LEFT, end)
+        while k > g.at && left > 0 {
+            k -= 1
+            if commands[k].draws() { left -= 1 }
+        }
+        // Commands count from 0, and this one is a draw.
+        if left == 0 { g.cuts.enough_until = k + 1 }
+    }
+    g.at < g.cuts.enough_until
+}
+
+/// The first command from here on that ends the pass, or may do so, or after which it isn't cut.
+priv fn Gpu.end_of_pass(g: Gpu, commands: [Command]) -> u64 {
+    // `blends` is the last command that set those. This one is a draw, so until then the state's hold.
+    let (program, blends) = (g.state.program, g.at)
+    let asks = g.state.hidden != 0
+    for k in g.at..commands.len() {
+        if commands[k].ends_pass(g.state) { return k }
+        if g.state.hidden == 0 { continue }
+        // A draw that writes a target by its other number has the pass start again with that one.
+        match commands[k] {
+            .SetProgram(p) => {
+                program = .Some(p)
+                asks = true
+            }
+            .SetBlend { .. } => {
+                blends = k
+                asks = true
+            }
+            _ => {}
+        }
+        if !asks || !commands[k].draws() { continue }
+        asks = false
+        let written = if commands[blends] is .SetBlend { targets, .. } { g.written_colors(program ?? 0, targets) } else { g.written_colors(program ?? 0, g.state.blends) }
+        if written & g.state.hidden != 0 { return k }
+    }
+    commands.len()
+}
+
+priv fn Command.draws(c: Command) -> bool { c is .Draw { .. } | .DrawIndexed { .. } | .DrawIndirect { .. } | .DrawIndexedIndirect { .. } }
+
+priv fn Command.ends_pass(c: Command, s: State) -> bool {
+    match c {
+        .SetTargets { colors, depth } => !(s.colors.view_of().eq(colors) && s.depth == depth)
+        // For one that the pass goes without.
+        .ClearColor { target, .. } => target.to_u64() < s.colors.len() && s.hides(target.to_u64())
+        .SetCondition(c) => c.is_some()
+        .Dispatch(_) | .DispatchIndirect { .. } | .CopyBuffer { .. } | .CopyToTexture { .. } | .CopyFromTexture { .. } | .CopyTexture { .. } | .Resolve { .. } | .Present(_) | .PresentUpsideDown(_) | .PresentPart { .. } | .Signal(_) => true
+        _ => false
+    }
+}

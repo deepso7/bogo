@@ -155,7 +155,7 @@ priv fn Renderer.cache_path(r: Renderer) -> str needs { std.Unsafe } {
 
 fn Renderer.open(mut r: Renderer) needs { Drawing } {
     let path = r.cache_path()
-    let options = gfx.Options { validate: r.g.validate != 0, pipeline_cache: if path.is_empty() { [] } else { gfx.load_pipeline_cache(path) }, watcher: watcher_of(r.g), early: early_of(shared_of(r.g)) }
+    let options = gfx.Options { validate: r.g.validate != 0, pipeline_cache: if path.is_empty() { [] } else { gfx.load_pipeline_cache(path) }, watcher: watcher_of(r.g), early: early_of(shared_of(r.g)), cut_passes: shared_of(r.g).cut_passes != 0 }
     try {
         let gpu = gfx.Gpu.open(options)?
         say(r.g, "graphics: ${gpu.name()}")
@@ -200,7 +200,7 @@ fn Renderer.run(mut r: Renderer, j: Job) needs { Drawing } {
     }
     let commands = std.mem.take(mut r.spare)
     let showing = j.list == NO_LIST
-    if showing { r.show(j.picture, j.part, j.upside_down != 0, mut commands) } else {
+    if showing { r.show(j.picture, j.part, j.upside_down != 0, j.pace, mut commands) } else {
         let g = r.g
         each_command(g, j.list) { move c => r.take(move c, mut commands) }
         r.keep_state(commands)
@@ -718,11 +718,12 @@ fn Renderer.follow_window(mut r: Renderer, idle: bool) needs { Drawing } {
     if idle && r.shown is .Some(show) { r.submit([show.clone()]) }
 }
 
-priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, part: gfx.Area, upside_down: bool, mut commands: Vec<gfx.Command>) needs { Drawing } {
+priv fn Renderer.show(mut r: Renderer, slice: gfx.Slice, part: gfx.Area, upside_down: bool, pace: u64, mut commands: Vec<gfx.Command>) needs { Drawing } {
     let picture = slice.texture
     let whole = part == ALL_OF_IT
     let (width, height) = if whole { (std.num.max(picture.width >> slice.level, 1), std.num.max(picture.height >> slice.level, 1)) } else { (part.width, part.height) }
     let _ = change(r.g, { s => Shared { width, height, ..s } })
+    for k in 0..r.gpu.len() { r.gpu[k].set_pace(pace) }
     // A program can first show pictures of its own, which the `Screen` draws with its own thread.
     if r.shown.is_none() && screen_of(r.g) is .Some(screen) { screen.hand_over() }
     let show: gfx.Command = if !whole { .PresentPart { from: slice, area: part, upside_down } } else if upside_down { .PresentUpsideDown(slice) } else { .Present(slice) }
@@ -776,6 +777,7 @@ priv fn Renderer.say_work(mut r: Renderer, spent: gfx.Times) needs { Drawing } {
     say(r.g, work_line(n, gfx_since(spent, last.times), done))
     if watcher_of(r.g).mode == gfx.WATCH_CHECKED { say(r.g, "graphics watch: ${done.missed} bytes had changed in memory that was called clean, ${work.missed} since the start") }
     r.say_early(n, done)
+    if shared_of(r.g).cut_passes != 0 { say(r.g, cuts_line(n, done)) }
     r.say_timings()
 }
 
@@ -874,6 +876,9 @@ fn work_line(n: u64, t: gfx.Times, w: gfx.Work) -> str {
     let compute = compute_part(host.tenths(w.compute_pipelines * 10 / n), w.compute_compiling / n, w.compute_pipelines > 0 || w.compute_compiling > 0)
     "graphics work: a picture has ${host.tenths(w.draws * 10 / n)} draws, ${host.tenths(w.passes * 10 / n)} passes and ${host.tenths(w.submissions * 10 / n)} submissions, ${host.tenths(w.refused * 10 / n)} refused. Recording ${host.milliseconds(t.recording / n)} ms: comparing ${host.tenths(w.compared * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.comparing / n)}, reading ${host.tenths(w.textures * 10 / n / 0x10_0000)} MB of textures ${host.milliseconds(w.texturing / n)}, returning ${host.tenths(w.returned * 10 / n / 0x10_0000)} MB ${host.milliseconds(w.returning / n)}, moving ${host.tenths(w.moved * 10 / n / 0x10_0000)} MB on the GPU out of ${host.tenths(w.gathered * 10 / n / 0x10_0000)} and nothing for ${host.tenths(w.covered * 10 / n)} covered targets, copying ${host.tenths(w.own_copies * 10 / n)} targets for draws that read them, compiling ${host.tenths(w.pipelines * 10 / n)} pipelines ${host.milliseconds(w.compiling / n)}. ${host.tenths(w.buffers * 10 / n / 0x10_0000)} MB of buffers, ${host.tenths(w.uniforms * 10 / n / 0x10_0000)} of uniforms, ${host.tenths(w.sets * 10 / n)} sets. Sending ${host.milliseconds(t.submission / n)} ms, waiting ${host.milliseconds(t.waiting / n)}: for the GPU to be done with an earlier picture ${host.milliseconds(t.behind / n)}, for the window ${host.milliseconds(t.showing / n)}$compute"
 }
+
+/// What `gfx.Options.cut_passes` did.
+fn cuts_line(n: u64, w: gfx.Work) -> str { "graphics cuts: a picture had ${host.tenths(w.cuts * 10 / n)} long passes cut for a GPU with nothing to do" }
 
 /// What early results brought. The last two numbers are only looked for with `gfx.Early.Check`.
 fn early_line(n: u64, w: gfx.Work, ahead: u64) -> str {

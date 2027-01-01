@@ -64,6 +64,8 @@ struct Shared {
     told: u64
     /// A `gfx.Early`, as a number.
     early: u32
+    /// `gfx.Options.cut_passes` as 0 or 1.
+    cut_passes: u32
     /// `LAST_WORD_ASKED` once the app wants to hear what `Renderer.say_rest` says.
     last_word: u32
     /// The fences of the last two frames.
@@ -158,7 +160,7 @@ priv const LIST_SENT: u32 = 2
 /// Something for the render thread. `list` is the index of a list to run, `NO_LIST` to show `picture`,
 /// or one of the others for `range`. A `part` without a size is all of the picture.
 @repr(C) @derive(Copy)
-struct Job { list: u64, fence: u64, picture: gfx.Slice, part: gfx.Area, upside_down: u64, range: Range }
+struct Job { list: u64, fence: u64, picture: gfx.Slice, part: gfx.Area, upside_down: u64, pace: u64, range: Range }
 
 const NO_LIST: u64 = 0xFFFF_FFFF_FFFF_FFFF
 const NEW_MEMORY: u64 = 0xFFFF_FFFF_FFFF_FFFE
@@ -337,14 +339,14 @@ fn free_list(g: Graphics, i: u64) needs { host.C, std.Unsafe } {
 
 // Jobs and fences
 
-priv fn job_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Job> needs { std.Unsafe } { host.at<Job>(g.jobs + n % MAX_JOBS * std.mem.size_of<Job>()) }
+fn job_place(g: Graphics, n: u64) -> std.ffi.MutPtr<Job> needs { std.Unsafe } { host.at<Job>(g.jobs + n % MAX_JOBS * std.mem.size_of<Job>()) }
 
 /// Adds a job once there is room, and answers its fence. The caller holds the lock.
-priv fn add_job(g: Graphics, list: u64, picture: gfx.Slice = NO_PICTURE, upside_down: bool = false, range: Range = NOWHERE, part: gfx.Area = ALL_OF_IT) -> u64 needs { host.C, std.Unsafe } {
+priv fn add_job(g: Graphics, list: u64, picture: gfx.Slice = NO_PICTURE, upside_down: bool = false, range: Range = NOWHERE, part: gfx.Area = ALL_OF_IT, pace: u64 = 0) -> u64 needs { host.C, std.Unsafe } {
     let _ = wait_counted(g, .None, WAIT_QUEUE, { s => s.jobs_added - s.jobs_taken < MAX_JOBS })
     let s = host.at<Shared>(g.shared).read()
     let fence = s.fence + 1
-    job_place(g, s.jobs_added).write(Job { list, fence, picture, part, upside_down: if upside_down { 1 } else { 0 }, range })
+    job_place(g, s.jobs_added).write(Job { list, fence, picture, part, upside_down: if upside_down { 1 } else { 0 }, pace, range })
     host.at<Shared>(g.shared).write(Shared { jobs_added: s.jobs_added + 1, fence, ..s })
     let _ = host.C.cond_signal(g.work)
     fence
@@ -368,9 +370,9 @@ priv const NO_PICTURE: gfx.Slice = gfx.Slice { texture: gfx.Texture { at: 0, for
 
 /// Shows a picture after everything sent so far, and answers its fence. Returns when the frame before
 /// the last one is done, so that a program is never more than two frames ahead of the display.
-fn send_picture(g: Graphics, picture: gfx.Slice, upside_down: bool = false, part: gfx.Area = ALL_OF_IT) -> u64 needs { host.C, std.Unsafe } {
+fn send_picture(g: Graphics, picture: gfx.Slice, upside_down: bool = false, part: gfx.Area = ALL_OF_IT, pace: u64 = 0) -> u64 needs { host.C, std.Unsafe } {
     let _ = host.C.mutex_lock(g.lock)
-    let fence = add_job(g, NO_LIST, picture, upside_down, NOWHERE, part)
+    let fence = add_job(g, NO_LIST, picture, upside_down, NOWHERE, part, pace)
     let s = host.at<Shared>(g.shared).read()
     host.at<Shared>(g.shared).write(Shared { frames: [s.frames[1], fence], ..s })
     let _ = wait_counted(g, .None, WAIT_FRAMES, { now => now.done >= s.frames[0] })

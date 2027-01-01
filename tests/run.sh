@@ -29,6 +29,7 @@ in_qemu() {
     if [ -n "$VULKAN" ]; then
         export QEMU_SET_ENV="LD_LIBRARY_PATH=$VULKAN/usr/lib/aarch64-linux-gnu" VK_LOADER_LAYERS_DISABLE="~implicit~"
         export VK_DRIVER_FILES="$VULKAN/usr/share/vulkan/icd.d/lvp_icd.json" VK_LAYER_PATH="$VULKAN/usr/share/vulkan/explicit_layer.d" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+        export BOGO_NEED_VALIDATION=1 # Without the layer nothing would complain.
     fi
     exec timeout $limit "$QEMU" -L "$SYSROOT/usr/aarch64-linux-gnu" "$WORK/bogo-arm64" run "$WORK/packs-linux-test/$1" \
         --rom "$WORK/files/rom" --save "$WORK/files/save" --cache "$WORK/files/cache" --argument "$2" --report "$WORK/files/report.txt" $lenient 2>&1

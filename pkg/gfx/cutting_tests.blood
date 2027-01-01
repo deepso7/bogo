@@ -1,0 +1,301 @@
+/// Passes that go to the GPU in parts.
+namespace gfx
+
+/// The setting and the pace, for tests of who sets them.
+pub fn Gpu.cutting(g: Gpu) -> (bool, u64) { (g.cuts.on, g.cuts.pace) }
+
+/// A box that all of these draws have, moved and in other colours. The next one is smaller and further away.
+priv fn cut_vertices() -> Vec<u8> {
+    let out = box(-1.0, -1.0, 0.0, 1.0, 0.25, [0.0; 4])
+    for v in box(-1.0, -1.0, 0.5, 0.5, 0.75, [0.0; 4]) { out.push(v) }
+    out
+}
+
+priv fn in_color(r: f32, a: f32) -> Command { .SetConstants { stage: .Fragment, slot: 3, bytes: floats([0.0, 0.0, 0.0, 0.0, r, 1.0 - r, 0.5, a]) } }
+priv fn moved(x: f32) -> Command { .SetConstants { stage: .Vertex, slot: 2, bytes: floats([x, 0.0, 0.0, 0.0]) } }
+
+/// Draws that blend, test and write the depth, count in the stencil, and are counted, in one pass that starts with a
+/// clear or loads. Answers the colours, the depth with its stencil, both counts, and how often the pass was cut.
+priv fn striped(every: u64, samples: u32, loads: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>, u64) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open(Options { cut_passes: every > 0 })?
+    b.g.cuts.every = every
+    b.g.patience = 30_000_000_000
+    let flat = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+    b.write(VERTICES, cut_vertices())
+    let wide = SIDE * samples * 8
+    let shown = Texture { samples, layout: .Linear { stride: wide }, ..target(OTHER_TARGET) }
+    let depth = Texture { samples, layout: .Linear { stride: wide }, ..target(DEPTH_TARGET, .D32FloatS8) }
+    let commands = setup(shown, flat, 384)
+    add(mut commands, [
+        .SetTargets { colors: [Slice { texture: shown }], depth: .Some(Slice { texture: depth }) }
+        .ClearColor { target: 0, value: color(0.5, 0.0, 0.25, 1.0) }, .ClearDepth { depth: .Some(0.5), stencil: .Some(3) }
+    ])
+    if loads {
+        b.g.submit(commands)?
+        commands.clear()
+    }
+    let count = Stencil { depth_fail: .IncreaseClamp, pass: .IncreaseWrap }
+    let blend = Blend { on: true, source: .SourceAlpha, target: .OneMinusSourceAlpha, target_alpha: .One }
+    add(mut commands, [
+        .SetDepth(Depth { on: true, write: true, compare: .LessEqual, stencil_on: true, front: count, back: count })
+        .SetBlend { targets: [blend], constant: [0.0; 4] }, .StartCounting
+    ])
+    for k in 0..16u32 {
+        add(mut commands, [moved((k % 4).to_f32() * 0.25), in_color(k.to_f32() / 15.0, 0.5), draw(k % 3 % 2 * 6, 6)])
+        if k == 9 { commands.push(.WriteCount { at: RESULT }) }
+    }
+    add(mut commands, [.WriteCount { at: RESULT + 8 }, .StopCounting])
+    if samples == 1 { commands.push(.CopyFromTexture { from: Slice { texture: depth }, area: whole(), to: Pixels { at: RESULT + 0x1000, stride: wide } }) }
+    commands.push(.Signal(1))
+    b.g.submit(commands)?
+    b.g.wait(1)?
+    let cuts = b.g.work().cuts
+    let image = if samples == 1 { b.g.read(Slice { texture: shown })? } else {
+        b.g.submit([.Resolve { from: Slice { texture: shown }, to: Slice { texture: target() } }])?
+        b.g.read(Slice { texture: target() })?
+    }
+    let (depths, counts) = (b.read(RESULT + 0x1000, (SIDE * wide).to_u64()), b.read(RESULT, 16))
+    b.close()?
+    (image, depths, counts, cuts)
+}
+
+test "a pass that is cut leaves the same colours, depth, stencil and counts" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for loads in [false, true] {
+            let whole_ = striped(0, 1, loads)?
+            let stencil = [whole_.1[k * 8 + 4] for k in 0..(SIDE * SIDE).to_u64()]
+            assert stencil.any({ v => v == 3 }) && stencil.any({ v => v > 5 })
+            assert whole_.3 == 0 && word_at(whole_.2, 0) > 0 && word_at(whole_.2, 8) > word_at(whole_.2, 0)
+            for (every, cuts) in [(1u64, 15u64), (2, 7), (5, 3)] {
+                let parts = striped(every, 1, loads)?
+                assert (parts.0 == whole_.0, parts.1 == whole_.1, parts.2 == whole_.2, parts.3) == (true, true, true, cuts)
+            }
+            // These aren't cut.
+            let many = striped(1, 4, loads)?
+            let same = striped(0, 4, loads)?
+            assert many.3 == 0 && many.0 == same.0 && many.2 == same.2
+        }
+    } }
+}
+
+test "passes whose targets share memory or are read aren't cut" {
+    let fine = State.new()
+    fine.drawing = true
+    fine.colors = [Slice { texture: target() }]
+    assert fine.can_go_on()
+    fine.hidden = 1
+    assert !fine.can_go_on()
+    fine.hidden = 0
+    fine.shared = [(0, DEPTH_READ)]
+    assert !fine.can_go_on()
+    fine.shared = []
+    fine.colors = [Slice { texture: Texture { samples: 4, ..target() } }]
+    assert !fine.can_go_on()
+}
+
+test "pictures are late if several in a row take longer than the program wants" {
+    let c = Cuts { on: true, pace: 32 }
+    let at: u64 = 1000
+    let late: Vec<u32> = []
+    // One just in time, three late, one in time, and four late.
+    for took in [0u64, 36, 37, 40, 99, 32, 37, 37, 37, 37, 37, 36] {
+        at += took
+        c.made = 2
+        c.show(at)
+        assert c.made == 0
+        late.push(c.late)
+    }
+    assert late == [0, 0, 1, 2, 3, 0, 1, 2, 3, 4, 4, 0]
+    let never = Cuts { on: true }
+    for k in 1..9u64 { never.show(k * 1_000_000_000) }
+    assert never.late == 0
+}
+
+/// How often passes of so many draws each are cut in one picture, with a GPU that has nothing to do.
+priv fn cuts_of(mut b: Bench, flat: u32, passes: [u64]) -> u64 needs { Native, Tiling } fails { Error } {
+    b.g.wait_all()?
+    let commands = setup(target(), flat, 384)
+    for k in 0..passes.len() {
+        commands.push(.SetTargets { colors: [Slice { texture: target(if k % 2 == 0 { TARGET } else { OTHER_TARGET }) }], depth: .None })
+        for _ in 0..passes[k] { commands.push(draw(0, 3)) }
+    }
+    let before = b.g.work()
+    b.g.submit(commands)?
+    b.g.work().since(before).cuts
+}
+
+test "a pass is only cut for a GPU with nothing to do, when pictures are late and much is still to come" {
+    provide { C, std.Unsafe } { provide { vk.Calls, Trouble, WatchCalls, Tiling.None } {
+        let b = Bench.open(Options { cut_passes: true })?
+        b.g.be_patient()
+        b.g.cuts.part = 0
+        let flat = b.g.add_program(moving_vertex(), .Some(uniform_fragment()))?
+        // Nothing to see, so that the GPU is soon done.
+        b.write(VERTICES, box(2.0, 2.0, 3.0, 3.0, 0.0, [0.0; 4]))
+        b.g.submit([moved(0.0), in_color(1.0, 1.0)])?
+        // Nobody waits, whatever the GPU does.
+        assert cuts_of(mut b, flat, [2000])? == 0
+        b.g.cuts.late = LATE_PICTURES - 1
+        assert cuts_of(mut b, flat, [2000])? == 0
+        b.g.cuts.late = LATE_PICTURES
+        // The first draw opens the pass, and every 16th after that looks. It has to have 255 after it.
+        b.g.cuts.draws = 0
+        assert cuts_of(mut b, flat, [271])? == 0
+        b.g.cuts.draws = 0
+        assert cuts_of(mut b, flat, [200, 200, 200])? == 0
+        b.g.cuts.draws = 0
+        assert cuts_of(mut b, flat, [272])? == 1
+        // Never more than two for a picture, however long it is.
+        b.g.cuts.made = 0
+        let many = cuts_of(mut b, flat, [3000, 3000])? + cuts_of(mut b, flat, [3000])? + cuts_of(mut b, flat, [3000])?
+        assert many == 2
+        b.g.submit([.Present(Slice { texture: target() })])?
+        assert b.g.cuts.made == 0 && b.g.cuts.late == 0
+        // Too little was recorded.
+        b.g.cuts.late = LATE_PICTURES
+        b.g.cuts.part = 30_000_000_000
+        assert cuts_of(mut b, flat, [2000])? == 0
+        b.g.cuts.part = 0
+        // Without the setting, never.
+        b.g.cuts.on = false
+        assert cuts_of(mut b, flat, [2000])? == 0
+        b.g.cuts.on = true
+        // While the GPU has something.
+        let at = b.g.make_holdable()?
+        hold(at, 0)
+        b.g.submit(setup(target(), flat, 384))?
+        let more = setup(target(), flat, 384)
+        for _ in 0..2000u32 { more.push(draw(0, 3)) }
+        let before = b.g.work().cuts
+        b.g.submit(more)?
+        assert has_held(at) && b.g.work().cuts == before
+        release(at)
+        assert cuts_of(mut b, flat, [2000])? > 0
+        b.g.end_holding(at)?
+        let said = b.g.close_and_listen()
+        assert [l.clone() for l in said.split("\n") if !l.is_empty() && !is_about_holding(l)].is_empty()
+        C.free(b.host)
+    } }
+}
+
+/// Lists that mostly stay in one pass, with all that a pass can hold: other programs, blending, depth, stencil, clears of
+/// a part, draws that read their own target or count in a buffer, draws without colour, counts and conditions.
+priv fn random_lists(mut d: Dice, programs: [u32; 3]) -> Vec<Vec<Command>> {
+    let (one, two) = (Slice { texture: target() }, Slice { texture: target(OTHER_TARGET) })
+    let depth = Slice { texture: target(DEPTH_TARGET, .D32FloatS8) }
+    // The same memory as the first, which can't be in a pass with it.
+    let same = Slice { texture: target(TARGET, .R32Float) }
+    let out: Vec<Vec<Command>> = []
+    let counting = false
+    for n in 0..4u64 {
+        let deep = false
+        let list = setup(target(), programs[0], 192)
+        add(mut list, [.SetConstants { stage: .Fragment, slot: 3, bytes: floats([0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 0.5]) }, .SetStorage { stage: .Fragment, slot: 9, span: Span { at: RESULT + 256, bytes: 4 } }])
+        for from in [one, two] { list.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: from.texture }, sampler: Sampler {} }) }
+        for k in 0..60u64 {
+            let (a, b) = (d.roll(256).to_u32(), d.roll(256).to_f32() / 255.0)
+            match d.roll(if k == 0 { 1 } else { 30 }) {
+                0 => {
+                    deep = d.roll(3) > 0
+                    let colors: Vec<Slice> = match d.roll(8) { 0 => [one, same], 1 | 2 => [one, two], 3 => [two], _ => [one] }
+                    list.push(.SetTargets { colors, depth: if deep { .Some(depth) } else { .None } })
+                    if d.roll(2) == 0 { add(mut list, [.SetScissor(whole()), .ClearColor { target: 0, value: color(b, 0.5, 0.25, 1.0) }]) }
+                }
+                1 | 2 => { list.push(.SetProgram(programs[d.roll(3)])) }
+                3 | 4 => { list.push(.SetScissor(d.area((SIDE, SIDE)))) }
+                5 => { list.push(.SetScissor(whole())) }
+                6 | 7 => {
+                    let mask: u32 = if d.roll(3) == 0 { 0 } else if d.roll(3) == 0 { 5 } else { 15 }
+                    let blend = Blend { on: d.roll(2) == 0, source: .SourceAlpha, target: .OneMinusSourceAlpha, target_alpha: .One, write_mask: mask }
+                    list.push(.SetBlend { targets: [blend, blend], constant: [0.0; 4] })
+                }
+                8 | 9 => {
+                    let side = Stencil { compare: if d.roll(2) == 0 { .Always } else { .GreaterEqual }, pass: .IncreaseWrap, depth_fail: .DecreaseWrap, reference: 2 }
+                    list.push(.SetDepth(Depth { on: d.roll(3) > 0, write: d.roll(2) == 0, compare: .LessEqual, stencil_on: d.roll(2) == 0, front: side, back: side }))
+                }
+                10 => { if deep { list.push(.ClearDepth { depth: .Some(b), stencil: if d.roll(2) == 0 { .Some(a) } else { .None } }) } }
+                11 => { list.push(.ClearColor { target: 0, value: color(b, 1.0 - b, 0.5, 1.0) }) }
+                12 => {
+                    list.push(if counting { .StopCounting } else { .StartCounting })
+                    counting = !counting
+                }
+                13 => { list.push(.WriteCount { at: RESULT + 0x400 + (n * 60 + k) * 8 }) }
+                14 => { list.push(.SetTexture { stage: .Fragment, slot: 7, view_: View { texture: if d.roll(2) == 0 { target() } else { target(OTHER_TARGET) } }, sampler: Sampler {} }) }
+                15 => { list.push(.ShareOwnTargets(d.roll(3))) }
+                16 | 17 => { list.push(.SetConstants { stage: .Fragment, slot: 3, bytes: floats([0.0, 0.0, 0.0, 0.0, b, 1.0 - b, 0.5, b]) }) }
+                18 => { list.push(.SetVertexBuffer { index: 0, span: Span { at: VERTICES + d.roll(4) * 192, bytes: 192 } }) }
+                19 => { list.push(if d.roll(2) == 0 { .SetCondition(.None) } else { .SetCondition(.Some(Condition { a: RESULT + 0x3000, b: RESULT + 0x3008, same: d.roll(2) == 0 })) }) }
+                20 => { list.push(.Update { at: VERTICES + 768, bytes: floats([b, b, b, b]) }) }
+                _ => { list.push(draw(0, if d.roll(4) == 0 { 3 } else { 6 })) }
+            }
+        }
+        add(mut list, [.SetCondition(.None), .Signal(n + 1)])
+        out.push(list)
+    }
+    out
+}
+
+/// What the lists leave everywhere, and how often a pass was cut.
+priv fn left_by(lists: [Vec<Command>], every: u64) -> (Vec<u8>, Vec<str>, u64) needs { Native, Tiling } fails { Error } {
+    let b = Bench.open(Options { cut_passes: every > 0 })?
+    b.g.be_patient()
+    b.g.cuts.every = every
+    for f in [uniform_fragment(), texture_fragment(), counting_fragment()] { let _ = b.g.add_program(plain_vertex(), .Some(f.clone()))? }
+    b.write(VERTICES, picture_box())
+    for k in 1..4u64 { b.write(VERTICES + k * 192, box(k.to_f32() * 0.25 - 1.0, -0.5, 1.0, k.to_f32() * 0.25, k.to_f32() * 0.25, [0.25, 0.75, 1.0, 0.5])) }
+    b.write(RESULT + 0x3000, words([7, 0, 7, 0]))
+    let refused: Vec<str> = []
+    for list in lists { if (try b.g.submit(list)) is .Err(e) { refused.push("$e") } }
+    let last: Vec<Command> = [.StopCounting]
+    let all = [target(), target(OTHER_TARGET), target(DEPTH_TARGET, .D32FloatS8)]
+    for k in 0..3u64 {
+        let t = all[k]
+        last.push(.CopyFromTexture { from: Slice { texture: t }, area: whole(), to: Pixels { at: RESULT + 0x4000 + k * 0x2000, stride: SIDE * t.format.storage().bytes } })
+    }
+    last.push(.Signal(99))
+    b.g.submit(last)?
+    b.g.wait(99)?
+    for s in b.g.take_skipped() { refused.push("${s.0}: ${s.1}") }
+    let cuts = b.g.work().cuts
+    let bytes = b.read(RESULT, 0xA000)
+    b.close()?
+    (bytes, refused, cuts)
+}
+
+test "random draws give the same wherever their passes are cut" (seed: u64) {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        let lists = random_lists(mut Dice { r: seed * 2 + 1 }, [0, 1, 2])
+        let want = left_by(lists, 0)?
+        for every in [1u64, 2 + seed % 5] {
+            let got = left_by(lists, every)?
+            let first = [k for k in 0..got.0.len() if got.0[k] != want.0[k]]
+            assert "$every: ${first.len()} bytes differ, ${if first.len() > 0 { first[0] } else { 0 }}, ${got.1}" == "$every: 0 bytes differ, 0, ${want.1}"
+            assert got.2 > 0 || every > 1
+        }
+    } }
+}
+
+test "draws on both sides of a cut see the same copy of their target" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for every in [0u64, 1] {
+            let b = Bench.open(Options { cut_passes: every > 0 })?
+            b.g.be_patient()
+            b.g.cuts.every = every
+            let flat = b.g.add_program(plain_vertex(), .Some(uniform_fragment()))?
+            let textured = b.g.add_program(plain_vertex(), .Some(texture_fragment()))?
+            b.write(VERTICES, box(-1.0, -1.0, 1.0, 1.0, 0.0, [0.5, 0.5, 0.0, 0.0]))
+            let commands = setup(target(), flat, 192)
+            add(mut commands, [
+                .ShareOwnTargets(1), .SetTexture { stage: .Fragment, slot: 7, view_: View { texture: target() }, sampler: Sampler {} }
+                in_color(1.0, 1.0), draw(0, 6), .SetProgram(textured), draw(0, 6)
+                // The copy is from before this one.
+                .SetProgram(flat), in_color(0.0, 1.0), draw(0, 6), .SetScissor(Area { width: 8, height: 8 }), .SetProgram(textured), draw(0, 6)
+            ])
+            b.g.submit(commands)?
+            let image = b.g.read(Slice { texture: target() })?
+            assert pixel(image, 2, 2)[0] == 255 && pixel(image, 20, 20)[0] == 0 && b.g.work().own_copies == 1
+            assert (b.g.work().cuts > 0) == (every > 0)
+            b.close()?
+        }
+    } }
+}

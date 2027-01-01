@@ -503,16 +503,30 @@ fn Gpu.bound_place(mut g: Gpu, stage: Stage, slot: UniformSlot) -> Placed needs 
     }
     let .Some(k) = g.state.find_uniform(stage, slot.slot) else { fail no_uniform(stage, slot.slot) }
     let (u, bytes) = (g.state.uniforms[k], slot.bytes.to_u64())
-    if u.copied == g.copies_of && u.bytes == bytes && u.near == slot.near { return u.place }
+    if u.bytes == bytes && u.near == slot.near && g.is_unchanged(u.span, u.copied) {
+        g.state.uniforms[k].copied = g.changes_now()
+        return u.place
+    }
     let place = g.uniform(UniformKey { span: u.span, bytes, near: slot.near })?
-    g.state.uniforms[k] = BoundUniform { copied: g.copies_of, bytes, near: slot.near, place, ..u }
+    g.state.uniforms[k] = BoundUniform { copied: g.changes_now(), bytes, near: slot.near, place, ..u }
     place
 }
 
-/// Guest memory changed, or the last submission's copies aren't this one's.
+/// The last submission's copies are not for this one.
 fn Gpu.forget_uniforms(mut g: Gpu) {
     g.uniforms.clear()
-    g.copies_of += 1
+    g.wholes.clear()
+    g.changes_before = g.changes_now() + 1
+    g.changed.clear()
+}
+
+priv fn Gpu.changes_now(g: Gpu) -> u64 { g.changes_before + g.changed.len() }
+
+/// Whether guest memory in a range is as it was after so many changes, in this submission.
+priv fn Gpu.is_unchanged(g: Gpu, span: Span, changes: u64) -> bool {
+    if changes < g.changes_before { return false }
+    for k in changes - g.changes_before..g.changed.len() { if g.changed[k].overlaps(span) { return false } }
+    true
 }
 
 fn Gpu.uniform_room(mut g: Gpu, bytes: u64) -> Place needs { Native } fails { Error } {
@@ -523,13 +537,18 @@ priv fn Gpu.uniform_step(g: Gpu) -> u64 { std.num.max(g.d.limits.min_uniform_buf
 
 /// A copy of a uniform buffer.
 priv fn Gpu.uniform(mut g: Gpu, key: UniformKey) -> Placed needs { Native } fails { Error } {
-    if g.uniforms.lookup(key) is .Some(p) { return p }
+    if g.uniforms.lookup(key) is .Some(c) {
+        if g.is_unchanged(key.span, c.changes) {
+            g.uniforms.insert(key, UniformCopy { changes: g.changes_now(), ..c })
+            return c.place
+        }
+    }
     let place = if key.near is .Some(least) { g.uniform_in_two(key, least.to_u64())? } else {
         let whole = g.uniform_room(key.bytes)?
         g.copy_uniform(key.span, whole.mapped, key.bytes)
         Placed { near: .None, whole }
     }
-    g.uniforms.insert(key, place)
+    g.uniforms.insert(key, UniformCopy { place, changes: g.changes_now() })
     place
 }
 
@@ -571,5 +590,6 @@ priv fn Gpu.near_room(mut g: Gpu, bytes: u64) -> (u64, Place) needs { Native } f
 
 /// What is written there now is only in new copies.
 fn Gpu.outdate_copies(mut g: Gpu, span: Span) {
+    g.changed.push(span)
     for w in mut g.wholes { if w.key.span.overlaps(span) { w.old = std.num.max(w.old, std.num.min(span.end(), w.key.span.end()) - w.key.span.at) } }
 }

@@ -21,6 +21,10 @@ apps/android/install.sh SERIAL --report
 
 `install.sh` builds and installs the app, copies the game and starts it. It compares every file by its SHA-256, so starting it again after an interruption copies only what is missing, and files over 32 MB go on where they stopped. `files/installing` says that a copy isn't finished. Another program that is in the app moves to `files/others`, saves included, and comes back when it is installed again. `--incomplete` starts a game that needs functions nobody provides. The game starts only if a home screen or the settings are in front, so that it never takes the screen from something else; `--start` starts it anyway. While a game in bogo is on the screen, `install.sh` refuses to do anything, because replacing the app ends the game; `--start` ends it. A game that ends this way, or that was in the background, first finishes the save it has asked for.
 
+## Licences
+
+The APK has our licence, [NOTICE](../../NOTICE) and the texts that came with Blood in `assets/notices`, as most of them must go wherever the app goes. `tests/app.sh` builds the app and looks whether they are all there; every other script that builds it does so too. The app has no page that shows them yet. What gets into the app from outside belongs in `NOTICE`, also what only the linker adds.
+
 ## What the app does
 
 The app runs the pack in `files/pack` in its external files folder, with `files/rom`, `files/save` and the number in `files/argument`. Translated shaders are kept in `files/cache`. Everything it reports goes to the log under `bogo` (`adb logcat -s bogo`), and without what the program itself prints to `files/report.txt`; see `pkg/host/README.md`. The report of the run before is `files/report.old.txt`. `tests/device.sh SERIAL` tries all of it on a real device.

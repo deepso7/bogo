@@ -104,6 +104,6 @@ tests/run.sh
 
 MIT licence, in [LICENSE](LICENSE).
 
-Adapts code and facts from [nxnative](https://github.com/seedds/nxnative) (MIT) and [libnx](https://github.com/switchbrew/libnx) (ISC). [NOTICE](NOTICE) has the details.
+Adapts code and facts from [nxnative](https://github.com/seedds/nxnative) (MIT) and [libnx](https://github.com/switchbrew/libnx) (ISC). [NOTICE](NOTICE) has the details, and is in the app too.
 
 Not affiliated with or endorsed by Nintendo or any game's makers. Names belong to their owners.

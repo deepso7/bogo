@@ -3,6 +3,7 @@
 #
 # Every tool can be chosen with a variable:
 #   BLOOD          blood
+#   BLOOD_FOLDER   the folder with Blood's licence, by default the one that blood itself is in
 #   CLANG          clang 19 or newer: older ones refuse Blood's output, the NDK's 18 included
 #   LLD            ld.lld from the NDK
 #   ANDROID_HOME   the Android SDK, $HOME/Android/Sdk
@@ -88,15 +89,40 @@ pack() {
     for f in program $fixtures; do "$WORK/bogo" pack "$WORK/modules/$f" -o "$WORK/packs-$1/$f" --target "$1" >/dev/null; done
 }
 
+# What must be passed on with the app: our licence, those of others, and the ones that came with Blood.
+put_notices() {
+    of_blood=${BLOOD_FOLDER:-$(dirname "$(readlink -f "$(command -v "$BLOOD")")")}
+    rm -rf "$WORK/assets" && mkdir -p "$WORK/assets/notices/blood"
+    cp "$root/LICENSE" "$root/NOTICE" "$WORK/assets/notices"
+    cp "$of_blood/LICENSE" "$of_blood/THIRD-PARTY-NOTICES.md" "$of_blood/UNICODE-LICENSE.txt" "$WORK/assets/notices/blood"
+}
+
+# Fails if an APK lacks one of them, or has another text.
+check_notices() {
+    said=$(python3 - "$1" "$root" "$WORK/assets" 2>&1 <<'EOF'
+import sys, zipfile
+apk, root, assets = sys.argv[1:]
+has = zipfile.ZipFile(apk)
+def look(name, path):
+    text = open(path, "rb").read()
+    if not text.strip() or name not in has.namelist() or has.read(name) != text: sys.exit(f"{name} isn't {path}")
+for name in "LICENSE", "NOTICE": look(f"assets/notices/{name}", f"{root}/{name}")
+for name in "LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt": look(f"assets/notices/blood/{name}", f"{assets}/notices/blood/{name}")
+EOF
+    ) || fail "$(basename "$1") lacks what must be passed on with it" "$said"
+}
+
 build_apk() {
+    put_notices
     "$BUILD_TOOLS/aapt2" compile -o "$WORK/resources.zip" --dir "$root/apps/android/res"
-    "$BUILD_TOOLS/aapt2" link "$WORK/resources.zip" --manifest "$root/apps/android/AndroidManifest.xml" -I "$PLATFORM_JAR" -o "$WORK/base.apk"
+    "$BUILD_TOOLS/aapt2" link "$WORK/resources.zip" --manifest "$root/apps/android/AndroidManifest.xml" -A "$WORK/assets" -I "$PLATFORM_JAR" -o "$WORK/base.apk"
     # Not compressed, so that Android maps the library straight from the APK.
     python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "a").write(sys.argv[2], "lib/arm64-v8a/libbogo.so")' "$WORK/base.apk" "$WORK/libbogo.so"
     "$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/base.apk" "$WORK/bogo.apk"
     mkdir -p "$(dirname "$KEY")"
     [ -f "$KEY" ] || keytool -genkeypair -keystore "$KEY" -storepass android -alias bogo -dname CN=bogo -keyalg RSA -validity 10000 2>/dev/null
     "$BUILD_TOOLS/apksigner" sign --ks "$KEY" --ks-pass pass:android "$WORK/bogo.apk"
+    check_notices "$WORK/bogo.apk"
 }
 
 build_fixtures() {

@@ -24,9 +24,12 @@ priv fn check_memory(code: [u64], options: Options, memory: [u32], want: [u32], 
     for k in 0..32 { all.push(if k < memory.len() { memory[k] } else { 0 }) }
     let jobs: Vec<Job> = []
     for flow in if dispatched { [Flow.Structured, Flow.Dispatched] } else { [Flow.Structured, Flow.Structured] } {
-        let banks: Vec<(u32, Vec<u32>)> = [(2, bank.clone())]
-        for c in options.constants { banks.push((c.bank, c.words.clone())) }
-        jobs.push(Job { shader: convert(bare(code), options, flow)?, banks, memory: [(POINTER, all.clone())] })
+        // Constant buffers read at computed places in one place, and in two.
+        for near_bytes in [0u32, NEAR_BYTES] {
+            let banks: Vec<(u32, Vec<u32>)> = [(2, bank.clone())]
+            for c in options.constants { banks.push((c.bank, c.words.clone())) }
+            jobs.push(Job { shader: convert(bare(code), Options { near_bytes, ..options.clone() }, flow)?, banks, memory: [(POINTER, all.clone())] })
+        }
     }
     for result in run(jobs) {
         let got = result[0]
@@ -296,6 +299,72 @@ test "a constant buffer read from a place counted backwards" {
     let o = options()
     o.constants = [Constants { bank: 3, words: far }]
     provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [70, 71, 72, 73])? } }
+}
+
+test "a constant buffer in two places, read on both sides of where they meet" {
+    let code = start()
+    // Word 5 at a known place, then words 14 to 17. `add_bank` puts 16 into the first place.
+    code.append_copy([ldc(4, 3, 20), ldc(5, 3, 56, 1), encode(.Iadd, .Register, [set(.Dst, 6), set(.A, 4), set(.B, 5)]), store(6, 2, 0), exit()])
+    let words: Vec<u32> = [100 * k for k in 0..64u32]
+    let o = options()
+    o.constants = [Constants { bank: 3, words }]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [1900, 2000, 2100, 2200])? } }
+    // `ldc` without a register reads at most 16 bytes from its place on.
+    o.near_bytes = NEAR_BYTES
+    let s = translate(bare(code), o)?
+    assert s.banks == [Bank { index: 2, binding: 0, bytes: 24 }, Bank { index: 3, binding: 1, bytes: 0x1_0000, near: .Some(36) }]
+    assert [b.binding for b in s.buffers] == [3]
+    // Too much of it is at known places, or the rest of the buffer starts with something else.
+    o.near_bytes = 48
+    assert [b.near for b in translate(bare(code), o)?.banks] == [.None, .None]
+}
+
+/// Reads this many constant buffers from bank 0 on at known places, and as many after them at computed ones.
+priv fn reading_banks(known: u32, computed: u32) -> Vec<u64> {
+    let code: Vec<u64> = []
+    for k in 0..known { code.push(ldc(4, k, 0)) }
+    for k in 0..computed { code.push(ldc(4, known + k, 0, 1)) }
+    code.push(exit())
+    code
+}
+
+test "constant buffers are only in two places while a stage has few bindings" {
+    let o = options()
+    let split = Options { near_bytes: NEAR_BYTES, ..o.clone() }
+    // How many there are of each kind, and how many of the second then have two places.
+    for (known, computed, want) in [(0u32, 4u32, 4u64), (2, 3, 3), (1, 4, 3), (6, 1, 1), (7, 1, 0), (0, 7, 1), (0, 8, 0), (1, 8, 0), (13, 1, 0), (4, 13, 0)] {
+        let code = bare(reading_banks(known, computed))
+        let s = translate(code, split)?
+        let near = [b.index for b in s.banks if b.near.is_some()]
+        assert "$known $computed ${near.len()}" == "$known $computed $want"
+        for k in 0..near.len() { assert near[k] == known + k.to_u32() }
+        assert s.banks.len() + near.len() <= std.num.max(s.banks.len(), 8)
+        // Without any it's the same shader as before.
+        if want == 0 {
+            let before = translate(code, o)?
+            assert s.words == before.words && s.banks == before.banks
+        }
+    }
+}
+
+test "several constant buffers in two places next to one in one place" {
+    let code = start()
+    // The second word of five of them, whose places the shader computes. There are bindings for three more.
+    let all: Vec<Constants> = []
+    let scale: u32 = 1
+    code.push(ldc(4, 3, 4, RZ))
+    for k in 0..4u32 { code.append_copy([ldc(5, 4 + k, 4, 1), encode(.Iadd, .Register, [set(.Dst, 4), set(.A, 4), set(.B, 5)])]) }
+    code.append_copy([store(4, 2, 0), exit()])
+    for k in 0..5u32 {
+        let words: Vec<u32> = [(n + 1) * scale for n in 0..8u32]
+        all.push(Constants { bank: 3 + k, words })
+        scale *= 10
+    }
+    let o = options()
+    o.constants = all
+    let s = translate(bare(code), Options { near_bytes: NEAR_BYTES, ..o.clone() })?
+    assert [b.near.is_some() for b in s.banks] == [false, false, true, true, false, false]
+    provide { std.Unsafe, C } { provide { Call } { check_memory(code, o, [], [22222, 33332, 44442, 55552])? } }
 }
 
 test "pointers under a guard, and put aside in shared and private memory" {

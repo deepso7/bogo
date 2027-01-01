@@ -3,7 +3,7 @@ namespace switch.graphics
 
 /// Raise this when the same shader starts to translate differently, or old results stay in use. The
 /// test "a new translator needs a new version" says when.
-priv const VERSION: u32 = 13
+priv const VERSION: u32 = 14
 
 /// A program as it gave it to us: the machine code of its shaders, with their headers. Without a
 /// fragment shader only depth is drawn. A compute shader is alone, in the place of the vertex shader,
@@ -175,7 +175,7 @@ priv fn options(stage: gfx.Stage, facts: [Fact], floats: u32) -> maxwell.Options
         images: [maxwell.ImageFact { handle: handle_of(f.index), number: to_maxwell(f.number) } for f in facts if f.about == image_of(stage)]
         floats: maxwell.FloatControls { flushes_denormals: floats & 1 != 0, keeps_denormals: floats & 2 != 0, keeps_special: floats & 4 != 0 }
         storage_alignment: gfx.STORAGE_ALIGNMENT.to_u32()
-        alpha_test
+        alpha_test, near_bytes: gfx.NEAR_BYTES
     }
 }
 
@@ -269,7 +269,7 @@ priv fn to_gfx(s: maxwell.Shader, stage: gfx.Stage, facts: [Fact]) -> gfx.Shader
     gfx.Shader {
         words: s.words.clone(), textures, images
         storage: [gfx.StorageSlot { slot: loaded_slot(b.pointer), binding: b.binding, written: b.written } for b in s.buffers]
-        uniforms: [gfx.UniformSlot { slot: b.index, binding: b.binding, bytes: b.bytes } for b in s.banks]
+        uniforms: [gfx.UniformSlot { slot: b.index, binding: b.binding, bytes: b.bytes, near: b.near } for b in s.banks]
         inputs: [gfx.Port { location: n, number: if stage == .Vertex { number_of(facts, .Attribute, n) } else { .Float } } for n in s.inputs]
         outputs: [gfx.Port { location: n, number: if stage == .Fragment { number_of(facts, .Color, n) } else { .Float } } for n in s.outputs]
     }
@@ -340,7 +340,7 @@ fn pack(r: Ready) -> Vec<u8> {
 
 priv fn pack_shader(s: gfx.Shader, mut out: std.bytes.Bytes) {
     let all: Vec<u32> = [n.to_u32() for n in [s.words.len(), s.uniforms.len(), s.textures.len(), s.inputs.len(), s.outputs.len(), s.images.len(), s.storage.len()]]
-    for u in s.uniforms { for v in [u.slot, u.binding, u.bytes] { all.push(v) } }
+    for u in s.uniforms { for v in [u.slot, u.binding, u.bytes, if u.near is .Some(n) { n + 1 } else { 0 }] { all.push(v) } }
     for t in s.textures { for v in [t.slot, t.binding, place_in(TEXTURE_SHAPES, t.shape), place_in(NUMBERS, t.number), one_bit(t.compares), one_bit(t.multisampled)] { all.push(v) } }
     pack_ports(s.inputs, mut all)
     pack_ports(s.outputs, mut all)
@@ -369,7 +369,10 @@ priv fn unpack_shader(mut r: std.bytes.Reader) -> Option<gfx.Shader> {
     for k in 0..7u64 { counts[k] = r.u32_le()?.to_u64() }
     for n in counts { if n * 4 > r.remaining() { return .None } }
     let s = gfx.Shader { words: [] }
-    for _ in 0..counts[1] { s.uniforms.push(gfx.UniformSlot { slot: r.u32_le()?, binding: r.u32_le()?, bytes: r.u32_le()? }) }
+    for _ in 0..counts[1] {
+        let (slot, binding, bytes, near) = (r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?)
+        s.uniforms.push(gfx.UniformSlot { slot, binding, bytes, near: if near == 0 { .None } else { .Some(near - 1) } })
+    }
     for _ in 0..counts[2] {
         let (slot, binding) = (r.u32_le()?, r.u32_le()?)
         let shape = one_of(TEXTURE_SHAPES, r.u32_le()?)?

@@ -28,7 +28,7 @@ struct Buffer {
 struct Texels { offset: u64, bytes: u64, format: u32 }
 
 @derive(Copy, Eq, Hash)
-struct UniformKey { span: Span, bytes: u64 }
+struct UniformKey { span: Span, bytes: u64, near: Option<u32> = .None }
 
 /// Buffers cover whole pieces of this size, so that neighbours end up in the same one.
 priv const BUFFER_STEP: u64 = 0x1_0000
@@ -478,24 +478,34 @@ fn Gpu.texel_view(mut g: Gpu, k: u64, span: Span, format: Format) -> u64 needs {
 }
 
 /// What is bound to a uniform slot, where the GPU can read it.
-fn Gpu.bound_place(mut g: Gpu, stage: Stage, slot: UniformSlot) -> Place needs { Native } fails { Error } {
+fn Gpu.bound_place(mut g: Gpu, stage: Stage, slot: UniformSlot) -> Placed needs { Native } fails { Error } {
     for k in 0..g.state.constants.len() {
         if g.state.constants[k].stage != stage || g.state.constants[k].slot != slot.slot { continue }
         let ready = g.state.constants[k].place
-        if g.state.constants[k].submission == g.submission && ready.room >= slot.bytes.to_u64() { return ready }
+        if g.state.constants[k].submission == g.submission && g.state.constants[k].near == slot.near && ready.whole.room >= slot.bytes.to_u64() { return ready }
         let n = g.state.constants[k].bytes.len()
-        let place = g.uniform_room(std.num.max(slot.bytes.to_u64(), n))?
-        let _ = C.copy_in(place.mapped, g.state.constants[k].bytes)
-        if n < place.room { let _ = C.fill(place.mapped + n, 0, place.room - n) }
+        let whole = g.uniform_room(std.num.max(slot.bytes.to_u64(), n))?
+        let _ = C.copy_in(whole.mapped, g.state.constants[k].bytes)
+        if n < whole.room { let _ = C.fill(whole.mapped + n, 0, whole.room - n) }
+        let near: Option<Place> = .None
+        if slot.near is .Some(least) {
+            let (count, room) = g.near_room(least.to_u64())?
+            let have = std.num.min(n, count)
+            let _ = C.copy_in(room.mapped + NEAR_AT, g.state.constants[k].bytes[..have])
+            if have < count { let _ = C.fill(room.mapped + NEAR_AT + have, 0, count - have) }
+            near = .Some(room)
+        }
+        let place = Placed { near, whole }
         g.state.constants[k].place = place
+        g.state.constants[k].near = slot.near
         g.state.constants[k].submission = g.submission
         return place
     }
     let .Some(k) = g.state.find_uniform(stage, slot.slot) else { fail no_uniform(stage, slot.slot) }
     let (u, bytes) = (g.state.uniforms[k], slot.bytes.to_u64())
-    if u.copied == g.copies_of && u.bytes == bytes { return u.place }
-    let place = g.uniform(u.span, bytes)?
-    g.state.uniforms[k] = BoundUniform { copied: g.copies_of, bytes, place, ..u }
+    if u.copied == g.copies_of && u.bytes == bytes && u.near == slot.near { return u.place }
+    let place = g.uniform(UniformKey { span: u.span, bytes, near: slot.near })?
+    g.state.uniforms[k] = BoundUniform { copied: g.copies_of, bytes, near: slot.near, place, ..u }
     place
 }
 
@@ -506,18 +516,60 @@ fn Gpu.forget_uniforms(mut g: Gpu) {
 }
 
 fn Gpu.uniform_room(mut g: Gpu, bytes: u64) -> Place needs { Native } fails { Error } {
-    g.stream(bytes, std.num.max(g.d.limits.min_uniform_buffer_offset_alignment, 16))?
+    g.stream(bytes, g.uniform_step())?
 }
 
-/// A copy of a uniform buffer, followed by zeros if the shader can read more than the guest bound.
-fn Gpu.uniform(mut g: Gpu, span: Span, bytes: u64) -> Place needs { Native } fails { Error } {
-    let key = UniformKey { span, bytes }
+priv fn Gpu.uniform_step(g: Gpu) -> u64 { std.num.max(g.d.limits.min_uniform_buffer_offset_alignment, 16) }
+
+/// A copy of a uniform buffer.
+priv fn Gpu.uniform(mut g: Gpu, key: UniformKey) -> Placed needs { Native } fails { Error } {
     if g.uniforms.lookup(key) is .Some(p) { return p }
-    let place = g.uniform_room(bytes)?
-    let n = std.num.min(span.bytes, bytes)
-    g.work.uniforms += n
-    let _ = C.copy(place.mapped, g.host(span.at), n)
-    if n < bytes { let _ = C.fill(place.mapped + n, 0, bytes - n) }
+    let place = if key.near is .Some(least) { g.uniform_in_two(key, least.to_u64())? } else {
+        let whole = g.uniform_room(key.bytes)?
+        g.copy_uniform(key.span, whole.mapped, key.bytes)
+        Placed { near: .None, whole }
+    }
     g.uniforms.insert(key, place)
     place
+}
+
+/// Copies the start of a uniform buffer, followed by zeros if the shader can read more than the guest bound.
+priv fn Gpu.copy_uniform(mut g: Gpu, span: Span, to: u64, bytes: u64) needs { Native } {
+    let n = std.num.min(span.bytes, bytes)
+    g.work.uniforms += n
+    let _ = C.copy(to, g.host(span.at), n)
+    if n < bytes { let _ = C.fill(to + n, 0, bytes - n) }
+}
+
+/// A copy for a shader that takes it from two places. The whole stays as it was copied in this submission, as draws
+/// before this one may still read it, and the first place has all that was written since. That is copied for
+/// each draw after a write, so what is written far from the start, or often, is better in a new copy of the whole.
+priv fn Gpu.uniform_in_two(mut g: Gpu, key: UniformKey, least: u64) -> Placed needs { Native } fails { Error } {
+    let whole = UniformKey { near: .None, ..key }
+    let n: u64 = 0
+    while n < g.wholes.len() && g.wholes[n].key != whole { n += 1 }
+    let most = NEAR_BYTES.to_u64() - NEAR_AT
+    if n == g.wholes.len() || g.wholes[n].old > most || g.wholes[n].extra >= key.bytes {
+        let place = g.uniform_room(key.bytes)?
+        g.copy_uniform(key.span, place.mapped, key.bytes)
+        let fresh = WholeCopy { key: whole, place }
+        if n == g.wholes.len() { g.wholes.push(fresh) } else { g.wholes[n] = fresh }
+    }
+    let (count, near) = g.near_room(std.num.max(least, g.wholes[n].old))?
+    g.copy_uniform(key.span, near.mapped + NEAR_AT, count)
+    g.wholes[n].extra += count - std.num.min(count, up_to(least, 16))
+    Placed { near: .Some(near), whole: g.wholes[n].place }
+}
+
+/// The first of two places, for this many bytes or a few more. It says how many already.
+priv fn Gpu.near_room(mut g: Gpu, bytes: u64) -> (u64, Place) needs { Native } fails { Error } {
+    let count = up_to(bytes, 16)
+    let room = g.stream(NEAR_AT + count, g.uniform_step(), NEAR_BYTES.to_u64())?
+    store(room.mapped, count.to_u32())
+    (count, room)
+}
+
+/// What is written there now is only in new copies.
+fn Gpu.outdate_copies(mut g: Gpu, span: Span) {
+    for w in mut g.wholes { if w.key.span.overlaps(span) { w.old = std.num.max(w.old, std.num.min(span.end(), w.key.span.end()) - w.key.span.at) } }
 }

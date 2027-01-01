@@ -101,7 +101,9 @@ pub struct Gpu {
     /// The submission from which on moves ask for more room than they must have, after there was no memory for it.
     crowded_until: u64
     order: Order
-    uniforms: Map<UniformKey, Place>
+    uniforms: Map<UniformKey, Placed>
+    /// Those that shaders take from two places. They outlast `uniforms`.
+    wholes: Vec<WholeCopy>
     /// Goes up when `uniforms` is emptied, so that slots don't use what they remember of it.
     copies_of: u64
     /// Descriptor sets of this submission, by what is in them.
@@ -243,6 +245,20 @@ struct Place { buffer: u64, offset: u64, mapped: u64, room: u64 }
 
 const NO_PLACE: Place = Place { buffer: 0, offset: 0, mapped: 0, room: 0 }
 
+/// Where a uniform buffer is for a shader: `near` only if that has two places for it, see `UniformSlot.near`.
+@derive(Copy)
+struct Placed { near: Option<Place>, whole: Place }
+
+const NOT_PLACED: Placed = Placed { near: .None, whole: NO_PLACE }
+
+/// Where the shader reads what it reads without looking.
+fn Placed.first(p: Placed) -> Place { p.near ?? p.whole }
+
+/// A copy of a whole uniform buffer in this submission. All from `old` on is as it is in guest memory. `extra` is
+/// how much was copied so far because the first `old` bytes aren't.
+@derive(Copy)
+struct WholeCopy { key: UniformKey, place: Place, old: u64 = 0, extra: u64 = 0 }
+
 /// How long to record before the GPU gets what there is, if it has nothing else to do. Sending costs some
 /// 0.1 ms on a phone.
 priv const PATIENCE_NS: u64 = 1_000_000
@@ -323,7 +339,7 @@ fn Fetched.rows(f: Fetched) -> Vec<u8> needs { C } { from_gpu(f.guest, f.stored,
 pub fn Gpu.open(options: Options) -> Gpu needs { Native } fails { Error } {
     let g = Gpu {
         d: Device.open(options)?, heap: Heap { blocks: [] }, memory: [], spans: [], slots: [], early: options.early, early_copies: [], sent_early: false, submission: 0, started: 0, patience: PATIENCE_NS, kept: [], counted: 0
-        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, small_clears: [], owed: .None, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, crowded_until: 0, order: Order.new(), uniforms: Map.new(), copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
+        images: [], known: Map.new(), stored: Set.new(), ahead: [], leaving: [], quiet: [], watcher: options.watcher.if_whole(), misses: 0, round: 0, moment: 1, apart: [], apart_at: 0, needed: [], written_images: [], written_spans: [], few: .None, covered: [], read_copies: [], covering: .Skip, uncovered: [], skipped: [], left_piece: false, small_clears: [], owed: .None, stand_ins: [], noted: [], at: 0, looked_until: 0, colorless_until: 0, buffers: [], writers: [], places: [], nothing: .None, moves: .None, mover: .None, crowded_until: 0, order: Order.new(), uniforms: Map.new(), wholes: [], copies_of: 1, sets: Map.new(), samplers: [], programs: [], loops: [], own_copies: [], copies: [], no_copy: "", known_loops: []
         pipelines: Map.new(), pipeline_cache: 0, passes: Map.new(), frames: [], state: State.new(), window: Window.new(), times: Times {}, work: Work {}, timer: Timer.new()
     }
     for _ in 0..options.early.slots() {
@@ -773,6 +789,7 @@ priv fn Gpu.start_submission(mut g: Gpu) needs { Native, Tiling } fails { Error 
     g.start_marks()
     g.mark(g.slots[next].commands, "uploads")
     g.forget_uniforms()
+    g.wholes.clear()
     g.sets.clear()
     g.state.forget_bound()
 }
@@ -885,13 +902,14 @@ priv fn Gpu.destroy_retired(mut g: Gpu, k: u64) needs { Native } {
     }
 }
 
-/// Memory both the CPU and GPU see, good until the submission is done.
-fn Gpu.stream(mut g: Gpu, bytes: u64, align: u64) -> Place needs { Native } fails { Error } {
+/// Memory both the CPU and GPU see, good until the submission is done. The buffer goes on for `reach` bytes from
+/// there, but those after `bytes` are others'.
+fn Gpu.stream(mut g: Gpu, bytes: u64, align: u64, reach: u64 = 0) -> Place needs { Native } fails { Error } {
     let k = g.slot()
     loop {
         let n = g.slots[k].stream_at
         if n == g.slots[k].stream.len() {
-            let size = std.num.max(bytes, STREAM_BYTES)
+            let size = std.num.max(std.num.max(bytes, reach), STREAM_BYTES)
             let usage = vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT
             let want = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
             let (buffer, piece) = g.make_buffer(size, usage, want)?
@@ -899,7 +917,7 @@ fn Gpu.stream(mut g: Gpu, bytes: u64, align: u64) -> Place needs { Native } fail
         }
         let s = g.slots[k].stream[n]
         let at = up_to(g.slots[k].stream_used, align)
-        if at + bytes <= s.piece.bytes {
+        if at + std.num.max(bytes, reach) <= s.piece.bytes {
             g.slots[k].stream_used = at + bytes
             return Place { buffer: s.buffer, offset: at, mapped: s.piece.mapped + at, room: bytes }
         }
@@ -1019,6 +1037,7 @@ fn Gpu.touch(mut g: Gpu, span: Span) {
     g.touch_images(span)
     for b in mut g.buffers { if b.live && b.span.overlaps(span) { b.checked = 0 } }
     g.forget_uniforms()
+    g.outdate_copies(span)
     g.state.ready = false
     g.moment += 1
 }

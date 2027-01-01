@@ -14,6 +14,10 @@ struct Input { location: u32, id: spirv.Id, kind: Interpolation, centroid: bool 
 @derive(Copy)
 struct Row4 { at: u32, id: spirv.Id, parts: [spirv.Id; 4] }
 
+/// The variables of a constant buffer: `near` for its start, if that has a binding of its own.
+@derive(Copy)
+struct BankIds { near: Option<spirv.Id>, whole: spirv.Id }
+
 struct Emitter {
     m: spirv.Module
     header: Header
@@ -27,7 +31,7 @@ struct Emitter {
     /// Whether blocks run from the dispatcher's loop.
     dispatched: bool = false
     banks: Vec<Bank>
-    bank_ids: Vec<spirv.Id>
+    bank_ids: Vec<BankIds>
     /// The binding for the next resource.
     next_binding: u32
     textures: Vec<(Texture, spirv.Id)>
@@ -72,6 +76,11 @@ const POSITION: u32 = 0x70
 const GENERIC: u32 = 0x80
 const GENERIC_END: u32 = 0x280
 const MAX_BANK_BYTES: u32 = 0x1_0000
+/// Constant buffers only get a second binding while a stage has no more than this many for them. Vulkan promises 12 a
+/// stage, and drivers have as few as 16 whose offsets can change without a new descriptor set, for two stages.
+priv const MOST_SPLIT: u32 = 8
+/// Uniform buffers are made of rows of four words.
+const ROW_BYTES: u32 = 16
 
 fn Emitter.new(move header: Header, g: Graph, options: Options) -> Emitter {
     let e = Emitter {
@@ -85,9 +94,16 @@ fn Emitter.new(move header: Header, g: Graph, options: Options) -> Emitter {
     for k in 0..e.banks.len() {
         let bank = e.banks[k]
         let block = e.m.words_block_type((bank.bytes + 15) / 16)
+        let near: Option<spirv.Id> = .None
+        if bank.near.is_some() {
+            let rows = e.m.words_block_type(options.near_bytes / 16)
+            let id = e.m.global(.Uniform, rows)
+            let _ = e.bind(id)
+            near = .Some(id)
+        }
         let id = e.m.global(.Uniform, block)
         let _ = e.bind(id)
-        e.bank_ids.push(id)
+        e.bank_ids.push(BankIds { near, whole: id })
     }
     if needs_origins(g) {
         e.origins = trace(g, e.options.compute)
@@ -106,6 +122,9 @@ fn Emitter.new(move header: Header, g: Graph, options: Options) -> Emitter {
 /// The constant buffers used anywhere, by index.
 priv fn find_banks(g: Graph, o: Options) -> Vec<Bank> {
     let bytes: Vec<u32> = [0 for _ in 0..32]
+    // What is read at places that the instruction says, and which are also read at others.
+    let known: Vec<u32> = [0 for _ in 0..32]
+    let computed: Vec<bool> = [false for _ in 0..32]
     for b in g.blocks {
         for i in b.code {
             let size: u32 = if i.op is .Ldc {
@@ -113,12 +132,24 @@ priv fn find_banks(g: Graph, o: Options) -> Vec<Bank> {
             } else if i.source is .Bank | .BankThird { i.get(.BankWord) * 4 + 4 } else { 0 }
             let index = i.get(.Bank)
             bytes[index] = std.num.max(bytes[index], size)
+            if i.op is .Ldc && i.get(.A) != RZ { computed[index] = true } else { known[index] = std.num.max(known[index], size) }
         }
     }
-    if o.alpha_test is .Some(t) { bytes[t.bank] = std.num.max(bytes[t.bank], 4) }
+    if o.alpha_test is .Some(t) {
+        bytes[t.bank] = std.num.max(bytes[t.bank], 4)
+        known[t.bank] = std.num.max(known[t.bank], 4)
+    }
     let out: Vec<Bank> = []
+    let binding = o.first_binding
+    let bindings: u32 = 0
+    for n in bytes { if n > 0 { bindings += 1 } }
     for k in 0..32 {
-        if bytes[k] > 0 { out.push(Bank { index: k.to_u32(), binding: o.first_binding + out.len().to_u32(), bytes: bytes[k] }) }
+        if bytes[k] == 0 { continue }
+        // The first ones by number, so that the same shader always has the same bindings.
+        let near: Option<u32> = if computed[k] && known[k] + ROW_BYTES <= o.near_bytes && bindings < MOST_SPLIT { .Some(known[k]) } else { .None }
+        if near.is_some() { bindings += 1 }
+        out.push(Bank { index: k.to_u32(), binding, bytes: bytes[k], near })
+        binding += if near.is_some() { 2 } else { 1 }
     }
     out
 }
@@ -348,21 +379,30 @@ fn Emitter.value(mut e: Emitter, from: Operand) -> spirv.Id {
     match from {
         .Register(r) => e.read(r)
         .Constant(v) => e.n(v)
-        .Bank { bank, byte } => {
-            let row = e.n(byte / 16)
-            let part = e.n(byte / 4 % 4)
-            e.bank_word(bank, row, part)
-        }
+        .Bank { bank, byte } => e.known_word(bank, byte)
     }
 }
 
-fn Emitter.bank_word(mut e: Emitter, bank: u32, row: spirv.Id, part: spirv.Id) -> spirv.Id {
+fn Emitter.ids_of(e: Emitter, bank: u32) -> BankIds {
     let which: u64 = 0
     for k in 0..e.banks.len() { if e.banks[k].index == bank { which = k } }
+    e.bank_ids[which]
+}
+
+/// A word of a constant buffer whose place the instruction says. If there are two places for it, `Bank.near` is
+/// about these.
+fn Emitter.known_word(mut e: Emitter, bank: u32, byte: u32) -> spirv.Id {
+    let ids = e.ids_of(bank)
+    let row = e.n(byte / ROW_BYTES + (if ids.near.is_some() { 1 } else { 0 }))
+    let part = e.n(byte / 4 % 4)
+    e.block_word(ids.near ?? ids.whole, row, part)
+}
+
+fn Emitter.block_word(mut e: Emitter, block: spirv.Id, row: spirv.Id, part: spirv.Id) -> spirv.Id {
     let word = e.m.u32_type()
     let p = e.m.pointer_type(.Uniform, word)
     let zero = e.n(0)
-    let at = e.m.op(.AccessChain, p, [e.bank_ids[which], zero, row, part])
+    let at = e.m.op(.AccessChain, p, [block, zero, row, part])
     e.uint(.Load, [at])
 }
 

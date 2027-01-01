@@ -213,6 +213,98 @@ fn adding_compute() -> Shader {
     w.finish_compute()
 }
 
+/// The block of a uniform buffer that is read at computed places: from one place, or from two with `near`.
+priv struct Spread { near: Option<spirv.Id>, whole: spirv.Id }
+
+priv const SPREAD_BYTES: u32 = 0x1_0000
+
+priv fn Writer.spread(mut w: Writer, slot: u32, binding: u32, near: Option<u32>) -> Spread {
+    let first: Option<spirv.Id> = .None
+    if near.is_some() {
+        let start = w.m.words_block_type(NEAR_BYTES / 16)
+        let id = w.m.global(.Uniform, start)
+        w.place(id, binding)
+        first = .Some(id)
+    }
+    let block = w.m.words_block_type(SPREAD_BYTES / 16)
+    let whole = w.m.global(.Uniform, block)
+    w.place(whole, if near.is_some() { binding + 1 } else { binding })
+    w.s.uniforms.push(UniformSlot { slot, binding, bytes: SPREAD_BYTES, near })
+    Spread { near: first, whole }
+}
+
+priv fn Writer.block_word(mut w: Writer, block: spirv.Id, word: spirv.Id) -> spirv.Id {
+    let u = w.m.u32_type()
+    let pointer = w.m.pointer_type(.Uniform, u)
+    let (zero, two, three) = (w.m.u32(0), w.m.u32(2), w.m.u32(3))
+    let row = w.m.op(.ShiftRightLogical, u, [word, two])
+    let part = w.m.op(.BitwiseAnd, u, [word, three])
+    let at = w.m.op(.AccessChain, pointer, [block, zero, row, part])
+    w.m.op(.Load, u, [at])
+}
+
+/// A word without looking where it is, which only goes for the first ones.
+priv fn Writer.known_word(mut w: Writer, s: Spread, word: u32) -> spirv.Id {
+    let at = w.m.u32(word + (if s.near.is_some() { 4 } else { 0 }))
+    w.block_word(s.near ?? s.whole, at)
+}
+
+priv fn Writer.any_word(mut w: Writer, s: Spread, word: spirv.Id) -> spirv.Id {
+    let far = w.block_word(s.whole, word)
+    let .Some(near) = s.near else { return far }
+    let u = w.m.u32_type()
+    let truth = w.m.bool_type()
+    let (zero, two, four) = (w.m.u32(0), w.m.u32(2), w.m.u32(4))
+    let bytes = w.block_word(near, zero)
+    let at = w.m.op(.ShiftLeftLogical, u, [word, two])
+    let is_near = w.m.op(.ULessThan, truth, [at, bytes])
+    let after = w.m.op(.IAdd, u, [word, four])
+    let place = w.m.op(.Select, u, [is_near, after, zero])
+    let other = w.block_word(near, place)
+    w.m.op(.Select, u, [is_near, other, far])
+}
+
+/// `out[i] = uniform[in[i]] + uniform[1]` for each workgroup, from storage 0 to storage 1 with uniform 2.
+fn picking_compute(near: bool) -> Shader {
+    let w = Writer.new(0)
+    let u = w.m.u32_type()
+    let group = w.group()
+    let i = w.m.extract(u, group, 0)
+    let from = w.words(StorageSlot { slot: 0, binding: 0 })
+    let to = w.words(StorageSlot { slot: 1, binding: 1, written: true })
+    let all = w.spread(2, 2, if near { .Some(8) } else { .None })
+    let source = w.word(from, i)
+    let word = w.m.op(.Load, u, [source])
+    let value = w.any_word(all, word)
+    let more = w.known_word(all, 1)
+    let sum = w.m.op(.IAdd, u, [value, more])
+    let target_ = w.word(to, i)
+    w.m.act(.Store, [target_, sum])
+    w.finish_compute()
+}
+
+/// Paints the row of uniform 0 that its first word says.
+fn picking_fragment(near: bool) -> Shader {
+    let w = Writer.new(1)
+    let f = w.m.f32_type()
+    let all = w.spread(0, 0, if near { .Some(4) } else { .None })
+    let row = w.known_word(all, 0)
+    let u = w.m.u32_type()
+    let two = w.m.u32(2)
+    let first = w.m.op(.ShiftLeftLogical, u, [row, two])
+    let parts: Vec<spirv.Id> = []
+    for k in 0..4u32 {
+        let n = w.m.u32(k)
+        let at = w.m.op(.IAdd, u, [first, n])
+        let word = w.any_word(all, at)
+        parts.push(w.m.op(.Bitcast, f, [word]))
+    }
+    let of = w.vec4()
+    let color = w.m.op(.CompositeConstruct, of, parts)
+    w.write(0, color)
+    w.finish(.Fragment)
+}
+
 /// Adds 1 to the first word of storage 9 for each pixel, and paints it like `color_fragment`.
 fn counting_fragment() -> Shader {
     let w = Writer.new(1)

@@ -1,0 +1,126 @@
+/// Which of the images that a move takes its bytes from are still seen in it.
+///
+/// Programs put many small targets into the same memory, one picture after the other. When another image takes that
+/// memory over, all that were there since count as its sources, though often the newest have pixels at every place
+/// where the new one has some. This looks at each place, as images have gaps: a row that doesn't fill its last block
+/// leaves memory where an older image still shows.
+namespace gfx
+
+/// 16 bytes of a row are always next to each other.
+priv const CELL: u64 = 16
+/// A move that would have to look at more cells than this has all its sources copied, as looking takes time too.
+priv const MOST_CELLS: u64 = 0x20_0000
+/// How many answers are kept. Programs make the same moves in every picture.
+priv const MOST_KEPT: u64 = 64
+
+/// An answer: for a move of `from`, the oldest first, to all of `to` but some pieces. Its range follows from those.
+struct Seen { to: Texture, but: Vec<ImagePiece>, from: Vec<Texture>, seen: Vec<bool> }
+
+/// Where the cells of some rows of a level are: each of `rows` plus each of `columns`. Only the first `whole` columns
+/// are full of pixels; there can be one more.
+priv struct Cells { rows: Vec<u64>, columns: Vec<u64>, whole: u64 }
+
+priv fn Image.pieces(i: Image) -> Vec<ImagePiece> {
+    let out: Vec<ImagePiece> = []
+    for layer in 0..i.texture.layers { for level in 0..i.texture.levels { out.push(ImagePiece { level, layer }) } }
+    out
+}
+
+/// As `spread` in `gen/moves.comp`.
+priv fn spread(v: u32, bits: u32) -> u64 {
+    let (from, to) = (v, 0u32)
+    for n in 0..32u32 {
+        if bits >> n & 1 == 0 { continue }
+        to |= (from & 1) << n
+        from >>= 1
+    }
+    to.to_u64()
+}
+
+fn ones(bits: u32) -> u32 {
+    let out: u32 = 0
+    for n in 0..32u32 { out += bits >> n & 1 }
+    out
+}
+
+/// None if the cells don't start at multiples of their size.
+priv fn Image.cells(i: Image, p: ImagePiece, span: Span) -> Option<Cells> needs { Tiling } {
+    let l = i.places.levels[p.level]
+    let s = steps(i.texture, l)?
+    let start = i.span.at + p.layer.to_u64() * i.places.layer_bytes + l.offset
+    if start % CELL != 0 || s.block_step.to_u64() % CELL != 0 || s.row_step.to_u64() % CELL != 0 { return .None }
+    let (first, count) = s.rows_in(l, start, span)
+    let (across, down) = (ones(s.x_bits), ones(s.y_bits))
+    .Some(Cells {
+        rows: [start + (y >> down).to_u64() * s.row_step.to_u64() + spread(y, s.y_bits) for y in first..first + count]
+        columns: [(x >> across).to_u64() * s.block_step.to_u64() + spread(x, s.x_bits) for x in [n * CELL.to_u32() for n in 0..(l.row_bytes + CELL.to_u32() - 1) / CELL.to_u32()]]
+        whole: l.row_bytes.to_u64() / CELL
+    })
+}
+
+/// For each of the textures `from`, the oldest first, whether a move of `span` to image `k`, but not to the pieces
+/// `but`, needs it. Whatever isn't sure counts as seen.
+priv fn Gpu.find_seen(g: Gpu, k: u64, from: [u64], span: Span, but: [ImagePiece]) -> Vec<bool> needs { Tiling } {
+    let all = [true for _ in from]
+    let base = span.at / CELL * CELL
+    let count = (span.end() - base + CELL - 1) / CELL
+    if count * (from.len() + 1) > MOST_CELLS { return all }
+    // The cells that the image has pixels in and that no source, from the newest on, has filled yet.
+    let open = Vec.zeroed_u8(count)
+    let left: u64 = 0
+    for p in g.images[k].pieces() {
+        if p.is_in(but) { continue }
+        let .Some(c) = g.images[k].cells(p, span) else { return all }
+        for y in c.rows { for x in c.columns {
+            let n = (std.u64.wrapping_sub(y + x, base)) / CELL
+            if n < count && open[n] == 0 {
+                open[n] = 1
+                left += 1
+            }
+        } }
+    }
+    let out = [false for _ in from]
+    for back in 0..from.len() {
+        let j = from.len() - 1 - back
+        if left == 0 { break }
+        for p in g.images[from[j]].pieces() {
+            let .Some(c) = g.images[from[j]].cells(p, span) else {
+                out[j] = true
+                continue
+            }
+            for y in c.rows { for x in 0..c.columns.len() {
+                let n = (std.u64.wrapping_sub(y + c.columns[x], base)) / CELL
+                if n >= count || open[n] == 0 { continue }
+                out[j] = true
+                if x < c.whole {
+                    open[n] = 0
+                    left -= 1
+                }
+            } }
+        }
+    }
+    out
+}
+
+/// Those of `from` that a move needs, in the same order.
+fn Gpu.seen_of(mut g: Gpu, k: u64, from: [u64], span: Span, but: [ImagePiece]) -> Vec<u64> needs { Tiling } {
+    if from.len() < 2 { return from.to_vec() }
+    let to = g.images[k].texture
+    let textures = [g.images[n].texture for n in from]
+    let at: Option<u64> = .None
+    for n in 0..g.seen.len() {
+        let s = g.seen[n]
+        if s.to == to && s.from == textures && s.but.view_of().eq(but) { at = .Some(n) }
+    }
+    let n = at ?? {
+        let seen = g.find_seen(k, from, span, but)
+        if g.seen.len() == MOST_KEPT { g.seen.clear() }
+        g.seen.push(Seen { to, but: but.to_vec(), from: textures, seen })
+        g.seen.len() - 1
+    }
+    let out = [from[j] for j in 0..from.len() if g.seen[n].seen[j]]
+    // All of them only have pixels in the gaps of the new one.
+    if out.is_empty() { return from.to_vec() }
+    g.work.hidden += from.len() - out.len()
+    out
+}

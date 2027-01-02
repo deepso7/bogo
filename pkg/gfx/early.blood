@@ -41,9 +41,17 @@ fn Early.slots(e: Early) -> u64 { if e is .Off { SLOTS } else { EARLY_SLOTS } }
 @derive(Copy)
 struct Signal { number: u64, needs: u64 }
 
-/// Part of a buffer as an early copy found it, good until the slot of `submission` is used again.
+/// Part of a buffer as an early copy found it. It is at `from` until the slot of `submission` is used again, and then
+/// where `Gpu.set_aside` put it.
 @derive(Copy)
 struct EarlyCopy { buffer: u64, handle: u64, span: Span, from: u64, submission: u64 }
+
+/// What was at `from` in a slot that is used again, now at `at` in memory of our own.
+@derive(Copy)
+struct Aside { from: u64, submission: u64, at: u64, bytes: u64 }
+
+/// Most bytes set aside at once. A list has about 50 KB of early copies in large scenes.
+const ASIDE_BYTES: u64 = 16 * 1024 * 1024
 
 /// Whether guest memory has what a signal promises, though the GPU may still draw. Only true once all commands up
 /// to the signal were sent. Like `is_done`, this also holds for a signal that never was, so ask that first: it also
@@ -164,34 +172,37 @@ priv const ENDED: u64 = 6
 priv const WRITTEN_OVER: u64 = 7
 
 /// Counts what won't be compared any more.
-fn Gpu.leave_unchecked(mut g: Gpu, why: u64) {
+fn Gpu.leave_unchecked(mut g: Gpu, why: u64) needs { Native } {
     g.work.unchecked[why] += g.early_copies.len()
     g.early_copies.clear()
+    g.drop_aside()
 }
 
 /// What the program itself writes in a range after the early copy is in the buffer from now on, so comparing would take
 /// that for a write of a shader. Those copies are counted instead. The first upload of a buffer that replaces another
 /// isn't such a write.
-fn Gpu.leave_written_over(mut g: Gpu, k: u64, span: Span) {
+fn Gpu.leave_written_over(mut g: Gpu, k: u64, span: Span) needs { Native } {
     let before = g.early_copies.len()
     if before == 0 { return }
     let handle = g.buffers[k].handle
     g.early_copies.retain({ c => c.buffer != k || c.handle != handle || !c.span.overlaps(span) })
     g.work.unchecked[WRITTEN_OVER] += before - g.early_copies.len()
+    if g.early_copies.len() < before { g.drop_aside() }
 }
 
 /// Counts what can't be compared any more because this GPU ends now.
-pub fn Gpu.end_checks(mut g: Gpu) {
+pub fn Gpu.end_checks(mut g: Gpu) needs { Native } {
     g.leave_unchecked(ENDED)
     for k in 0..g.slots.len() {
         let left = std.mem.take(mut g.slots[k].landings)
         g.slots[k].landings = [l for l in left if !(l.what is .Again { .. })]
         g.work.unchecked[ENDED] += left.len() - g.slots[k].landings.len()
     }
+    g.drop_aside()
 }
 
 /// Keeps where the copies are that were recorded since `submission` had `before` landings.
-priv fn Gpu.remember_copies(mut g: Gpu, submission: u64, before: u64) {
+priv fn Gpu.remember_copies(mut g: Gpu, submission: u64, before: u64) needs { Native } {
     // A second early copy in a list: what the first one had may rightly have changed since.
     g.leave_unchecked(WROTE_MORE)
     for n in submission..=g.submission {
@@ -206,15 +217,19 @@ priv fn Gpu.remember_copies(mut g: Gpu, submission: u64, before: u64) {
 /// Copies the same parts again, to compare them. One that can't be copied is counted.
 priv fn Gpu.copy_again(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.early_copies.len() == 0 { return }
+    // This can start a new submission, which sets aside what it still finds in the list.
+    let left = try g.leave_pass()
     let copies = std.mem.take(mut g.early_copies)
     let done: u64 = 0
     let copied = try {
-        g.leave_pass()?
+        left?
         while done < copies.len() {
             g.copy_part_again(copies[done])?
             done += 1
         }
     }
+    // Those that got no second copy, be it that it failed or that their buffer was replaced.
+    g.drop_aside()
     if copied is .Err(e) {
         g.work.unchecked[FAILED] += copies.len() - done
         if g.d.lost { fail e.clone() }
@@ -236,9 +251,49 @@ priv fn Gpu.copy_part_again(mut g: Gpu, c: EarlyCopy) needs { Native, Tiling } f
     g.expect(Landing { span: NOWHERE, what: .Again { from: place.mapped, first: c.from, bytes: c.span.bytes, submission: c.submission } })
 }
 
+/// The early copies that are still to be compared, before or after their second copy was recorded.
+priv fn Gpu.still_wanted(g: Gpu) -> Vec<Aside> {
+    let out = [Aside { from: c.from, submission: c.submission, at: 0, bytes: c.span.bytes } for c in g.early_copies]
+    for s in g.slots {
+        for l in s.landings { if l.what is .Again { first, bytes, submission, .. } { out.push(Aside { from: first, submission, at: 0, bytes }) } }
+    }
+    out
+}
+
+/// Gives back what was set aside and won't be compared any more.
+priv fn Gpu.drop_aside(mut g: Gpu) needs { Native } {
+    if g.aside.len() == 0 { return }
+    let wanted = g.still_wanted()
+    for a in std.mem.take(mut g.aside) { if wanted.any({ w => w.submission == a.submission && w.from == a.from }) { g.aside.push(a) } else { C.free(a.at) } }
+}
+
+/// Call this before the slot of `submission` is used again, once the GPU is done with it. What it copied early and wasn't
+/// compared yet is set aside, as far as there is room.
+fn Gpu.set_aside(mut g: Gpu, submission: u64) needs { Native } {
+    if !(g.early is .Check) { return }
+    g.drop_aside()
+    let used: u64 = 0
+    for a in g.aside { used += a.bytes }
+    for w in g.still_wanted() {
+        if w.submission != submission || used + w.bytes > g.aside_room { continue }
+        let at = C.calloc(1, w.bytes)
+        if at == 0 { continue }
+        let _ = C.copy(at, w.from, w.bytes)
+        used += w.bytes
+        g.aside.push(Aside { at, ..w })
+    }
+}
+
+fn Gpu.free_aside(mut g: Gpu) needs { Native } {
+    for a in std.mem.take(mut g.aside) { C.free(a.at) }
+}
+
 /// Counts what differs from the early copy, unless that is gone.
 fn Gpu.compare_again(mut g: Gpu, from: u64, first: u64, bytes: u64, submission: u64) needs { Native } {
-    if g.slots[submission % g.slots.len()].submission != submission {
+    let place: Option<u64> = .None
+    for k in 0..g.aside.len() { if g.aside[k].submission == submission && g.aside[k].from == first { place = .Some(k) } }
+    let early = if place is .Some(k) { g.aside[k].at } else { first }
+    if place is .None && g.slots[submission % g.slots.len()].submission != submission {
         g.work.unchecked[GONE] += 1
         return
     }
@@ -247,7 +302,11 @@ fn Gpu.compare_again(mut g: Gpu, from: u64, first: u64, bytes: u64, submission: 
     let at: u64 = 0
     while at < bytes {
         let n = std.num.min(CHANGE_STEP, bytes - at)
-        if C.compare(from + at, first + at, n) != 0 { for i in at..at + n { if load<u8>(from + i) != load<u8>(first + i) { g.work.too_early += 1 } } }
+        if C.compare(from + at, early + at, n) != 0 { for i in at..at + n { if load<u8>(from + i) != load<u8>(early + i) { g.work.too_early += 1 } } }
         at += n
+    }
+    if place is .Some(_) {
+        C.free(early)
+        g.aside.retain({ a => a.at != early })
     }
 }

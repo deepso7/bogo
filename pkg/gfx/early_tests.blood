@@ -260,20 +260,24 @@ test "signals wait for the end if that is when the last results come" {
             e.b.g.wait(n)?
         }
         assert e.b.g.work().early == 0
-        // Samples are counted in every pass, up to the end.
+        // Each says why, in the order of `WAITED`.
+        assert e.b.g.work().late == [1, 1, 3, 0, 0, 0, 0, 0, 0]
+        // Samples are counted in every pass, up to the end. A program sees nothing of that before it's written.
         e.b.g.submit(joined([[.StartCounting], e.sum(SOURCE, COPY), e.picture(), [.Signal(10)]]))?
-        assert e.b.g.signal_of(10).0 == e.b.g.submission
-        e.b.g.submit([.StopCounting, .WriteCount { at: RESULT }, .Signal(11)])?
+        assert e.b.g.signal_of(10).0 < e.b.g.submission && e.b.g.work().early == 1
+        // Here it is, in the last pass.
+        e.b.g.submit(joined([e.picture(), [.WriteCount { at: RESULT }, .Signal(11)]]))?
+        assert e.b.g.signal_of(11).0 == e.b.g.submission && e.b.g.work().late[3] == 1
         e.b.g.wait(11)?
-        assert e.b.read(RESULT, 4) == words([2048]) && e.b.g.work().early == 0
+        assert e.b.read(RESULT, 4) == words([4096]) && e.b.g.work().early == 1
         // A list that writes nothing needs nothing, but must have been sent.
         e.b.g.submit(joined([e.picture(), [.Signal(12)]]))?
-        assert e.b.g.signal_of(12).0 == 0 && e.b.g.has_results(12)
+        assert e.b.g.signal_of(12).0 == 0 && e.b.g.has_results(12) && e.b.g.work().late[7] == 1
         // One that follows results on their way needs those.
         e.b.g.submit(joined([e.sum(SOURCE, COPY), e.picture()]))?
         e.b.g.submit(e.sum(SOURCE, RESULT))?
         e.b.g.submit(joined([e.picture(), [.Signal(13)]]))?
-        assert !e.b.g.has_results(13)
+        assert !e.b.g.has_results(13) && e.b.g.work().late == [1, 1, 3, 1, 1, 0, 0, 1, 0]
         e.b.g.finish(e.b.g.signal_of(13).0)?
         assert e.b.g.has_results(13) && e.b.read(RESULT, 16) == words([13, 23, 33, 43])
         e.b.close()?
@@ -322,6 +326,120 @@ test "what a list writes itself after its early copy is no early signal" {
             e.b.g.wait_all()?
             let w = e.b.g.work()
             assert w.too_early == 0 && w.parts_checked == compared && w.unchecked[WRITTEN_OVER] == 2 - compared
+            e.b.close()?
+        }
+    } }
+}
+
+/// Where a list of `Long` has the program write the samples it counted.
+@derive(Copy, Eq, Show)
+priv enum Counts {
+    Never
+    /// Only the first list of all. Nothing ever stops the counting, as NVN has no command for that.
+    Once
+    BeforeWrites
+    BetweenWrites
+    /// In a pass after the last dispatch, with other passes behind it.
+    AfterWrites
+}
+
+priv const COUNTED: u64 = RESULT + 0x400
+
+priv fn EarlyBench.count_if(e: EarlyBench, yes: bool) -> Vec<Command> {
+    if !yes { return [] }
+    joined([setup(target(), e.paint, 192), [.StartCounting, draw(0, 6), .WriteCount { at: COUNTED }, draw(0, 6)]])
+}
+
+/// A list in the shape of a large scene: shadows, the scene, dispatches, light, dispatches again, and effects up to the
+/// signal.
+priv fn EarlyBench.long(e: EarlyBench, counts: Counts, n: u64) -> Vec<Command> {
+    let many: Vec<Command> = []
+    for _ in 0..3u32 { add(mut many, e.picture()) }
+    joined([
+        many.clone(), e.count_if(counts is .Once && n == 1 || counts is .BeforeWrites), many.clone(), e.sum(SOURCE, COPY), e.sum(SOURCE, RESULT + 0x100), e.count_if(counts is .BetweenWrites), many.clone()
+        e.sum(COPY, RESULT), e.count_if(counts is .AfterWrites), many, [.Signal(n)]
+    ])
+}
+
+test "every picture of many in a row has its results early, also while samples are counted" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for how in [Early.On, .Check] {
+            for counts in [Counts.Never, .Once, .BeforeWrites, .BetweenWrites, .AfterWrites] {
+                let e = EarlyBench.open(how)?
+                let late = 0u64
+                let wrong = 0u64
+                for n in 1..=300u64 {
+                    let x = n.to_u32()
+                    e.b.write(SOURCE, words([x, 20, 30, 40]))
+                    e.b.write(COUNTED, words([0, 0]))
+                    e.b.g.submit(e.long(counts, n))?
+                    let (needs, last) = e.b.g.signal_of(n)
+                    if needs == 0 || needs >= last { late += 1 }
+                    // What the program gets when it's told of the results, and not later.
+                    e.b.g.finish(needs)?
+                    let counted: u32 = if counts is .Never || counts is .Once && n > 1 { 0 } else { 1024 }
+                    if !e.b.g.has_results(n) || e.b.read(RESULT, 16) != words([x + 6, 26, 36, 46]) || e.b.read(COUNTED, 8) != words([counted, 0]) { wrong += 1 }
+                }
+                e.b.g.wait_all()?
+                let w = e.b.g.work()
+                assert "$how $counts: $late late, $wrong wrong, ${w.early} early, ${w.too_early} changed" == "$how $counts: 0 late, 0 wrong, 300 early, 0 changed"
+                assert w.late == [0; 9]
+                // Nothing is left without a check.
+                assert how is .On || w.parts_checked >= 300 && w.unchecked == [0; 8]
+                e.b.close()?
+            }
+        }
+    } }
+}
+
+test "a count alone comes early too, and no pass is cut for it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for how in [Early.Off, .On] {
+            let e = EarlyBench.open(how)?
+            // The same targets are set again after the count, so the pass goes on. One picture follows in another.
+            let again = setup(target(), e.paint, 192)
+            let other = setup(target(TARGET + 0x1_0000), e.paint, 192)
+            e.b.g.submit(joined([e.count_if(true), again, [draw(0, 6)], other, [draw(0, 6), .Signal(1)]]))?
+            let (needs, last) = e.b.g.signal_of(1)
+            assert (needs < last) == (how is .On) && e.b.g.work().late == [0; 9]
+            e.b.g.finish(needs)?
+            assert e.b.g.has_results(1) && e.b.read(COUNTED, 8) == words([1024, 0])
+            e.b.g.wait_all()?
+            assert "$how: ${e.b.g.work().passes} passes" == "$how: 2 passes"
+            e.b.close()?
+        }
+    } }
+}
+
+test "on a GPU that can't count exactly, nothing comes early while samples are counted" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for how in [Early.On, .Check] {
+            let e = EarlyBench.open(how)?
+            e.b.g.d.can.exact_counts = false
+            // Counted from the second list on, until something stops it.
+            for n in 1..=6u64 {
+                let stops: Vec<Command> = if n == 5 { [.StopCounting] } else { [] }
+                e.b.g.submit(joined([stops, e.long(if n == 2 || n == 3 { .BeforeWrites } else { .Never }, n)]))?
+                let (needs, last) = e.b.g.signal_of(n)
+                assert "$n: ${needs < last}" == "$n: ${n == 1 || n >= 5}"
+                e.b.g.finish(needs)?
+                assert e.b.g.has_results(n) && (n == 1 || e.b.read(COUNTED, 4) != words([0]))
+            }
+            e.b.g.wait_all()?
+            let w = e.b.g.work()
+            assert w.early == 3 && w.late == [0, 0, 0, 0, 0, 0, 0, 0, 3]
+            // Counting that starts after the last write, one without writes, and counting that stops after the last write.
+            let lists = [
+                joined([e.sum(SOURCE, RESULT), [.StartCounting], e.picture()]), e.picture()
+                joined([e.sum(SOURCE, RESULT), [.StopCounting], e.picture()])
+            ]
+            let n: u64 = 6
+            for l in lists {
+                n += 1
+                e.b.g.submit(joined([l.clone(), [.Signal(n)]]))?
+                let (needs, last) = e.b.g.signal_of(n)
+                assert "$n: ${needs == last}, ${e.b.g.work().early} early, ${e.b.g.work().late[8]} rough" == "$n: true, 3 early, ${n - 3} rough"
+            }
             e.b.close()?
         }
     } }

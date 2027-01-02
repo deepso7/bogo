@@ -176,6 +176,62 @@ test "what a check sets aside has a limit, and is given back" {
     } }
 }
 
+test "a clear that the signal still has to do loses no early copy" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        // With so many submissions before, the copy is set aside already, or its slot is the next to be used.
+        for before in [20u64, EARLY_SLOTS - 1] {
+            let e = EarlyBench.open(.Check)?
+            e.b.g.be_patient()
+            e.b.g.round += 1
+            e.b.g.begin()?
+            let first = e.b.g.submission
+            for c in e.sum(SOURCE, COPY) { e.b.g.run(c)? }
+            e.b.g.return_early()?
+            for c in e.picture() { e.b.g.run(c)? }
+            while e.b.g.submission < first + before { e.b.g.overwrite_stream()? }
+            // The stencil that this clear keeps is in the colours, which go to memory for that.
+            let stencil = Slice { texture: target(TARGET, .D24S8) }
+            for c in [Command.SetTargets { colors: [], depth: .Some(stencil) }, .ClearDepth { depth: .Some(1.0), stencil: .None }] { e.b.g.run(c.clone())? }
+            let now = e.b.g.submission
+            assert e.b.g.aside.len() == (if before == 20 { 1 } else { 0 })
+            e.b.g.run(.Signal(1))?
+            assert e.b.g.submission > now
+            e.b.g.end()?
+            e.b.g.wait_all()?
+            let w = e.b.g.work()
+            assert "$before: ${w.parts_checked} ${w.unchecked[GONE]} ${w.too_early} ${e.b.g.aside.len()}" == "$before: 1 0 0 0"
+            e.b.close()?
+        }
+    } }
+}
+
+test "what is given up gives back what was set aside for it" {
+    provide { C, std.Unsafe } { provide { vk.Calls, WatchCalls, Tiling.None } {
+        for how in 0..4u32 {
+            let e = EarlyBench.open(.Check)?
+            e.b.g.round += 1
+            e.b.g.begin()?
+            for c in e.sum(SOURCE, COPY) { e.b.g.run(c)? }
+            e.b.g.return_early()?
+            for _ in 0..20 { e.b.g.overwrite_stream()? }
+            assert e.b.g.aside.len() == 1
+            if how == 0 { e.b.g.leave_unchecked(NO_SIGNAL) }
+            if how == 1 { e.b.g.end_checks() }
+            if how == 2 { e.b.g.leave_written_over(e.b.g.early_copies[0].buffer, e.b.g.early_copies[0].span) }
+            if how == 3 {
+                // The second copy is on its way.
+                e.b.g.run(.Signal(1))?
+                assert e.b.g.aside.len() == 1
+                e.b.g.end_checks()
+            }
+            assert (how, e.b.g.aside.len(), e.b.g.work().parts_checked) == (how, 0, 0)
+            e.b.g.end()?
+            e.b.g.wait_all()?
+            e.b.close()?
+        }
+    } }
+}
+
 /// Goes on in a new submission that uses the start of its slot's memory for something else.
 fn Gpu.overwrite_stream(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     g.flush()?

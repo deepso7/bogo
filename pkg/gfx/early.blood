@@ -172,34 +172,37 @@ priv const ENDED: u64 = 6
 priv const WRITTEN_OVER: u64 = 7
 
 /// Counts what won't be compared any more.
-fn Gpu.leave_unchecked(mut g: Gpu, why: u64) {
+fn Gpu.leave_unchecked(mut g: Gpu, why: u64) needs { Native } {
     g.work.unchecked[why] += g.early_copies.len()
     g.early_copies.clear()
+    g.drop_aside()
 }
 
 /// What the program itself writes in a range after the early copy is in the buffer from now on, so comparing would take
 /// that for a write of a shader. Those copies are counted instead. The first upload of a buffer that replaces another
 /// isn't such a write.
-fn Gpu.leave_written_over(mut g: Gpu, k: u64, span: Span) {
+fn Gpu.leave_written_over(mut g: Gpu, k: u64, span: Span) needs { Native } {
     let before = g.early_copies.len()
     if before == 0 { return }
     let handle = g.buffers[k].handle
     g.early_copies.retain({ c => c.buffer != k || c.handle != handle || !c.span.overlaps(span) })
     g.work.unchecked[WRITTEN_OVER] += before - g.early_copies.len()
+    if g.early_copies.len() < before { g.drop_aside() }
 }
 
 /// Counts what can't be compared any more because this GPU ends now.
-pub fn Gpu.end_checks(mut g: Gpu) {
+pub fn Gpu.end_checks(mut g: Gpu) needs { Native } {
     g.leave_unchecked(ENDED)
     for k in 0..g.slots.len() {
         let left = std.mem.take(mut g.slots[k].landings)
         g.slots[k].landings = [l for l in left if !(l.what is .Again { .. })]
         g.work.unchecked[ENDED] += left.len() - g.slots[k].landings.len()
     }
+    g.drop_aside()
 }
 
 /// Keeps where the copies are that were recorded since `submission` had `before` landings.
-priv fn Gpu.remember_copies(mut g: Gpu, submission: u64, before: u64) {
+priv fn Gpu.remember_copies(mut g: Gpu, submission: u64, before: u64) needs { Native } {
     // A second early copy in a list: what the first one had may rightly have changed since.
     g.leave_unchecked(WROTE_MORE)
     for n in submission..=g.submission {
@@ -214,10 +217,12 @@ priv fn Gpu.remember_copies(mut g: Gpu, submission: u64, before: u64) {
 /// Copies the same parts again, to compare them. One that can't be copied is counted.
 priv fn Gpu.copy_again(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     if g.early_copies.len() == 0 { return }
+    // This can start a new submission, which sets aside what it still finds in the list.
+    let left = try g.leave_pass()
     let copies = std.mem.take(mut g.early_copies)
     let done: u64 = 0
     let copied = try {
-        g.leave_pass()?
+        left?
         while done < copies.len() {
             g.copy_part_again(copies[done])?
             done += 1
@@ -225,6 +230,7 @@ priv fn Gpu.copy_again(mut g: Gpu) needs { Native, Tiling } fails { Error } {
     }
     if copied is .Err(e) {
         g.work.unchecked[FAILED] += copies.len() - done
+        g.drop_aside()
         if g.d.lost { fail e.clone() }
     }
     g.show_host(g.commands())
@@ -244,22 +250,30 @@ priv fn Gpu.copy_part_again(mut g: Gpu, c: EarlyCopy) needs { Native, Tiling } f
     g.expect(Landing { span: NOWHERE, what: .Again { from: place.mapped, first: c.from, bytes: c.span.bytes, submission: c.submission } })
 }
 
+/// The early copies that are still to be compared, before or after their second copy was recorded.
+priv fn Gpu.still_wanted(g: Gpu) -> Vec<Aside> {
+    let out = [Aside { from: c.from, submission: c.submission, at: 0, bytes: c.span.bytes } for c in g.early_copies]
+    for s in g.slots {
+        for l in s.landings { if l.what is .Again { first, bytes, submission, .. } { out.push(Aside { from: first, submission, at: 0, bytes }) } }
+    }
+    out
+}
+
+/// Gives back what was set aside and won't be compared any more.
+priv fn Gpu.drop_aside(mut g: Gpu) needs { Native } {
+    if g.aside.len() == 0 { return }
+    let wanted = g.still_wanted()
+    for a in std.mem.take(mut g.aside) { if wanted.any({ w => w.submission == a.submission && w.from == a.from }) { g.aside.push(a) } else { C.free(a.at) } }
+}
+
 /// Call this before the slot of `submission` is used again, once the GPU is done with it. What it copied early and wasn't
 /// compared yet is set aside, as far as there is room.
 fn Gpu.set_aside(mut g: Gpu, submission: u64) needs { Native } {
     if !(g.early is .Check) { return }
-    let wanted = [Aside { from: c.from, submission: c.submission, at: 0, bytes: c.span.bytes } for c in g.early_copies]
-    for s in g.slots {
-        for l in s.landings { if l.what is .Again { first, bytes, submission: of, .. } { wanted.push(Aside { from: first, submission: of, at: 0, bytes }) } }
-    }
+    g.drop_aside()
     let used: u64 = 0
-    for a in std.mem.take(mut g.aside) {
-        if wanted.any({ w => w.submission == a.submission && w.from == a.from }) {
-            used += a.bytes
-            g.aside.push(a)
-        } else { C.free(a.at) }
-    }
-    for w in wanted {
+    for a in g.aside { used += a.bytes }
+    for w in g.still_wanted() {
         if w.submission != submission || used + w.bytes > g.aside_room { continue }
         let at = C.calloc(1, w.bytes)
         if at == 0 { continue }
